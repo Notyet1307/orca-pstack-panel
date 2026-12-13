@@ -1,0 +1,36 @@
+name: PR Delivery Guardrail
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-body-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check PR body for host paths and environment leaks
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          rules = [
+              ("unix-home", r"(?<![A-Za-z0-9_])(?:/Users/|/home/)[A-Za-z0-9._-]+/"),
+              ("win-home", r"(?<![A-Za-z0-9_])[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\"),
+              ("tilde-ops", r"(?<![A-Za-z0-9_])~/(?:ops|orca|\.cache|\.config/orca-pstack-kit|\.pi|\.gemini|Library|Developer|Archive)/"),
+              ("cindy-host", r"CindyGlobal|cindy-[a-z0-9]{16,}\.db|owners/[0-9a-f]{16,}|bot_[0-9]{10,}_[a-z0-9]+"),
+              ("orca-host", r"(?<![A-Za-z0-9_])(?:~/\.orca/|/\.orca/bots/)|orca://pair\?|\bid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}::|\bwt2:[A-Za-z0-9_-]+:[0-9a-f-]{8,}|\borca_session_id:[0-9a-f-]{8,}|\bstructworker_[A-Za-z0-9_-]+"),
+              ("private-env", r"/srv/[A-Za-z0-9._-]+/private/runtime\.env"),
+          ]
+          body = os.environ.get("PR_BODY", "")
+          hits = [(name, i, m.group(0)) for i, ln in enumerate(body.splitlines(), 1) for name, pat in rules for m in re.finditer(pat, ln)]
+          if hits:
+              for name, ln, val in hits:
+                  print(f"LEAK [{name}] line {ln}: {val}", file=sys.stderr)
+              sys.exit(1)
+          print("PR_BODY_HYGIENE_OK")
+          PY

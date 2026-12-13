@@ -1,0 +1,7 @@
+node_modules/
+.orca/
+# Cindy/Orca managed worktrees and transient runtime artifacts
+/.cindy-worktrees/
+/.claude/worktrees/
+/.agents/skills/pstack-*
+/.audit/
