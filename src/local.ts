@@ -19,7 +19,7 @@ export type CliQuery =
   | { kind: 'trees'; projectPath: string }
   | { kind: 'runs' }
   | { kind: 'workers'; id?: string }
-  | { kind: 'gates' | 'run'; id: string }
+  | { kind: 'gates' | 'run' | 'tasks'; id: string }
 
 export function cliArguments(query: CliQuery): string[] {
   const local = ['--environment', 'local', '--json']
@@ -32,6 +32,7 @@ export function cliArguments(query: CliQuery): string[] {
   if (!query.id || !/^run_[a-z0-9_]{1,50}$/.test(query.id)) throw new Error('invalid run id')
   if (query.kind === 'run') return ['orchestration', 'run-show', '--id', query.id, '--full', ...local]
   if (query.kind === 'gates') return ['orchestration', 'gate-list', '--run', query.id, '--full', ...local]
+  if (query.kind === 'tasks') return ['orchestration', 'task-list', '--run', query.id, ...local]
   return ['orchestration', 'worker-list', '--run', query.id, '--limit', '100', '--full', ...local]
 }
 
@@ -145,8 +146,8 @@ export async function attachWatchers(targets: WatchTarget[], change: () => void,
     if (signal.aborted) return
     try {
       const watcher = watch(directory, { signal, persistent: false }, (event, filename) => {
-        if (!filename || names.has(filename) || (names.has('') && auditName(filename)) ||
-            (event === 'rename' && names.has('') && filename === basename(directory))) change()
+        if (!filename || names.has(filename) || filename === basename(directory) ||
+            (names.has('') && (auditName(filename) || event === 'rename'))) change()
       })
       watcher.on('error', change)
     } catch {

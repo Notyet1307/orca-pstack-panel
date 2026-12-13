@@ -55,22 +55,24 @@ function reviewId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f\d]{12}$/.test(value)
 }
 
-export function circuitFailures(metrics: Metrics, root: string): number | null {
+function countFailures(rows: Record<string, unknown>[], resetOnUnlock: boolean): number {
   const seen = new Set<string>()
-  let matching = false
-  let brokenRow = false
-  for (const row of [...metrics.rows].reverse()) {
-    if (row.repo !== root) continue
-    matching = true
-    if ((row.status === 'CIRCUIT_UNLOCK' || row.status === 'CIRCUIT_ACK') && row.verdict === 'RESET' &&
-        row.tree_unchanged === true) return brokenRow ? null : seen.size
-    if (isMetricPass(row) && gitHash(row.head) && reviewId(row.review_id)) return brokenRow ? null : seen.size
-    if (metricFailure(row)) {
-      if (!reviewId(row.review_id) || !gitHash(row.head)) brokenRow = true
-      else seen.add(row.review_id)
-    }
+  let count = 0
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]
+    if (row.status === 'VERIFIED' && row.verdict === 'PASS') break
+    if (resetOnUnlock && (row.status === 'CIRCUIT_UNLOCK' || row.status === 'CIRCUIT_ACK')) break
+    if (!metricFailure(row)) continue
+    const id = typeof row.review_id === 'string' ? row.review_id.trim() : ''
+    if (id && seen.has(id)) continue
+    if (id) seen.add(id)
+    count += 1
   }
-  return !brokenRow && matching && metrics.state === 'available' ? seen.size : null
+  return count
+}
+
+export function circuitFailures(metrics: Metrics, root: string): number | null {
+  return metrics.state === 'available' ? countFailures(metrics.rows.filter((row) => row.repo === root), true) : null
 }
 
 const phaseNames = new Set(['start', 'frame', 'boundary', 'scope', 'design', 'architecture', 'harness', 'implementation',
@@ -189,21 +191,24 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const latestReportFile = latestCurrent ? await readFile(root, latestCurrent.path) : null
   const report = latestReportFile ? reportSummary(latestReportFile.text) : null
   let crossReview = reviewReceipt(receipt, latestCurrent?.pre ?? {}, head, verifyDigest, report)
-  if (crossReview === 'pass' && verify !== 'pass' && receipt.verify_receipt_sha256 != null) crossReview = 'invalid'
+  if (crossReview === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null) &&
+      (verify !== 'pass' || receipt.verify_receipt_sha256 !== verifyDigest)) crossReview = 'invalid'
   if (latestCurrent && crossReview === 'unknown') crossReview = report?.verdict === 'fail' ? 'fail' : report?.verdict === 'invalid' ? 'invalid' : 'pending'
   if (!latestCurrent && latest && crossReview === 'unknown') crossReview = 'stale'
   if (receiptFile && Object.keys(receipt).length === 0) crossReview = 'invalid'
 
   const roundById = new Map<string, number>()
-  for (const [index, entry] of rounds.entries()) {
-    const round = index + 1
-    roundById.set(entry.id, round)
+  const scopedMetrics = metrics.rows.filter((row) => row.repo === root)
+  for (const entry of rounds) {
+    const round = metrics.state === 'available' ? countFailures(scopedMetrics.filter((row) =>
+      row.review_id !== entry.id && (timestamp(row.verified_at) ?? Infinity) <= entry.at), false) + 1 : null
+    if (round !== null) roundById.set(entry.id, round)
     timeline.push({ slice, at: entry.at, kind: 'review-start', head: entry.short.slice(0, 8), round })
   }
   const roundsById = new Map(rounds.map((round) => [round.id, round]))
   const settled = new Map<string, TimelineEvent>()
-  for (const row of metrics.rows) {
-    if (row.repo !== root || !reviewId(row.review_id)) continue
+  for (const row of scopedMetrics) {
+    if (!reviewId(row.review_id)) continue
     const entry = roundsById.get(row.review_id)
     const at = timestamp(row.verified_at)
     if (!entry || entry.head !== row.head || row.tier !== entry.tier || at === null || at < entry.at) continue
@@ -235,11 +240,11 @@ export async function readEvidence(root: string, slice: string, head: string | n
       verdict: report.verdict, independent: report.fields.has('INDEPENDENT_VERIFICATION'),
       decisions: report.fields.has('IMPLICIT_DECISIONS'), gaps: report.fields.has('NOT_COVERED_BY_TESTS')
     } : null,
-    reviewDispatches: new Set(rounds.flatMap(({ pre }) => {
+    reviewDispatches: new Map(rounds.flatMap(({ pre }) => {
       const dispatch = asRecord(pre.dispatch)
       const result = asRecord(dispatch.result)
       const id = result.dispatch_id ?? result.dispatchId ?? dispatch.dispatchId
-      return typeof id === 'string' ? [id] : []
+      return typeof id === 'string' ? [[id, { engine: pre.reviewer_agent, model: pre.model }] as const] : []
     }))
   }
 }

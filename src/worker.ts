@@ -4,7 +4,7 @@ import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
 import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, HOME, json, MODELS, readCli, readFile, readHead } from './local.ts'
 import type { ReadCli, WatchTarget } from './local.ts'
-import { agentState, configuredReviewer, readOrchestration, readyPr, safeModel } from './orchestration.ts'
+import { agentState, configuredReviewer, readOrchestration, readyPr, safeModel, sessionUuid, taskRole } from './orchestration.ts'
 import type { MemberObservation, Orchestration } from './orchestration.ts'
 import { asRecord, emptySnapshot, PANEL, recordList, timestamp } from './protocol.ts'
 import type { Alert, FocusResult, Member, Slice, Snapshot, TimelineEvent } from './protocol.ts'
@@ -228,7 +228,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const slice: Slice = {
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
             head: consistent ? head.slice(0, 8) : null, tier: tier ?? null, stage: null,
-            implementation: new Set(observed.filter((member) => member.role === 'implementer').map((member) => member.dispatch)).size || null,
+            implementation: null,
             review: consistent ? evidence?.review ?? null : null, failures: evidence?.failures ?? null,
             verify: consistent ? evidence?.verify ?? 'unknown' : 'unknown',
             crossReview: consistent ? evidence?.crossReview ?? 'unknown' : 'unknown',
@@ -248,40 +248,53 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const timeline = [...commits(reflog?.text ?? '', key),
             ...(evidence?.timeline.filter((event) => consistent || event.kind.startsWith('review-')) ?? [])]
           const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
-          slice.stage = main && !tier && !gate1 && linked === null ? null : stageOf(slice, gate1, linked, ready, hasCommit)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
           if (ready) timeline.push({ slice: key, at: null, kind: 'ci-ready', head: null, round: null })
           const hostWorkspace = hostWorkspaces.get(tree.workspaceId)
           const workspace = hostWorkspace?.path === tree.path ? hostWorkspace.id : null
-          const roster = workspace ? await orca.host.call('agents.list', { workspaceId: workspace }, { signal })
+          const canListAgents = workspace && (orca.api.minor >= 10 || workspace === focused)
+          const roster = canListAgents ? await orca.host.call('agents.list',
+            orca.api.minor >= 10 ? { workspaceId: workspace } : {}, { signal })
             .then((data) => data.agents).catch(() => []) : []
-          const used = new Set<string>()
+          const usedSessions = new Set<string>()
           const members: { member: Member; jump: Jump | null }[] = []
-          const roleOf = (observation: MemberObservation | undefined): Member['role'] =>
-            observation && evidence?.reviewDispatches.has(observation.dispatch) ? 'reviewer' :
-              observation?.role !== undefined && observation.role !== 'member' ? observation.role :
-                main ? 'main' : observation?.role ?? 'member'
+          const roleOf = (observation: MemberObservation | undefined, title?: string): Member['role'] => {
+            if (observation && evidence?.reviewDispatches.has(observation.dispatch)) return 'reviewer'
+            if (observation && observation.role !== 'member') return observation.role
+            const role = taskRole(title)
+            return role === 'member' && main ? 'main' : role
+          }
+          const implementations = new Set(observed.filter((member) => roleOf(member) === 'implementer')
+            .map((member) => member.dispatch))
           for (const [memberIndex, agent] of roster.entries()) {
-            const session = agent.sessionId?.replace(/^orca_session_id:/i, '')
-            const duplicate = session && observed.find((member) => member.session === session)
-            const observation = duplicate || undefined
-            if (observation) used.add(observation.dispatch)
             if (!workspace) continue
+            const session = sessionUuid(agent.sessionId)
+            if (session && usedSessions.has(session)) continue
+            const observation = session ? observed.find((member) => member.session === session) : undefined
+            if (session) usedSessions.add(session)
+            const role = roleOf(observation, agent.task?.title)
+            const reviewProvider = observation && evidence?.reviewDispatches.get(observation.dispatch)
+            if (observation && role === 'implementer') implementations.add(observation.dispatch)
             const terminalId = agent.terminalId ?? undefined
             members.push({
               member: {
-                key: opaque(`${tree.id}:${terminalId ?? memberIndex}`), slice: key, role: roleOf(observation),
-                engine: safeLabel(agent.agent, '') || observation?.engine || null, model: observation?.model ?? null,
+                key: opaque(`${tree.id}:${terminalId ?? session ?? memberIndex}`), slice: key, role,
+                engine: safeLabel(agent.agent, '') || observation?.engine || safeLabel(reviewProvider?.engine, '') || null,
+                model: observation?.model ?? safeModel(reviewProvider?.model),
                 state: agentState(agent.state), since: timestamp(agent.stateStartedAt), jump: terminalId ? 'terminal' : 'workspace'
               },
               jump: { workspaceId: workspace, terminalId }
             })
           }
-          for (const member of observed.filter((observation) => !used.has(observation.dispatch)).slice(0, 30)) {
+          for (const member of observed.slice(0, 30)) {
+            if (member.session && usedSessions.has(member.session)) continue
+            if (member.session) usedSessions.add(member.session)
+            const reviewProvider = evidence?.reviewDispatches.get(member.dispatch)
             members.push({
               member: {
                 key: opaque(`${tree.id}:${member.dispatch}`), slice: key, role: roleOf(member),
-                engine: member.engine, model: safeModel(member.model), state: member.state, since: member.since,
+                engine: member.engine || safeLabel(reviewProvider?.engine, '') || null,
+                model: member.model ?? safeModel(reviewProvider?.model), state: member.state, since: null,
                 jump: workspace ? 'workspace' : null
               }, jump: workspace ? { workspaceId: workspace } : null
             })
@@ -291,6 +304,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
               state: 'unknown', since: null, jump: workspace ? 'workspace' : null },
             jump: workspace ? { workspaceId: workspace } : null
           })
+          slice.implementation = implementations.size || null
+          slice.stage = main && !tier && !gate1 && linked === null && !slice.implementation ?
+            null : stageOf(slice, gate1, linked, ready, hasCommit)
           return { slice, members, timeline, alerts, decisions: evidence?.decisions ?? [], targets: rowTargets }
         }))
         if (!current()) return
@@ -382,6 +398,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       return reload()
     }),
     orca.panels.handle('swarm.select', async (value, context) => {
+      await pinReady
       assertCaller(context)
       const { key } = validInput(value, ['key'])
       const project = typeof key === 'string' ? projects.get(key) : undefined
@@ -418,7 +435,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     }),
     orca.events.on('workspace.changed', ({ context }) => {
       const id = context?.workspaceId
-      if (id !== focused && !pin) reset()
+      if (id !== focused && !pin && (!id || !workspaceIds.has(id))) reset()
       focused = id
       schedule(false)
     }),

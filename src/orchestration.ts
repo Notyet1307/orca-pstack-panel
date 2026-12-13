@@ -1,5 +1,5 @@
 import type { ReadCli } from './local.ts'
-import { asRecord, recordList, timestamp } from './protocol.ts'
+import { asRecord, recordList } from './protocol.ts'
 import type { AgentState, Role } from './protocol.ts'
 import { safeLabel } from './evidence.ts'
 
@@ -13,7 +13,6 @@ export type MemberObservation = {
   engine: string | null
   model: string | null
   state: AgentState
-  since: number | null
 }
 
 export type Orchestration = {
@@ -32,6 +31,17 @@ function runId(value: unknown): value is string {
 
 const idOrNull = (value: unknown) => typeof value === 'string' ? value : null
 
+export function sessionUuid(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  return value.match(/^(?:(?:orca_session_id|structured):)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1].toLowerCase() ?? null
+}
+
+export function taskRole(value: unknown): Role {
+  if (typeof value !== 'string') return 'member'
+  if (/^watch-pr\b/i.test(value.trim())) return 'watch-pr'
+  return /^(?:实现|修复|implement(?:ation)?\b|fix\b)/i.test(value.trim()) ? 'implementer' : 'member'
+}
+
 export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>, signal: AbortSignal): Promise<Orchestration> {
   const result: Orchestration = { state: 'unknown', members: [], waitingGate1: new Set() }
   if (!workspaceIds.size) return result
@@ -42,21 +52,17 @@ export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>,
     const workspace = asRecord(projection.workspace)
     const resource = asRecord(row.resource)
     const stage = asRecord(projection.stage)
-    const task = asRecord(projection.task)
     const provider = asRecord(projection.provider)
     if (asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') continue
     const id = idOrNull(resource.worktreeId) ?? idOrNull(workspace.id)
     if (!id || !workspaceIds.has(id)) continue
-    const role: Role = projection.role === 'coordinator' ? 'main' :
-      task.kind === 'watch-pr' || /^watch-pr\b/i.test(String(task.title ?? '')) ? 'watch-pr' :
-        /^(?:实现|修复|implement\b|fix\b)/i.test(String(task.title ?? '')) ? 'implementer' : 'member'
-    const rawSession = idOrNull(row.agentTerminalHandle)
-    const session = rawSession?.match(/^(?:orca_session_id:)?([0-9a-f-]{36})$/i)?.[1] ?? null
+    const role = projection.role === 'coordinator' ? 'main' : 'member'
+    const session = sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle)
     const done = ['completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
     result.members.push({
       workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId, session, role,
       engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
-      state: done ? 'done' : agentState(stage.activity), since: timestamp(stage.startedAt)
+      state: done ? 'done' : agentState(stage.activity)
     })
   }
 
@@ -67,11 +73,25 @@ export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>,
   let partial = Boolean(asRecord(page.page).nextCursor) || (typeof asRecord(page.page).total === 'number' &&
     Number(asRecord(page.page).total) > page.workers.length) || bounded.length !== runs.length
   await Promise.all(bounded.map(async (run) => {
-    const [detail, gates] = await Promise.all([
+    const [detail, gates, tasks] = await Promise.all([
       cli({ kind: 'run', id: run }, signal).catch(() => null),
-      cli({ kind: 'gates', id: run }, signal).catch(() => null)
+      cli({ kind: 'gates', id: run }, signal).catch(() => null),
+      cli({ kind: 'tasks', id: run }, signal).catch(() => null)
     ])
-    if (asRecord(detail?.run).id !== run || gates?.runId !== run || !Array.isArray(gates.gates)) {
+    if (asRecord(detail?.run).id !== run) {
+      partial = true
+      return
+    }
+    const members = result.members.filter((member) => member.run === run)
+    if (tasks?.runId === run && Array.isArray(tasks.tasks)) {
+      const titles = new Map(recordList(tasks.tasks).map((task) => [task.id, task.title]))
+      for (const member of members) {
+        if (member.role === 'member') member.role = taskRole(titles.get(member.task))
+      }
+    } else {
+      partial = true
+    }
+    if (gates?.runId !== run || !Array.isArray(gates.gates)) {
       partial = true
       return
     }
@@ -79,8 +99,7 @@ export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>,
       const question = typeof gate.question === 'string' ? gate.question : ''
       if (!['pending', 'open'].includes(String(gate.status)) ||
           !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question.trim())) continue
-      const members = result.members.filter((row) => row.run === run && row.task === gate.task_id)
-      const workspaces = [...new Set(members.map((member) => member.workspace))]
+      const workspaces = [...new Set(members.filter((row) => row.task === gate.task_id).map((member) => member.workspace))]
       if (workspaces.length !== 1) continue
       result.waitingGate1.add(`${workspaces[0]}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
     }

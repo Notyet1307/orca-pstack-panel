@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-orca plugin validate . --json
-orca plugin inspect . --json
+stage=$(bash scripts/stage-plugin.sh)
+trap 'rm -rf -- "$stage"' EXIT
+orca plugin validate "$stage" --json
+orca plugin inspect "$stage" --json
 orca plugin test . --json
-orca plugin check . --json
+orca plugin check "$stage" --json

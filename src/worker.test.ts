@@ -155,6 +155,7 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
   const main = workspace('identity:wt2:local:alpha-main', repo)
   const cache = join(home, '.cache/orca-pstack-kit')
   const run = 'run_fixture'
+  const session = 'f6f8786c-fd8e-4e69-8be8-65e87bb83081'
   const at = new Date().toISOString()
   await mkdir(cache, { recursive: true })
   const metric = (id: string, path: string) => ({
@@ -167,7 +168,10 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main], truncated: false },
     'workspace.readContext': context(main.id),
-    'agents.list': { agents: [] },
+    'agents.list': { agents: [{
+      terminalId: 'tty-synthetic', sessionId: session, title: null, agent: 'codex',
+      state: 'working', stateStartedAt: Date.now(), task: { title: '实现演示' }
+    }] },
     'statusBar.update': { ok: true }
   } })
   const worker = await mountWorker({
@@ -177,13 +181,17 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
         comment: '[ready] demo/alpha#2 CI green; awaiting Gate 2'
       }])
       if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
-        runId: run, dispatchId: 'ctx_synthetic', taskId: 'task_synthetic', projection: {
-          host: { id: local }, workspace: { id: cliWorktree(main).id }, task: { title: '实现演示' },
+        runId: run, dispatchId: 'ctx_synthetic', taskId: 'task_synthetic',
+        agentTerminalHandle: 'structworker_d74fa956-20db-413f-b8b8-b79868568de5',
+        resource: { worktreeId: cliWorktree(main).id, endpointIncarnation: `structured:${session}` },
+        projection: {
+          host: { id: local }, workspace: { id: cliWorktree(main).id },
           stage: { activity: 'working' }, provider: { id: 'codex', model: 'gpt-6' }
         }
       }], page: { total: 1 } }
       if (query.kind === 'runs') return { runs: [{ id: run }] }
       if (query.kind === 'run') return { run: { id: run } }
+      if (query.kind === 'tasks') return { runId: run, tasks: [{ id: 'task_synthetic', title: '实现演示' }] }
       return { runId: run, gates: [
         { id: 'gate1', task_id: 'task_synthetic', status: 'pending', question: '[L3] Gate 1 等待确认' },
         { id: 'other', task_id: 'task_other', status: 'pending', question: '[L3] Gate 1 foreign' },
@@ -198,11 +206,21 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     assert.equal(snapshot.slices[0].tier, 'L3')
     assert.equal(snapshot.slices[0].implementation, 1)
     assert.equal(snapshot.slices[0].failures, 3)
+    assert.equal(snapshot.members.length, 1)
     assert.equal(snapshot.members[0].model, 'gpt-6')
+    assert.equal(snapshot.members[0].role, 'implementer')
+    assert.equal(snapshot.members[0].jump, 'terminal')
+    assert.ok(snapshot.members[0].since !== null)
     assert.deepEqual(snapshot.timeline.map((event) => event.kind), ['pr', 'ci-ready'])
     assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 已熔断 · 未知/)
+    assert.ok(!JSON.stringify(snapshot).includes(session))
     assert.ok(!JSON.stringify(snapshot).match(/task_synthetic|run_fixture|demo\/alpha/))
     assert.deepEqual(worker.refusals, [])
+    await writeFile(join(cache, 'review-metrics.jsonl'), JSON.stringify(metric('4', join(home, 'bravo'))))
+    const cleared = await worker.request('swarm.refresh', undefined, caller)
+    assert.equal(cleared.slices[0].failures, 0)
+    assert.ok(!cleared.alerts.some((alert) => alert.kind === 'circuit'))
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /未熔断/)
   } finally {
     await worker.deactivate()
   }
