@@ -155,3 +155,96 @@ test('a terminal-bound host falls back to explicit run queries, including run pa
   assert.deepEqual(data.runs.map(({ id }) => id), [history])
   assert.ok(calls.some((query) => query.kind === 'workers' && query.id === history && query.cursor === 'next'))
 })
+
+for (const source of ['bound', 'all'] as const) {
+  test(`complete project Runs retain the objective and replies on a partial ${source} host`, async () => {
+    const incomplete = 'run_partial'
+    const mixed = 'run_mixed'
+    const coordinator = 'term_fixture_coordinator'
+    const projectWorkers = [worker(run, main, 'active'), worker(incomplete, main, 'partial'), worker(mixed, main, 'mixed')]
+    const foreignIds = Array.from({ length: 16 }, (_, i) => `run_foreign_${i}`)
+    const listed = [run, incomplete, mixed, ...foreignIds].map((id) => ({ id }))
+    const calls: CliQuery[] = []
+    let allPages = 0
+    const data = await readOrchestration(async (query) => {
+      calls.push(query)
+      if (query.kind === 'runs') return { runs: listed }
+      if (query.kind === 'workers') {
+        if (query.id) {
+          const own = projectWorkers.filter((row) => row.runId === query.id)
+          const workers = query.id === mixed || !own.length ? [...own, worker(query.id, foreign, 'foreign')] : own
+          return {
+            workers, scope: { source: 'flag', run: query.id },
+            page: query.id === incomplete ? { hasMore: true } : { total: workers.length }
+          }
+        }
+        if (source === 'bound') return { scope: { source: 'bound' }, workers: [projectWorkers[0]] }
+        allPages += 1
+        return {
+          scope: { source: 'all' }, workers: allPages === 1 ? projectWorkers : [worker('run_foreign_0', foreign, 'foreign')],
+          page: { nextCursor: String(allPages), hasMore: true }
+        }
+      }
+      if (query.kind === 'run') return { run: { id: query.id, objective: 'Project objective', coordinator_handle: coordinator } }
+      if (query.kind === 'tasks') return { runId: query.id, tasks: [] }
+      if (query.kind === 'gates') return { runId: query.id, gates: [] }
+      throw new Error('unexpected CLI query')
+    }, project, signal)
+    assert.equal(data.state, 'partial')
+    const complete = data.runs.find(({ id }) => id === run)
+    assert.equal(complete?.exclusive, true)
+    assert.equal(complete?.coordinator, coordinator)
+    for (const id of [incomplete, mixed]) {
+      const observation = data.runs.find((row) => row.id === id)
+      assert.equal(observation?.exclusive, false)
+      assert.equal(observation?.goal, null)
+      assert.equal(observation?.coordinator, null)
+    }
+    const queried = calls.flatMap((query) => query.kind === 'workers' && query.id ? [query.id] : [])
+    assert.deepEqual(queried, source === 'bound' ? listed.slice(0, 16).map(({ id }) => id) : [run, incomplete, mixed])
+    const inbox = new Map([[run, [
+      { sequence: 1, run_id: run, created_at: at, from_handle: `run:${run}`, to_handle: 'structworker_active', body: 'Run reply' },
+      { sequence: 2, run_id: run, created_at: at, from_handle: coordinator, to_handle: 'structworker_active', body: 'Coordinator reply' }
+    ]]])
+    const view = swarmView(data, run, new Map(), { state: 'available', rows: [] }, inbox, key, true)
+    assert.equal(view.goal, 'Project objective')
+    assert.deepEqual(view.board.map(({ body, from }) => [body, from]), [
+      ['Coordinator reply', '@main'], ['Run reply', '@main']
+    ])
+  })
+}
+
+test('SQLite task timestamps and graph offsets are UTC in east and west timezones', () => {
+  const start = Math.floor(Date.now() / 1000) * 1000 - 60_000
+  const end = start + 45_000
+  const sqliteStart = new Date(start).toISOString().slice(0, 19).replace('T', ' ')
+  const member = {
+    workspace: main, dispatch: 'ctx_active', task: 'task_active', run, session: null, terminal: null,
+    handles: ['structworker_active'], since: null, role: 'member' as const, engine: null, model: null, state: 'done' as const
+  }
+  const data = {
+    state: 'available' as const, members: [member], waitingGate1: new Set<string>(), runs: [{
+      id: run, goal: null, at: null, coordinator: null, foreignHandles: new Set<string>(), members: [member], exclusive: true,
+      tasks: [{ id: 'task_active', created_at: sqliteStart, completed_at: new Date(end).toISOString() }]
+    }]
+  }
+  const inbox = new Map([[run, [{
+    run_id: run, sequence: 1, created_at: new Date(end).toISOString(),
+    from_handle: 'structworker_active', to_handle: `run:${run}`
+  }]]])
+  const original = process.env.TZ
+  try {
+    for (const [tz, sign] of [['Asia/Shanghai', -1], ['America/Los_Angeles', 1]] as const) {
+      process.env.TZ = tz
+      assert.equal(Math.sign(new Date(start).getTimezoneOffset()), sign)
+      const view = swarmView(data, run, new Map(), { state: 'available', rows: [] }, inbox, key, true)
+      assert.equal(view.tasks[0].at, start, tz)
+      assert.equal(view.tasks[0].completedAt, end, tz)
+      assert.equal(view.graph.spanMs, 45_000, tz)
+      assert.equal(view.graph.posts[0].offsetMs, 45_000, tz)
+    }
+  } finally {
+    if (original === undefined) delete process.env.TZ
+    else process.env.TZ = original
+  }
+})

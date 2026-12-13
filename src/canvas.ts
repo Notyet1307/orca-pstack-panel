@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { lstat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { canonicalDirectory, cliEnvironment, readFile } from './local.ts'
 
 export const CANVAS_PATH = '.orca/pstack-swarm.json'
@@ -13,6 +13,8 @@ const [root, dev, ino, path, pointer] = process.argv.slice(1)
 const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW, O_WRONLY, O_CREAT, O_EXCL } = fs.constants
 const identity = stat => String(stat.dev) + ':' + String(stat.ino)
 if (process.cwd() !== root || identity(fs.statSync('.', { bigint: true })) !== dev + ':' + ino) process.exit(1)
+const top = execFileSync('/usr/bin/git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 1000 })
+if (top !== root + '\n') process.exit(1)
 execFileSync('/usr/bin/git', ['check-ignore', '-q', '--', path], { stdio: 'ignore', timeout: 1000 })
 try {
   fs.mkdirSync('.orca', { mode: 0o700 })
@@ -55,7 +57,7 @@ export async function ensureCanvasPointer(root: string, signal: AbortSignal): Pr
     const written = await new Promise<boolean>((done) => {
       execFile(process.execPath, ['-e', writePointer, '--', root, String(dev), String(ino), CANVAS_PATH, POINTER], {
         cwd: root, signal, timeout: 2500, maxBuffer: 16_384,
-        env: { ...cliEnvironment(), ELECTRON_RUN_AS_NODE: '1' }, shell: false
+        env: { ...cliEnvironment(), ELECTRON_RUN_AS_NODE: '1', GIT_CEILING_DIRECTORIES: dirname(root) }, shell: false
       }, (error) => done(!error))
     })
     return written && !signal.aborted && (await readFile(root, join(root, CANVAS_PATH), 64))?.text === POINTER

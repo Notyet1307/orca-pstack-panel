@@ -58,3 +58,21 @@ test('the pointer refuses directory aliases, file links and pre-existing user da
   assert.equal(await readFile(outside, 'utf8'), 'outside')
   assert.equal(await readFile(pointer, 'utf8'), 'existing user data')
 }))
+
+test('an ignored enclosing repository cannot authorize a stub checkout but a linked worktree can ignore its own pointer', () => fixture(async (root) => {
+  await writeFile(join(root, '.gitignore'), '/scratch/\n')
+  const stub = join(root, 'scratch', 'stub')
+  await mkdir(join(stub, '.git'), { recursive: true })
+  await writeFile(join(stub, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+
+  assert.equal(await ensureCanvasPointer(stub, signal), false)
+  assert.deepEqual(await readdir(stub), ['.git'])
+
+  execFileSync('/usr/bin/git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'initial'], { cwd: root })
+  const linked = join(root, 'scratch', 'linked')
+  execFileSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', linked], { cwd: root })
+  assert.equal(await ensureCanvasPointer(linked, signal), false)
+  await writeFile(join(linked, '.gitignore'), '.orca/\n')
+  assert.equal(await ensureCanvasPointer(linked, signal), true)
+}))

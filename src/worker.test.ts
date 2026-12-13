@@ -229,6 +229,7 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
 
 test('the canvas command and sidebar can open only the fresh local gitignored pointer', () => fixture(async (home, alpha, bravo) => {
   execFileSync('/usr/bin/git', ['init', '-q'], { cwd: alpha })
+  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: bravo })
   await writeFile(join(alpha, '.gitignore'), '.orca/\n')
   const a = project('project-alpha', alpha, '甲')
   const b = project('project-bravo', bravo, '乙')

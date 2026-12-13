@@ -73,7 +73,9 @@ async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Prom
     const scope = asRecord(page?.scope)
     if (!id && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
     if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
-    rows.push(...recordList(page.workers).filter((row) => !id || row.runId === id))
+    const workers = recordList(page.workers)
+    if (id && workers.some((row) => row.runId !== id)) break
+    rows.push(...workers)
     const paging = asRecord(page.page)
     if (!paging.nextCursor) {
       return { rows, state: paging.hasMore === true || Number(paging.total) > rows.length ? 'partial' : 'available' } as const
@@ -124,17 +126,25 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     cli({ kind: 'runs' }, signal).catch(() => null)
   ])
   const listed = new Map(recordList(runPage?.runs).flatMap((row) => runId(row.id) ? [[row.id, row] as const] : []))
-  let page = globalPage
-  if (globalPage.bound && listed.size) {
-    const scoped = await Promise.all([...listed.keys()].slice(0, MAX_RUNS).map((id) => workerPages(cli, signal, id)))
-    const rows = scoped.flatMap((result) => result.rows)
-    const incomplete = listed.size > MAX_RUNS || Boolean(runPage?.nextCursor) || scoped.some(({ state }) => state !== 'available')
-    page = { rows, state: incomplete ? 'partial' : 'available' }
+  const discovered = new Set<string>()
+  if (globalPage.state === 'partial') {
+    for (const row of globalPage.rows) {
+      const member = localWorker(row, projectId)
+      if (member) discovered.add(member.run)
+    }
+  }
+  const scopeIds = globalPage.bound ? [...listed.keys()] :
+    [...new Set([...listed.keys(), ...discovered])].filter((id) => discovered.has(id))
+  const scoped = await Promise.all(scopeIds.slice(0, MAX_RUNS).map(async (id) => ({ id, ...await workerPages(cli, signal, id) })))
+  const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
+  let state = globalPage.state
+  if (globalPage.bound && scopeIds.length) {
+    state = scopeIds.length === completeRuns.size && !runPage?.nextCursor ? 'available' : 'partial'
   }
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
-  for (const row of page.rows) {
+  for (const row of [...globalPage.rows, ...scoped.flatMap(({ rows }) => rows)]) {
     if (!runId(row.runId)) continue
     const member = localWorker(row, projectId)
     if (!member) {
@@ -150,7 +160,7 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     members.push(member)
     grouped.set(member.run, members)
   }
-  const result: Orchestration = { state: page.state, members: [...grouped.values()].flat(), waitingGate1: new Set(), runs: [] }
+  const result: Orchestration = { state, members: [...grouped.values()].flat(), waitingGate1: new Set(), runs: [] }
   const ids = [...new Set([...listed.keys(), ...grouped.keys()])].filter((id): id is string => runId(id) && grouped.has(id))
   let incomplete = ids.length > MAX_RUNS
   result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
@@ -175,7 +185,8 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
       const workspaces = workspacesOf(task)
       return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
     })
-    const exclusive = page.state === 'available' && others.length === 0 && !taskRows.some((task) => {
+    const complete = globalPage.state === 'available' || completeRuns.has(id)
+    const exclusive = complete && others.length === 0 && !taskRows.some((task) => {
       const workspaces = workspacesOf(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })

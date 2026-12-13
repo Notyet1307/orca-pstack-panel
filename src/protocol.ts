@@ -133,7 +133,9 @@ export function recordList(value: unknown): Record<string, unknown>[] {
 }
 
 export function timestamp(value: unknown): number | null {
-  const time = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN
+  const sqliteUtc = typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)
+  const input = sqliteUtc ? `${value.replace(' ', 'T')}Z` : value
+  const time = typeof input === 'number' ? input : typeof input === 'string' ? Date.parse(input) : NaN
   return Number.isFinite(time) && time >= 0 && time <= Date.now() + 60_000 ? time : null
 }
 
