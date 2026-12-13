@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pstack Swarm</title>
+  <link rel="stylesheet" href="./panel.css">
+</head>
+<body>
+  <header>
+    <h1>Pstack Swarm</h1>
+    <div class="toolbar">
+      <select id="project" aria-label="选择项目"></select>
+      <button id="refresh" type="button">刷新</button>
+    </div>
+  </header>
+  <div id="feedback" role="status" class="muted" hidden></div>
+  <aside id="alerts" aria-label="待处理事项" hidden></aside>
+  <nav role="tablist" aria-label="项目进展">
+    <button role="tab" type="button" id="overview" aria-selected="true" aria-controls="content">总览</button>
+    <button role="tab" type="button" id="timeline" aria-selected="false" aria-controls="content" tabindex="-1">轮次流</button>
+    <button role="tab" type="button" id="evidence" aria-selected="false" aria-controls="content" tabindex="-1">证据 &amp; 指标</button>
+  </nav>
+  <main id="content" role="tabpanel" aria-labelledby="overview" tabindex="0"></main>
+  <script type="module" src="./panel.ts"></script>
+</body>
+</html>

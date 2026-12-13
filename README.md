@@ -1,14 +1,15 @@
-# Pstack Panel
+# Pstack Swarm
 
-A right-sidebar panel (`src/panel.tsx`) and the plugin's own worker (`src/worker.ts`). The panel asks with `plugin.request`, the worker answers with `orca.panels.handle`, keeps the total in `orca.storage` and tells every open panel with `orca.panels.post`; `src/protocol.ts` types both sides. Orca transpiles both files when they load, so there is no build step: save and the panel or worker reloads (a worker reload drops its in-memory state, so keep what must last in storage). `orca plugin test .` runs `src/panel.test.tsx` and `src/worker.test.ts` in Node with `orca/testing`, and `orca plugin check .` renders the panel with the worker in each `src/panel.check.ts` scenario; `npx tsc -p .` type-checks against the typings `orca plugin types .` writes to `.orca/types/`. With the folder loaded, `orca plugin dev request . counter.add --data '{"by":1}'` calls the worker as the panel does.
+Orca 右侧栏中的本机项目进展面板。总览显示工作树、成员和待处理关卡，轮次流显示本地可核实的事件，证据页显示回执状态和 TSV 决策行。下拉框默认跟随聚焦项目，也可以固定某个项目。
 
-## Develop
+状态栏显示当前项目的待 Gate 记录、三连失败和本机健康。点击开合右侧栏，从右侧活动栏选择 Pstack Swarm。成员行可定位已匹配的终端，只有工作区身份时会标明该降级路径。
 
-```sh
-orca plugin validate .
-orca plugin dev watch .    # loads this folder into Orca and prints its logs and reloads; Ctrl-C unloads it
-```
+## 本地运行
 
-Orca names the publisher after where the plugin is installed from: the GitHub or GitLab owner of
-its repository, or `local` for a folder. See
-https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md.
+需要 macOS 上的 Orca 1.4.291+。开发时用 `bash scripts/stage-plugin.sh` 生成仅含运行资源的目录，再用 `orca plugin dev load <目录> --json` 加载。首次使用时按 Orca 返回的实际授权申请确认。验收和清理步骤见 [验证技能](.agents/skills/verify/SKILL.md)。
+
+## 数据依据
+
+Orca 工作树清单决定项目范围。Worker 读取 Git HEAD、pstack 回执和本机缓存，合并 Orca 事件触发的更新。报告和决策字段只展示结构化摘要。HEAD 变化使旧回执失效，编排分页或缺证据会在界面显示；本机健康缓存超过 24 小时标为陈旧。
+
+Watch-PR 旧契约只在工作树评论保存 PR 就绪记录，缺少 HEAD 与事件时间。编排 CLI 的名单和 Gate 也没有项目过滤参数，面板只使用能和当前工作树对上的记录。状态栏使用当前宿主提供的右侧栏切换动作。

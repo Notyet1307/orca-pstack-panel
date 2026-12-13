@@ -1,0 +1,158 @@
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { circuitFailures, healthStatus, parseMetrics, readEvidence } from './evidence.ts'
+import { attachWatchers, cliArguments, cliEnvironment, gitCheckout, readFile, readHead } from './local.ts'
+
+const head = 'a'.repeat(40)
+const previous = 'b'.repeat(40)
+const verifiedAt = new Date(Date.now() - 5000).toISOString()
+const review = 'a1b2c3d4e5f6'
+
+async function fixture(run: (root: string) => Promise<void>) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'swarm-evidence-')))
+  try {
+    await run(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('read-only CLI commands use a separate argument and an allowlisted environment', () => {
+  assert.deepEqual(cliArguments({ kind: 'trees', projectPath: '/repo; touch file' }), [
+    'worktree', 'list', '--repo', 'path:/repo; touch file', '--limit', '100', '--environment', 'local', '--json'
+  ])
+  assert.deepEqual(Object.keys(cliEnvironment()).sort(), ['HOME', 'LANG', 'PATH'])
+  assert.throws(() => cliArguments({ kind: 'gates', id: '--run=unbound' }))
+  assert.throws(() => cliArguments({ kind: 'trees', projectPath: '../repo' }))
+})
+
+test('linked worktree HEAD follows loose, packed and detached refs and rejects foreign Git metadata', () => fixture(async (base) => {
+  const project = join(base, 'main')
+  const tree = join(base, 'slice')
+  const common = join(project, '.git')
+  const gitdir = join(common, 'worktrees/slice')
+  const ref = 'refs/heads/team/slice'
+  await mkdir(gitdir, { recursive: true })
+  await mkdir(join(common, 'refs/heads/team'), { recursive: true })
+  await mkdir(tree)
+  await writeFile(join(tree, '.git'), `gitdir: ${gitdir}\n`)
+  await writeFile(join(gitdir, 'gitdir'), `${tree}/.git\n`)
+  await writeFile(join(gitdir, 'commondir'), '../..\n')
+  await writeFile(join(gitdir, 'HEAD'), `ref: ${ref}\n`)
+  await writeFile(join(common, 'packed-refs'), `# pack-refs\n${previous} ${ref}\n`)
+  const checkout = await gitCheckout(project, tree)
+  if (!checkout) throw new Error('linked worktree did not resolve')
+  assert.equal((await readHead(checkout)).head, previous)
+  await writeFile(join(common, ref), `${head}\n`)
+  assert.equal((await readHead(checkout)).head, head)
+  await writeFile(join(gitdir, 'HEAD'), `${previous}\n`)
+  assert.equal((await readHead(checkout)).head, previous)
+  await writeFile(join(gitdir, 'HEAD'), 'ref: refs/heads/../../../secret\n')
+  assert.equal((await readHead(checkout)).head, null)
+  await writeFile(join(gitdir, 'gitdir'), `${base}/other/.git\n`)
+  assert.equal(await gitCheckout(project, tree), null)
+}))
+
+test('watching the parent notices audit creation and atomic receipt replacement and releases on abort', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  const controller = new AbortController()
+  try {
+    let changes = 0
+    const watchAudit = () => attachWatchers([{ root, path: audit }, { root, path: audit, audit: true }],
+      () => { changes += 1 }, controller.signal)
+    await watchAudit()
+    await mkdir(audit)
+    for (let i = 0; i < 40 && changes === 0; i++) await delay(10)
+    assert.ok(changes > 0)
+    await watchAudit()
+    const start = changes
+    await writeFile(join(audit, '.pending'), '{}')
+    await rename(join(audit, '.pending'), join(audit, 'verify-receipt.json'))
+    for (let i = 0; i < 40 && changes === start; i++) await delay(10)
+    assert.ok(changes > start)
+    controller.abort()
+    await delay(30)
+    const stopped = changes
+    await rm(join(audit, 'verify-receipt.json'))
+    await delay(30)
+    assert.equal(changes, stopped)
+  } finally {
+    controller.abort()
+  }
+}))
+
+test('audit reads refuse traversal, symlinked projects files and external directory aliases', () => fixture(async (root) => {
+  const project = join(root, 'project')
+  const external = join(root, 'other')
+  await mkdir(project)
+  await mkdir(external)
+  await writeFile(join(external, 'private.json'), '{"password":"test-secret"}')
+  await symlink(external, join(project, '.audit'))
+  await symlink(join(external, 'private.json'), join(project, 'symlink.json'))
+  assert.equal(await readFile(project, join(project, '.audit/private.json')), null)
+  assert.equal(await readFile(project, join(project, 'symlink.json')), null)
+  assert.equal(await readFile(project, join(external, 'private.json')), null)
+}))
+
+test('a receipt binds the exact project, HEAD, round, tree fingerprint and verify bytes', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const verifyPath = join(audit, 'verify-receipt.json')
+  const receiptPath = join(audit, 'cross-review-receipt.json')
+  const prePath = join(audit, `cross-review-pre-${head.slice(0, 12)}-${review}.json`)
+  const reportPath = join(audit, `cross-review-report-${head.slice(0, 12)}-${review}.md`)
+  const vr = JSON.stringify({
+    product_head: head, generator: 'orca-kit verify', status: 'PASS', verified_at: verifiedAt,
+    checks: [{ exit_code: 0, status: 'PASS', command: ['show-password'] }]
+  })
+  const pre = {
+    review_id: review, repo: root, head, created_at: verifiedAt, tier: 'L3', author_agent: 'codex',
+    reviewer_agent: 'antigravity', report_path: reportPath, tree_sha256: 'c'.repeat(64),
+    verify_receipt_sha256: createHash('sha256').update(vr).digest('hex')
+  }
+  const receipt = { ...pre, verdict: 'PASS', tree_unchanged: true, verified_at: verifiedAt }
+  await Promise.all([
+    writeFile(verifyPath, vr), writeFile(prePath, JSON.stringify(pre)), writeFile(receiptPath, JSON.stringify(receipt)),
+    writeFile(reportPath, 'IMPLICIT_DECISIONS: sk-private\nNOT_COVERED_BY_TESTS: /secret/path\nINDEPENDENT_VERIFICATION: pass\nCROSS_REVIEW_VERDICT: PASS\n'),
+    writeFile(join(audit, 'decisions.tsv'), `ts\tphase\tdecision\twhy\tevidence\tresult\n${verifiedAt}\tdesign\tsk-hidden\twhy\t/file\tPASS\n`)
+  ])
+  const metrics = parseMetrics(null)
+  const matched = await readEvidence(root, 'tree', head, metrics)
+  assert.equal(matched.crossReview, 'pass')
+  assert.equal(matched.verify, 'pass')
+  assert.equal(matched.review, 1)
+  assert.deepEqual(matched.decisions.map(({ phase, result }) => ({ phase, result })), [{ phase: 'design', result: '通过' }])
+  assert.ok(!JSON.stringify(matched).match(/sk-private|sk-hidden|\/secret\/path|show-password/))
+  const stale = await readEvidence(root, 'tree', previous, metrics)
+  assert.equal(stale.crossReview, 'stale')
+  assert.equal(stale.verify, 'stale')
+  await writeFile(receiptPath, JSON.stringify({ ...receipt, tree_unchanged: false }))
+  assert.equal((await readEvidence(root, 'tree', head, metrics)).crossReview, 'invalid')
+  await writeFile(receiptPath, JSON.stringify(receipt))
+  await writeFile(verifyPath, vr + '\n')
+  assert.equal((await readEvidence(root, 'tree', head, metrics)).crossReview, 'invalid')
+  await writeFile(verifyPath, vr)
+  await writeFile(prePath, JSON.stringify({ ...pre, repo: join(root, 'other') }))
+  assert.equal((await readEvidence(root, 'tree', head, metrics)).crossReview, 'invalid')
+}))
+
+test('the circuit unique failure streak survives new HEADs and resets after verified PASS or explicit reset evidence', () => {
+  const root = '/repo'
+  const mk = (i: number, overrides = {}) => ({
+    repo: root, head: i % 2 ? head : previous, review_id: String(i).padStart(12, '0'),
+    status: 'REJECTED', verdict: 'FAIL', tree_unchanged: true, verified_at: verifiedAt, ...overrides
+  })
+  const rows = [mk(1), mk(1), mk(2), mk(3, { repo: '/other' }), mk(4, { status: 'TAMPERED' }), mk(5)]
+  const read = (list: Record<string, unknown>[]) => parseMetrics({ text: list.map((row) => JSON.stringify(row)).join('\n'), partial: false })
+  assert.equal(circuitFailures(read(rows), root), 3)
+  assert.equal(circuitFailures(read([...rows, mk(6, { status: 'VERIFIED', verdict: 'PASS' })]), root), 0)
+  assert.equal(circuitFailures(read([...rows, mk(6, { status: 'CIRCUIT_UNLOCK', verdict: 'RESET' }), mk(7)]), root), 1)
+  assert.equal(circuitFailures(parseMetrics(null), root), null)
+  assert.equal(healthStatus({}, Date.now()), 'unknown')
+  assert.equal(healthStatus({ status: 'PASS', orca_ready_ok: true, checked_at: verifiedAt }, Date.now() + 90_000_000), 'stale')
+})

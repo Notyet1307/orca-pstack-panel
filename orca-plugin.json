@@ -1,29 +1,39 @@
 {
   "manifestVersion": 2,
   "id": "pstack-panel",
-  "name": "Pstack Panel",
+  "name": "Pstack Swarm",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
-  "engines": {
-    "orca": ">=1.4.246"
-  },
+  "description": "查看聚焦项目的并发工作树、交付关卡和本地验证证据。",
+  "engines": { "orca": ">=1.4.291" },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
     "panels": [
-      {
-        "id": "pstack-panel",
-        "title": "Pstack Panel",
-        "icon": "blocks",
-        "entry": "src/panel.tsx",
-        "ui": "components"
-      }
+      { "id": "pstack-panel", "title": "Pstack Swarm", "icon": "activity", "entry": "src/panel.html", "ui": "html", "whenHidden": "keep" }
+    ],
+    "commands": [
+      { "id": "pstack.sidebar", "title": "开合右侧栏", "action": "sidebar.right.toggle" }
+    ],
+    "statusBarItems": [
+      { "id": "pstack", "text": "Pstack · 未知", "icon": "activity", "tooltip": "开合右侧栏 · 从活动栏选择 Pstack Swarm", "command": "pstack.sidebar" }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
+    "settings": [
+      { "key": "notifyOnAlert", "type": "boolean", "title": "通知新增关卡与熔断", "default": false }
     ]
   },
   "capabilities": [
-    {
-      "kind": "storage:own"
-    }
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
   ]
 }
