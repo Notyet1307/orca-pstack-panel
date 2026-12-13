@@ -1,0 +1,50 @@
+const task = SPACE === null ? await taskSpace('Pstack narrow synthetic unlock proof') : await taskSpace(SPACE)
+const page = task.page('p1')
+const { writeFile } = await import('node:fs/promises')
+const assert = (value, message) => { if (!value) throw new Error(message) }
+const evidence = []
+console.log({ taskSpaceId: task.spaceId })
+for (const theme of ['light', 'dark']) {
+  await page.goto(URL + '?theme=' + theme)
+  const viewport = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
+    width: Math.round(280 * scale), height: Math.round(760 * scale), deviceScaleFactor: 1, mobile: false
+  })
+  await viewport(1)
+  const scale = 280 / await page.evaluate(() => innerWidth)
+  if (scale !== 1) await viewport(scale)
+  await page.waitForSelector('.unlock-offer')
+  const stage = await page.evaluate(() => ({
+    label: document.querySelector('.stage-label')?.textContent,
+    nodes: document.querySelectorAll('.stage-nodes span').length,
+    collapsed: !document.querySelector('main details').open, width: innerWidth
+  }))
+  assert(stage.label === '跨家族终审' && stage.nodes === 6 && stage.collapsed && stage.width === 280, 'collapsed stages')
+  await page.click('.unlock-offer', { label: 'open synthetic unlock dialog' })
+  await page.waitForSelector('dialog[open]')
+  await page.press('#unlock-reason', 'Escape')
+  await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
+  assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
+  await page.click('.unlock-offer', { label: 'reopen synthetic unlock dialog' })
+  await page.waitForSelector('dialog[open]')
+  await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
+  assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')
+  await page.fill('#unlock-reason', '演示理由已写明验证边界')
+  const dialog = await page.evaluate(() => {
+    const box = document.querySelector('dialog')
+    return { fits: box.scrollWidth <= box.clientWidth && box.getBoundingClientRect().right <= innerWidth,
+      ready: !document.querySelector('#unlock-confirm').disabled }
+  })
+  assert(dialog.ready && dialog.fits, 'narrow ready dialog')
+  const shot = await page.cdp('Page.captureScreenshot', {
+    format: 'png', captureBeyondViewport: true,
+    clip: { x: 0, y: 0, width: 280 * scale, height: 760 * scale, scale: 1 / scale }
+  })
+  await writeFile(OUTPUT + '/unlock-mock-' + theme + '.png', Buffer.from(shot.data, 'base64'))
+  await page.press('#unlock-confirm', 'Enter')
+  await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.submitted === 1 &&
+    document.querySelector('#feedback').textContent.includes('已核实'))
+  evidence.push({ theme, ...await page.evaluate(() => window.proof), stage, dialog })
+}
+await page.cdp('Emulation.clearDeviceMetricsOverride', {})
+await writeFile(OUTPUT + '/unlock-mock-ui.json', JSON.stringify(evidence, null, 2) + '\n')
+console.log(evidence)

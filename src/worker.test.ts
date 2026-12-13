@@ -212,7 +212,7 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     assert.equal(snapshot.members[0].jump, 'terminal')
     assert.ok(snapshot.members[0].since !== null)
     assert.deepEqual(snapshot.timeline.map((event) => event.kind), ['pr', 'ci-ready'])
-    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 已熔断 · 未知/)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 已熔断 · 主机未知/)
     assert.ok(!JSON.stringify(snapshot).includes(session))
     assert.ok(!JSON.stringify(snapshot).match(/task_synthetic|run_fixture|demo\/alpha/))
     assert.deepEqual(worker.refusals, [])

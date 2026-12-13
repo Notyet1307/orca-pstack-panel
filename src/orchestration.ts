@@ -9,6 +9,7 @@ export type MemberObservation = {
   task: string | null
   run: string
   session: string | null
+  terminal: string | null
   role: Role
   engine: string | null
   model: string | null
@@ -61,6 +62,7 @@ export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>,
     const done = ['completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
     result.members.push({
       workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId, session, role,
+      terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
       engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
       state: done ? 'done' : agentState(stage.activity)
     })

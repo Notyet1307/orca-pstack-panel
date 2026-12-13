@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
+import type { Snapshot, UnlockChallenge } from './protocol.ts'
+import { PANEL } from './protocol.ts'
+import { activateWorker } from './worker.ts'
+import { coordinatorProcess, createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
+import type { UnlockRunner, UnlockTarget } from './unlock.ts'
+
+const HEAD = 'a'.repeat(40)
+const OLD = 'b'.repeat(40)
+const OWNER = 'frame_123456'
+const OTHER = 'frame_abcdef'
+const REASON = '已拆分问题并检查控制边界 ; $(literal)'
+
+const nowTime = () => new Date().toISOString()
+const failure = (repo: string, id: string) =>
+  ({ repo, head: HEAD, status: 'REJECTED', verdict: 'FAIL', review_id: id, verified_at: nowTime() })
+const resetRow = (target: UnlockTarget, reason: string) => ({
+  repo: target.root, head: target.head, status: 'CIRCUIT_UNLOCK', verdict: 'RESET', force_human: false,
+  tree_unchanged: true, reason, action: 'premise-reset', verified_at: nowTime()
+})
+
+type Handler = (value: unknown, context: PanelRequestContext) => unknown
+type Event = { name: string; data: unknown; panel?: string }
+
+function bridge(host?: (method: string) => unknown) {
+  const handlers = new Map<string, Handler>()
+  const subscriptions = new Map<string, (value: unknown) => void>()
+  const events: Event[] = []
+  const api = {
+    api: { major: 1, minor: 10 },
+    host: { call: async (method: string) => host?.(method) },
+    panels: {
+      handle(name: string, handler: Handler) {
+        handlers.set(name, handler)
+        return { dispose: () => handlers.delete(name) }
+      },
+      post(name: string, data: unknown, options?: { panel: string }) {
+        events.push({ name, data, panel: options?.panel })
+      }
+    },
+    storage: { get: async () => null, set: async () => {} },
+    events: {
+      on(name: string, handler: (value: unknown) => void) {
+        subscriptions.set(name, handler)
+        return { dispose: () => subscriptions.delete(name) }
+      }
+    },
+    settings: { get: async () => ({}) }
+  } as unknown as OrcaWorkerApi
+  const request = async (name: string, value: unknown, owner = OWNER) => handlers.get(name)?.(value, {
+    panel: { id: owner, surface: 'panel', contributionId: PANEL }, signal: new AbortController().signal
+  })
+  return {
+    api, events, request,
+    emit: (name: string, value: unknown) => subscriptions.get(name)?.(value),
+    challenge() {
+      const event = [...events].reverse().find((row) => row.name === 'swarm.unlock.challenge')
+      assert.ok(event)
+      assert.equal(event.panel, OWNER)
+      return event.data as UnlockChallenge
+    }
+  }
+}
+
+async function withHome(run: (home: string) => Promise<void>) {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'swarm-unlock-')))
+  try { await run(home) } finally { await rm(home, { recursive: true, force: true }) }
+}
+
+async function setup(home: string) {
+  const primary = join(home, 'main')
+  const root = join(home, 'slice')
+  const git = join(primary, '.git/worktrees/slice')
+  const metrics = join(home, '.cache/orca-pstack-kit/review-metrics.jsonl')
+  await mkdir(git, { recursive: true })
+  await mkdir(root)
+  await mkdir(join(home, '.cache/orca-pstack-kit'), { recursive: true })
+  await writeFile(join(primary, '.git/HEAD'), OLD)
+  await writeFile(join(root, '.git'), `gitdir: ${git}\n`)
+  await writeFile(join(git, 'gitdir'), join(root, '.git'))
+  await writeFile(join(git, 'commondir'), '../..')
+  await writeFile(join(git, 'HEAD'), HEAD)
+  await writeFile(metrics, ['1', '2', '3'].map((id) => JSON.stringify(failure(root, id))).join('\n') + '\n')
+  return { primary, root, git, metrics }
+}
+
+test('the only child command uses the verified external checkout, exact argv and a clean environment', () => withHome(async (home) => {
+  const { root, primary } = await setup(home)
+  const kit = join(home, 'ops/orca-pstack-kit/bin/orca-kit')
+  const link = join(home, '.local/bin/orca-kit')
+  await mkdir(join(home, 'ops/orca-pstack-kit/bin'), { recursive: true })
+  await mkdir(join(home, '.local/bin'), { recursive: true })
+  await writeFile(kit, 'not executed')
+  await chmod(kit, 0o755)
+  await symlink(kit, link)
+  const calls: unknown[] = []
+  const target = { root, primary, key: 'card', head: HEAD, projectId: 'r', projectLabel: 'P', worktree: 'W',
+    primaryId: 'primary', id: 'tree', identity: 'instance' }
+  const runner = createUnlockRunner(home, { unrelated: 'secret' }, (file, args, options, cb) => {
+    calls.push({ file, args, argsLength: args.length, env: options.env, cwd: options.cwd, shell: options.shell })
+    cb(null, `CROSS_REVIEW_UNLOCKED repo=${root} head=${HEAD} prior_failures=3 unlocks_used=1/2\n`, '')
+  })
+  assert.equal(await runner.ready(), true)
+  assert.equal(await runner.run(target, REASON), 'acknowledged')
+  assert.deepEqual(calls, [{
+    file: kit, args: ['review', 'unlock', '--repo', root, '--reason', REASON], argsLength: 6,
+    env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }, cwd: primary, shell: false
+  }])
+  assert.equal(await runner.run({ ...target, primary: root }, REASON), 'refused')
+  assert.equal(await runner.run(target, '--force-human'), 'refused')
+  assert.equal(calls.length, 1)
+  for (const env of [{ ORCA_TERMINAL_HANDLE: 'structworker_fixture' }, { ORCA_STRUCTURED_SESSION: 's' },
+    { ORCA_AGENT_SESSION_TOOL_TOKEN: 's' }, { ORCA_REVIEW_METRICS_FILE: '/elsewhere' }]) {
+    assert.equal(coordinatorProcess(env), false)
+    const blocked = createUnlockRunner(home, env, () => { throw new Error('must not launch') })
+    assert.equal(await blocked.ready(), false)
+    assert.equal(await blocked.run(target, REASON), 'refused')
+  }
+}))
+
+test('one owner receives the nonce and confirm consumes it before any asynchronous check', () => withHome(async (home) => {
+  const { root, primary, metrics } = await setup(home)
+  const h = bridge()
+  const target = { root, primary, key: 'card', head: HEAD, projectId: 'r', projectLabel: 'P', worktree: 'W',
+    primaryId: 'primary', id: 'tree', identity: 'instance' }
+  const active = await unlockMetrics(home, metrics, root)
+  assert.ok(active)
+  let time = Date.now()
+  let readBlocked: Promise<void> | null = null
+  let calls = 0
+  let refresh = 0
+  let possible = true
+  const guard = registerUnlock(h.api, {
+    get: (key, revision) => key === 'card' && revision === 8 ? target : undefined,
+    async read() {
+      if (readBlocked) await readBlocked
+      return possible ? { head: HEAD, audit: 'audit', metrics: active } : null
+    },
+    async observe() {
+      return { head: HEAD, metrics: await unlockMetrics(home, metrics, root) }
+    },
+    async run(received, reason) {
+      calls += 1
+      assert.deepEqual(received, target)
+      assert.equal(reason, REASON)
+      await appendFile(metrics, JSON.stringify(resetRow(received, reason)) + '\n')
+      return 'acknowledged'
+    },
+    refresh: () => { refresh += 1 },
+    now: () => time
+  })
+  try {
+    const prepare = () => h.request('swarm.unlock.prepare', { revision: 8, key: 'card' })
+    const send = (token: string, reason = REASON, owner = OWNER) =>
+      h.request('swarm.unlock.confirm', { token, reason, confirmed: true }, owner)
+    assert.equal(await h.request('swarm.unlock.prepare', { revision: 8, key: 'card' }, 'orca-cli'), 'invalid')
+    assert.equal(await send('forged'), 'stale')
+    assert.equal(await prepare(), 'armed')
+    const first = h.challenge()
+    assert.equal(await send(first.token, REASON, OTHER), 'stale')
+    assert.equal(await h.request('swarm.unlock.confirm', { token: first.token, reason: REASON, confirmed: true, path: root }), 'invalid')
+    assert.equal(await send(first.token, '   '), 'invalid')
+    assert.equal(await send(first.token), 'stale')
+    assert.equal(await prepare(), 'armed')
+    const second = h.challenge()
+    assert.equal(await h.request('swarm.unlock.cancel', { token: second.token }), 'cancelled')
+    assert.equal(await send(second.token), 'stale')
+    assert.equal(await prepare(), 'armed')
+    const third = h.challenge()
+    time = third.expiresAt
+    assert.equal(await send(third.token), 'stale')
+    assert.equal(await prepare(), 'armed')
+    guard.invalidate()
+    assert.equal(await send(h.challenge().token), 'stale')
+    assert.equal(await prepare(), 'armed')
+    possible = false
+    assert.equal(await send(h.challenge().token), 'stale')
+    possible = true
+    assert.equal(calls, 0)
+    assert.equal(await prepare(), 'armed')
+    let resume!: () => void
+    readBlocked = new Promise((resolve) => { resume = resolve })
+    const token = h.challenge().token
+    const firstCall = send(token, ' ' + REASON + ' ')
+    assert.equal(await send(token), 'busy')
+    assert.equal(await prepare(), 'busy')
+    resume()
+    assert.equal(await firstCall, 'done')
+    assert.equal(await send(token), 'stale')
+    assert.equal(calls, 1)
+    assert.equal(refresh, 1)
+    assert.ok(!JSON.stringify(h.events).includes(REASON))
+  } finally { guard.dispose() }
+}))
+
+test('the Worker re-reads real linked HEAD, metrics, local identity and the primary workspace before execution', () => withHome(async (home) => {
+  const { root, primary, git, metrics } = await setup(home)
+  const baseline = await readFile(metrics, 'utf8')
+  const id = 'repo-fixture'
+  const mainId = 'identity:main-key'
+  const childId = 'identity:child-key'
+  const project = { id, path: primary, kind: 'git', hostId: 'local', name: '演示项目' }
+  const main = { id: 'main', repoId: id, path: primary, hostId: 'local', isMainWorktree: true, isBare: false, isArchived: false,
+    identity: { key: 'main-key', executionHostId: 'local', instanceId: 'main' }, instanceId: 'main', head: OLD }
+  const child = { ...main, id: 'child', path: root, displayName: '演示切片', isMainWorktree: false, head: HEAD,
+    identity: { key: 'child-key', executionHostId: 'local', instanceId: 'child' }, instanceId: 'child' }
+  let focused = mainId
+  let cliChild = child
+  let available = true
+  let called = 0
+  let uncertain = true
+  const runner: UnlockRunner = {
+    ready: async () => available,
+    async run(target, reason) {
+      called += 1
+      if (uncertain) return 'unknown'
+      await appendFile(metrics, JSON.stringify(resetRow(target, reason)) + '\n')
+      return 'acknowledged'
+    }
+  }
+  const h = bridge((method) => {
+    if (method === 'project.list') return { projects: [project] }
+    if (method === 'workspace.list') return { workspaces: [
+      { id: mainId, projectId: id, hostId: 'local', kind: 'worktree', path: primary },
+      { id: childId, projectId: id, hostId: 'local', kind: 'worktree', path: root }
+    ] }
+    if (method === 'workspace.readContext') return { workspaceId: focused }
+    if (method === 'agents.list') return { agents: [] }
+    return { ok: true }
+  })
+  const stop = activateWorker(h.api, {
+    home, watch: async () => {}, unlock: runner, cli: async (query) =>
+      query.kind === 'trees' ? { hostScope: { hostIds: ['local'] }, truncated: false, worktrees: [main, cliChild] } :
+        { workers: [], scope: { source: 'all' }, page: { total: 0 } }
+  })
+  const snapshot = () => h.request('swarm.refresh', undefined) as Promise<Snapshot>
+  const send = () => h.request('swarm.unlock.confirm', { token: h.challenge().token, reason: REASON, confirmed: true })
+  async function arm() {
+    const state = await snapshot()
+    const slice = state.slices.find((item) => item.label === '演示切片')
+    assert.equal(slice?.unlockable, true)
+    assert.equal(await h.request('swarm.unlock.prepare', { key: slice.key, revision: state.revision }), 'armed')
+  }
+
+  try {
+    focused = childId
+    assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
+    focused = mainId
+    available = false
+    assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
+    available = true
+    await arm()
+    await writeFile(join(git, 'HEAD'), OLD)
+    assert.equal(await send(), 'stale')
+    await writeFile(join(git, 'HEAD'), HEAD)
+    await arm()
+    focused = 'unrelated-project'
+    assert.equal(await send(), 'stale')
+    focused = mainId
+    await arm()
+    cliChild = { ...child, identity: { ...child.identity, key: 'replacement' } }
+    assert.equal(await send(), 'stale')
+    cliChild = child
+    await arm()
+    await appendFile(metrics, JSON.stringify(failure(root, '4')) + '\n')
+    assert.equal(await send(), 'stale')
+    await writeFile(metrics, baseline)
+    assert.equal(called, 0)
+    await arm()
+    assert.equal(await send(), 'uncertain')
+    assert.equal(await send(), 'stale')
+    assert.equal(called, 1)
+    uncertain = false
+    await arm()
+    assert.equal(await send(), 'done')
+    assert.equal(called, 2)
+    assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
+  } finally { stop() }
+}))
+
+test('Kit audit reads are constrained before handing over a checkout', () => withHome(async (home) => {
+  const { root } = await setup(home)
+  const outside = join(home, 'outside')
+  const audit = join(root, '.audit')
+  await mkdir(outside)
+  await symlink(outside, audit)
+  assert.equal(await unlockAudit(root), null)
+  await rm(audit)
+  await mkdir(audit)
+  const id = 'aabbccddeeff'
+  const pre = join(audit, `cross-review-pre-${HEAD.slice(0, 12)}-${id}.json`)
+  const report = join(audit, `cross-review-report-${HEAD.slice(0, 12)}-${id}.md`)
+  await writeFile(pre, JSON.stringify({ head: HEAD, review_id: id, repo: root, report_path: join(outside, 'private') }))
+  assert.equal(await unlockAudit(root), null)
+  await writeFile(pre, JSON.stringify({ head: HEAD, review_id: id, repo: root, report_path: report }))
+  await writeFile(report, 'CROSS_REVIEW_VERDICT: FAIL')
+  await symlink(pre.split('/').at(-1)!, join(audit, `cross-review-pre-${HEAD.slice(0, 12)}.json`))
+  assert.ok(await unlockAudit(root))
+}))

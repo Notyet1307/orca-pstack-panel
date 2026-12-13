@@ -79,3 +79,39 @@ summary .row { display: inline-flex; max-width: calc(100% - 15px); vertical-alig
 .list { padding: 0; margin: 5px 0; list-style: none; }
 .list li { padding: 6px 0; border-bottom: 1px solid var(--orca-border, GrayText); }
 #feedback { margin-top: 6px; }
+
+.slice-summary { display: inline-grid; width: calc(100% - 17px); gap: 3px; vertical-align: top; }
+.slice-summary .row { max-width: 100%; }
+.stage-label { color: var(--orca-muted-foreground, GrayText); font-size: 11px; }
+.stage-nodes { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; }
+.stage-nodes span { height: 3px; border-radius: 2px; background: var(--orca-border, GrayText); }
+.stage-nodes .current { background: var(--orca-primary, Highlight); }
+.unlock-offer { display: block; margin-top: 5px; }
+dialog {
+  width: calc(100% - 18px);
+  max-width: 356px;
+  max-height: calc(100% - 18px);
+  overflow: auto;
+  padding: 12px;
+  color: var(--orca-foreground, CanvasText);
+  background: var(--orca-card, Canvas);
+  border: 1px solid var(--orca-border, GrayText);
+  border-radius: 8px;
+}
+dialog::backdrop { background: rgb(0 0 0 / .38); }
+dialog h2 { margin-top: 0; }
+dialog dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 8px; }
+dialog dd { margin: 0; overflow-wrap: anywhere; }
+#unlock-reason {
+  width: 100%;
+  padding: 6px;
+  margin-top: 3px;
+  color: inherit;
+  background: var(--orca-background, Canvas);
+  border: 1px solid var(--orca-input, GrayText);
+  border-radius: 5px;
+  font: inherit;
+}
+.confirm-check { display: flex; align-items: start; gap: 6px; margin-top: 9px; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; margin-top: 10px; }
+.danger:not(:disabled) { color: var(--orca-destructive-foreground, Canvas); background: var(--orca-destructive, #9d3030); }

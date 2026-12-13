@@ -1,4 +1,7 @@
 export const PANEL = 'pstack-panel'
+export const CIRCUIT_LIMIT = 3
+export const MIN_UNLOCK_REASON = 8
+export const MAX_UNLOCK_REASON = 512
 export const STAGES = ['Gate 1 / 规划', '实现 / 修复', 'Commit & Verify', '跨家族终审', 'PR & Watch-PR', 'Gate 2 / 放行'] as const
 
 export type Tier = 'L1' | 'L2' | 'L3'
@@ -23,6 +26,7 @@ export type Slice = {
   crossReview: Assessment
   decisions: number
   report: { verdict: 'pass' | 'fail' | 'invalid'; independent: boolean; decisions: boolean; gaps: boolean } | null
+  unlockable: boolean
 }
 export type Member = {
   key: string
@@ -38,6 +42,7 @@ export type TimelineEvent = { slice: string; at: number | null; kind: EventKind;
 export type Decision = { slice: string; at: number; phase: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
 export type Snapshot = {
+  stream: string
   revision: number
   project: string | null
   pinned: string | null
@@ -57,6 +62,14 @@ export type Snapshot = {
 
 export type FocusInput = { revision: number; key: string }
 export type FocusResult = { result: 'terminal' | 'workspace' | 'unavailable' }
+export type UnlockResult = 'armed' | 'cancelled' | 'stale' | 'busy' | 'invalid' | 'refused' | 'uncertain' | 'done'
+export type UnlockChallenge = { token: string; key: string; project: string; worktree: string; head: string; expiresAt: number }
+
+export function unlockReason(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > MAX_UNLOCK_REASON) return null
+  const reason = value.trim()
+  return [...reason].length >= MIN_UNLOCK_REASON && !reason.startsWith('-') && !/[\x00-\x1f\x7f]/.test(reason) ? reason : null
+}
 
 declare module 'orca' {
   interface PluginRequests {
@@ -64,9 +77,13 @@ declare module 'orca' {
     'swarm.refresh': { output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
     'swarm.focus': { input: FocusInput; output: FocusResult }
+    'swarm.unlock.prepare': { input: FocusInput; output: UnlockResult }
+    'swarm.unlock.confirm': { input: { token: string; reason: string; confirmed: true }; output: UnlockResult }
+    'swarm.unlock.cancel': { input: { token: string }; output: UnlockResult }
   }
   interface PluginPanelEvents {
     'swarm.snapshot': Snapshot
+    'swarm.unlock.challenge': UnlockChallenge
   }
 }
 
@@ -85,7 +102,7 @@ export function timestamp(value: unknown): number | null {
 
 export function emptySnapshot(): Snapshot {
   return {
-    revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null, configuredReviewer: null,
+    stream: '', revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null, configuredReviewer: null,
     health: 'unknown', metrics: 'unknown', orchestration: 'unknown',
     slices: [], members: [], timeline: [], decisions: [], alerts: []
   }
