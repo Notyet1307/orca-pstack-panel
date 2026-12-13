@@ -12,8 +12,12 @@
     "panels": [
       { "id": "pstack-panel", "title": "Pstack Swarm", "icon": "activity", "entry": "src/panel.html", "ui": "html", "whenHidden": "keep" }
     ],
+    "customEditors": [
+      { "id": "swarm-canvas", "title": "Pstack Swarm", "extensions": [".pstack-swarm.json"], "filenames": ["pstack-swarm.json"], "entry": "src/swarm-canvas.html", "priority": "default", "frame": "isolated" }
+    ],
     "commands": [
-      { "id": "pstack.sidebar", "title": "开合右侧栏", "action": "sidebar.right.toggle" }
+      { "id": "pstack.sidebar", "title": "开合右侧栏", "action": "sidebar.right.toggle" },
+      { "id": "pstack.openCanvas", "title": "打开全宽 Swarm 面板" }
     ],
     "statusBarItems": [
       { "id": "pstack", "text": "Pstack · 未知", "icon": "activity", "tooltip": "开合右侧栏 · 从活动栏选择 Pstack Swarm", "command": "pstack.sidebar" }

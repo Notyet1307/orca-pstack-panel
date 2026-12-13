@@ -1,4 +1,11 @@
 export const PANEL = 'pstack-panel'
+export const CANVAS = 'swarm-canvas'
+export const OPEN_CANVAS = 'pstack.openCanvas'
+
+export function isSwarmSurface(surface: string, contributionId: string): boolean {
+  return (surface === 'panel' && contributionId === PANEL) ||
+    (surface === 'editor' && contributionId === CANVAS)
+}
 export const CIRCUIT_LIMIT = 3
 export const MIN_UNLOCK_REASON = 8
 export const MAX_UNLOCK_REASON = 512
@@ -41,7 +48,35 @@ export type Member = {
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
 export type Decision = { slice: string; at: number; phase: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
-export type Snapshot = {
+export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
+export type SwarmTask = {
+  id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
+  at: number | null; completedAt: number | null
+}
+export type SwarmThread = { id: string; subject: string; posts: string[] }
+export type BoardPost = {
+  id: string; sequence: number | null; at: number; type: string; subject: string; body: string
+  from: string; to: string; member: string | null; recipient: string | null
+  taskId: string | null; dispatchId: string | null; outcome: string | null
+}
+export type RosterMember = Member & { retired: boolean; label: string }
+export type SwarmGraph = {
+  nodes: { id: string; label: string; kind: 'member' | 'task' }[]
+  edges: { from: string; to: string; kind: 'assignment' | 'dependency' | 'message' }[]
+  posts: { id: string; offsetMs: number }[]
+  spanMs: number
+}
+export type SwarmView = {
+  runs: SwarmRunSummary[]
+  selectedRun: string | null
+  goal: string | null
+  tasks: SwarmTask[]
+  threads: SwarmThread[]
+  board: BoardPost[]
+  roster: RosterMember[]
+  graph: SwarmGraph
+}
+export type Snapshot = SwarmView & {
   stream: string
   revision: number
   project: string | null
@@ -76,6 +111,8 @@ declare module 'orca' {
     'swarm.get': { output: Snapshot }
     'swarm.refresh': { output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
+    'swarm.selectRun': { input: { runId: string | null }; output: Snapshot }
+    'swarm.openCanvas': { input: Record<string, never>; output: { opened: boolean } }
     'swarm.focus': { input: FocusInput; output: FocusResult }
     'swarm.unlock.prepare': { input: FocusInput; output: UnlockResult }
     'swarm.unlock.confirm': { input: { token: string; reason: string; confirmed: true }; output: UnlockResult }
@@ -100,8 +137,16 @@ export function timestamp(value: unknown): number | null {
   return Number.isFinite(time) && time >= 0 && time <= Date.now() + 60_000 ? time : null
 }
 
+export function emptySwarm(): SwarmView {
+  return {
+    runs: [], selectedRun: null, goal: null, tasks: [], threads: [], board: [], roster: [],
+    graph: { nodes: [], edges: [], posts: [], spanMs: 0 }
+  }
+}
+
 export function emptySnapshot(): Snapshot {
   return {
+    ...emptySwarm(),
     stream: '', revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null, configuredReviewer: null,
     health: 'unknown', metrics: 'unknown', orchestration: 'unknown',
     slices: [], members: [], timeline: [], decisions: [], alerts: []

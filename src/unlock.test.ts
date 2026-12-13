@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { Snapshot, UnlockChallenge } from './protocol.ts'
-import { PANEL } from './protocol.ts'
+import { CANVAS, PANEL } from './protocol.ts'
 import { activateWorker } from './worker.ts'
 import { coordinatorProcess, createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
@@ -33,6 +33,7 @@ function bridge(host?: (method: string) => unknown) {
   const events: Event[] = []
   const api = {
     api: { major: 1, minor: 10 },
+    commands: { register: () => ({ dispose: () => {} }) },
     host: { call: async (method: string) => host?.(method) },
     panels: {
       handle(name: string, handler: Handler) {
@@ -52,8 +53,9 @@ function bridge(host?: (method: string) => unknown) {
     },
     settings: { get: async () => ({}) }
   } as unknown as OrcaWorkerApi
-  const request = async (name: string, value: unknown, owner = OWNER) => handlers.get(name)?.(value, {
-    panel: { id: owner, surface: 'panel', contributionId: PANEL }, signal: new AbortController().signal
+  const request = async (name: string, value: unknown, owner = OWNER, surface: 'panel' | 'editor' = 'panel',
+    contributionId = surface === 'panel' ? PANEL : CANVAS) => handlers.get(name)?.(value, {
+    panel: { id: owner, surface, contributionId }, signal: new AbortController().signal
   })
   return {
     api, events, request,
@@ -196,6 +198,36 @@ test('one owner receives the nonce and confirm consumes it before any asynchrono
     assert.equal(refresh, 1)
     assert.ok(!JSON.stringify(h.events).includes(REASON))
   } finally { guard.dispose() }
+}))
+
+test('a canvas can arm only its own challenge, and another frame cannot confirm it', () => withHome(async (home) => {
+  const { root, primary, metrics } = await setup(home)
+  const active = await unlockMetrics(home, metrics, root)
+  assert.ok(active)
+  const h = bridge()
+  const target = { key: 'card', root, primary, head: HEAD, projectId: 'r', projectLabel: 'P',
+    worktree: 'W', primaryId: 'primary', id: 'tree', identity: 'instance' }
+  let calls = 0
+  const guard = registerUnlock(h.api, {
+    get: () => target, read: async () => ({ head: HEAD, audit: 'test', metrics: active }),
+    observe: async () => ({ head: HEAD, metrics: active }), refresh: () => {},
+    run: async () => { calls += 1; return 'refused' }
+  })
+  try {
+    const prepare = { key: 'card', revision: 1 }
+    assert.equal(await h.request('swarm.unlock.prepare', prepare, OWNER, 'editor', 'wrong-editor'), 'invalid')
+    assert.equal(await h.request('swarm.unlock.prepare', prepare, OWNER, 'editor'), 'armed')
+    const token = h.challenge().token
+    const confirm = { token, reason: REASON, confirmed: true }
+    assert.equal(await h.request('swarm.unlock.confirm', confirm, OTHER), 'stale')
+    assert.equal(await h.request('swarm.unlock.confirm', confirm, OTHER, 'editor'), 'stale')
+    assert.equal(calls, 0)
+    assert.equal(await h.request('swarm.unlock.confirm', confirm, OWNER, 'editor'), 'refused')
+    assert.equal(await h.request('swarm.unlock.confirm', confirm, OWNER, 'editor'), 'stale')
+    assert.equal(calls, 1)
+  } finally {
+    guard.dispose()
+  }
 }))
 
 test('the Worker re-reads real linked HEAD, metrics, local identity and the primary workspace before execution', () => withHome(async (home) => {

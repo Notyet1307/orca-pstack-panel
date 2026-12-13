@@ -115,3 +115,19 @@ dialog dd { margin: 0; overflow-wrap: anywhere; }
 .confirm-check { display: flex; align-items: start; gap: 6px; margin-top: 9px; }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; margin-top: 10px; }
 .danger:not(:disabled) { color: var(--orca-destructive-foreground, Canvas); background: var(--orca-destructive, #9d3030); }
+
+#open-canvas { white-space: nowrap; }
+.swarm-canvas { max-width: 1240px; margin-inline: auto; padding: clamp(12px, 3vw, 32px); }
+.canvas-header { grid-template-columns: minmax(0, 1fr) minmax(180px, 36%); align-items: start; }
+.canvas-header h1 { font-size: 22px; }
+.canvas-columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+.canvas-section { padding: 12px 14px; margin-bottom: 12px; border: 1px solid var(--orca-border, GrayText); border-radius: 8px; }
+.canvas-section h2 { margin-top: 0; font-size: 14px; }
+.canvas-item { padding: 8px 0; border-bottom: 1px solid var(--orca-border, GrayText); }
+.canvas-item:last-child { border-bottom: 0; }
+.canvas-item p:last-child { margin-bottom: 0; }
+.card > .canvas-item { margin-inline: 9px; }
+.post-body { white-space: pre-wrap; }
+@media (max-width: 620px) {
+  .canvas-header, .canvas-columns { grid-template-columns: minmax(0, 1fr); }
+}

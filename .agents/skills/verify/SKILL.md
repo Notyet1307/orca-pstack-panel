@@ -1,6 +1,6 @@
 ---
 name: verify-pstack-panel
-description: Verify the Pstack Swarm sidebar, status bar and confirmation-only circuit unlock in Orca using local fixtures and scoped desktop captures.
+description: Verify the Pstack Swarm sidebar, full-width canvas, status bar and confirmation-only circuit unlock in Orca using local fixtures and scoped desktop captures.
 ---
 
 # Verify Pstack Swarm
@@ -11,7 +11,7 @@ Use Orca 1.4.291 or newer on macOS with plugins enabled. Run `bash scripts/stage
 
 ## Doctor
 
-Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker and evidence tests run in Orca's stand-in host using temporary fixtures. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures.
+Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker and evidence tests run in Orca's stand-in host using temporary fixtures, with project isolation, pagination, scrubbed messages and filesystem proof for the editor pointer. The script also runs the feature-map validator. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures.
 
 ## Drive
 
@@ -19,7 +19,7 @@ Follow [the feature map](features/README.md). Take 280 px captures using `orca p
 
 ## Evidence
 
-Keep JSON and PNG output in `.audit/`. Check the fixture tests for old HEAD, unrelated workspace rows, malformed frame requests, three consecutive failed reviews and one-call unlock boundaries. Use the synthetic browser fixture for confirmation and cancellation. Desktop checks use project selection, reload, stable views and navigation.
+Keep JSON and PNG output in `.audit/`. Check the fixture tests for old HEAD, unrelated workspace rows, malformed frame requests, three consecutive failed reviews and one-call unlock boundaries. Use the synthetic browser fixture for confirmation and cancellation. Desktop checks use project and Run selection, reload, stable views and navigation. Open the full-width editor from the sidebar and the palette, then check Run selection sync in both directions.
 
 ## Cleanup
 

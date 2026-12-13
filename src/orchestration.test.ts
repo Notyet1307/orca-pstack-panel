@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { test } from 'node:test'
+import { cliArguments, cliEnvironment } from './local.ts'
+import type { CliQuery } from './local.ts'
+import { projectWorkspace, readOrchestration } from './orchestration.ts'
+import { readInbox, swarmView } from './swarm.ts'
+
+const at = Date.now() - 10_000
+const project = 'repo-a'
+const current = '/Users/example/project'
+const deleted = '/Users/example/project-old'
+const other = '/Users/example/project-other'
+const main = `${project}::${current}`
+const removed = `${project}::${deleted}`
+const foreign = `${project}-foreign::${other}`
+const run = 'run_shared'
+const history = 'run_deleted'
+const key = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 24)
+const signal = new AbortController().signal
+const worker = (runId: string, workspace: string, id: string) => ({
+  runId, dispatchId: `ctx_${id}`, taskId: `task_${id}`, agentTerminalHandle: `structworker_${id}`,
+  resource: { worktreeId: workspace },
+  projection: { host: { id: 'local' }, workspace: { id: workspace }, provider: { id: 'codex', model: 'gpt-6' }, stage: { activity: 'working' } }
+})
+
+test('worker pagination retains retired project Runs and rejects foreign rows, summaries and mail', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, i) => worker('run_unrelated', foreign, `other_${i}`))
+  const calls: CliQuery[] = []
+  const cli = async (query: CliQuery): Promise<Record<string, unknown>> => {
+    calls.push(query)
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: query.cursor ?
+      [worker(run, main, 'active'), worker(run, foreign, 'foreign'), worker(history, removed, 'retired'),
+        { ...worker(run, foreign, 'conflicting'), resource: { worktreeId: main } }] : firstPage,
+    page: { total: 104, hasMore: !query.cursor, nextCursor: query.cursor ? null : 'next-fixture' } }
+    if (query.kind === 'runs') return { runs: [{ id: 'run_unrelated', objective: 'other project' }, { id: run }] }
+    if (query.kind === 'run') return { run: {
+      id: query.id, objective: query.id === run ? 'foreign goal' : 'Review /home/synthetic/demo sk-history-key', created_at: at
+    } }
+    if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === run ? [
+      { id: 'task_active', task_title: '实现功能 sk-title-secret', spec: 'See /home/another/demo.', status: 'running', deps: '["task_foreign"]', created_at: at },
+      { id: 'task_foreign', task_title: 'foreign task' },
+      { id: 'task_conflicting', task_title: 'conflicting task' },
+      { id: 'task_unassigned', worktreeId: main, task_title: '项目任务', deps: '["task_active"]', created_at: at }
+    ] : [{ id: 'task_retired', task_title: '修复已归档', created_at: at }] }
+    if (query.kind === 'gates') return { runId: query.id, gates: [
+      { task_id: 'task_active', status: 'pending', question: '[L3] Gate 1' },
+      { task_id: 'task_foreign', status: 'pending', question: '[L3] Gate 1' }
+    ] }
+    const message = {
+      run_id: run, created_at: at + 1500, from_handle: 'structworker_active', to_handle: `run:${run}`,
+      thread_id: 'thread-private', type: 'worker_done', subject: 'Done ghp_example-secret',
+      body: 'structworker_active started at /Users/another/repo',
+      payload: JSON.stringify({ taskId: 'task_active', dispatchId: 'ctx_active', outcome: 'succeeded' })
+    }
+    return { messages: [
+      { ...message, sequence: 1 }, { ...message, sequence: 1, subject: 'duplicate' },
+      { ...message, sequence: 2, subject: 'follow-up', body: 'a'.repeat(900), to_handle: 'dispatch:ctx_active' },
+      { ...message, sequence: 3, subject: 'foreign sender', from_handle: 'structworker_foreign' },
+      { ...message, sequence: 4, subject: 'foreign payload', payload: '{"taskId":"task_foreign"}' },
+      { ...message, sequence: 5, subject: 'foreign recipient', to_handle: 'structworker_conflicting' }
+    ] }
+  }
+  const data = await readOrchestration(cli, project, signal)
+  assert.equal(data.state, 'available')
+  assert.deepEqual(calls.filter(({ kind }) => kind === 'workers'), [{ kind: 'workers' }, { kind: 'workers', cursor: 'next-fixture' }])
+  assert.deepEqual([...data.waitingGate1], [`${main}\u0000L3`])
+  assert.deepEqual(data.runs.map(({ id }) => id), [run, history])
+  assert.ok(calls.every((call) => !('id' in call) || call.id !== 'run_unrelated'))
+  assert.equal(projectWorkspace(project, main, foreign), null)
+  assert.equal(projectWorkspace(project, foreign), null)
+  const inbox = new Map([[run, await readInbox(cli, run, signal)]])
+  const trees = new Map([[main, { path: current, label: 'main', jump: 'workspace' as const }]])
+  const metric = (repo: string, status: string, verified_at: number, review_id = '123456abcdef') =>
+    ({ repo, status, verified_at, review_id, reviewer_agent: 'antigravity', model: 'gemini-4-neon-high', verdict: 'PASS' })
+  const metrics = { state: 'available' as const, rows: [
+    metric(deleted, 'STARTED', at + 100),
+    metric(deleted, 'REJECTED', at + 500),
+    metric(deleted, 'VERIFIED', at + 1000),
+    { ...metric(deleted, 'CIRCUIT_UNLOCK', at + 3000, ''), reason: 'Bearer private-auth /home/test/note' },
+    { ...metric(deleted + '2', 'STARTED', at + 500), model: 'foreign-near-match' },
+    { ...metric(other, 'VERIFIED', at + 1000), model: 'foreign-metric' }
+  ] }
+  const all = swarmView(data, null, trees, metrics, inbox, key, true)
+  assert.equal(all.runs[1].retired, true)
+  assert.equal(all.selectedRun, null)
+  assert.equal(all.goal, null)
+  assert.deepEqual(all.board.map(({ sequence, type }) => sequence ?? type), ['CIRCUIT_UNLOCK', 2, 1, 'VERIFIED', 'REJECTED', 'STARTED'])
+  const mail = all.board.find(({ sequence }) => sequence === 1)
+  assert.equal(mail?.from, '@implementer')
+  assert.equal(mail?.to, '@main')
+  assert.equal(mail?.outcome, 'succeeded')
+  assert.equal(mail?.body, '@implementer started at ~/repo')
+  assert.equal(mail?.taskId, all.tasks.find(({ title }) => title.startsWith('实现'))?.id)
+  assert.ok(mail?.dispatchId)
+  assert.equal(all.threads.find(({ subject }) => subject === 'follow-up')?.posts.length, 2)
+  assert.ok(all.roster.some(({ retired, label, jump }) => retired && label === 'project-old' && jump === null))
+  assert.ok(all.roster.some(({ model, retired, role, state }) => model === 'gemini-4-neon-high' && retired && role === 'reviewer' && state === 'done'))
+  assert.ok(all.graph.edges.some(({ kind }) => kind === 'dependency'))
+  assert.deepEqual(all.graph.posts, [...all.board].reverse().map(({ at: time, id }) => ({ id, offsetMs: time - at })))
+  assert.equal(all.graph.spanMs, 3000)
+  assert.equal(new Set(all.graph.nodes.map(({ id }) => id)).size, all.graph.nodes.length)
+  assert.ok(all.graph.edges.every(({ from, to }) => all.graph.nodes.some(({ id }) => id === from) && all.graph.nodes.some(({ id }) => id === to)))
+  assert.ok(Buffer.byteLength(all.board.find(({ sequence }) => sequence === 2)?.body ?? '') <= 384)
+  assert.doesNotMatch(JSON.stringify(all), /foreign|conflicting|sk-|ghp_|private-auth|\/Users|\/home|structworker_|thread-private|task_active|run_shared/)
+  const old = swarmView(data, history, trees, metrics, inbox, key, true)
+  assert.equal(old.selectedRun, key(history))
+  assert.equal(old.goal, 'Review ~/demo [已脱敏]')
+  assert.ok(old.board.every(({ sequence }) => sequence === null))
+  assert.ok(old.roster.every(({ retired }) => retired))
+})
+
+test('query args and pagination failure remain bounded and do not claim completeness', async () => {
+  assert.deepEqual(cliArguments({ kind: 'inbox', id: run }), [
+    'orchestration', 'inbox', '--run', run, '--limit', '200', '--full', '--environment', 'local', '--json'
+  ])
+  assert.deepEqual(cliArguments({ kind: 'workers', cursor: 'base64._=-' }), [
+    'orchestration', 'worker-list', '--limit', '100', '--cursor', 'base64._=-', '--full', '--environment', 'local', '--json'
+  ])
+  assert.throws(() => cliArguments({ kind: 'workers', cursor: 'one\n--include-remote' }))
+  assert.throws(() => cliArguments({ kind: 'inbox', id: '--remote' }))
+  assert.equal(Object.hasOwn(cliEnvironment(), 'ORCA_AGENT_SESSION_TOOL_TOKEN'), false)
+  let count = 0
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [worker(run, foreign, String(count++))],
+      page: { nextCursor: String(count), hasMore: true } }
+    return { runs: [] }
+  }, project, signal)
+  assert.equal(count, 5)
+  assert.equal(data.state, 'partial')
+  assert.deepEqual(data.runs, [])
+})
+
+test('a terminal-bound host falls back to explicit run queries, including run pagination', async () => {
+  const calls: CliQuery[] = []
+  const data = await readOrchestration(async (query) => {
+    calls.push(query)
+    if (query.kind === 'runs') return { runs: [{ id: 'run_not_project' }, { id: history }] }
+    if (query.kind === 'workers') {
+      if (!query.id) return { scope: { source: 'bound' }, workers: [worker('run_not_project', foreign, 'bound')] }
+      const match = query.id === history
+      return {
+        scope: { source: 'flag', run: query.id },
+        workers: match ? [worker(history, removed, query.cursor ? 'last' : 'first')] : [worker(query.id, foreign, 'foreign')],
+        page: { nextCursor: match && !query.cursor ? 'next' : null }
+      }
+    }
+    if (query.kind === 'run') return { run: { id: query.id } }
+    if (query.kind === 'tasks') return { runId: query.id, tasks: [] }
+    if (query.kind === 'gates') return { runId: query.id, gates: [] }
+    throw new Error('unexpected CLI query')
+  }, project, signal)
+  assert.equal(data.state, 'available')
+  assert.equal(data.members.length, 2)
+  assert.deepEqual(data.runs.map(({ id }) => id), [history])
+  assert.ok(calls.some((query) => query.kind === 'workers' && query.id === history && query.cursor === 'next'))
+})

@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { activateWorker } from './worker.ts'
-import { PANEL } from './protocol.ts'
+import { OPEN_CANVAS, PANEL } from './protocol.ts'
 import type { CliQuery } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 
@@ -221,6 +222,63 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     assert.equal(cleared.slices[0].failures, 0)
     assert.ok(!cleared.alerts.some((alert) => alert.kind === 'circuit'))
     assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /未熔断/)
+  } finally {
+    await worker.deactivate()
+  }
+}))
+
+test('the canvas command and sidebar can open only the fresh local gitignored pointer', () => fixture(async (home, alpha, bravo) => {
+  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: alpha })
+  await writeFile(join(alpha, '.gitignore'), '.orca/\n')
+  const a = project('project-alpha', alpha, '甲')
+  const b = project('project-bravo', bravo, '乙')
+  const first = workspace('identity:wt2:local:alpha-main', a)
+  const second = workspace('identity:wt2:local:bravo-main', b)
+  let focused = first.id
+  const host = mockHost({ capabilities, results: {
+    'project.list': { projects: [a, b], truncated: false },
+    'workspace.list': { workspaces: [first, second], truncated: false },
+    'workspace.readContext': () => context(focused),
+    'editor.open': { opened: true },
+    'agents.list': { agents: [] },
+    'statusBar.update': { ok: true }
+  } })
+  const cli = async (query: CliQuery) => {
+    const id = 'run_on_project'
+    if (query.kind === 'trees') return reply([{ ...cliWorktree(first), isMainWorktree: true }])
+    if (query.kind === 'workers') return { workers: [{
+      runId: id, taskId: 'task_on_project', dispatchId: 'ctx_on_project',
+      resource: { worktreeId: cliWorktree(first).id },
+      projection: { host: { id: local }, workspace: { id: cliWorktree(first).id } }
+    }], scope: { source: 'all' }, page: { total: 1 } }
+    if (query.kind === 'runs') return { runs: [{ id }] }
+    if (query.kind === 'run') return { run: { id, objective: '本机项目演示' } }
+    if (query.kind === 'gates') return { runId: id, gates: [] }
+    if (query.kind === 'tasks') return { runId: id, tasks: [{ id: 'task_on_project', task_title: '演示任务' }] }
+    return { messages: [] }
+  }
+  const worker = await mountWorker({
+    default: (api) => { stopWorker = activateWorker(api, { home, cli, watch: async () => {} }) },
+    deactivate: () => stopWorker?.()
+  }, { host })
+  try {
+    const snapshot = await worker.request('swarm.refresh', undefined, caller)
+    assert.equal(snapshot.runs.length, 1)
+    await assert.rejects(worker.request('swarm.selectRun', { runId: 'run_on_project' }, caller))
+    const selected = await worker.request('swarm.selectRun', { runId: snapshot.runs[0].id }, caller)
+    assert.equal(selected.selectedRun, snapshot.runs[0].id)
+    assert.equal(selected.goal, '本机项目演示')
+    assert.equal((await worker.request('swarm.selectRun', { runId: null }, caller)).selectedRun, null)
+    await assert.rejects(worker.request('swarm.openCanvas', { path: bravo } as never, caller))
+    await assert.rejects(worker.request('swarm.openCanvas', {}, { panel: 'foreign' }))
+    assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: true })
+    assert.equal(await readFile(join(alpha, '.orca/pstack-swarm.json'), 'utf8'), '{"version":1}\n')
+    await worker.command(OPEN_CANVAS, { workspaceId: second.id, path: bravo })
+    focused = second.id
+    assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: false })
+    assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 2 }, () =>
+      ({ workspaceId: first.id, path: '.orca/pstack-swarm.json' })))
+    assert.deepEqual(host.refusals, [])
   } finally {
     await worker.deactivate()
   }

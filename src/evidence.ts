@@ -8,11 +8,7 @@ export function parseTier(value: unknown): Tier | null {
   return value === 'L1' || value === 'L2' || value === 'L3' ? value : null
 }
 
-export function safeLabel(value: unknown, fallback: string): string {
-  if (typeof value !== 'string' || !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$/u.test(value) ||
-      /(?:^|\W)(?:gh[pousr]_|sk[-_]|xox[baprs]-|eyJ|glpat[-_]|ya29\.)|[a-f\d]{24,}|[A-Za-z0-9_-]{32,}/i.test(value)) return fallback
-  return value
-}
+export { publicLabel as safeLabel } from './redaction.ts'
 
 export function healthStatus(value: Record<string, unknown>, now: number): Health {
   const at = timestamp(value.checked_at)

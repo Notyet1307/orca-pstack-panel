@@ -1,0 +1,25 @@
+const HOST_HANDLE = /\b(?:structworker_[\w-]+|(?:wt2:|orca_session_id:|structured:|dispatch:|run:)[\w:%+./@-]+)\b/gi
+const CREDENTIALS = /(?:\b(?:gh[pousr]_|github_pat_|sk[-_]|ap1-|xox[baprs]-|glpat[-_]|eyJ)[\w.+/=-]+|\bBearer[ \t]+[^\s"'<>;,)]+|orca:\/\/pair\?[^\s"'<>]+)/gi
+const SESSION_SECRET = /(["']?\b(?:ORCA_AGENT_SESSION_TOOL_TOKEN|ORCA_STRUCTURED_SESSION)\b["']?)[ \t]*(?:[:=][ \t]*|[ \t]+)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;})\]]+)/gi
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi
+const HOME_PATH = /(?:\/(?:Users|home)\/[^/\r\n"'<>]+\/|[A-Z]:\\Users\\[^\\\r\n"'<>]+\\)/gi
+
+export function redact(value: unknown, maxBytes: number, roleFor = (_handle: string) => '@member'): string {
+  if (typeof value !== 'string') return ''
+  const clean = value.replace(PRIVATE_KEY, '[已脱敏]')
+    .replace(SESSION_SECRET, '[已脱敏]')
+    .replace(CREDENTIALS, '[已脱敏]')
+    .replace(HOME_PATH, '~/')
+    .replace(HOST_HANDLE, roleFor)
+    .replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+  if (Buffer.byteLength(clean) <= maxBytes) return clean
+  return Buffer.from(clean).subarray(0, maxBytes - 3).toString().replace(/\uFFFD$/, '') + '…'
+}
+
+export function publicLabel(value: unknown, fallback: string): string {
+  if (typeof value !== 'string' || redact(value, 160) !== value ||
+      !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$/u.test(value) ||
+      /(?:^|\W)(?:gh[pousr]_|sk[-_]|xox[baprs]-|eyJ|glpat[-_]|ya29\.)|[a-f\d]{24,}|[A-Za-z0-9_-]{32,}/i.test(value)) return fallback
+  return value
+}

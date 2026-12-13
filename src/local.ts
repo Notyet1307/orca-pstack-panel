@@ -18,8 +18,8 @@ export function cliEnvironment(home = HOME) {
 export type CliQuery =
   | { kind: 'trees'; projectPath: string }
   | { kind: 'runs' }
-  | { kind: 'workers'; id?: string }
-  | { kind: 'gates' | 'run' | 'tasks'; id: string }
+  | { kind: 'workers'; id?: string; cursor?: string }
+  | { kind: 'gates' | 'run' | 'tasks' | 'inbox'; id: string }
 
 export function cliArguments(query: CliQuery): string[] {
   const local = ['--environment', 'local', '--json']
@@ -27,13 +27,24 @@ export function cliArguments(query: CliQuery): string[] {
     if (!isAbsolute(query.projectPath) || /[\x00-\x1f]/.test(query.projectPath)) throw new Error('invalid project path')
     return ['worktree', 'list', '--repo', `path:${query.projectPath}`, '--limit', '100', ...local]
   }
-  if (query.kind === 'runs') return ['orchestration', 'run-list', '--limit', '16', '--full', ...local]
-  if (query.kind === 'workers' && query.id === undefined) return ['orchestration', 'worker-list', '--limit', '100', '--full', ...local]
-  if (!query.id || !/^run_[a-z0-9_]{1,50}$/.test(query.id)) throw new Error('invalid run id')
+  if (query.kind === 'runs') return ['orchestration', 'run-list', '--limit', '100', '--full', ...local]
+  if (query.kind === 'workers') {
+    const { id, cursor } = query
+    if (id !== undefined && !runId(id)) throw new Error('invalid run id')
+    if (cursor !== undefined && !/^[A-Za-z0-9_+/.=-]{1,2048}$/.test(cursor)) throw new Error('invalid worker cursor')
+    return ['orchestration', 'worker-list', ...(id ? ['--run', id] : []), '--limit', '100',
+      ...(cursor ? ['--cursor', cursor] : []), '--full', ...local]
+  }
+  if (!runId(query.id)) throw new Error('invalid run id')
   if (query.kind === 'run') return ['orchestration', 'run-show', '--id', query.id, '--full', ...local]
   if (query.kind === 'gates') return ['orchestration', 'gate-list', '--run', query.id, '--full', ...local]
-  if (query.kind === 'tasks') return ['orchestration', 'task-list', '--run', query.id, ...local]
-  return ['orchestration', 'worker-list', '--run', query.id, '--limit', '100', '--full', ...local]
+  if (query.kind === 'tasks') return ['orchestration', 'task-list', '--run', query.id, '--full', ...local]
+  return ['orchestration', 'inbox', '--run', query.id, '--limit', '200', '--full', ...local]
+
+}
+
+export function runId(value: unknown): value is string {
+  return typeof value === 'string' && /^run_[a-z0-9_]{1,50}$/.test(value)
 }
 
 export type ReadCli = (query: CliQuery, signal: AbortSignal) => Promise<Record<string, unknown>>

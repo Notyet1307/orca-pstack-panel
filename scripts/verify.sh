@@ -7,3 +7,4 @@ orca plugin validate "$stage" --json
 orca plugin inspect "$stage" --json
 orca plugin test . --json
 orca plugin check "$stage" --json
+orca-kit verify-map --repo . --json

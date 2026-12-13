@@ -5,7 +5,7 @@ import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { circuitFailures, parseMetrics } from './evidence.ts'
 import { canonicalDirectory, cliEnvironment, gitHash, json, readFile, within } from './local.ts'
-import { CIRCUIT_LIMIT, PANEL, unlockReason } from './protocol.ts'
+import { CIRCUIT_LIMIT, isSwarmSurface, unlockReason } from './protocol.ts'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { UnlockResult } from './protocol.ts'
 
@@ -198,7 +198,7 @@ export function registerUnlock(orca: OrcaWorkerApi, input: Inputs) {
   }
 
   const caller = (context: PanelRequestContext) =>
-    !context.signal.aborted && context.panel.surface === 'panel' && context.panel.contributionId === PANEL &&
+    !context.signal.aborted && isSwarmSurface(context.panel.surface, context.panel.contributionId) &&
     /^[A-Za-z0-9_-]{12}$/.test(context.panel.id)
 
   const actions = [

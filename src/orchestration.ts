@@ -1,5 +1,6 @@
+import { runId } from './local.ts'
 import type { ReadCli } from './local.ts'
-import { asRecord, recordList } from './protocol.ts'
+import { asRecord, recordList, timestamp } from './protocol.ts'
 import type { AgentState, Role } from './protocol.ts'
 import { safeLabel } from './evidence.ts'
 
@@ -10,27 +11,37 @@ export type MemberObservation = {
   run: string
   session: string | null
   terminal: string | null
+  handles: string[]
+  since: number | null
   role: Role
   engine: string | null
   model: string | null
   state: AgentState
 }
 
+export type RunObservation = {
+  id: string
+  goal: unknown
+  at: number | null
+  coordinator: string | null
+  foreignHandles: Set<string>
+  tasks: Record<string, unknown>[]
+  members: MemberObservation[]
+  exclusive: boolean
+}
+
 export type Orchestration = {
   state: 'available' | 'partial' | 'unknown'
   members: MemberObservation[]
   waitingGate1: Set<string>
+  runs: RunObservation[]
 }
 
 export function agentState(value: unknown): AgentState {
   return value === 'working' || value === 'waiting' || value === 'blocked' || value === 'done' ? value : 'unknown'
 }
 
-function runId(value: unknown): value is string {
-  return typeof value === 'string' && /^run_[a-z0-9_]{1,50}$/.test(value)
-}
-
-const idOrNull = (value: unknown) => typeof value === 'string' ? value : null
+export const idOrNull = (value: unknown) => typeof value === 'string' && value.length <= 512 ? value : null
 
 export function sessionUuid(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -43,77 +54,160 @@ export function taskRole(value: unknown): Role {
   return /^(?:实现|修复|implement(?:ation)?\b|fix\b)/i.test(value.trim()) ? 'implementer' : 'member'
 }
 
-export async function readOrchestration(cli: ReadCli, workspaceIds: Set<string>, signal: AbortSignal): Promise<Orchestration> {
-  const result: Orchestration = { state: 'unknown', members: [], waitingGate1: new Set() }
-  if (!workspaceIds.size) return result
-  const page = await cli({ kind: 'workers' }, signal).catch(() => null)
-  if (!page || !Array.isArray(page.workers) || asRecord(page.scope).source !== 'all') return result
-  for (const row of recordList(page.workers)) {
-    const projection = asRecord(row.projection)
-    const workspace = asRecord(projection.workspace)
-    const resource = asRecord(row.resource)
-    const stage = asRecord(projection.stage)
-    const provider = asRecord(projection.provider)
-    if (asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') continue
-    const id = idOrNull(resource.worktreeId) ?? idOrNull(workspace.id)
-    if (!id || !workspaceIds.has(id)) continue
-    const role = projection.role === 'coordinator' ? 'main' : 'member'
-    const session = sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle)
-    const done = ['completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
-    result.members.push({
-      workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId, session, role,
-      terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
-      engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
-      state: done ? 'done' : agentState(stage.activity)
-    })
-  }
+export function projectWorkspace(projectId: string, ...values: unknown[]): string | null {
+  const ids = values.filter((value): value is string => typeof value === 'string' && value.includes('::'))
+  const id = ids[0]
+  return id && id.length > projectId.length + 2 && id.startsWith(`${projectId}::`) &&
+    ids.every((value) => value === id) ? id : null
+}
 
-  const runs = [...new Set(result.members.map((member) => member.run))]
-  const runPage = runs.length ? await cli({ kind: 'runs' }, signal).catch(() => null) : null
-  const listed = new Set(recordList(runPage?.runs).map((row) => row.id))
-  const bounded = runs.filter((run) => listed.has(run)).slice(0, 4)
-  let partial = Boolean(asRecord(page.page).nextCursor) || (typeof asRecord(page.page).total === 'number' &&
-    Number(asRecord(page.page).total) > page.workers.length) || bounded.length !== runs.length
-  await Promise.all(bounded.map(async (run) => {
-    const [detail, gates, tasks] = await Promise.all([
-      cli({ kind: 'run', id: run }, signal).catch(() => null),
-      cli({ kind: 'gates', id: run }, signal).catch(() => null),
-      cli({ kind: 'tasks', id: run }, signal).catch(() => null)
+const MAX_RUNS = 16
+type WorkerPages = { rows: Record<string, unknown>[]; state: Orchestration['state']; bound?: true }
+
+async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Promise<WorkerPages> {
+  const rows: Record<string, unknown>[] = []
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  for (let index = 0; index < 5; index++) {
+    const page = await cli({ kind: 'workers', ...(id ? { id } : {}), ...(cursor ? { cursor } : {}) }, signal).catch(() => null)
+    const scope = asRecord(page?.scope)
+    if (!id && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
+    if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
+    rows.push(...recordList(page.workers).filter((row) => !id || row.runId === id))
+    const paging = asRecord(page.page)
+    if (!paging.nextCursor) {
+      return { rows, state: paging.hasMore === true || Number(paging.total) > rows.length ? 'partial' : 'available' } as const
+    }
+    if (typeof paging.nextCursor !== 'string' || seen.has(paging.nextCursor)) break
+    cursor = paging.nextCursor
+    seen.add(cursor)
+  }
+  return { rows, state: rows.length ? 'partial' : 'unknown' } as const
+}
+
+function workerHandles(row: Record<string, unknown>) {
+  const resource = asRecord(row.resource)
+  return [row.agentTerminalHandle, resource.terminalHandle, resource.endpointIncarnation, `dispatch:${row.dispatchId}`].flatMap((value) => {
+    const handle = idOrNull(value)
+    const session = sessionUuid(handle)
+    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`] : [])] : []
+  })
+}
+
+function localWorker(row: Record<string, unknown>, projectId: string): MemberObservation | null {
+  const projection = asRecord(row.projection)
+  const resource = asRecord(row.resource)
+  const stage = asRecord(projection.stage)
+  const provider = asRecord(projection.provider)
+  const id = projectWorkspace(projectId, resource.worktreeId, asRecord(projection.workspace).id)
+  if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
+  const handles = workerHandles(row)
+  const done = ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
+  return {
+    workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
+    session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
+    terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
+    role: projection.role === 'coordinator' ? 'main' : 'member', handles,
+    engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
+    state: done ? 'done' : agentState(stage.activity),
+    since: timestamp(asRecord(projection.liveness).observedAt)
+  }
+}
+
+export function taskTitle(task: Record<string, unknown>) {
+  return task.task_title ?? task.title ?? task.display_name
+}
+
+export async function readOrchestration(cli: ReadCli, projectId: string, signal: AbortSignal): Promise<Orchestration> {
+  const [globalPage, runPage] = await Promise.all([
+    workerPages(cli, signal),
+    cli({ kind: 'runs' }, signal).catch(() => null)
+  ])
+  const listed = new Map(recordList(runPage?.runs).flatMap((row) => runId(row.id) ? [[row.id, row] as const] : []))
+  let page = globalPage
+  if (globalPage.bound && listed.size) {
+    const scoped = await Promise.all([...listed.keys()].slice(0, MAX_RUNS).map((id) => workerPages(cli, signal, id)))
+    const rows = scoped.flatMap((result) => result.rows)
+    const incomplete = listed.size > MAX_RUNS || Boolean(runPage?.nextCursor) || scoped.some(({ state }) => state !== 'available')
+    page = { rows, state: incomplete ? 'partial' : 'available' }
+  }
+  const grouped = new Map<string, MemberObservation[]>()
+  const foreign = new Map<string, Record<string, unknown>[]>()
+  const seen = new Set<string>()
+  for (const row of page.rows) {
+    if (!runId(row.runId)) continue
+    const member = localWorker(row, projectId)
+    if (!member) {
+      const rows = foreign.get(row.runId) ?? []
+      rows.push(row)
+      foreign.set(row.runId, rows)
+      continue
+    }
+    const key = `${member.run}\u0000${member.dispatch}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const members = grouped.get(member.run) ?? []
+    members.push(member)
+    grouped.set(member.run, members)
+  }
+  const result: Orchestration = { state: page.state, members: [...grouped.values()].flat(), waitingGate1: new Set(), runs: [] }
+  const ids = [...new Set([...listed.keys(), ...grouped.keys()])].filter((id): id is string => runId(id) && grouped.has(id))
+  let incomplete = ids.length > MAX_RUNS
+  result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
+    const members = grouped.get(id) ?? []
+    const others = foreign.get(id) ?? []
+    const [detail, gates, taskPage] = await Promise.all([
+      cli({ kind: 'run', id }, signal).catch(() => null),
+      cli({ kind: 'gates', id }, signal).catch(() => null),
+      cli({ kind: 'tasks', id }, signal).catch(() => null)
     ])
-    if (asRecord(detail?.run).id !== run) {
-      partial = true
-      return
+    const found = asRecord(detail?.run)
+    const metadata = found.id === id ? found : listed.get(id)
+    const foreignHandles = new Set(others.flatMap((row) => workerHandles(row)))
+    const foreignTasks = new Set(others.map((row) => row.taskId))
+    const taskIds = new Set(members.map((member) => member.task))
+    const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
+    const workspacesOf = (task: Record<string, unknown>) =>
+      [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
+        .filter((value) => value != null)
+    const tasks = taskRows.filter((task) => {
+      if (typeof task.id !== 'string' || foreignTasks.has(task.id) || (task.run_id != null && task.run_id !== id)) return false
+      const workspaces = workspacesOf(task)
+      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
+    })
+    const exclusive = page.state === 'available' && others.length === 0 && !taskRows.some((task) => {
+      const workspaces = workspacesOf(task)
+      return workspaces.length && !projectWorkspace(projectId, ...workspaces)
+    })
+    const titles = new Map(tasks.map((task) => [task.id, taskTitle(task)]))
+    for (const member of members) {
+      if (member.role === 'member') member.role = taskRole(titles.get(member.task))
     }
-    const members = result.members.filter((member) => member.run === run)
-    if (tasks?.runId === run && Array.isArray(tasks.tasks)) {
-      const titles = new Map(recordList(tasks.tasks).map((task) => [task.id, task.title]))
-      for (const member of members) {
-        if (member.role === 'member') member.role = taskRole(titles.get(member.task))
+    if (!metadata || gates?.runId !== id || !Array.isArray(gates.gates) ||
+        taskPage?.runId !== id || !Array.isArray(taskPage.tasks)) incomplete = true
+    for (const gate of gates?.runId === id ? recordList(gates.gates) : []) {
+      const question = typeof gate.question === 'string' ? gate.question.trim() : ''
+      if (!['pending', 'open'].includes(String(gate.status)) || !titles.has(gate.task_id) ||
+          !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
+      const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
+      for (const workspace of workspaces.size === 1 ? workspaces : []) {
+        result.waitingGate1.add(`${workspace}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
       }
-    } else {
-      partial = true
     }
-    if (gates?.runId !== run || !Array.isArray(gates.gates)) {
-      partial = true
-      return
-    }
-    for (const gate of recordList(gates.gates)) {
-      const question = typeof gate.question === 'string' ? gate.question : ''
-      if (!['pending', 'open'].includes(String(gate.status)) ||
-          !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question.trim())) continue
-      const workspaces = [...new Set(members.filter((row) => row.task === gate.task_id).map((member) => member.workspace))]
-      if (workspaces.length !== 1) continue
-      result.waitingGate1.add(`${workspaces[0]}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
+    return {
+      id, members, exclusive, tasks, at: timestamp(metadata?.created_at),
+      goal: exclusive ? metadata?.objective : null,
+      coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
     }
   }))
-  result.state = partial ? 'partial' : 'available'
+  if (incomplete && result.state === 'available') result.state = 'partial'
   return result
 }
 
 export function safeModel(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const provider = value.split('/')
-  return provider.length <= 2 && provider.every((part) => safeLabel(part, '') === part) ? value : null
+  return provider.length <= 2 && provider.every((part) => part && safeLabel(part, '') === part) ? value : null
 }
 
 export function configuredReviewer(text: string) {

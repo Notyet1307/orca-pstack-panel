@@ -10,4 +10,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test src/evidence.test.ts src/unlock.test.ts
+      - run: node --test src/{canvas,evidence,orchestration,redaction,unlock}.test.ts
+        shell: bash

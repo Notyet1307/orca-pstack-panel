@@ -1,5 +1,8 @@
-import { CIRCUIT_LIMIT, emptySnapshot, STAGES, unlockReason } from './protocol.ts'
-import type { Assessment, Member, Slice, Snapshot, UnlockChallenge } from './protocol.ts'
+import { CIRCUIT_LIMIT, emptySnapshot, STAGES } from './protocol.ts'
+import type { Assessment, Member, RosterMember, Slice, Snapshot } from './protocol.ts'
+
+import { element, renderRuns, snapshotOrder } from './frame.ts'
+import { unlockConfirmation } from './unlock-ui.ts'
 
 const assessment: Record<Assessment, string> = {
   pass: '通过', fail: '失败', pending: '待核验', unknown: '未知', stale: '旧 HEAD', invalid: '证据不一致'
@@ -18,34 +21,19 @@ const alerts = {
 const health = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' }
 const source = { available: '已读取', partial: '仅部分可见', unknown: '未知' }
 const project = document.querySelector<HTMLSelectElement>('#project')!
+const runSelector = document.querySelector<HTMLSelectElement>('#run')!
+const canvas = document.querySelector<HTMLButtonElement>('#open-canvas')!
 const refresh = document.querySelector<HTMLButtonElement>('#refresh')!
 const feedback = document.querySelector<HTMLElement>('#feedback')!
 const notices = document.querySelector<HTMLElement>('#alerts')!
 const content = document.querySelector<HTMLElement>('main')!
 const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role=tab]'))
-const unlockDialog = document.querySelector<HTMLDialogElement>('#unlock-dialog')!
-const unlockTarget = document.querySelector<HTMLDListElement>('#unlock-target')!
-const reason = document.querySelector<HTMLInputElement>('#unlock-reason')!
-const check = document.querySelector<HTMLInputElement>('#unlock-check')!
-const confirm = document.querySelector<HTMLButtonElement>('#unlock-confirm')!
-const cancel = document.querySelector<HTMLButtonElement>('#unlock-cancel')!
 const openRows = new Set<string>()
-const retiredStreams = new Set<string>()
+const accept = snapshotOrder()
 let snapshot = emptySnapshot()
 let activeTab = 'overview'
 let pending = false
-let requested: string | null = null
-let challenge: UnlockChallenge | null = null
-let submitting = false
-let expires: ReturnType<typeof setTimeout> | undefined
-
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) {
-  const child = document.createElement(tag)
-  if (text !== undefined) child.textContent = text
-  if (className) child.className = className
-  return child
-}
-
+const unlock = unlockConfirmation(() => snapshot, redraw, status)
 function status(text: string) {
   feedback.textContent = text
   feedback.hidden = !text
@@ -100,103 +88,6 @@ function sliceCard(slice: Slice) {
   return card(`slice:${slice.key}`, summary, body)
 }
 
-function updateConfirmation() {
-  confirm.disabled = submitting || !check.checked || !unlockReason(reason.value)
-}
-
-function closeConfirmation(sendCancellation: boolean) {
-  const token = challenge?.token
-  challenge = null
-  requested = null
-  if (expires) clearTimeout(expires)
-  reason.value = ''
-  check.checked = false
-  unlockTarget.replaceChildren()
-  if (unlockDialog.open) unlockDialog.close()
-  if (sendCancellation && token) void orca.plugin.request('swarm.unlock.cancel', { token }).catch(() => {})
-}
-
-function offer(key: string) {
-  const button = element('button', '申请解锁', 'unlock-offer')
-  button.type = 'button'
-  button.setAttribute('aria-label', `申请解锁 ${treeName(key)}`)
-  button.addEventListener('click', async (event) => {
-    if (!event.isTrusted || submitting || challenge || requested) return
-    status('')
-    requested = key
-    try {
-      const result = await orca.plugin.request('swarm.unlock.prepare', { key, revision: snapshot.revision })
-      if (result !== 'armed') {
-        closeConfirmation(false)
-        status(result === 'busy' ? '已有解锁确认正在处理。' : '解锁条件已变化。请刷新后查看。')
-      } else if (!challenge && requested === key) {
-        expires = setTimeout(() => {
-          closeConfirmation(false)
-          status('未收到解锁确认，请刷新后查看。')
-        }, 3000)
-      }
-    } catch {
-      closeConfirmation(false)
-      status('无法核验解锁条件。')
-    }
-  })
-  return button
-}
-
-orca.plugin.on('swarm.unlock.challenge', (value) => {
-  if (requested !== value.key || challenge || !snapshot.slices.some((slice) => slice.key === value.key && slice.unlockable)) {
-    void orca.plugin.request('swarm.unlock.cancel', { token: value.token }).catch(() => {})
-    return
-  }
-  if (expires) clearTimeout(expires)
-  challenge = value
-  for (const [label, text] of [['项目', value.project], ['工作树', value.worktree], ['HEAD', value.head]]) {
-    unlockTarget.append(element('dt', label), element('dd', text, label === 'HEAD' ? 'mono' : undefined))
-  }
-  reason.disabled = false
-  check.disabled = false
-  cancel.disabled = false
-  updateConfirmation()
-  unlockDialog.showModal()
-  expires = setTimeout(() => {
-    if (submitting) return
-    closeConfirmation(true)
-    status('确认已过期。')
-  }, Math.max(0, value.expiresAt - Date.now()))
-})
-
-reason.addEventListener('input', updateConfirmation)
-check.addEventListener('change', updateConfirmation)
-cancel.addEventListener('click', () => closeConfirmation(true))
-unlockDialog.addEventListener('cancel', (event) => {
-  event.preventDefault()
-  if (!submitting) closeConfirmation(true)
-})
-confirm.addEventListener('click', async (event) => {
-  if (!event.isTrusted || !challenge || submitting || !check.checked) return
-  const decision = unlockReason(reason.value)
-  if (!decision) return
-  const { token } = challenge
-  submitting = true
-  reason.value = ''
-  reason.disabled = true
-  check.disabled = true
-  cancel.disabled = true
-  updateConfirmation()
-  try {
-    const result = await orca.plugin.request('swarm.unlock.confirm', { token, reason: decision, confirmed: true })
-    status(result === 'done' ? '已核实解除熔断。' : result === 'uncertain' ?
-      '已重新核验指标，解锁结果仍未确认。请查看本机审计记录。' :
-      result === 'refused' ? 'orca-kit 拒绝解锁，请检查额度和当前证据。' : '解锁条件已变化，确认已失效。')
-  } catch {
-    try { redraw(await orca.plugin.request('swarm.refresh')) } catch {}
-    status('解锁结果未确认，请查看本机审计记录。')
-  } finally {
-    submitting = false
-    closeConfirmation(false)
-  }
-})
-
 function elapsed(member: Member) {
   if (member.since === null || snapshot.at === null) return '耗时未知'
   const minutes = Math.floor(Math.max(0, snapshot.at - member.since) / 60_000)
@@ -204,10 +95,12 @@ function elapsed(member: Member) {
   return minutes ? `${minutes} 分钟` : '不足 1 分钟'
 }
 
-function memberRow(member: Member) {
+function memberRow(member: Member | RosterMember) {
   const node = element('div', undefined, 'member')
   const heading = element('div', undefined, 'row')
-  heading.append(element('strong', roles[member.role]), element('span', treeName(member.slice), 'muted'), element('span', memberStates[member.state], 'pill'))
+  const label = 'label' in member ? member.label : treeName(member.slice)
+  const state = 'retired' in member && member.retired ? 'RETIRED' : memberStates[member.state]
+  heading.append(element('strong', roles[member.role]), element('span', label, 'muted'), element('span', state, 'pill'))
   node.append(heading, element('div', `${member.engine ?? '引擎未知'} · ${member.model ?? '模型未知'} · ${elapsed(member)}`, 'meta muted'))
   if (!member.jump) {
     node.append(element('span', '无可定位的终端或工作区', 'meta muted'))
@@ -234,10 +127,12 @@ function memberRow(member: Member) {
 function overview() {
   if (!snapshot.slices.length) content.append(element('p', '没有已确认的工作树记录。', 'muted'))
   for (const slice of snapshot.slices) content.append(sliceCard(slice))
-  if (!snapshot.slices.length) return
-  content.append(element('h2', '项目成员'))
-  if (!snapshot.members.length) content.append(element('p', '暂无可确认的成员。', 'muted'))
-  for (const member of snapshot.members) content.append(memberRow(member))
+  const members = snapshot.selectedRun ? snapshot.roster : snapshot.members
+  if (!snapshot.slices.length && !snapshot.selectedRun) return
+  content.append(element('h2', snapshot.selectedRun ? '运行成员' : '项目成员'))
+  if (snapshot.goal) content.append(element('p', snapshot.goal, 'meta muted'))
+  if (!members.length) content.append(element('p', '暂无可确认的成员。', 'muted'))
+  for (const member of members) content.append(memberRow(member))
 }
 
 function formatTime(at: number | null) {
@@ -299,18 +194,13 @@ function renderContent() {
 }
 
 function redraw(next: Snapshot) {
-  if (next.stream === snapshot.stream && next.revision < snapshot.revision) return
-  if (retiredStreams.has(next.stream)) return
-  if (snapshot.stream && next.stream !== snapshot.stream) {
-    retiredStreams.add(snapshot.stream)
-    if (!submitting) closeConfirmation(false)
-  }
+  if (!accept(snapshot, next)) return
+  unlock.update(next)
   if (next.project !== snapshot.project && next.availability !== 'loading') openRows.clear()
   snapshot = next
-  if (!submitting && challenge && !next.slices.some((slice) => slice.key === challenge?.key && slice.unlockable)) {
-    closeConfirmation(true)
-    status('解锁目标已变化，确认已取消。')
-  }
+  renderRuns(runSelector, next)
+  canvas.disabled = pending || next.availability !== 'ready'
+  runSelector.disabled = pending || !next.runs.length
   const current = next.projects.find((item) => item.key === next.project)
   const follow = element('option', current && !next.pinned ? `跟随 · ${current.label}` : '跟随聚焦项目')
   follow.value = ''
@@ -330,7 +220,7 @@ function redraw(next: Snapshot) {
   notices.replaceChildren(...next.alerts.map((alert) => {
     const node = element('div', `${treeName(alert.slice)} · ${alerts[alert.kind]}`, `alert ${alert.kind}`)
     if (alert.kind === 'circuit' && next.slices.some((slice) => slice.key === alert.slice && slice.unlockable)) {
-      node.append(offer(alert.slice))
+      node.append(unlock.offer(alert.slice, treeName(alert.slice)))
     }
     return node
   }))
@@ -365,16 +255,21 @@ async function request(run: () => Promise<Snapshot>) {
   pending = true
   refresh.disabled = true
   project.disabled = true
+  runSelector.disabled = true
+  canvas.disabled = true
   try {
     status('')
     redraw(await run())
   } catch {
     status('无法读取项目进度。可以重试刷新。')
     project.value = snapshot.pinned ?? ''
+    runSelector.value = snapshot.selectedRun ?? ''
   } finally {
     pending = false
     refresh.disabled = false
     project.disabled = false
+    runSelector.disabled = !snapshot.runs.length
+    canvas.disabled = snapshot.availability !== 'ready'
   }
 }
 
@@ -382,6 +277,21 @@ refresh.addEventListener('click', () => void request(() => orca.plugin.request('
 project.addEventListener('change', () => {
   const key = project.value || null
   void request(() => orca.plugin.request('swarm.select', { key }))
+})
+runSelector.addEventListener('change', () => {
+  const runId = runSelector.value || null
+  void request(() => orca.plugin.request('swarm.selectRun', { runId }))
+})
+canvas.addEventListener('click', async () => {
+  canvas.disabled = true
+  try {
+    const { opened } = await orca.plugin.request('swarm.openCanvas', {})
+    if (!opened) status('无法打开全宽面板。请检查工作树及 .orca 指针。')
+  } catch {
+    status('无法打开全宽面板。')
+  } finally {
+    canvas.disabled = pending || snapshot.availability !== 'ready'
+  }
 })
 orca.plugin.on('swarm.snapshot', redraw)
 redraw(snapshot)

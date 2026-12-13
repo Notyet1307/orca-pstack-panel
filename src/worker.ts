@@ -1,15 +1,18 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
+import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
 import { commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
 import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, json, MODELS, readCli, readFile, readHead, within } from './local.ts'
 import type { ReadCli, WatchTarget } from './local.ts'
 import { agentState, configuredReviewer, readOrchestration, readyPr, safeModel, sessionUuid, taskRole } from './orchestration.ts'
 import type { MemberObservation, Orchestration } from './orchestration.ts'
-import { asRecord, CIRCUIT_LIMIT, emptySnapshot, PANEL, recordList, timestamp } from './protocol.ts'
+import { asRecord, CIRCUIT_LIMIT, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp } from './protocol.ts'
 import type { Alert, FocusResult, Member, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
+import { readInbox, rosterKey, swarmView } from './swarm.ts'
+import type { WorktreeView } from './swarm.ts'
 
 type ProjectRow = { id: string; name: string; path: string }
 
@@ -88,7 +91,7 @@ function invalid() {
 }
 
 function assertCaller(context: PanelRequestContext) {
-  if (context.panel.surface !== 'panel' || context.panel.contributionId !== PANEL || context.signal.aborted) throw invalid()
+  if (!isSwarmSurface(context.panel.surface, context.panel.contributionId) || context.signal.aborted) throw invalid()
 }
 
 function summary(data: Snapshot) {
@@ -123,6 +126,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let memberCache: { at: number; source: Orchestration } | null = null
   let listCache: { at: number; data: NonNullable<ReturnType<typeof inventory>> } | null = null
   let selectedId: string | null = null
+  let runSelection: { project: string; run: string } | null = null
+  const inboxCache = new Map<string, { at: number; rows: Record<string, unknown>[] }>()
   let serial = 0
   let alertsFor: string | null = null
   let previousAlerts = new Set<string>()
@@ -204,6 +209,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     jumps = new Map()
     workspaceIds = new Set()
     selectedId = null
+    inboxCache.clear()
     alertsFor = null
     previousAlerts.clear()
     memberCache = null
@@ -246,6 +252,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       workspaceIds = new Set()
       listCache = null
       memberCache = null
+      if (runSelection?.project !== project?.id) runSelection = null
+      inboxCache.clear()
       selectedId = project?.id ?? null
     }
     const targets: WatchTarget[] = [...baseTargets]
@@ -275,11 +283,20 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           nextWorkspaceIds.add(tree.workspaceId)
         }
         const orchestration = memberCache && !force && Date.now() - memberCache.at < ORCHESTRATION_INTERVAL ?
-          memberCache.source : await readOrchestration(sources.cli, nextWorkspaceIds, signal)
+          memberCache.source : await readOrchestration(sources.cli, project.id, signal)
         if (!current()) return
         if (!memberCache || orchestration !== memberCache.source) memberCache = { at: Date.now(), source: orchestration }
         next.orchestration = list.partial ? 'partial' : orchestration.state
         next.metrics = metrics.state
+        const visibleRun = orchestration.runs.find((run) => run.id === runSelection?.run)
+        const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
+        const inboxRead = Promise.all(inboxRuns.map(async ({ id }) => {
+          const cached = inboxCache.get(id)
+          if (!force && cached && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
+          const rows = await readInbox(sources.cli, id, signal)
+          if (current()) inboxCache.set(id, { at: Date.now(), rows })
+          return [id, rows] as const
+        }))
         const rows = await Promise.all(list.trees.map(async (tree, index) => {
           const key = opaque(tree.id)
           const root = await canonicalDirectory(tree.path)
@@ -398,15 +415,34 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           slice.implementation = implementations.size || null
           slice.stage = main && !tier && !gate1 && linked === null && !slice.implementation ?
             null : stageOf(slice, gate1, linked, ready, hasCommit)
-          return { slice, members, timeline, alerts, decisions: evidence?.decisions ?? [], targets: rowTargets }
+          const treeView: WorktreeView = {
+            path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null
+          }
+          const rosterJumps = new Map<string, Jump>()
+          if (workspace) for (const member of observed) {
+            const exact = roster.find((agent) => agent.terminalId && member.session && sessionUuid(agent.sessionId) === member.session)
+            rosterJumps.set(rosterKey(opaque, member), { workspaceId: workspace, terminalId: exact?.terminalId ?? undefined })
+          }
+          return { id: tree.id, treeView, rosterJumps, slice, members, timeline, alerts, decisions: evidence?.decisions ?? [], targets: rowTargets }
         }))
+        const inbox = new Map(await inboxRead)
         if (!current()) return
+        const trees = new Map(rows.map((row) => [row.id, row.treeView]))
+        const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial)
+        Object.assign(next, view)
+        const liveRoster = new Map(view.roster.map((row) => [row.key, row]))
         for (const row of rows) {
           next.slices.push(row.slice)
           next.alerts.push(...row.alerts)
           next.timeline.push(...row.timeline)
           next.decisions.push(...row.decisions)
           targets.push(...row.targets)
+          for (const [key, jump] of row.rosterJumps) {
+            const member = liveRoster.get(key)
+            if (!member) continue
+            member.jump = jump.terminalId ? 'terminal' : 'workspace'
+            nextJumps.set(key, jump)
+          }
           for (const { member, jump } of row.members) {
             if (next.members.length >= 120) break
             next.members.push(member)
@@ -469,17 +505,66 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     }, DEBOUNCE)
   }
 
-  async function reload() {
+  async function reload(force = true) {
     await pinReady
     if (timer) clearTimeout(timer)
     timer = undefined
     queuedForce = false
     ++serial
-    await run(serial, true)
+    await run(serial, force)
     return snapshot
   }
 
+  async function openCanvas(signal: AbortSignal) {
+    await pinReady
+    if (stopping || signal.aborted || selections) return { opened: false }
+    const requestedPin = pin
+    try {
+      const [projectData, workspaceData, context] = await Promise.all([
+        orca.host.call('project.list', {}, { signal }),
+        orca.host.call('workspace.list', {}, { signal }),
+        orca.host.call('workspace.readContext', {}, { signal })
+      ])
+      const local = workspaceData.workspaces.filter((row) => row.kind === 'worktree' && row.hostId === 'local')
+      const active = local.find((row) => row.id === context?.workspaceId)
+      const project = projectData.projects.find((row) => row.id === (requestedPin ?? active?.projectId) &&
+        row.hostId === 'local' && row.kind === 'git' && !row.hidden)
+      if (!project || signal.aborted || pin !== requestedPin || stopping || await canonicalDirectory(project.path) !== project.path) {
+        return { opened: false }
+      }
+      const workspace = active?.projectId === project.id ? active :
+        local.find((row) => row.projectId === project.id && row.path === project.path)
+      if (!workspace || await canonicalDirectory(workspace.path) !== workspace.path ||
+          !(await gitCheckout(project.path, workspace.path)) || !await ensureCanvasPointer(workspace.path, signal)) return { opened: false }
+      if (stopping || signal.aborted || pin !== requestedPin || selections) return { opened: false }
+      if (!requestedPin && (await orca.host.call('workspace.readContext', {}, { signal }))?.workspaceId !== active?.id) {
+        return { opened: false }
+      }
+      return await orca.host.call('editor.open', { workspaceId: workspace.id, path: CANVAS_PATH }, { signal })
+    } catch {
+      return { opened: false }
+    }
+  }
+
   const disposables = [
+    orca.commands.register(OPEN_CANVAS, async (_args, { signal }) =>
+      (await openCanvas(signal)).opened ? undefined : '无法打开 Swarm 面板。请检查本机工作树及 .orca 指针。'),
+    orca.panels.handle('swarm.openCanvas', (value, context) => {
+      assertCaller(context)
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid()
+      validInput(value, [])
+      return openCanvas(context.signal)
+    }),
+    orca.panels.handle('swarm.selectRun', async (value, context) => {
+      await pinReady
+      assertCaller(context)
+      const { runId } = validInput(value, ['runId'])
+      if (stopping || selections || !selectedId || snapshot.project !== opaque(selectedId)) throw invalid()
+      const run = memberCache?.source.runs.find((item) => typeof runId === 'string' && opaque(item.id) === runId)
+      if (runId !== null && (!run || !snapshot.runs.some((item) => item.id === runId))) throw invalid()
+      runSelection = run && selectedId ? { project: selectedId, run: run.id } : null
+      return reload(false)
+    }),
     orca.panels.handle('swarm.get', (value, context) => {
       assertCaller(context)
       if (value !== undefined && value !== null) throw invalid()
