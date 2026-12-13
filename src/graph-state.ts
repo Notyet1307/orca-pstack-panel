@@ -184,6 +184,22 @@ export function formatDuration(ms: number): string {
   return remMin ? `${hours}h ${remMin}m` : `${hours}h`
 }
 
+export type TaskOutcome = 'failed' | 'passed' | 'active'
+
+export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskOutcome {
+  const state = task.state.trim()
+  if (/^(fail|failed|rejected|blocked|error|abandoned|cancelled|canceled|timed_out|timeout)$/i.test(state)) {
+    return 'failed'
+  }
+  if (/^(done|completed|succeeded|verified|pass|passed|circuit_unlock)$/i.test(state)) {
+    return 'passed'
+  }
+  if (/^(running|working|started|pending|queued|in_progress|open|waiting)$/i.test(state)) {
+    return 'active'
+  }
+  return task.completedAt !== null ? 'passed' : 'active'
+}
+
 export function chronologicalBoard(snapshot: Snapshot): BoardPost[] {
   return [...snapshot.board].sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
 }
@@ -418,7 +434,7 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
   }
 
   const taskNodes: SwarmTask[] = state.mode === 'hive'
-    ? snapshot.tasks.filter((t) => !state.hideInactive || t.members.some((id) => memberIds.has(id)) || t.state === 'running' || t.state === 'working')
+    ? snapshot.tasks.filter((t) => !state.hideInactive || t.members.some((id) => memberIds.has(id)) || taskOutcome(t) !== 'passed')
     : []
   const taskIds = new Set(taskNodes.map((t) => t.id))
 
@@ -492,7 +508,7 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
     nodes.push(...memberNodes)
     const taskSceneNodes: GraphSceneNode[] = taskNodes.map((task) => {
       const shortLabel = task.title.length > 18 ? `${task.title.slice(0, 17)}…` : task.title
-      const done = task.completedAt !== null || /^(done|completed|succeeded|verified|pass)$/i.test(task.state)
+      const outcome = taskOutcome(task)
       return {
         id: task.id,
         label: shortLabel,
@@ -500,9 +516,9 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
         kind: 'task',
         role: 'task',
         palette: 'sky',
-        status: done ? 'done' : 'working',
+        status: outcome === 'failed' ? 'blocked' : outcome === 'passed' ? 'done' : 'working',
         sleeping: false,
-        active: !done,
+        active: outcome === 'active',
         postedWithoutMention: false,
         broadcastCount: 0,
         x: 0,

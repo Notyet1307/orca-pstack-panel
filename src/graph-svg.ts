@@ -229,7 +229,7 @@ export function renderGraphSvg(
         cx: left + 14,
         cy: node.y,
         r: 4,
-        fill: node.status === 'done' ? '#4caf50' : '#64748b'
+        fill: node.status === 'blocked' ? '#dc2626' : node.status === 'done' ? '#4caf50' : '#64748b'
       }))
       labelX = left + 25
     }

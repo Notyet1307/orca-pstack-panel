@@ -9,12 +9,13 @@ import {
   formatDuration,
   initialUiState,
   normalizedRoster,
-  reduceUiState
+  reduceUiState,
+  taskOutcome
 } from './graph-state.ts'
 import type { GraphPacing, GraphSpeed, TabId, UiAction, UiState } from './graph-state.ts'
 import { renderGraphSvg, serializeGraphSvg } from './graph-svg.ts'
 import { CIRCUIT_LIMIT, emptySnapshot, STAGES } from './protocol.ts'
-import type { Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from './protocol.ts'
+import type { Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot } from './protocol.ts'
 import { appendFormattedText } from './safe-text.ts'
 import { unlockConfirmation } from './unlock-ui.ts'
 
@@ -52,6 +53,8 @@ const BOARD_KINDS = [
 
 type BoardKindFilter = typeof BOARD_KINDS[number]['id']
 
+type BoardMemberFilter = { key: string; label: string; isMain: boolean }
+
 type GraphMount = {
   root: HTMLElement
   btnStart: HTMLButtonElement
@@ -68,6 +71,20 @@ type GraphMount = {
   speedSelect: HTMLSelectElement
   stage: HTMLElement
   selectionHost: HTMLElement
+}
+
+type BoardMount = {
+  root: HTMLElement
+  searchInput: HTMLInputElement
+  filterBtn: HTMLButtonElement
+  filterHost: HTMLElement
+  feedHost: HTMLElement
+}
+
+type MembersMount = {
+  root: HTMLElement
+  searchInput: HTMLInputElement
+  listHost: HTMLElement
 }
 
 function iconSvg(pathD: string, size = 14, viewBox = '0 0 16 16'): SVGSVGElement {
@@ -105,14 +122,6 @@ function beeAvatar(palette: BeePaletteName, options: { size: number; sleeping?: 
   wrap.setAttribute('aria-hidden', 'true')
   wrap.append(createBeeSvg(palette, { size: options.size, sleeping: options.sleeping, retired: options.retired }))
   return wrap
-}
-
-function isTaskDone(task: SwarmTask): boolean {
-  return task.completedAt !== null || /^(done|completed|succeeded|verified|pass)$/i.test(task.state)
-}
-
-function isTaskFailed(task: SwarmTask): boolean {
-  return /^(fail|failed|rejected|blocked|error|abandoned)$/i.test(task.state)
 }
 
 function formatClock(at: number): string {
@@ -167,7 +176,7 @@ function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is
   }
   const roster = normalizedRoster(snapshot)
   const hasActiveWork = roster.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting')) ||
-    snapshot.tasks.some((t) => !isTaskDone(t)) ||
+    snapshot.tasks.some((t) => taskOutcome(t) === 'active') ||
     snapshot.alerts.length > 0
   if (snapshot.runs.length && snapshot.runs.every((r) => r.retired) && !hasActiveWork) {
     return { text: 'Done', tone: 'is-done' }
@@ -175,6 +184,22 @@ function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is
   return hasActiveWork || snapshot.slices.length > 0
     ? { text: 'Live', tone: 'is-live' }
     : { text: 'Done', tone: 'is-done' }
+}
+
+export function postMatchesMemberFilter(post: BoardPost, filter: BoardMemberFilter): boolean {
+  if (post.member === filter.key || post.recipient === filter.key) return true
+  if (filter.isMain) {
+    const isMainFrom = !post.member && (post.from === '@main' || post.from === '@coordinator')
+    const isMainTo = !post.recipient && (post.to === '@main' || post.to === '@coordinator')
+    return isMainFrom || isMainTo
+  }
+  return false
+}
+
+export function playbackTimerSignature(ui: UiState, posts: readonly { id: string; offsetMs: number }[]): string {
+  const prevOffset = ui.cursor > 0 && ui.cursor - 1 < posts.length ? posts[ui.cursor - 1].offsetMs : ''
+  const nextOffset = ui.cursor < posts.length ? posts[ui.cursor].offsetMs : ''
+  return `${ui.cursor}:${ui.pacing}:${ui.speed}:${posts.length}:${prevOffset}:${nextOffset}`
 }
 
 export function mountSwarmSurface(surface: 'panel' | 'canvas') {
@@ -197,11 +222,12 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   let ui: UiState = initialUiState(0)
   let pending = false
   let playTimer: ReturnType<typeof setTimeout> | undefined
+  let playTimerSig = ''
   let tasksExpanded = true
   let retiredExpanded = true
   let boardFiltersOpen = false
   let boardQuery = ''
-  let boardMemberFilter = ''
+  let boardMemberFilter: BoardMemberFilter | null = null
   let boardTaskFilter: { id: string; label: string } | null = null
   let boardKindFilter: BoardKindFilter = 'all'
   let memberQuery = ''
@@ -209,6 +235,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   const expandedPosts = new Set<string>()
   let lastGraphSvg: SVGSVGElement | null = null
   let graphMount: GraphMount | null = null
+  let boardMount: BoardMount | null = null
+  let membersMount: MembersMount | null = null
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
@@ -220,13 +248,22 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       clearTimeout(playTimer)
       playTimer = undefined
     }
+    playTimerSig = ''
   }
 
   function syncPlayTimer() {
+    if (ui.playback !== 'playing' || ui.tab !== 'graph' || ui.unlockDialog !== 'closed') {
+      clearPlayTimer()
+      return
+    }
+    const sig = playbackTimerSignature(ui, snapshot.graph.posts)
+    if (playTimer !== undefined && playTimerSig === sig) return
     clearPlayTimer()
-    if (ui.playback !== 'playing' || ui.tab !== 'graph' || ui.unlockDialog !== 'closed') return
+    playTimerSig = sig
     const delay = computeStepDelayMs(snapshot.graph.posts, ui.cursor, ui.pacing, ui.speed)
     playTimer = setTimeout(() => {
+      playTimer = undefined
+      playTimerSig = ''
       dispatch({ type: 'tick' })
     }, delay)
   }
@@ -288,6 +325,14 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     }
     if (raw === '@main' || raw === 'main') return '@coordinator'
     return raw.startsWith('@') ? raw : `@${raw}`
+  }
+
+  function syncSourceNotice() {
+    const existingNotice = contentEl.querySelector('.data-notice')
+    const nextNotice = renderSourceNotice()
+    if (existingNotice && !nextNotice) existingNotice.remove()
+    else if (nextNotice && !existingNotice) contentEl.prepend(nextNotice)
+    else if (nextNotice && existingNotice) existingNotice.replaceWith(nextNotice)
   }
 
   function renderHeader() {
@@ -375,16 +420,20 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const headline = snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : 'Pstack Swarm 交付总览')
     card.append(element('h2', headline, 'goal-title'))
 
-    const doneTasks = snapshot.tasks.filter(isTaskDone).length
+    const passedTasks = snapshot.tasks.filter((t) => taskOutcome(t) === 'passed').length
+    const failedTasks = snapshot.tasks.filter((t) => taskOutcome(t) === 'failed').length
     const reviewPass = snapshot.slices.filter((s) => s.crossReview === 'pass').length
     const reviewFail = snapshot.slices.filter((s) => s.crossReview === 'fail').length
     const activeCount = roster.filter((m) => !m.retired).length
+    const taskPart = snapshot.availability === 'unavailable'
+      ? '工作树清单不可用'
+      : snapshot.tasks.length
+        ? failedTasks
+          ? `${passedTasks}/${snapshot.tasks.length} 项任务通过 · ${failedTasks} 项失败`
+          : `${passedTasks}/${snapshot.tasks.length} 项任务已完成`
+        : `${snapshot.slices.length} 棵活跃工作树`
     const summaryParts = [
-      snapshot.availability === 'unavailable'
-        ? '工作树清单不可用'
-        : snapshot.tasks.length
-          ? `${doneTasks}/${snapshot.tasks.length} 项任务已完成`
-          : `${snapshot.slices.length} 棵活跃工作树`,
+      taskPart,
       reviewFail ? `${reviewFail} 棵终审待修复` : reviewPass ? `${reviewPass} 棵跨家族终审通过` : snapshot.configuredReviewer ? `终审模型 ${snapshot.configuredReviewer}` : '跨家族终审待触发',
       `本机健康 ${HEALTH_LABELS[snapshot.health]}`,
       `编排 ${SOURCE_LABELS[snapshot.orchestration]}`,
@@ -398,16 +447,23 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   function renderTasksCard(roster: RosterMember[]): HTMLElement {
     const card = element('section', undefined, 'surface-card tasks-card')
     const total = snapshot.tasks.length
-    const done = snapshot.tasks.filter(isTaskDone).length
+    const passed = snapshot.tasks.filter((t) => taskOutcome(t) === 'passed').length
+    const failed = snapshot.tasks.filter((t) => taskOutcome(t) === 'failed').length
     const headerBtn = element('button', undefined, 'tasks-toggle')
     headerBtn.type = 'button'
     headerBtn.setAttribute('aria-expanded', String(tasksExpanded))
 
     const left = element('span', undefined, 'tasks-toggle-left')
-    const badge = element('span', undefined, `task-icon ${total > 0 && done === total ? 'is-done' : 'is-active'}`)
-    badge.append(iconSvg(total > 0 && done === total ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 3.5 A4.5 4.5 0 1 1 3.5 8', 13))
+    const allPassed = total > 0 && passed === total && failed === 0
+    const badgeClass = failed > 0 ? 'is-fail' : allPassed ? 'is-done' : 'is-active'
+    const badgePath = failed > 0 ? 'M5 5 L11 11 M11 5 L5 11' : allPassed ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 3.5 A4.5 4.5 0 1 1 3.5 8'
+    const badge = element('span', undefined, `task-icon ${badgeClass}`)
+    badge.append(iconSvg(badgePath, 13))
     const countText = element('span', undefined, 'tasks-count')
-    countText.append(element('strong', `${done} of ${total}`), document.createTextNode(' tasks done'))
+    countText.append(
+      element('strong', `${passed} of ${total}`),
+      document.createTextNode(failed > 0 ? ` tasks done · ${failed} failed` : ' tasks done')
+    )
     left.append(badge, countText)
 
     const chevron = element('span', undefined, `chevron${tasksExpanded ? ' is-open' : ''}`)
@@ -427,11 +483,10 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       const rosterByKey = new Map(roster.map((m) => [m.key, m]))
       for (const task of snapshot.tasks) {
         const row = element('div', undefined, 'task-row')
-        const taskDone = isTaskDone(task)
-        const taskFail = isTaskFailed(task)
-        const stateIcon = element('span', undefined, `task-icon ${taskFail ? 'is-fail' : taskDone ? 'is-done' : 'is-active'}`)
+        const outcome = taskOutcome(task)
+        const stateIcon = element('span', undefined, `task-icon ${outcome === 'failed' ? 'is-fail' : outcome === 'passed' ? 'is-done' : 'is-active'}`)
         stateIcon.append(iconSvg(
-          taskFail ? 'M5 5 L11 11 M11 5 L5 11' : taskDone ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 4.2 A3.8 3.8 0 1 1 4.2 8',
+          outcome === 'failed' ? 'M5 5 L11 11 M11 5 L5 11' : outcome === 'passed' ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 4.2 A3.8 3.8 0 1 1 4.2 8',
           12
         ))
         const body = element('div', undefined, 'task-body')
@@ -616,7 +671,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     } else {
       for (const member of shown) {
         const card = element('div', undefined, 'surface-card team-card')
-        const latestPost = [...posts].reverse().find((p) => p.member === member.key || (member.role === 'main' && (p.from === '@main' || p.from === '@coordinator')))
+        const latestPost = [...posts].reverse().find((p) => p.member === member.key || (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator')))
         const sleeping = member.role === 'main' && member.state !== 'working'
         card.append(beeAvatar(memberPalette(member), { size: 38, sleeping, retired: member.retired, large: true }))
         const copy = element('div', undefined, 'team-copy')
@@ -634,12 +689,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     contentEl.append(teamSection)
   }
 
-  function renderBoard() {
-    const notice = renderSourceNotice()
-    if (notice) contentEl.append(notice)
-    const roster = normalizedRoster(snapshot)
-    const allPosts = chronologicalBoard(snapshot)
-
+  function createBoardMount(): BoardMount {
+    const root = element('div', undefined, 'board-view')
     const searchRow = element('div', undefined, 'search-bar-row')
     const searchWrap = element('div', undefined, 'search-field')
     searchWrap.append(iconSvg('M11 11 L14 14 M7 11.5 A4.5 4.5 0 1 1 7 2.5 A4.5 4.5 0 0 1 7 11.5', 14))
@@ -650,23 +701,35 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     searchInput.value = boardQuery
     searchInput.addEventListener('input', () => {
       boardQuery = searchInput.value
-      renderBoardFeed(feedHost, roster, allPosts)
+      if (boardMount) renderBoardFeed(boardMount.feedHost, normalizedRoster(snapshot), chronologicalBoard(snapshot))
     })
     searchWrap.append(searchInput)
 
-    const hasActiveFilter = Boolean(boardMemberFilter || boardTaskFilter || boardKindFilter !== 'all')
-    const filterBtn = element('button', undefined, `icon-btn${boardFiltersOpen || hasActiveFilter ? ' is-active' : ''}`)
+    const filterBtn = element('button', undefined, 'icon-btn')
     filterBtn.type = 'button'
     filterBtn.setAttribute('aria-label', '筛选消息')
-    filterBtn.setAttribute('aria-expanded', String(boardFiltersOpen))
     filterBtn.append(iconSvg('M2.5 4.5 H13.5 M4.5 8 H11.5 M6.5 11.5 H9.5', 15))
     filterBtn.addEventListener('click', () => {
       boardFiltersOpen = !boardFiltersOpen
-      renderActiveTab()
+      if (boardMount) updateBoardMount(boardMount)
     })
     searchRow.append(searchWrap, filterBtn)
-    contentEl.append(searchRow)
 
+    const filterHost = element('div', undefined, 'filter-host')
+    const feedHost = element('div', undefined, 'board-feed')
+    root.append(searchRow, filterHost, feedHost)
+    return { root, searchInput, filterBtn, filterHost, feedHost }
+  }
+
+  function updateBoardMount(mount: BoardMount) {
+    const roster = normalizedRoster(snapshot)
+    const allPosts = chronologicalBoard(snapshot)
+    if (mount.searchInput.value !== boardQuery) mount.searchInput.value = boardQuery
+    const hasActiveFilter = Boolean(boardMemberFilter || boardTaskFilter || boardKindFilter !== 'all')
+    mount.filterBtn.className = `icon-btn${boardFiltersOpen || hasActiveFilter ? ' is-active' : ''}`
+    mount.filterBtn.setAttribute('aria-expanded', String(boardFiltersOpen))
+
+    mount.filterHost.replaceChildren()
     if (boardFiltersOpen || hasActiveFilter) {
       const panel = element('div', undefined, 'filter-panel')
       if (boardTaskFilter) {
@@ -676,7 +739,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         taskChip.setAttribute('aria-label', `清除任务筛选 ${boardTaskFilter.label}`)
         taskChip.addEventListener('click', () => {
           boardTaskFilter = null
-          renderActiveTab()
+          updateBoardMount(mount)
         })
         taskGroup.append(taskChip)
         panel.append(taskGroup)
@@ -689,45 +752,70 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         chip.setAttribute('aria-pressed', String(boardKindFilter === item.id))
         chip.addEventListener('click', () => {
           boardKindFilter = item.id
-          renderActiveTab()
+          updateBoardMount(mount)
         })
         kindGroup.append(chip)
       }
       panel.append(kindGroup)
 
-      const participants = new Set<string>()
-      for (const post of allPosts) {
-        participants.add(formatHandleLabel(post.from, post.member, roster))
-        participants.add(formatHandleLabel(post.to, post.recipient, roster))
+      const memberOptions: BoardMemberFilter[] = []
+      const seenKeys = new Set<string>()
+      const labelCounts = new Map<string, number>()
+      const addParticipant = (key: string, label: string, isMain: boolean) => {
+        if (seenKeys.has(key)) return
+        seenKeys.add(key)
+        const count = (labelCounts.get(label) ?? 0) + 1
+        labelCounts.set(label, count)
+        memberOptions.push({ key, label: count > 1 ? `${label} (${count})` : label, isMain })
       }
-      if (participants.size) {
+      for (const member of roster) {
+        const hasPosts = allPosts.some((p) => postMatchesMemberFilter(p, { key: member.key, label: `@${displayHandle(member)}`, isMain: member.role === 'main' }))
+        if (hasPosts) addParticipant(member.key, `@${displayHandle(member)}`, member.role === 'main')
+      }
+      if (boardMemberFilter && !seenKeys.has(boardMemberFilter.key)) {
+        addParticipant(boardMemberFilter.key, boardMemberFilter.label, boardMemberFilter.isMain)
+      }
+      if (memberOptions.length) {
         const memberGroup = element('div', undefined, 'filter-chips')
         const allChip = element('button', '全部成员', `filter-chip${!boardMemberFilter ? ' is-selected' : ''}`)
         allChip.type = 'button'
         allChip.setAttribute('aria-pressed', String(!boardMemberFilter))
         allChip.addEventListener('click', () => {
-          boardMemberFilter = ''
-          renderActiveTab()
+          boardMemberFilter = null
+          updateBoardMount(mount)
         })
         memberGroup.append(allChip)
-        for (const handle of participants) {
-          const chip = element('button', handle, `filter-chip${boardMemberFilter === handle ? ' is-selected' : ''}`)
+        for (const opt of memberOptions) {
+          const selected = boardMemberFilter?.key === opt.key
+          const chip = element('button', opt.label, `filter-chip${selected ? ' is-selected' : ''}`)
           chip.type = 'button'
-          chip.setAttribute('aria-pressed', String(boardMemberFilter === handle))
+          chip.setAttribute('aria-pressed', String(selected))
           chip.addEventListener('click', () => {
-            boardMemberFilter = boardMemberFilter === handle ? '' : handle
-            renderActiveTab()
+            boardMemberFilter = selected ? null : opt
+            updateBoardMount(mount)
           })
           memberGroup.append(chip)
         }
         panel.append(memberGroup)
       }
-      contentEl.append(panel)
+      mount.filterHost.append(panel)
     }
 
-    const feedHost = element('div', undefined, 'board-feed')
-    renderBoardFeed(feedHost, roster, allPosts)
-    contentEl.append(feedHost)
+    renderBoardFeed(mount.feedHost, roster, allPosts)
+  }
+
+  function renderBoard() {
+    if (boardMount && contentEl.contains(boardMount.root)) {
+      syncSourceNotice()
+      updateBoardMount(boardMount)
+      return
+    }
+    contentEl.replaceChildren()
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
+    boardMount = createBoardMount()
+    contentEl.append(boardMount.root)
+    updateBoardMount(boardMount)
   }
 
   function renderBoardFeed(host: HTMLElement, roster: RosterMember[], allPosts: BoardPost[]) {
@@ -736,14 +824,10 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const filtered = allPosts.filter((post) => {
       if (boardTaskFilter && post.taskId !== boardTaskFilter.id) return false
       if (boardKindFilter !== 'all' && classifyPostKind(post) !== boardKindFilter) return false
-      const fromLabel = formatHandleLabel(post.from, post.member, roster)
-      const toLabel = formatHandleLabel(post.to, post.recipient, roster)
-      if (boardMemberFilter) {
-        const target = boardMemberFilter.toLowerCase()
-        if (fromLabel.toLowerCase() !== target && toLabel.toLowerCase() !== target &&
-            post.from.toLowerCase() !== target && post.to.toLowerCase() !== target) return false
-      }
+      if (boardMemberFilter && !postMatchesMemberFilter(post, boardMemberFilter)) return false
       if (needle) {
+        const fromLabel = formatHandleLabel(post.from, post.member, roster)
+        const toLabel = formatHandleLabel(post.to, post.recipient, roster)
         const hay = `${fromLabel} ${toLabel} ${post.subject} ${post.body} ${post.type} ${post.outcome ?? ''}`.toLowerCase()
         if (!hay.includes(needle)) return false
       }
@@ -797,29 +881,38 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     })
   }
 
-  function renderMembers() {
-    const notice = renderSourceNotice()
-    if (notice) contentEl.append(notice)
-    const roster = normalizedRoster(snapshot)
-    const posts = chronologicalBoard(snapshot)
-
+  function createMembersMount(): MembersMount {
+    const root = element('div', undefined, 'members-view')
     const searchWrap = element('div', undefined, 'search-field search-full')
     searchWrap.append(iconSvg('M11 11 L14 14 M7 11.5 A4.5 4.5 0 1 1 7 2.5 A4.5 4.5 0 0 1 7 11.5', 14))
-    const input = element('input', undefined, 'search-input')
-    input.type = 'search'
-    input.placeholder = 'Search members'
-    input.setAttribute('aria-label', '搜索成员')
-    input.value = memberQuery
-    input.addEventListener('input', () => {
-      memberQuery = input.value
-      renderMemberLists(listHost, roster, posts)
+    const searchInput = element('input', undefined, 'search-input')
+    searchInput.type = 'search'
+    searchInput.placeholder = 'Search members'
+    searchInput.setAttribute('aria-label', '搜索成员')
+    searchInput.value = memberQuery
+    searchInput.addEventListener('input', () => {
+      memberQuery = searchInput.value
+      if (membersMount) renderMemberLists(membersMount.listHost, normalizedRoster(snapshot), chronologicalBoard(snapshot))
     })
-    searchWrap.append(input)
-    contentEl.append(searchWrap)
-
+    searchWrap.append(searchInput)
     const listHost = element('div', undefined, 'members-host')
-    renderMemberLists(listHost, roster, posts)
-    contentEl.append(listHost)
+    root.append(searchWrap, listHost)
+    return { root, searchInput, listHost }
+  }
+
+  function renderMembers() {
+    if (membersMount && contentEl.contains(membersMount.root)) {
+      syncSourceNotice()
+      if (membersMount.searchInput.value !== memberQuery) membersMount.searchInput.value = memberQuery
+      renderMemberLists(membersMount.listHost, normalizedRoster(snapshot), chronologicalBoard(snapshot))
+      return
+    }
+    contentEl.replaceChildren()
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
+    membersMount = createMembersMount()
+    contentEl.append(membersMount.root)
+    renderMemberLists(membersMount.listHost, normalizedRoster(snapshot), chronologicalBoard(snapshot))
   }
 
   function renderMemberLists(host: HTMLElement, roster: RosterMember[], posts: BoardPost[]) {
@@ -850,7 +943,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         element('span', roleSubtitle, 'member-role muted')
       )
 
-      const memberPosts = posts.filter((p) => p.member === member.key || (member.role === 'main' && (p.from === '@main' || p.from === '@coordinator')))
+      const memberPosts = posts.filter((p) => p.member === member.key || (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator')))
       const lastPost = memberPosts.at(-1)
       const seq = lastPost ? `#${lastPost.sequence ?? posts.indexOf(lastPost) + 1}` : null
       const modelMeta = [member.engine, member.model].filter(Boolean).join('/') || (member.role === 'main' ? 'coordinator' : 'local')
@@ -1117,12 +1210,12 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         jumpBtn.type = 'button'
         jumpBtn.addEventListener('click', () => {
           if (selectedNode.kind === 'member') {
-            boardMemberFilter = `@${selectedNode.label}`
+            boardMemberFilter = { key: selectedNode.id, label: `@${selectedNode.label}`, isMain: selectedNode.role === 'main' }
             boardTaskFilter = null
             boardQuery = ''
           } else {
             boardTaskFilter = { id: selectedNode.id, label: selectedNode.label }
-            boardMemberFilter = ''
+            boardMemberFilter = null
             boardQuery = ''
           }
           boardFiltersOpen = true
@@ -1139,11 +1232,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
 
   function renderGraph() {
     if (graphMount && contentEl.contains(graphMount.root)) {
-      const existingNotice = contentEl.querySelector('.data-notice')
-      const nextNotice = renderSourceNotice()
-      if (existingNotice && !nextNotice) existingNotice.remove()
-      else if (nextNotice && !existingNotice) contentEl.prepend(nextNotice)
-      else if (nextNotice && existingNotice) existingNotice.replaceWith(nextNotice)
+      syncSourceNotice()
       updateGraphMount(graphMount)
       return
     }
@@ -1155,32 +1244,50 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     updateGraphMount(graphMount)
   }
 
+  function resetMounts() {
+    graphMount = null
+    boardMount = null
+    membersMount = null
+  }
+
   function renderActiveTab() {
     alertsEl.hidden = !snapshot.alerts.length || ui.tab !== 'overview'
     if (snapshot.availability === 'loading') {
-      graphMount = null
+      resetMounts()
       contentEl.replaceChildren(element('p', '正在读取项目进度…', 'empty-state'))
       return
     }
     if (snapshot.availability === 'no-project') {
-      graphMount = null
+      resetMounts()
       contentEl.replaceChildren(element('p', surface === 'panel' ? '未聚焦本机 Git 项目。可从上方选择项目。' : '请从右侧栏选择本机 Git 项目。', 'empty-state'))
       return
     }
     if (snapshot.availability === 'unavailable' && !snapshot.project) {
-      graphMount = null
+      resetMounts()
       contentEl.replaceChildren(element('p', '项目来源不可用或清单不完整。', 'empty-state'))
       return
     }
     if (ui.tab === 'graph') {
+      boardMount = null
+      membersMount = null
       renderGraph()
       return
     }
-    graphMount = null
+    if (ui.tab === 'board') {
+      graphMount = null
+      membersMount = null
+      renderBoard()
+      return
+    }
+    if (ui.tab === 'members') {
+      graphMount = null
+      boardMount = null
+      renderMembers()
+      return
+    }
+    resetMounts()
     contentEl.replaceChildren()
-    if (ui.tab === 'overview') renderOverview()
-    else if (ui.tab === 'board') renderBoard()
-    else if (ui.tab === 'members') renderMembers()
+    renderOverview()
   }
 
   function redraw(next: Snapshot) {
@@ -1189,11 +1296,12 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     if (next.project !== snapshot.project && next.availability !== 'loading') {
       expandedSlices.clear()
       expandedPosts.clear()
-      boardMemberFilter = ''
+      boardMemberFilter = null
       boardTaskFilter = null
       boardQuery = ''
       memberQuery = ''
     } else if (next.selectedRun !== snapshot.selectedRun) {
+      boardMemberFilter = null
       boardTaskFilter = null
     }
     snapshot = next

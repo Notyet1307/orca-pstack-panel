@@ -10,13 +10,14 @@ import {
   formatDuration,
   initialUiState,
   normalizedRoster,
-  reduceUiState
+  reduceUiState,
+  taskOutcome
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptySnapshot } from './protocol.ts'
-import type { Slice, Snapshot } from './protocol.ts'
+import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
-import { sliceStatus } from './swarm-ui.ts'
+import { playbackTimerSignature, postMatchesMemberFilter, sliceStatus } from './swarm-ui.ts'
 
 test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
   const MAX_POSTS = 2
@@ -268,4 +269,45 @@ test('sliceStatus never reports Done 6/6 before Gate 2 release', () => {
   const blocked = sliceStatus(mk({ stage: 3, crossReview: 'fail', failures: 3 }))
   assert.equal(blocked.label, 'Blocked')
   assert.equal(blocked.done, 3)
+})
+
+test('same-worktree sibling sessions filter strictly by opaque member key, not display name', () => {
+  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
+  const posts: BoardPost[] = [
+    { id: 'p-0', sequence: 1, at: base, type: 'message', subject: 'Progress 0', body: 'Progress 0', from: '@implementer', to: '@main', member: 'roster-a', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null },
+    { id: 'p-1', sequence: 2, at: base + 1000, type: 'message', subject: 'Progress 1', body: 'Progress 1', from: '@implementer', to: '@main', member: 'roster-b', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null }
+  ]
+  const onlyA = posts.filter((p) => postMatchesMemberFilter(p, { key: 'roster-a', label: '@issue-1b', isMain: false }))
+  assert.deepEqual(onlyA.map((p) => p.id), ['p-0'])
+})
+
+test('REJECTED review task with completedAt is failed/blocked rather than green done', () => {
+  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
+  const task = {
+    id: 'rev-1', title: 'issue-1b · 跨家族终审', summary: 'codex', state: 'REJECTED',
+    members: ['m-rev'], dependsOn: [], at: base, completedAt: base + 5000
+  }
+  assert.equal(taskOutcome(task), 'failed')
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 5000,
+    roster: [{ key: 'm-rev', slice: 's-1', label: 'issue-1b', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base, retired: false, jump: null }],
+    tasks: [task],
+    board: [{ id: 'p-1', sequence: null, at: base + 5000, type: 'REJECTED', subject: '终审未通过', body: 'codex', from: '@reviewer', to: '@project', member: 'm-rev', recipient: null, taskId: 'rev-1', dispatchId: null, outcome: 'FAIL' }],
+    graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
+  }
+  const hive = buildGraphScene(snapshot, { ...initialUiState(1), tab: 'graph', mode: 'hive' })
+  assert.equal(hive.nodes.find((n) => n.id === 'rev-1')?.status, 'blocked')
+})
+
+test('playbackTimerSignature stays unchanged across status-only snapshot pushes', () => {
+  const playing = reduceUiState({ ...initialUiState(2), tab: 'graph' }, { type: 'play' })
+  const posts = [{ id: 'p-1', offsetMs: 0 }, { id: 'p-2', offsetMs: 1000 }]
+  const sig1 = playbackTimerSignature(playing, posts)
+  const afterStatusPush = reduceUiState(playing, { type: 'snapshot', postCount: 2 })
+  const sig2 = playbackTimerSignature(afterStatusPush, posts)
+  assert.equal(sig1, sig2)
+  const afterTick = reduceUiState(afterStatusPush, { type: 'tick' })
+  assert.notEqual(playbackTimerSignature(afterTick, posts), sig1)
 })

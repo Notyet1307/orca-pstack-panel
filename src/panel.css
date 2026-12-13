@@ -1067,6 +1067,18 @@ body.swarm-sidebar .team-card {
   color: var(--sw-bg);
 }
 
+.board-view,
+.members-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.filter-host:empty,
+.selection-host:empty {
+  display: none;
+}
+
 .board-feed {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

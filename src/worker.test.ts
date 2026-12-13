@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { activateWorker } from './worker.ts'
+import { normalizedRoster } from './graph-state.ts'
 import { OPEN_CANVAS, PANEL } from './protocol.ts'
 import type { CliQuery } from './local.ts'
 import type { Snapshot } from './protocol.ts'
@@ -208,6 +209,9 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     assert.equal(snapshot.slices[0].implementation, 1)
     assert.equal(snapshot.slices[0].failures, 3)
     assert.equal(snapshot.members.length, 1)
+    assert.equal(snapshot.roster.length, 1)
+    assert.equal(snapshot.members[0].key, snapshot.roster[0].key)
+    assert.equal(normalizedRoster(snapshot).filter((m) => m.role === 'implementer').length, 1)
     assert.equal(snapshot.members[0].model, 'gpt-6')
     assert.equal(snapshot.members[0].role, 'implementer')
     assert.equal(snapshot.members[0].jump, 'terminal')

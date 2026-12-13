@@ -91,6 +91,12 @@ const snapshot = {
 }
 let current = null
 window.proof = { prepared:0, cancelled:0, submitted:0, opened:0, focused:0 }
+window.pushStatusOnlySnapshot = () => {
+  snapshot.revision += 1
+  snapshot.roster[0].state = snapshot.roster[0].state === 'working' ? 'waiting' : 'working'
+  const next = structuredClone(snapshot)
+  listeners.get('swarm.snapshot')?.(next)
+}
 window.orca = { plugin: {
   on(name, fn) { listeners.set(name, fn) },
   async request(name, data) {
