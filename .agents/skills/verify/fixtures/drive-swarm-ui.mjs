@@ -84,16 +84,89 @@ for (const theme of ['light', 'dark']) {
   await capture(`canvas-graph-${theme}`, 1100, 860, wideScale)
 
   if (theme === 'light') {
+    await page.evaluate(() => {
+      const s = document.querySelector('.graph-scrubber')
+      window.__scrubberRef = s
+      s.focus()
+      s.value = '0'
+      s.dispatchEvent(new Event('input', { bubbles: true }))
+      s.value = '1'
+      s.dispatchEvent(new Event('input', { bubbles: true }))
+      s.value = '2'
+      s.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const scrubCheck = await page.evaluate(() => {
+      const s = document.querySelector('.graph-scrubber')
+      return {
+        sameNode: s === window.__scrubberRef,
+        focused: document.activeElement === s,
+        value: Number(s?.value ?? -1),
+        label: document.querySelector('.graph-live')?.textContent ?? ''
+      }
+    })
+    assert(scrubCheck.sameNode && scrubCheck.focused && scrubCheck.value === 2 && scrubCheck.label.includes('2/5'),
+      `scrubber lost DOM identity or focus: ${JSON.stringify(scrubCheck)}`)
+
+    await page.evaluate(() => {
+      const s = document.querySelector('.graph-scrubber')
+      s.value = '5'
+      s.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
     await page.click('.seg-btn:first-child', { label: 'switch Graph to Hive mode' })
     await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
     await capture('canvas-graph-hive-light', 1100, 860, wideScale)
+
+    await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.graph-node'))
+      const taskNode = nodes.find((n) => n.textContent?.includes('像素小蜜蜂'))
+      taskNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await page.waitForSelector('.selection-bar')
+    await page.click('.seg-btn:last-child', { label: 'switch back to Mentions mode' })
+    const afterSwitch = await page.evaluate(() => ({
+      selectionBar: Boolean(document.querySelector('.selection-bar')),
+      dimmedNodes: Array.from(document.querySelectorAll('.graph-node')).filter((n) => Number(n.getAttribute('opacity') ?? '1') < 0.5).length
+    }))
+    assert(!afterSwitch.selectionBar && afterSwitch.dimmedNodes === 0, `stale selection dimmed graph: ${JSON.stringify(afterSwitch)}`)
+
+    await page.click('.seg-btn:first-child', { label: 're-open Hive mode for task filter jump' })
+    await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
+    await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.graph-node'))
+      const taskNode = nodes.find((n) => n.textContent?.includes('像素小蜜蜂'))
+      taskNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await page.waitForSelector('.selection-bar .ghost-btn')
+    await page.click('.selection-bar .ghost-btn', { label: 'filter task posts in Board' })
+    await page.waitForSelector('.board-post')
+    const taskBoardCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
+    assert(taskBoardCount === 2, `expected 2 posts bound to task-1 via post.taskId, got ${taskBoardCount}`)
   }
 
   await page.goto(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)
   await page.waitForSelector('.goal-card')
   await assertCleanLayout(`sidebar-overview-${theme}`)
+  const auditCheck = await page.evaluate(() => {
+    const details = document.querySelector('main details')
+    if (details) details.open = true
+    return {
+      tsvRows: document.querySelectorAll('main details .tsv-list li').length,
+      timelineRows: document.querySelectorAll('.timeline-row').length
+    }
+  })
+  assert(auditCheck.tsvRows >= 7 && auditCheck.timelineRows >= 4, `missing TSV or timeline rows: ${JSON.stringify(auditCheck)}`)
+  await page.evaluate(() => {
+    const details = document.querySelector('main details')
+    if (details) details.open = false
+  })
   await capture(`sidebar-overview-${theme}`, 280, 760, narrowScale)
+
+  await page.click('#tab-graph', { label: 'open narrow sidebar Graph tab' })
+  await page.waitForSelector('.graph-svg')
+  await page.click('.ctrl-btn[aria-label="上一步"]', { label: 'step back on narrow Graph tab' })
+  await assertCleanLayout(`sidebar-graph-paused-${theme}`)
 }
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})

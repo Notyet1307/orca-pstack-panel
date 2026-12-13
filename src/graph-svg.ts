@@ -122,12 +122,13 @@ export function renderGraphSvg(
   svg.appendChild(backdrop)
 
   const nodeMap = new Map(scene.nodes.map((node) => [node.id, node]))
+  const activeSelection = selectedNodeId && nodeMap.has(selectedNodeId) ? selectedNodeId : null
   const edgePairs = new Set(scene.edges.map((e) => `${e.from}:${e.to}`))
   const connectedIds = new Set<string>()
-  if (selectedNodeId) {
-    connectedIds.add(selectedNodeId)
+  if (activeSelection) {
+    connectedIds.add(activeSelection)
     for (const edge of scene.edges) {
-      if (edge.from === selectedNodeId || edge.to === selectedNodeId) {
+      if (edge.from === activeSelection || edge.to === activeSelection) {
         connectedIds.add(edge.from)
         connectedIds.add(edge.to)
       }
@@ -139,8 +140,8 @@ export function renderGraphSvg(
     const from = nodeMap.get(edge.from)
     const to = nodeMap.get(edge.to)
     if (!from || !to) continue
-    const highlighted = selectedNodeId !== null && (edge.from === selectedNodeId || edge.to === selectedNodeId)
-    const dimmed = selectedNodeId !== null && !highlighted
+    const highlighted = activeSelection !== null && (edge.from === activeSelection || edge.to === activeSelection)
+    const dimmed = activeSelection !== null && !highlighted
     const bi = edgePairs.has(`${edge.to}:${edge.from}`)
     const { d, midX, midY } = edgePath(from, to, bi)
     const strokeWidth = edge.kind === 'mention' ? Math.min(4.5, 1.5 + (edge.count - 1) * 0.75) : 1.5
@@ -186,8 +187,8 @@ export function renderGraphSvg(
 
   const nodeLayer = svgEl('g', { class: 'graph-nodes' })
   for (const node of scene.nodes) {
-    const selected = selectedNodeId === node.id
-    const dimmed = selectedNodeId !== null && !connectedIds.has(node.id)
+    const selected = activeSelection === node.id
+    const dimmed = activeSelection !== null && !connectedIds.has(node.id)
     const g = svgEl('g', {
       class: `graph-node${selected ? ' selected' : ''}`,
       tabindex: '0',

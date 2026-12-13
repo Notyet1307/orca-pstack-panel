@@ -39,6 +39,7 @@ export type UiAction =
   | { type: 'setPacing'; pacing: GraphPacing }
   | { type: 'setSpeed'; speed: GraphSpeed }
   | { type: 'selectNode'; nodeId: string | null }
+  | { type: 'reconcileSelection'; visibleNodeIds: readonly string[] }
   | { type: 'unlockOpen' }
   | { type: 'unlockCancel' }
   | { type: 'unlockSubmit' }
@@ -114,11 +115,11 @@ export function reduceUiState(state: UiState, action: UiAction): UiState {
       return { ...state, postCount, cursor, playback, selectedNodeId }
     }
     case 'setMode':
-      return { ...state, mode: action.mode }
+      return state.mode === action.mode ? state : { ...state, mode: action.mode, selectedNodeId: null }
     case 'setHideInactive':
-      return { ...state, hideInactive: action.value }
+      return state.hideInactive === action.value ? state : { ...state, hideInactive: action.value }
     case 'setExpandAll':
-      return { ...state, expandAll: action.value }
+      return state.expandAll === action.value ? state : { ...state, expandAll: action.value }
     case 'setPacing':
       return { ...state, pacing: action.pacing }
     case 'setSpeed':
@@ -130,6 +131,10 @@ export function reduceUiState(state: UiState, action: UiAction): UiState {
       }
       if (state.tab !== 'graph' || state.postCount === 0) return state
       return { ...state, selectedNodeId: action.nodeId }
+    }
+    case 'reconcileSelection': {
+      if (state.selectedNodeId === null) return state
+      return action.visibleNodeIds.includes(state.selectedNodeId) ? state : { ...state, selectedNodeId: null }
     }
     case 'unlockOpen': {
       if (state.unlockDialog !== 'closed') return state
@@ -184,22 +189,57 @@ export function chronologicalBoard(snapshot: Snapshot): BoardPost[] {
 }
 
 export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
+  const sliceNames = new Map(snapshot.slices.map((s) => [s.key, s.label]))
+  const selectedRunObj = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
   const byKey = new Map<string, RosterMember>()
-  for (const row of snapshot.roster) byKey.set(row.key, row)
-  if (!byKey.size) {
-    const sliceNames = new Map(snapshot.slices.map((s) => [s.key, s.label]))
-    for (const member of snapshot.members) {
-      byKey.set(member.key, {
-        ...member,
-        label: sliceNames.get(member.slice) ?? '工作树',
-        retired: member.state === 'done'
+
+  if (snapshot.selectedRun) {
+    for (const row of snapshot.roster) byKey.set(row.key, row)
+    const hasMain = [...byKey.values()].some((m) => m.role === 'main')
+    const mentionsMain = snapshot.board.some((p) => p.from === '@main' || p.to === '@main' || p.from === '@coordinator' || p.to === '@coordinator')
+    if (!hasMain && mentionsMain) {
+      const retiredRun = selectedRunObj?.retired === true || (byKey.size > 0 && [...byKey.values()].every((m) => m.retired))
+      byKey.set('synthetic:coordinator', {
+        key: 'synthetic:coordinator',
+        slice: '',
+        role: 'main',
+        label: 'main',
+        engine: null,
+        model: null,
+        state: retiredRun ? 'done' : 'waiting',
+        since: selectedRunObj?.at ?? snapshot.at,
+        retired: retiredRun,
+        jump: null
       })
+    }
+    return [...byKey.values()]
+  }
+
+  for (const member of snapshot.members) {
+    byKey.set(member.key, {
+      ...member,
+      label: sliceNames.get(member.slice) ?? '工作树',
+      retired: false
+    })
+  }
+  for (const row of snapshot.roster) {
+    const existing = byKey.get(row.key)
+    if (existing) {
+      byKey.set(row.key, {
+        ...row,
+        retired: existing.retired && row.retired,
+        jump: existing.jump ?? row.jump
+      })
+    } else {
+      byKey.set(row.key, row)
     }
   }
   const hasMain = [...byKey.values()].some((m) => m.role === 'main')
   const mainSlice = snapshot.slices.find((s) => s.main)
   const mentionsMain = snapshot.board.some((p) => p.from === '@main' || p.to === '@main' || p.from === '@coordinator' || p.to === '@coordinator')
-  if (!hasMain && (mainSlice || mentionsMain || snapshot.runs.length > 0)) {
+  if (!hasMain && (mainSlice || mentionsMain)) {
+    const allRetired = byKey.size > 0 && [...byKey.values()].every((m) => m.retired) && !mainSlice
+    const hasLiveWork = [...byKey.values()].some((m) => !m.retired && m.state === 'working')
     byKey.set('synthetic:coordinator', {
       key: 'synthetic:coordinator',
       slice: mainSlice?.key ?? '',
@@ -207,9 +247,9 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
       label: mainSlice?.label ?? 'main',
       engine: null,
       model: null,
-      state: snapshot.members.some((m) => m.state === 'working') ? 'working' : 'waiting',
+      state: allRetired ? 'done' : hasLiveWork ? 'working' : 'waiting',
       since: snapshot.at,
-      retired: false,
+      retired: allRetired,
       jump: null
     })
   }
@@ -378,7 +418,7 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
   }
 
   const taskNodes: SwarmTask[] = state.mode === 'hive'
-    ? snapshot.tasks.filter((t) => !state.hideInactive || t.members.some((id) => memberIds.has(id)) || t.state === 'running' || t.state === 'working').slice(0, 10)
+    ? snapshot.tasks.filter((t) => !state.hideInactive || t.members.some((id) => memberIds.has(id)) || t.state === 'running' || t.state === 'working')
     : []
   const taskIds = new Set(taskNodes.map((t) => t.id))
 

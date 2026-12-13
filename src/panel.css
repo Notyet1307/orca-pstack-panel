@@ -217,6 +217,73 @@ body.swarm-sidebar #swarm-title {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--sw-green) 22%, transparent);
 }
 
+.status-pill.is-warn {
+  color: var(--sw-amber);
+}
+
+.status-pill.is-warn .status-dot {
+  background: var(--sw-amber);
+}
+
+.data-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--sw-amber-border);
+  border-radius: 10px;
+  background: var(--sw-amber-bg);
+  font-size: 12.5px;
+}
+
+.data-notice.is-error {
+  border-color: var(--sw-red-border);
+  background: var(--sw-red-bg);
+}
+
+.evidence-subhead {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sw-fg);
+}
+
+.timeline-card {
+  padding: 6px 14px;
+}
+
+body.swarm-sidebar .timeline-card {
+  padding: 4px 10px;
+}
+
+.timeline-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.timeline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--sw-border);
+  font-size: 12.5px;
+}
+
+.timeline-row:last-child { border-bottom: 0; }
+
+.timeline-main {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
 .header-controls {
   display: flex;
   flex-wrap: wrap;
@@ -1238,8 +1305,22 @@ body.swarm-sidebar .member-row .bee-avatar {
 
 .graph-playback {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+body.swarm-sidebar .graph-playback {
+  gap: 6px;
+}
+
+body.swarm-sidebar .graph-scrubber {
+  flex: 1 1 100%;
+  order: 2;
+}
+
+body.swarm-sidebar .graph-live {
+  margin-left: auto;
 }
 
 .ctrl-btn {

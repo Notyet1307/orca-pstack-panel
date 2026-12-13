@@ -9,12 +9,14 @@ import {
   computeStepDelayMs,
   formatDuration,
   initialUiState,
+  normalizedRoster,
   reduceUiState
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptySnapshot } from './protocol.ts'
-import type { Snapshot } from './protocol.ts'
+import type { Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
+import { sliceStatus } from './swarm-ui.ts'
 
 test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
   const MAX_POSTS = 2
@@ -39,6 +41,9 @@ test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invaria
     { type: 'snapshot', postCount: 2 },
     { type: 'selectNode', nodeId: 'member-a' },
     { type: 'selectNode', nodeId: null },
+    { type: 'setMode', mode: 'hive' },
+    { type: 'setMode', mode: 'mentions' },
+    { type: 'reconcileSelection', visibleNodeIds: ['other'] },
     { type: 'unlockOpen' },
     { type: 'unlockCancel' },
     { type: 'unlockSubmit' },
@@ -184,4 +189,83 @@ test('graph scene handles mentions, hive tasks, broadcast expansion, hideInactiv
   assert.equal(computeStepDelayMs(snapshot.graph.posts, 1, 'realtime', 1), 2400)
   assert.equal(formatDuration(54_000), '54s')
   assert.equal(formatDuration(125_000), '2m 5s')
+})
+
+test('hive mode preserves >10 tasks with dependencies and clears selection on mode switch', () => {
+  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
+  const tasks = Array.from({ length: 12 }, (_, idx) => ({
+    id: `t-${idx + 1}`,
+    title: `Task ${idx + 1}`,
+    summary: `Summary ${idx + 1}`,
+    state: 'running',
+    members: ['m-impl'],
+    dependsOn: idx === 11 ? ['t-1'] : [],
+    at: base + idx * 1000,
+    completedAt: null
+  }))
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 20_000,
+    roster: [
+      { key: 'm-impl', slice: 's-1', label: 'issue-1b', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: base, retired: false, jump: 'terminal' }
+    ],
+    tasks,
+    board: [
+      { id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: null, recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null }
+    ],
+    graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
+  }
+  const hiveState = reduceUiState({ ...initialUiState(1), tab: 'graph', mode: 'hive' }, { type: 'selectNode', nodeId: 't-12' })
+  assert.equal(hiveState.selectedNodeId, 't-12')
+  const hiveScene = buildGraphScene(snapshot, hiveState)
+  assert.equal(hiveScene.nodes.filter((n) => n.kind === 'task').length, 12)
+  assert.equal(hiveScene.edges.some((e) => e.kind === 'dependency' && e.from === 't-1' && e.to === 't-12'), true)
+  const backToMentions = reduceUiState(hiveState, { type: 'setMode', mode: 'mentions' })
+  assert.equal(backToMentions.selectedNodeId, null)
+})
+
+test('normalizedRoster preserves live terminal focus in project view and avoids active coordinator on retired runs', () => {
+  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
+  const projectWide: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base,
+    selectedRun: null,
+    runs: [{ id: 'r-old', label: 'Old Run', at: base, retired: true }],
+    slices: [{ key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 1, implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown', decisions: 0, report: null, unlockable: false }],
+    members: [{ key: 'live-term', slice: 's-1', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'working', since: base, jump: 'terminal' }],
+    roster: [{ key: 'old-worker', slice: 's-old', label: 'old-tree', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'done', since: base, retired: true, jump: null }]
+  }
+  const merged = normalizedRoster(projectWide)
+  assert.equal(merged.some((m) => m.key === 'live-term' && !m.retired && m.jump === 'terminal'), true)
+  assert.equal(merged.some((m) => m.key === 'old-worker' && m.retired), true)
+
+  const retiredSelected: Snapshot = {
+    ...projectWide,
+    selectedRun: 'r-old',
+    board: [{ id: 'p-1', sequence: 1, at: base, type: 'message', subject: 'Note', body: 'Done', from: '@main', to: '@implementer', member: null, recipient: 'old-worker', taskId: null, dispatchId: null, outcome: null }]
+  }
+  const retiredRoster = normalizedRoster(retiredSelected)
+  assert.equal(retiredRoster.filter((m) => !m.retired).length, 0)
+  assert.equal(retiredRoster.some((m) => m.key === 'live-term'), false)
+})
+
+test('sliceStatus never reports Done 6/6 before Gate 2 release', () => {
+  const mk = (overrides: Partial<Slice>): Slice => ({
+    key: 's', label: 'slice', main: false, head: 'abcdef01', tier: 'L3', stage: 3,
+    implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pass',
+    decisions: 0, report: null, unlockable: false, ...overrides
+  })
+  const stage3Pass = sliceStatus(mk({ stage: 3, verify: 'pass', crossReview: 'pass' }))
+  assert.equal(stage3Pass.label, 'Active')
+  assert.equal(stage3Pass.done, 4)
+
+  const awaitingGate2 = sliceStatus(mk({ stage: 5, verify: 'pass', crossReview: 'pass' }))
+  assert.equal(awaitingGate2.label, 'Gate 2')
+  assert.equal(awaitingGate2.done, 5)
+
+  const blocked = sliceStatus(mk({ stage: 3, crossReview: 'fail', failures: 3 }))
+  assert.equal(blocked.label, 'Blocked')
+  assert.equal(blocked.done, 3)
 })

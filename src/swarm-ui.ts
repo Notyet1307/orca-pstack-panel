@@ -14,7 +14,7 @@ import {
 import type { GraphPacing, GraphSpeed, TabId, UiAction, UiState } from './graph-state.ts'
 import { renderGraphSvg, serializeGraphSvg } from './graph-svg.ts'
 import { CIRCUIT_LIMIT, emptySnapshot, STAGES } from './protocol.ts'
-import type { Assessment, BoardPost, Role, RosterMember, Slice, Snapshot, SwarmTask } from './protocol.ts'
+import type { Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from './protocol.ts'
 import { appendFormattedText } from './safe-text.ts'
 import { unlockConfirmation } from './unlock-ui.ts'
 
@@ -22,6 +22,17 @@ const ASSESSMENT_LABELS: Record<Assessment, string> = {
   pass: '通过', fail: '失败', pending: '待核验', unknown: '未知', stale: '旧 HEAD', invalid: '证据不一致'
 }
 const HEALTH_LABELS = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' } as const
+const SOURCE_LABELS = { available: '完整', partial: '仅部分可见', unknown: '未知' } as const
+const EVENT_LABELS: Record<EventKind, string> = {
+  commit: '提交',
+  'verify-pass': '验证通过',
+  'verify-fail': '验证失败',
+  'review-start': '终审派发',
+  'review-pass': '终审通过',
+  'review-fail': '终审失败',
+  pr: '工作树已关联 PR',
+  'ci-ready': 'Watch-PR 记录 CI 就绪'
+}
 const ALERT_LABELS = {
   gate1: 'L3 Gate 1 待确认',
   circuit: '已记录连续三轮或以上终审失败',
@@ -40,6 +51,24 @@ const BOARD_KINDS = [
 ] as const
 
 type BoardKindFilter = typeof BOARD_KINDS[number]['id']
+
+type GraphMount = {
+  root: HTMLElement
+  btnStart: HTMLButtonElement
+  btnPrev: HTMLButtonElement
+  btnPlay: HTMLButtonElement
+  btnNext: HTMLButtonElement
+  slider: HTMLInputElement
+  liveState: HTMLElement
+  stat: HTMLElement
+  segButtons: Map<'hive' | 'mentions', HTMLButtonElement>
+  hideInput: HTMLInputElement
+  expandInput: HTMLInputElement
+  pacingSelect: HTMLSelectElement
+  speedSelect: HTMLSelectElement
+  stage: HTMLElement
+  selectionHost: HTMLElement
+}
 
 function iconSvg(pathD: string, size = 14, viewBox = '0 0 16 16'): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg')
@@ -113,29 +142,39 @@ function isDarkModeActive(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
-function sliceStatus(slice: Slice): { label: string; tone: 'done' | 'active' | 'blocked' | 'idle'; done: number; total: number } {
+export function sliceStatus(slice: Slice): { label: string; tone: 'done' | 'active' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
   const blocked = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) || slice.crossReview === 'fail' || slice.verify === 'fail'
-  const passed = slice.verify === 'pass' && slice.crossReview === 'pass'
-  const stageDone = slice.stage === null ? (passed ? total : 0) : Math.min(total, slice.stage + (passed ? 1 : 0))
-  if (blocked) return { label: 'Blocked', tone: 'blocked', done: Math.max(1, stageDone), total }
-  if (passed || slice.stage === total - 1) return { label: 'Done', tone: 'done', done: total, total }
-  if (slice.stage !== null || slice.implementation !== null) return { label: 'Active', tone: 'active', done: Math.max(1, stageDone), total }
+  if (blocked) {
+    return { label: 'Blocked', tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
+  }
+  if (slice.stage === 5) return { label: 'Gate 2', tone: 'active', done: 5, total }
+  if (slice.stage === 4) return { label: 'In Review', tone: 'active', done: 4, total }
+  if (slice.stage === 3) return { label: 'Active', tone: 'active', done: slice.crossReview === 'pass' ? 4 : 3, total }
+  if (slice.stage === 2) return { label: 'Active', tone: 'active', done: 2, total }
+  if (slice.stage === 1) return { label: 'Active', tone: 'active', done: 1, total }
+  if (slice.stage === 0) return { label: 'Gate 1', tone: 'active', done: 0, total }
   return { label: 'Idle', tone: 'idle', done: 0, total }
 }
 
-function runIsLive(snapshot: Snapshot): boolean {
-  if (snapshot.availability !== 'ready') return false
+function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is-done' | 'is-warn' } {
+  if (snapshot.availability === 'loading') return { text: 'Loading', tone: 'is-done' }
+  if (snapshot.availability === 'unavailable') return { text: 'Unavailable', tone: 'is-warn' }
+  if (snapshot.availability === 'no-project') return { text: 'Idle', tone: 'is-done' }
   if (snapshot.selectedRun) {
     const selected = snapshot.runs.find((r) => r.id === snapshot.selectedRun)
-    if (selected?.retired) return false
+    if (selected?.retired) return { text: 'Done', tone: 'is-done' }
   }
-  const hasActiveWork = snapshot.roster.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting')) ||
-    snapshot.members.some((m) => m.state === 'working' || m.state === 'waiting') ||
+  const roster = normalizedRoster(snapshot)
+  const hasActiveWork = roster.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting')) ||
     snapshot.tasks.some((t) => !isTaskDone(t)) ||
     snapshot.alerts.length > 0
-  if (snapshot.runs.length && snapshot.runs.every((r) => r.retired) && !hasActiveWork) return false
+  if (snapshot.runs.length && snapshot.runs.every((r) => r.retired) && !hasActiveWork) {
+    return { text: 'Done', tone: 'is-done' }
+  }
   return hasActiveWork || snapshot.slices.length > 0
+    ? { text: 'Live', tone: 'is-live' }
+    : { text: 'Done', tone: 'is-done' }
 }
 
 export function mountSwarmSurface(surface: 'panel' | 'canvas') {
@@ -163,11 +202,13 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   let boardFiltersOpen = false
   let boardQuery = ''
   let boardMemberFilter = ''
+  let boardTaskFilter: { id: string; label: string } | null = null
   let boardKindFilter: BoardKindFilter = 'all'
   let memberQuery = ''
   const expandedSlices = new Set<string>()
   const expandedPosts = new Set<string>()
   let lastGraphSvg: SVGSVGElement | null = null
+  let graphMount: GraphMount | null = null
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
@@ -254,11 +295,15 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const activeRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) : null
     titleEl.textContent = activeRun?.label || activeProject?.label || 'Pstack Swarm'
     if (projectBadge) {
-      projectBadge.textContent = activeProject ? `${activeProject.label}${snapshot.configuredReviewer ? ` · L3 终审 ${snapshot.configuredReviewer}` : ''}` : '未聚焦本机 Git 项目'
+      const parts = [
+        activeProject?.label ?? '未聚焦本机 Git 项目',
+        snapshot.configuredReviewer ? `L3 终审 ${snapshot.configuredReviewer}` : null
+      ].filter(Boolean)
+      projectBadge.textContent = parts.join(' · ')
     }
-    const live = runIsLive(snapshot)
-    statusPill.className = `status-pill ${live ? 'is-live' : 'is-done'}`
-    statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', live ? 'Live' : 'Done'))
+    const pill = headerStatus(snapshot)
+    statusPill.className = `status-pill ${pill.tone}`
+    statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', pill.text))
 
     renderRuns(runSelect, snapshot)
     runSelect.disabled = pending || !snapshot.runs.length
@@ -286,7 +331,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const roster = normalizedRoster(snapshot)
     const activeMembers = roster.filter((m) => !m.retired).length
     boardCountEl.textContent = snapshot.board.length ? String(snapshot.board.length) : ''
-    membersCountEl.textContent = String(activeMembers || roster.length)
+    membersCountEl.textContent = String(activeMembers)
 
     alertsEl.replaceChildren(...snapshot.alerts.map((alert) => {
       const tree = snapshot.slices.find((s) => s.key === alert.slice)
@@ -307,6 +352,21 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     alertsEl.hidden = !snapshot.alerts.length || ui.tab !== 'overview'
   }
 
+  function renderSourceNotice(): HTMLElement | null {
+    const incomplete = snapshot.availability === 'unavailable' ||
+      snapshot.orchestration !== 'available' ||
+      snapshot.metrics !== 'available'
+    if (!incomplete) return null
+    const notice = element('div', undefined, `data-notice${snapshot.availability === 'unavailable' ? ' is-error' : ''}`)
+    notice.setAttribute('role', 'status')
+    const lead = snapshot.availability === 'unavailable'
+      ? '项目来源不可用或工作树清单不完整'
+      : '部分数据源仅部分可见或未知'
+    const detail = `编排 ${SOURCE_LABELS[snapshot.orchestration]} · 指标 ${SOURCE_LABELS[snapshot.metrics]} · 本机健康 ${HEALTH_LABELS[snapshot.health]}`
+    notice.append(element('strong', lead), element('span', detail, 'muted'))
+    return notice
+  }
+
   function renderGoalCard(roster: RosterMember[]): HTMLElement {
     const card = element('section', undefined, 'surface-card goal-card')
     card.append(element('p', 'GOAL', 'section-eyebrow'))
@@ -318,11 +378,18 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const doneTasks = snapshot.tasks.filter(isTaskDone).length
     const reviewPass = snapshot.slices.filter((s) => s.crossReview === 'pass').length
     const reviewFail = snapshot.slices.filter((s) => s.crossReview === 'fail').length
+    const activeCount = roster.filter((m) => !m.retired).length
     const summaryParts = [
-      snapshot.tasks.length ? `${doneTasks}/${snapshot.tasks.length} 项任务已完成` : `${snapshot.slices.length} 棵活跃工作树`,
+      snapshot.availability === 'unavailable'
+        ? '工作树清单不可用'
+        : snapshot.tasks.length
+          ? `${doneTasks}/${snapshot.tasks.length} 项任务已完成`
+          : `${snapshot.slices.length} 棵活跃工作树`,
       reviewFail ? `${reviewFail} 棵终审待修复` : reviewPass ? `${reviewPass} 棵跨家族终审通过` : snapshot.configuredReviewer ? `终审模型 ${snapshot.configuredReviewer}` : '跨家族终审待触发',
       `本机健康 ${HEALTH_LABELS[snapshot.health]}`,
-      `${roster.filter((m) => !m.retired).length} 位活跃成员`
+      `编排 ${SOURCE_LABELS[snapshot.orchestration]}`,
+      `指标 ${SOURCE_LABELS[snapshot.metrics]}`,
+      `${activeCount} 位活跃成员`
     ]
     card.append(element('p', summaryParts.join(' · '), 'goal-subtitle'))
     return card
@@ -461,11 +528,22 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     }
     const rows = snapshot.decisions.filter((d) => d.slice === slice.key)
     if (rows.length) {
+      evidenceBox.append(element('p', `TSV 决策记录（${rows.length} 条）`, 'evidence-subhead'))
       const list = element('ul', undefined, 'tsv-list')
-      for (const row of rows.slice(0, 6)) {
+      for (const row of rows) {
         list.append(element('li', `${formatDateTime(row.at)} · ${row.phase} · ${row.result}`))
       }
       evidenceBox.append(list)
+    }
+    const sliceEvents = snapshot.timeline.filter((ev) => ev.slice === slice.key)
+    if (sliceEvents.length) {
+      evidenceBox.append(element('p', `轮次事件（${sliceEvents.length} 条）`, 'evidence-subhead'))
+      const evList = element('ul', undefined, 'tsv-list')
+      for (const ev of sliceEvents) {
+        const meta = [formatDateTime(ev.at), ev.head, ev.round ? `终审 R${ev.round}` : null].filter(Boolean).join(' · ')
+        evList.append(element('li', `${EVENT_LABELS[ev.kind]} · ${meta}`))
+      }
+      evidenceBox.append(evList)
     }
     if (evidenceBox.childNodes.length) body.append(evidenceBox)
 
@@ -482,6 +560,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   function renderOverview() {
     const roster = normalizedRoster(snapshot)
     const posts = chronologicalBoard(snapshot)
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
     contentEl.append(renderGoalCard(roster))
     contentEl.append(renderTasksCard(roster))
 
@@ -502,9 +582,30 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         threadsSection.append(card)
       }
     } else {
-      threadsSection.append(element('p', '当前项目暂无活跃工作树或交付线程。', 'empty-inline'))
+      const msg = snapshot.availability === 'unavailable'
+        ? '项目工作树清单不可用，无法确认交付线程。'
+        : '当前项目暂无活跃工作树或交付线程。'
+      threadsSection.append(element('p', msg, 'empty-inline'))
     }
     contentEl.append(threadsSection)
+
+    if (snapshot.timeline.length) {
+      const timelineSection = element('section', undefined, 'overview-group')
+      timelineSection.append(element('h2', `Timeline · ${snapshot.timeline.length}`, 'group-heading'))
+      const card = element('div', undefined, 'surface-card timeline-card')
+      const list = element('ul', undefined, 'timeline-list')
+      for (const ev of snapshot.timeline) {
+        const li = element('li', undefined, 'timeline-row')
+        const left = element('div', undefined, 'timeline-main')
+        left.append(element('strong', EVENT_LABELS[ev.kind]), element('span', sliceName(ev.slice), 'muted'))
+        const right = element('span', [formatDateTime(ev.at), ev.head, ev.round ? `终审 R${ev.round}` : null].filter(Boolean).join(' · '), 'mono muted')
+        li.append(left, right)
+        list.append(li)
+      }
+      card.append(list)
+      timelineSection.append(card)
+      contentEl.append(timelineSection)
+    }
 
     const teamSection = element('section', undefined, 'overview-group')
     teamSection.append(element('h2', 'The team', 'group-heading'))
@@ -534,6 +635,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   }
 
   function renderBoard() {
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
     const roster = normalizedRoster(snapshot)
     const allPosts = chronologicalBoard(snapshot)
 
@@ -551,7 +654,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     })
     searchWrap.append(searchInput)
 
-    const filterBtn = element('button', undefined, `icon-btn${boardFiltersOpen || boardMemberFilter || boardKindFilter !== 'all' ? ' is-active' : ''}`)
+    const hasActiveFilter = Boolean(boardMemberFilter || boardTaskFilter || boardKindFilter !== 'all')
+    const filterBtn = element('button', undefined, `icon-btn${boardFiltersOpen || hasActiveFilter ? ' is-active' : ''}`)
     filterBtn.type = 'button'
     filterBtn.setAttribute('aria-label', '筛选消息')
     filterBtn.setAttribute('aria-expanded', String(boardFiltersOpen))
@@ -563,8 +667,21 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     searchRow.append(searchWrap, filterBtn)
     contentEl.append(searchRow)
 
-    if (boardFiltersOpen || boardMemberFilter || boardKindFilter !== 'all') {
+    if (boardFiltersOpen || hasActiveFilter) {
       const panel = element('div', undefined, 'filter-panel')
+      if (boardTaskFilter) {
+        const taskGroup = element('div', undefined, 'filter-chips')
+        const taskChip = element('button', `任务：${boardTaskFilter.label} ×`, 'filter-chip is-selected')
+        taskChip.type = 'button'
+        taskChip.setAttribute('aria-label', `清除任务筛选 ${boardTaskFilter.label}`)
+        taskChip.addEventListener('click', () => {
+          boardTaskFilter = null
+          renderActiveTab()
+        })
+        taskGroup.append(taskChip)
+        panel.append(taskGroup)
+      }
+
       const kindGroup = element('div', undefined, 'filter-chips')
       for (const item of BOARD_KINDS) {
         const chip = element('button', item.label, `filter-chip${boardKindFilter === item.id ? ' is-selected' : ''}`)
@@ -617,6 +734,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     host.replaceChildren()
     const needle = boardQuery.trim().toLowerCase()
     const filtered = allPosts.filter((post) => {
+      if (boardTaskFilter && post.taskId !== boardTaskFilter.id) return false
       if (boardKindFilter !== 'all' && classifyPostKind(post) !== boardKindFilter) return false
       const fromLabel = formatHandleLabel(post.from, post.member, roster)
       const toLabel = formatHandleLabel(post.to, post.recipient, roster)
@@ -680,6 +798,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   }
 
   function renderMembers() {
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
     const roster = normalizedRoster(snapshot)
     const posts = chronologicalBoard(snapshot)
 
@@ -767,9 +887,11 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       return
     }
 
-    const activeList = element('div', undefined, 'member-list')
-    for (const member of active) activeList.append(makeMemberCard(member))
-    host.append(activeList)
+    if (active.length) {
+      const activeList = element('div', undefined, 'member-list')
+      for (const member of active) activeList.append(makeMemberCard(member))
+      host.append(activeList)
+    }
 
     if (retired.length) {
       const divider = element('div', undefined, 'retired-section')
@@ -795,91 +917,71 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     }
   }
 
-  function renderGraph() {
-    const scene = buildGraphScene(snapshot, ui)
+  function createGraphMount(): GraphMount {
     const wrap = element('div', undefined, 'graph-view')
-
     const playbackBar = element('div', undefined, 'graph-playback')
+
     const btnStart = element('button', undefined, 'ctrl-btn')
     btnStart.type = 'button'
     btnStart.setAttribute('aria-label', '回到起点')
-    btnStart.disabled = ui.postCount === 0 || ui.cursor === 0
     btnStart.append(filledIconSvg('M3.5 3.5 H5 V12.5 H3.5 Z M12.5 3.5 L6.5 8 L12.5 12.5 Z', 13))
     btnStart.addEventListener('click', () => dispatch({ type: 'jumpStart' }))
 
     const btnPrev = element('button', undefined, 'ctrl-btn')
     btnPrev.type = 'button'
     btnPrev.setAttribute('aria-label', '上一步')
-    btnPrev.disabled = ui.postCount === 0 || ui.cursor === 0
     btnPrev.append(iconSvg('M10 3.5 L5.5 8 L10 12.5', 14))
     btnPrev.addEventListener('click', () => dispatch({ type: 'stepBack' }))
 
-    const isPlaying = ui.playback === 'playing'
     const btnPlay = element('button', undefined, 'ctrl-btn ctrl-play')
     btnPlay.type = 'button'
-    btnPlay.setAttribute('aria-label', isPlaying ? '暂停回放' : '播放回放')
-    btnPlay.disabled = ui.postCount === 0
-    btnPlay.append(filledIconSvg(isPlaying ? 'M4.5 3.5 H7 V12.5 H4.5 Z M9 3.5 H11.5 V12.5 H9 Z' : 'M5 3.2 L12.5 8 L5 12.8 Z', 14))
-    btnPlay.addEventListener('click', () => dispatch({ type: isPlaying ? 'pause' : 'play' }))
+    btnPlay.addEventListener('click', () => dispatch({ type: ui.playback === 'playing' ? 'pause' : 'play' }))
 
     const btnNext = element('button', undefined, 'ctrl-btn')
     btnNext.type = 'button'
     btnNext.setAttribute('aria-label', '下一步')
-    btnNext.disabled = ui.postCount === 0 || ui.cursor >= ui.postCount
     btnNext.append(iconSvg('M6 3.5 L10.5 8 L6 12.5', 14))
     btnNext.addEventListener('click', () => dispatch({ type: 'stepForward' }))
 
     const slider = element('input', undefined, 'graph-scrubber')
     slider.type = 'range'
     slider.min = '0'
-    slider.max = String(Math.max(1, ui.postCount))
-    slider.value = String(ui.postCount === 0 ? 1 : ui.cursor)
-    slider.disabled = ui.postCount === 0
     slider.setAttribute('aria-label', '消息时间轴进度')
     slider.addEventListener('input', () => dispatch({ type: 'scrub', cursor: Number(slider.value) }))
 
-    const liveState = element('span', undefined, `graph-live ${ui.playback === 'live' ? 'is-live' : ''}`)
-    liveState.append(
-      element('span', undefined, 'status-dot'),
-      element('span', ui.playback === 'live' ? 'Live' : ui.playback === 'playing' ? `${ui.cursor}/${ui.postCount}` : `Paused ${ui.cursor}/${ui.postCount}`)
-    )
-
+    const liveState = element('span', undefined, 'graph-live')
     playbackBar.append(btnStart, btnPrev, btnPlay, btnNext, slider, liveState)
     wrap.append(playbackBar)
 
     const controls = element('div', undefined, 'graph-controls')
     const stat = element('span', undefined, 'graph-stat')
-    stat.append(
-      element('strong', `${scene.visiblePostCount} posts`),
-      element('span', ` over ${formatDuration(scene.spanMs)}`, 'muted')
-    )
 
     const seg = element('div', undefined, 'segmented')
     seg.setAttribute('role', 'group')
     seg.setAttribute('aria-label', '拓扑视图模式')
+    const segButtons = new Map<'hive' | 'mentions', HTMLButtonElement>()
     for (const [mode, label] of [['hive', 'Hive'], ['mentions', 'Mentions']] as const) {
-      const btn = element('button', label, `seg-btn${ui.mode === mode ? ' is-active' : ''}`)
+      const btn = element('button', label, 'seg-btn')
       btn.type = 'button'
-      btn.setAttribute('aria-pressed', String(ui.mode === mode))
       btn.addEventListener('click', () => dispatch({ type: 'setMode', mode }))
+      segButtons.set(mode, btn)
       seg.append(btn)
     }
 
-    const makeSwitch = (id: string, labelText: string, checked: boolean, onChange: (val: boolean) => void) => {
+    const makeSwitch = (id: string, labelText: string, onChange: (val: boolean) => void) => {
       const label = element('label', undefined, 'switch-control')
       label.htmlFor = id
       const input = element('input', undefined, 'switch-input')
       input.type = 'checkbox'
       input.id = id
       input.setAttribute('role', 'switch')
-      input.checked = checked
       input.addEventListener('change', () => onChange(input.checked))
       label.append(input, element('span', undefined, 'switch-track'), element('span', labelText))
-      return label
+      return { label, input }
     }
 
-    const hideSwitch = makeSwitch(`sw-hide-${surface}`, 'Hide inactive', ui.hideInactive, (value) => dispatch({ type: 'setHideInactive', value }))
-    const expandSwitch = makeSwitch(`sw-expand-${surface}`, 'Expand @all', ui.expandAll, (value) => dispatch({ type: 'setExpandAll', value }))
+    const hideSw = makeSwitch(`sw-hide-${surface}`, 'Hide inactive', (value) => dispatch({ type: 'setHideInactive', value }))
+    const expandSw = makeSwitch(`sw-expand-${surface}`, 'Expand @all', (value) => dispatch({ type: 'setExpandAll', value }))
 
     const pacingSelect = element('select', undefined, 'compact-select')
     pacingSelect.setAttribute('aria-label', '回放节奏')
@@ -888,7 +990,6 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       opt.value = val
       pacingSelect.append(opt)
     }
-    pacingSelect.value = ui.pacing
     pacingSelect.addEventListener('change', () => dispatch({ type: 'setPacing', pacing: pacingSelect.value as GraphPacing }))
 
     const speedSelect = element('select', undefined, 'compact-select')
@@ -898,7 +999,6 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       opt.value = String(val)
       speedSelect.append(opt)
     }
-    speedSelect.value = String(ui.speed)
     speedSelect.addEventListener('change', () => dispatch({ type: 'setSpeed', speed: Number(speedSelect.value) as GraphSpeed }))
 
     const exportBtn = element('button', undefined, 'export-btn')
@@ -919,44 +1019,12 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       setStatus('已导出本地 SVG 拓扑图。')
     })
 
-    controls.append(stat, seg, hideSwitch, expandSwitch, pacingSelect, speedSelect, exportBtn)
+    controls.append(stat, seg, hideSw.label, expandSw.label, pacingSelect, speedSelect, exportBtn)
     wrap.append(controls)
 
     const stage = element('div', undefined, 'graph-stage')
-    if (!scene.nodes.length) {
-      stage.append(element('p', '当前运行暂无可绘制的节点。', 'empty-inline'))
-      lastGraphSvg = null
-    } else {
-      lastGraphSvg = renderGraphSvg(scene, ui.selectedNodeId, (nodeId) => dispatch({ type: 'selectNode', nodeId }), isDarkModeActive())
-      stage.append(lastGraphSvg)
-    }
-    wrap.append(stage)
-
-    if (ui.selectedNodeId) {
-      const selectedNode = scene.nodes.find((n) => n.id === ui.selectedNodeId)
-      if (selectedNode) {
-        const bar = element('div', undefined, 'selection-bar')
-        bar.append(element('span', `已选中 ${selectedNode.kind === 'member' ? `@${selectedNode.label}` : selectedNode.label}`))
-        const jumpBtn = element('button', '在 Board 中筛选', 'ghost-btn')
-        jumpBtn.type = 'button'
-        jumpBtn.addEventListener('click', () => {
-          if (selectedNode.kind === 'member') {
-            boardMemberFilter = `@${selectedNode.label}`
-            boardQuery = ''
-          } else {
-            boardMemberFilter = ''
-            boardQuery = selectedNode.filterTerm
-          }
-          boardFiltersOpen = true
-          dispatch({ type: 'switchTab', tab: 'board' })
-        })
-        const clearBtn = element('button', '清除', 'link-btn')
-        clearBtn.type = 'button'
-        clearBtn.addEventListener('click', () => dispatch({ type: 'selectNode', nodeId: null }))
-        bar.append(jumpBtn, clearBtn)
-        wrap.append(bar)
-      }
-    }
+    const selectionHost = element('div', undefined, 'selection-host')
+    wrap.append(stage, selectionHost)
 
     const legend = element('div', undefined, 'graph-legend')
     const item1 = element('span', undefined, 'legend-item')
@@ -970,28 +1038,149 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     legend.append(item1, item2, item3, item4)
     wrap.append(legend)
 
-    contentEl.append(wrap)
+    return {
+      root: wrap,
+      btnStart,
+      btnPrev,
+      btnPlay,
+      btnNext,
+      slider,
+      liveState,
+      stat,
+      segButtons,
+      hideInput: hideSw.input,
+      expandInput: expandSw.input,
+      pacingSelect,
+      speedSelect,
+      stage,
+      selectionHost
+    }
+  }
+
+  function updateGraphMount(mount: GraphMount) {
+    const scene = buildGraphScene(snapshot, ui)
+    if (ui.selectedNodeId && !scene.nodes.some((n) => n.id === ui.selectedNodeId)) {
+      ui = reduceUiState(ui, { type: 'reconcileSelection', visibleNodeIds: scene.nodes.map((n) => n.id) })
+    }
+
+    const isPlaying = ui.playback === 'playing'
+    mount.btnStart.disabled = ui.postCount === 0 || ui.cursor === 0
+    mount.btnPrev.disabled = ui.postCount === 0 || ui.cursor === 0
+    mount.btnPlay.disabled = ui.postCount === 0
+    mount.btnPlay.setAttribute('aria-label', isPlaying ? '暂停回放' : '播放回放')
+    mount.btnPlay.replaceChildren(filledIconSvg(isPlaying ? 'M4.5 3.5 H7 V12.5 H4.5 Z M9 3.5 H11.5 V12.5 H9 Z' : 'M5 3.2 L12.5 8 L5 12.8 Z', 14))
+    mount.btnNext.disabled = ui.postCount === 0 || ui.cursor >= ui.postCount
+
+    const nextMax = String(Math.max(1, ui.postCount))
+    const nextVal = String(ui.postCount === 0 ? 1 : ui.cursor)
+    if (mount.slider.max !== nextMax) mount.slider.max = nextMax
+    if (mount.slider.value !== nextVal) mount.slider.value = nextVal
+    mount.slider.disabled = ui.postCount === 0
+
+    mount.liveState.className = `graph-live ${ui.playback === 'live' ? 'is-live' : ''}`
+    mount.liveState.replaceChildren(
+      element('span', undefined, 'status-dot'),
+      element('span', ui.playback === 'live' ? 'Live' : ui.playback === 'playing' ? `${ui.cursor}/${ui.postCount}` : `Paused ${ui.cursor}/${ui.postCount}`)
+    )
+
+    mount.stat.replaceChildren(
+      element('strong', `${scene.visiblePostCount} posts`),
+      element('span', ` over ${formatDuration(scene.spanMs)}`, 'muted')
+    )
+
+    for (const [mode, btn] of mount.segButtons) {
+      const active = ui.mode === mode
+      btn.className = `seg-btn${active ? ' is-active' : ''}`
+      btn.setAttribute('aria-pressed', String(active))
+    }
+    mount.hideInput.checked = ui.hideInactive
+    mount.expandInput.checked = ui.expandAll
+    mount.pacingSelect.value = ui.pacing
+    mount.speedSelect.value = String(ui.speed)
+
+    mount.stage.replaceChildren()
+    if (!scene.nodes.length) {
+      mount.stage.append(element('p', '当前运行暂无可绘制的节点。', 'empty-inline'))
+      lastGraphSvg = null
+    } else {
+      lastGraphSvg = renderGraphSvg(scene, ui.selectedNodeId, (nodeId) => dispatch({ type: 'selectNode', nodeId }), isDarkModeActive())
+      mount.stage.append(lastGraphSvg)
+    }
+
+    mount.selectionHost.replaceChildren()
+    if (ui.selectedNodeId) {
+      const selectedNode = scene.nodes.find((n) => n.id === ui.selectedNodeId)
+      if (selectedNode) {
+        const bar = element('div', undefined, 'selection-bar')
+        bar.append(element('span', `已选中 ${selectedNode.kind === 'member' ? `@${selectedNode.label}` : selectedNode.label}`))
+        const jumpBtn = element('button', '在 Board 中筛选', 'ghost-btn')
+        jumpBtn.type = 'button'
+        jumpBtn.addEventListener('click', () => {
+          if (selectedNode.kind === 'member') {
+            boardMemberFilter = `@${selectedNode.label}`
+            boardTaskFilter = null
+            boardQuery = ''
+          } else {
+            boardTaskFilter = { id: selectedNode.id, label: selectedNode.label }
+            boardMemberFilter = ''
+            boardQuery = ''
+          }
+          boardFiltersOpen = true
+          dispatch({ type: 'switchTab', tab: 'board' })
+        })
+        const clearBtn = element('button', '清除', 'link-btn')
+        clearBtn.type = 'button'
+        clearBtn.addEventListener('click', () => dispatch({ type: 'selectNode', nodeId: null }))
+        bar.append(jumpBtn, clearBtn)
+        mount.selectionHost.append(bar)
+      }
+    }
+  }
+
+  function renderGraph() {
+    if (graphMount && contentEl.contains(graphMount.root)) {
+      const existingNotice = contentEl.querySelector('.data-notice')
+      const nextNotice = renderSourceNotice()
+      if (existingNotice && !nextNotice) existingNotice.remove()
+      else if (nextNotice && !existingNotice) contentEl.prepend(nextNotice)
+      else if (nextNotice && existingNotice) existingNotice.replaceWith(nextNotice)
+      updateGraphMount(graphMount)
+      return
+    }
+    contentEl.replaceChildren()
+    const notice = renderSourceNotice()
+    if (notice) contentEl.append(notice)
+    graphMount = createGraphMount()
+    contentEl.append(graphMount.root)
+    updateGraphMount(graphMount)
   }
 
   function renderActiveTab() {
     alertsEl.hidden = !snapshot.alerts.length || ui.tab !== 'overview'
-    contentEl.replaceChildren()
     if (snapshot.availability === 'loading') {
-      contentEl.append(element('p', '正在读取项目进度…', 'empty-state'))
+      graphMount = null
+      contentEl.replaceChildren(element('p', '正在读取项目进度…', 'empty-state'))
       return
     }
     if (snapshot.availability === 'no-project') {
-      contentEl.append(element('p', surface === 'panel' ? '未聚焦本机 Git 项目。可从上方选择项目。' : '请从右侧栏选择本机 Git 项目。', 'empty-state'))
+      graphMount = null
+      contentEl.replaceChildren(element('p', surface === 'panel' ? '未聚焦本机 Git 项目。可从上方选择项目。' : '请从右侧栏选择本机 Git 项目。', 'empty-state'))
       return
     }
     if (snapshot.availability === 'unavailable' && !snapshot.project) {
-      contentEl.append(element('p', '项目来源不可用或清单不完整。', 'empty-state'))
+      graphMount = null
+      contentEl.replaceChildren(element('p', '项目来源不可用或清单不完整。', 'empty-state'))
       return
     }
+    if (ui.tab === 'graph') {
+      renderGraph()
+      return
+    }
+    graphMount = null
+    contentEl.replaceChildren()
     if (ui.tab === 'overview') renderOverview()
     else if (ui.tab === 'board') renderBoard()
     else if (ui.tab === 'members') renderMembers()
-    else if (ui.tab === 'graph') renderGraph()
   }
 
   function redraw(next: Snapshot) {
@@ -1001,8 +1190,11 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       expandedSlices.clear()
       expandedPosts.clear()
       boardMemberFilter = ''
+      boardTaskFilter = null
       boardQuery = ''
       memberQuery = ''
+    } else if (next.selectedRun !== snapshot.selectedRun) {
+      boardTaskFilter = null
     }
     snapshot = next
     ui = reduceUiState(ui, { type: 'snapshot', postCount: next.board.length })

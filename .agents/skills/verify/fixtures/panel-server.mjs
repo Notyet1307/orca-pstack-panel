@@ -72,10 +72,20 @@ const snapshot = {
     spanMs:54_000
   },
   members:[],
-  timeline:[],
+  timeline:[
+    {slice:'slice',at:base+8_000,kind:'commit',head:head.slice(0,8),round:null},
+    {slice:'slice',at:base+16_000,kind:'verify-pass',head:head.slice(0,8),round:null},
+    {slice:'slice-a',at:base+48_000,kind:'pr',head:'90a43bc1',round:null},
+    {slice:'slice-a',at:base+52_000,kind:'ci-ready',head:'90a43bc1',round:null}
+  ],
   decisions:[
     {slice:'slice',at:base+5_000,phase:'architect',result:'保持 worker 与 protocol 契约冻结'},
-    {slice:'slice',at:base+35_000,phase:'blast-radius',result:'验证零 innerHTML 注入'}
+    {slice:'slice',at:base+10_000,phase:'statechart',result:'BFS 验证状态机不变式'},
+    {slice:'slice',at:base+15_000,phase:'ui',result:'四视图与像素蜂组件落盘'},
+    {slice:'slice',at:base+20_000,phase:'graph',result:'时间轴回放与纯本地导出'},
+    {slice:'slice',at:base+25_000,phase:'theme',result:'亮暗双主题与窄侧栏适配'},
+    {slice:'slice',at:base+35_000,phase:'blast-radius',result:'验证零 innerHTML 注入'},
+    {slice:'slice',at:base+45_000,phase:'review',result:'阻塞项修复后重验审'}
   ],
   alerts:[{slice:'slice',kind:'circuit'}]
 }
