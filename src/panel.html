@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pstack Swarm</title>
+  <link rel="stylesheet" href="./panel.css">
+</head>
+<body>
+  <header>
+    <h1>Pstack Swarm</h1>
+    <div class="toolbar">
+      <select id="project" aria-label="选择项目"></select>
+      <button id="refresh" type="button">刷新</button>
+    </div>
+    <div class="toolbar">
+      <select id="run" aria-label="选择运行"></select>
+      <button id="open-canvas" type="button">打开全宽面板</button>
+    </div>
+  </header>
+  <div id="feedback" role="status" class="muted" hidden></div>
+  <aside id="alerts" aria-label="待处理事项" hidden></aside>
+  <nav role="tablist" aria-label="项目进展">
+    <button role="tab" type="button" id="overview" aria-selected="true" aria-controls="content">总览</button>
+    <button role="tab" type="button" id="timeline" aria-selected="false" aria-controls="content" tabindex="-1">轮次流</button>
+    <button role="tab" type="button" id="evidence" aria-selected="false" aria-controls="content" tabindex="-1">证据 &amp; 指标</button>
+  </nav>
+  <main id="content" role="tabpanel" aria-labelledby="overview" tabindex="0"></main>
+  <dialog id="unlock-dialog" aria-labelledby="unlock-heading" aria-describedby="unlock-risk">
+    <h2 id="unlock-heading">确认解除熔断</h2>
+    <dl id="unlock-target"></dl>
+    <p id="unlock-risk">这会重置连续终审失败计数并消耗一次解锁额度。终审仍需重新发起。</p>
+    <label for="unlock-reason">解锁理由</label>
+    <input id="unlock-reason" type="text" maxlength="512" autocomplete="off" required autofocus>
+    <p class="meta muted">至少填写 8 个字符。系统会在本机审计记录中保存理由。</p>
+    <label class="confirm-check"><input id="unlock-check" type="checkbox"> 我确认解除这棵工作树的熔断</label>
+    <div class="dialog-actions">
+      <button id="unlock-cancel" type="button">取消</button>
+      <button id="unlock-confirm" type="button" class="danger" disabled>确认解锁</button>
+    </div>
+  </dialog>
+  <script type="module" src="./panel.ts"></script>
+</body>
+</html>

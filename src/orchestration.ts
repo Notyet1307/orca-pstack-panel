@@ -1,0 +1,233 @@
+import { runId } from './local.ts'
+import type { ReadCli } from './local.ts'
+import { asRecord, recordList, timestamp } from './protocol.ts'
+import type { AgentState, Role } from './protocol.ts'
+import { safeLabel } from './evidence.ts'
+
+export type MemberObservation = {
+  workspace: string
+  dispatch: string
+  task: string | null
+  run: string
+  session: string | null
+  terminal: string | null
+  handles: string[]
+  since: number | null
+  role: Role
+  engine: string | null
+  model: string | null
+  state: AgentState
+}
+
+export type RunObservation = {
+  id: string
+  goal: unknown
+  at: number | null
+  coordinator: string | null
+  foreignHandles: Set<string>
+  tasks: Record<string, unknown>[]
+  members: MemberObservation[]
+  exclusive: boolean
+}
+
+export type Orchestration = {
+  state: 'available' | 'partial' | 'unknown'
+  members: MemberObservation[]
+  waitingGate1: Set<string>
+  runs: RunObservation[]
+}
+
+export function agentState(value: unknown): AgentState {
+  return value === 'working' || value === 'waiting' || value === 'blocked' || value === 'done' ? value : 'unknown'
+}
+
+export const idOrNull = (value: unknown) => typeof value === 'string' && value.length <= 512 ? value : null
+
+export function sessionUuid(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  return value.match(/^(?:(?:orca_session_id|structured):)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1].toLowerCase() ?? null
+}
+
+export function taskRole(value: unknown): Role {
+  if (typeof value !== 'string') return 'member'
+  if (/^watch-pr\b/i.test(value.trim())) return 'watch-pr'
+  return /^(?:实现|修复|implement(?:ation)?\b|fix\b)/i.test(value.trim()) ? 'implementer' : 'member'
+}
+
+export function projectWorkspace(projectId: string, ...values: unknown[]): string | null {
+  const ids = values.filter((value): value is string => typeof value === 'string' && value.includes('::'))
+  const id = ids[0]
+  return id && id.length > projectId.length + 2 && id.startsWith(`${projectId}::`) &&
+    ids.every((value) => value === id) ? id : null
+}
+
+const MAX_RUNS = 16
+type WorkerPages = { rows: Record<string, unknown>[]; state: Orchestration['state']; bound?: true }
+
+async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Promise<WorkerPages> {
+  const rows: Record<string, unknown>[] = []
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  for (let index = 0; index < 5; index++) {
+    const page = await cli({ kind: 'workers', ...(id ? { id } : {}), ...(cursor ? { cursor } : {}) }, signal).catch(() => null)
+    const scope = asRecord(page?.scope)
+    if (!id && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
+    if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
+    const workers = recordList(page.workers)
+    if (id && workers.some((row) => row.runId !== id)) break
+    rows.push(...workers)
+    const paging = asRecord(page.page)
+    if (!paging.nextCursor) {
+      return { rows, state: paging.hasMore === true || Number(paging.total) > rows.length ? 'partial' : 'available' } as const
+    }
+    if (typeof paging.nextCursor !== 'string' || seen.has(paging.nextCursor)) break
+    cursor = paging.nextCursor
+    seen.add(cursor)
+  }
+  return { rows, state: rows.length ? 'partial' : 'unknown' } as const
+}
+
+function workerHandles(row: Record<string, unknown>) {
+  const resource = asRecord(row.resource)
+  return [row.agentTerminalHandle, resource.terminalHandle, resource.endpointIncarnation, `dispatch:${row.dispatchId}`].flatMap((value) => {
+    const handle = idOrNull(value)
+    const session = sessionUuid(handle)
+    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`] : [])] : []
+  })
+}
+
+function localWorker(row: Record<string, unknown>, projectId: string): MemberObservation | null {
+  const projection = asRecord(row.projection)
+  const resource = asRecord(row.resource)
+  const stage = asRecord(projection.stage)
+  const provider = asRecord(projection.provider)
+  const id = projectWorkspace(projectId, resource.worktreeId, asRecord(projection.workspace).id)
+  if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
+  const handles = workerHandles(row)
+  const done = ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
+  return {
+    workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
+    session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
+    terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
+    role: projection.role === 'coordinator' ? 'main' : 'member', handles,
+    engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
+    state: done ? 'done' : agentState(stage.activity),
+    since: timestamp(asRecord(projection.liveness).observedAt)
+  }
+}
+
+export function taskTitle(task: Record<string, unknown>) {
+  return task.task_title ?? task.title ?? task.display_name
+}
+
+export async function readOrchestration(cli: ReadCli, projectId: string, signal: AbortSignal): Promise<Orchestration> {
+  const [globalPage, runPage] = await Promise.all([
+    workerPages(cli, signal),
+    cli({ kind: 'runs' }, signal).catch(() => null)
+  ])
+  const listed = new Map(recordList(runPage?.runs).flatMap((row) => runId(row.id) ? [[row.id, row] as const] : []))
+  const discovered = new Set<string>()
+  if (globalPage.state === 'partial') {
+    for (const row of globalPage.rows) {
+      const member = localWorker(row, projectId)
+      if (member) discovered.add(member.run)
+    }
+  }
+  const scopeIds = globalPage.bound ? [...listed.keys()] :
+    [...new Set([...listed.keys(), ...discovered])].filter((id) => discovered.has(id))
+  const scoped = await Promise.all(scopeIds.slice(0, MAX_RUNS).map(async (id) => ({ id, ...await workerPages(cli, signal, id) })))
+  const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
+  let state = globalPage.state
+  if (globalPage.bound && scopeIds.length) {
+    state = scopeIds.length === completeRuns.size && !runPage?.nextCursor ? 'available' : 'partial'
+  }
+  const grouped = new Map<string, MemberObservation[]>()
+  const foreign = new Map<string, Record<string, unknown>[]>()
+  const seen = new Set<string>()
+  for (const row of [...globalPage.rows, ...scoped.flatMap(({ rows }) => rows)]) {
+    if (!runId(row.runId)) continue
+    const member = localWorker(row, projectId)
+    if (!member) {
+      const rows = foreign.get(row.runId) ?? []
+      rows.push(row)
+      foreign.set(row.runId, rows)
+      continue
+    }
+    const key = `${member.run}\u0000${member.dispatch}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const members = grouped.get(member.run) ?? []
+    members.push(member)
+    grouped.set(member.run, members)
+  }
+  const result: Orchestration = { state, members: [...grouped.values()].flat(), waitingGate1: new Set(), runs: [] }
+  const ids = [...new Set([...listed.keys(), ...grouped.keys()])].filter((id): id is string => runId(id) && grouped.has(id))
+  let incomplete = ids.length > MAX_RUNS
+  result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
+    const members = grouped.get(id) ?? []
+    const others = foreign.get(id) ?? []
+    const [detail, gates, taskPage] = await Promise.all([
+      cli({ kind: 'run', id }, signal).catch(() => null),
+      cli({ kind: 'gates', id }, signal).catch(() => null),
+      cli({ kind: 'tasks', id }, signal).catch(() => null)
+    ])
+    const found = asRecord(detail?.run)
+    const metadata = found.id === id ? found : listed.get(id)
+    const foreignHandles = new Set(others.flatMap((row) => workerHandles(row)))
+    const foreignTasks = new Set(others.map((row) => row.taskId))
+    const taskIds = new Set(members.map((member) => member.task))
+    const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
+    const workspacesOf = (task: Record<string, unknown>) =>
+      [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
+        .filter((value) => value != null)
+    const tasks = taskRows.filter((task) => {
+      if (typeof task.id !== 'string' || foreignTasks.has(task.id) || (task.run_id != null && task.run_id !== id)) return false
+      const workspaces = workspacesOf(task)
+      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
+    })
+    const complete = globalPage.state === 'available' || completeRuns.has(id)
+    const exclusive = complete && others.length === 0 && !taskRows.some((task) => {
+      const workspaces = workspacesOf(task)
+      return workspaces.length && !projectWorkspace(projectId, ...workspaces)
+    })
+    const titles = new Map(tasks.map((task) => [task.id, taskTitle(task)]))
+    for (const member of members) {
+      if (member.role === 'member') member.role = taskRole(titles.get(member.task))
+    }
+    if (!metadata || gates?.runId !== id || !Array.isArray(gates.gates) ||
+        taskPage?.runId !== id || !Array.isArray(taskPage.tasks)) incomplete = true
+    for (const gate of gates?.runId === id ? recordList(gates.gates) : []) {
+      const question = typeof gate.question === 'string' ? gate.question.trim() : ''
+      if (!['pending', 'open'].includes(String(gate.status)) || !titles.has(gate.task_id) ||
+          !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
+      const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
+      for (const workspace of workspaces.size === 1 ? workspaces : []) {
+        result.waitingGate1.add(`${workspace}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
+      }
+    }
+    return {
+      id, members, exclusive, tasks, at: timestamp(metadata?.created_at),
+      goal: exclusive ? metadata?.objective : null,
+      coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
+    }
+  }))
+  if (incomplete && result.state === 'available') result.state = 'partial'
+  return result
+}
+
+export function safeModel(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const provider = value.split('/')
+  return provider.length <= 2 && provider.every((part) => part && safeLabel(part, '') === part) ? value : null
+}
+
+export function configuredReviewer(text: string) {
+  const line = text.split('\n').find((row) => /^\s*- codex .*L3/i.test(row))
+  return safeModel(line?.match(/--model\s+([\w./-]+)\s+on L3/)?.[1])
+}
+
+export function readyPr(comment: unknown, linked: unknown): number | null {
+  if (typeof comment !== 'string' || typeof linked !== 'number' || !Number.isSafeInteger(linked) || linked < 1) return null
+  const marker = comment.match(/^\[ready\] [\w.-]+\/[\w.-]+#([1-9]\d*) CI green; awaiting Gate 2$/)
+  return marker && Number(marker[1]) === linked ? linked : null
+}
