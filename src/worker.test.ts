@@ -35,6 +35,11 @@ function workspace(id: string, repo: ReturnType<typeof project>) {
   return { id, projectId: repo.id, name: 'main', path: repo.path, branch: 'main', hostId: local, kind: 'worktree' }
 }
 
+function cliWorktree(ws: ReturnType<typeof workspace>) {
+  const identity = ws.id.slice('identity:'.length)
+  return { ...ws, id: `${ws.projectId}::${ws.path}`, projectId: `repo:${ws.projectId}`, repoId: ws.projectId, identity: { key: identity } }
+}
+
 function context(workspaceId: string) {
   return { workspaceId, branch: 'main', displayName: 'main', terminals: [] }
 }
@@ -47,8 +52,8 @@ test('a focus change fences a delayed old project, filters foreign rows and reje
   fixture(async (home, alpha, bravo) => {
     const a = project('project-alpha', alpha, '甲')
     const b = project('project-bravo', bravo, '乙')
-    const first = workspace('alpha-main', a)
-    const second = workspace('bravo-main', b)
+    const first = workspace('identity:wt2:local:alpha-main', a)
+    const second = workspace('identity:wt2:local:bravo-main', b)
     let focused = first.id
     const host = mockHost({ capabilities, results: {
       'project.list': { projects: [a, b], truncated: false },
@@ -75,9 +80,9 @@ test('a focus change fences a delayed old project, filters foreign rows and reje
       }
       const selected = query.projectPath === alpha ? first : second
       return reply([
-        { ...selected, displayName: 'main', isMainWorktree: true },
-        { ...first, id: 'foreign-id', displayName: 'foreign-SECRET', projectId: 'other' },
-        { ...selected, id: 'remote-id', displayName: 'remote-SECRET', hostId: 'ssh:other' }
+        { ...cliWorktree(selected), displayName: 'main', isMainWorktree: true },
+        { ...cliWorktree(first), id: 'foreign-id', displayName: 'foreign-SECRET', repoId: 'other' },
+        { ...cliWorktree(selected), id: 'remote-id', displayName: 'remote-SECRET', hostId: 'ssh:other' }
       ])
     }
     const worker = await mountWorker({
@@ -110,6 +115,7 @@ test('a focus change fences a delayed old project, filters foreign rows and reje
       await assert.rejects(worker.request('swarm.get', undefined, { panel: 'wrong-panel' }))
       assert.deepEqual(host.callsOf('terminal.focus'), [])
       assert.equal((await worker.request('swarm.focus', { revision: fresh.revision, key: fresh.members[0].key }, caller)).result, 'terminal')
+      assert.deepEqual(host.callsOf('terminal.list'), [{ workspaceId: second.id }])
       assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'terminal-private' }])
       const pinned: Snapshot = await worker.request('swarm.select', { key: fresh.projects[0].key }, caller)
       assert.equal(pinned.project, pinned.pinned)
@@ -146,7 +152,7 @@ test('missing focus and an Orca refusal do not invent a healthy project', () => 
 
 test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL streak produce alerts', () => fixture(async (home, alpha) => {
   const repo = project('project-alpha', alpha, '甲')
-  const main = workspace('alpha-main', repo)
+  const main = workspace('identity:wt2:local:alpha-main', repo)
   const cache = join(home, '.cache/orca-pstack-kit')
   const run = 'run_fixture'
   const at = new Date().toISOString()
@@ -167,12 +173,12 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
   const worker = await mountWorker({
     default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
       if (query.kind === 'trees') return reply([{
-        ...main, isMainWorktree: true, linkedPR: 2, workspaceStatus: 'in-review',
+        ...cliWorktree(main), isMainWorktree: true, linkedPR: 2, workspaceStatus: 'in-review',
         comment: '[ready] demo/alpha#2 CI green; awaiting Gate 2'
       }])
       if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
         runId: run, dispatchId: 'ctx_synthetic', taskId: 'task_synthetic', projection: {
-          host: { id: local }, workspace: { id: main.id }, task: { title: '实现演示' },
+          host: { id: local }, workspace: { id: cliWorktree(main).id }, task: { title: '实现演示' },
           stage: { activity: 'working' }, provider: { id: 'codex', model: 'gpt-6' }
         }
       }], page: { total: 1 } }

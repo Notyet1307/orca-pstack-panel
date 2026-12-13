@@ -12,7 +12,7 @@ import type { Alert, FocusResult, Member, Slice, Snapshot, TimelineEvent } from 
 type ProjectRow = { id: string; name: string; path: string }
 
 type Jump = { workspaceId: string; terminalId?: string }
-type Inventory = { id: string; path: string; displayName: unknown; isMainWorktree: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
+type Inventory = { id: string; workspaceId: string; path: string; displayName: unknown; isMainWorktree: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
 type Sources = {
   cli: ReadCli
   home: string
@@ -30,11 +30,13 @@ function inventory(raw: Record<string, unknown>, project: ProjectRow) {
   const seen = new Set<string>()
   const trees: Inventory[] = []
   for (const row of recordList(raw.worktrees).slice(0, MAX_TREES)) {
-    if (row.hostId !== 'local' || row.projectId !== project.id || typeof row.id !== 'string' ||
+    if (row.hostId !== 'local' || row.repoId !== project.id || typeof row.id !== 'string' ||
         typeof row.path !== 'string' || row.isBare === true || row.isArchived === true || seen.has(row.id)) continue
     seen.add(row.id)
+    const identityKey = asRecord(row.identity).key
+    const workspaceId = typeof identityKey === 'string' && identityKey.length > 0 ? `identity:${identityKey}` : row.id
     trees.push({
-      id: row.id, path: row.path, displayName: row.displayName, isMainWorktree: row.isMainWorktree === true,
+      id: row.id, workspaceId, path: row.path, displayName: row.displayName, isMainWorktree: row.isMainWorktree === true,
       comment: row.comment, linkedPR: row.linkedPR, inReview: row.workspaceStatus === 'in-review'
     })
   }
@@ -196,7 +198,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       } else {
         if (!cached) listCache = { at: Date.now(), data: list }
         const hostWorkspaces = new Map(workspaces.filter((row) => row.projectId === project.id).map((row) => [row.id, row]))
-        for (const tree of list.trees) nextWorkspaceIds.add(tree.id)
+        for (const tree of list.trees) {
+          nextWorkspaceIds.add(tree.id)
+          nextWorkspaceIds.add(tree.workspaceId)
+        }
         const orchestration = memberCache && !force && Date.now() - memberCache.at < ORCHESTRATION_INTERVAL ?
           memberCache.source : await readOrchestration(sources.cli, nextWorkspaceIds, signal)
         if (!current()) return
@@ -246,7 +251,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           slice.stage = main && !tier && !gate1 && linked === null ? null : stageOf(slice, gate1, linked, ready, hasCommit)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
           if (ready) timeline.push({ slice: key, at: null, kind: 'ci-ready', head: null, round: null })
-          const hostWorkspace = hostWorkspaces.get(tree.id)
+          const hostWorkspace = hostWorkspaces.get(tree.workspaceId)
           const workspace = hostWorkspace?.path === tree.path ? hostWorkspace.id : null
           const roster = workspace ? await orca.host.call('agents.list', { workspaceId: workspace }, { signal })
             .then((data) => data.agents).catch(() => []) : []
