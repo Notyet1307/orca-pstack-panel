@@ -2,7 +2,12 @@ import { element } from './frame.ts'
 import { unlockReason } from './protocol.ts'
 import type { Snapshot, UnlockChallenge } from './protocol.ts'
 
-export function unlockConfirmation(current: () => Snapshot, receive: (snapshot: Snapshot) => void, status: (text: string) => void) {
+export function unlockConfirmation(
+  current: () => Snapshot,
+  receive: (snapshot: Snapshot) => void,
+  status: (text: string) => void,
+  onDialogState?: (state: 'closed' | 'open' | 'submitting') => void
+) {
   const unlockDialog = document.querySelector<HTMLDialogElement>('#unlock-dialog')!
   const unlockTarget = document.querySelector<HTMLDListElement>('#unlock-target')!
   const reason = document.querySelector<HTMLInputElement>('#unlock-reason')!
@@ -27,6 +32,7 @@ export function unlockConfirmation(current: () => Snapshot, receive: (snapshot: 
     check.checked = false
     unlockTarget.replaceChildren()
     if (unlockDialog.open) unlockDialog.close()
+    onDialogState?.('closed')
     if (sendCancellation && token) void orca.plugin.request('swarm.unlock.cancel', { token }).catch(() => {})
   }
 
@@ -71,6 +77,7 @@ export function unlockConfirmation(current: () => Snapshot, receive: (snapshot: 
     check.disabled = false
     cancel.disabled = false
     updateConfirmation()
+    onDialogState?.('open')
     unlockDialog.showModal()
     expires = setTimeout(() => {
       if (submitting) return
@@ -92,6 +99,7 @@ export function unlockConfirmation(current: () => Snapshot, receive: (snapshot: 
     if (!decision) return
     const { token } = challenge
     submitting = true
+    onDialogState?.('submitting')
     reason.value = ''
     reason.disabled = true
     check.disabled = true

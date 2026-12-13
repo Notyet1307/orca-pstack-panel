@@ -11,16 +11,16 @@ Use Orca 1.4.291 or newer on macOS with plugins enabled. Run `bash scripts/stage
 
 ## Doctor
 
-Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker and evidence tests run in Orca's stand-in host using temporary fixtures, with project isolation, pagination, scrubbed messages and filesystem proof for the editor pointer. The script also runs the feature-map validator. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures.
+Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker, evidence, and UI tests run in Orca's stand-in host using temporary fixtures, covering project isolation, pagination, scrubbed messages, exhaustive Graph/Tab/Unlock state-machine BFS invariants, zero `innerHTML` blast-radius proof, and filesystem proof for the editor pointer. The script also runs the feature-map validator. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures or the synthetic browser fixtures.
 
 ## Drive
 
-Follow [the feature map](features/README.md). Take 280 px captures using `orca plugin shot local.pstack-panel --panel pstack-panel --width 280 --theme dark --out .audit/panel-dark.png --json` and repeat with `light`. Capture `orca plugin shot local.pstack-panel --status-bar --theme dark --out .audit/status-dark.png --json`. Keep Orca minimized for a theme override. Check `themeApplied`, `errors` and the PNG. Verify with a workspace active.
+Follow [the feature map](features/README.md). Serve the synthetic fixture via `bun .agents/skills/verify/fixtures/panel-server.mjs` and drive both `fixtures/drive-swarm-ui.mjs` (1100 px wide canvas across `Overview`, `Board`, `Members`, `Graph` in `light`/`dark` + `Hive` mode + 280 px sidebar) and `fixtures/drive-unlock.mjs` (narrow unlock dialog cancel/confirm proof) in `ego-browser nodejs`. Always close the temporary browser space and Bun server after capturing. For live desktop checks, capture 280 px panels with `orca plugin shot local.pstack-panel --panel pstack-panel --width 280 --theme dark --out .audit/panel-dark.png --json` (and `light`) plus `--status-bar`.
 
 ## Evidence
 
-Keep JSON and PNG output in `.audit/`. Check the fixture tests for old HEAD, unrelated workspace rows, malformed frame requests, three consecutive failed reviews and one-call unlock boundaries. Use the synthetic browser fixture for confirmation and cancellation. Desktop checks use project and Run selection, reload, stable views and navigation. Open the full-width editor from the sidebar and the palette, then check Run selection sync in both directions.
+Keep JSON and PNG output in `.audit/`. Check fixture tests for old HEAD, unrelated workspace rows, malformed frame requests, three consecutive failed reviews, one-call unlock boundaries, safe DOM rendering of hostile `<img onerror>`/`<script>` payloads, and non-overlapping Graph layout. Desktop checks verify project/Run selection sync, reload stability, and full-width editor opening from sidebar and palette.
 
 ## Cleanup
 
-Run `orca plugin dev unload "$stage" --json` and remove the staging directory created by this run. Keep `.audit/` captures.
+Run `orca plugin dev unload "$stage" --json` and remove the staging directory created by this run. Close any temporary `ego-browser` task space and Bun fixture server. Keep `.audit/` captures.

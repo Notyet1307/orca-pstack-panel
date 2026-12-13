@@ -12,19 +12,19 @@ for (const theme of ['light', 'dark']) {
   await viewport(1)
   const scale = 280 / await page.evaluate(() => innerWidth)
   if (scale !== 1) await viewport(scale)
-  await page.waitForSelector('.unlock-offer')
+  await page.waitForSelector('#alerts .unlock-offer')
   const stage = await page.evaluate(() => ({
-    label: document.querySelector('.stage-label')?.textContent,
-    nodes: document.querySelectorAll('.stage-nodes span').length,
+    label: document.querySelector('main details .stage-label')?.textContent,
+    nodes: document.querySelector('main details .stage-nodes')?.querySelectorAll('span').length ?? 0,
     collapsed: !document.querySelector('main details').open, width: innerWidth
   }))
   assert(stage.label === '跨家族终审' && stage.nodes === 6 && stage.collapsed && stage.width === 280, 'collapsed stages')
-  await page.click('.unlock-offer', { label: 'open synthetic unlock dialog' })
+  await page.click('#alerts .unlock-offer', { label: 'open synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.press('#unlock-reason', 'Escape')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
-  await page.click('.unlock-offer', { label: 'reopen synthetic unlock dialog' })
+  await page.click('#alerts .unlock-offer', { label: 'reopen synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
   assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')

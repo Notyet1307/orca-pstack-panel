@@ -359,7 +359,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             .then((data) => data.agents).catch(() => []) : []
           const usedSessions = new Set<string>()
           const usedTerminals = new Set<string>()
-          const members: { member: Member; jump: Jump | null }[] = []
+          const members: { member: Member; jump: Jump | null; rosterKey?: string }[] = []
           const roleOf = (observation: MemberObservation | undefined, title?: string): Member['role'] => {
             if (observation && evidence?.reviewDispatches.has(observation.dispatch)) return 'reviewer'
             if (observation && observation.role !== 'member') return observation.role
@@ -389,7 +389,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 model: observation?.model ?? safeModel(reviewProvider?.model),
                 state: agentState(agent.state), since: timestamp(agent.stateStartedAt), jump: terminalId ? 'terminal' : 'workspace'
               },
-              jump: { workspaceId: workspace, terminalId }
+              jump: { workspaceId: workspace, terminalId },
+              rosterKey: observation ? rosterKey(opaque, observation) : undefined
             })
           }
           for (const member of observed.slice(0, 30)) {
@@ -404,7 +405,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 engine: member.engine || safeLabel(reviewProvider?.engine, '') || null,
                 model: member.model ?? safeModel(reviewProvider?.model), state: member.state, since: null,
                 jump: workspace ? 'workspace' : null
-              }, jump: workspace ? { workspaceId: workspace } : null
+              },
+              jump: workspace ? { workspaceId: workspace } : null,
+              rosterKey: rosterKey(opaque, member)
             })
           }
           if (main && !members.length) members.push({
@@ -416,11 +419,16 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           slice.stage = main && !tier && !gate1 && linked === null && !slice.implementation ?
             null : stageOf(slice, gate1, linked, ready, hasCommit)
           const treeView: WorktreeView = {
-            path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null
+            path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null,
+            reviewDispatches: evidence?.reviewDispatches,
+            reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId
           }
           const rosterJumps = new Map<string, Jump>()
           if (workspace) for (const member of observed) {
-            const exact = roster.find((agent) => agent.terminalId && member.session && sessionUuid(agent.sessionId) === member.session)
+            const exact = roster.find((agent) => agent.terminalId && (
+              (member.session && sessionUuid(agent.sessionId) === member.session) ||
+              (member.terminal && agent.terminalId === member.terminal && (!member.session || !sessionUuid(agent.sessionId) || sessionUuid(agent.sessionId) === member.session))
+            ))
             rosterJumps.set(rosterKey(opaque, member), { workspaceId: workspace, terminalId: exact?.terminalId ?? undefined })
           }
           return { id: tree.id, treeView, rosterJumps, slice, members, timeline, alerts, decisions: evidence?.decisions ?? [], targets: rowTargets }
@@ -443,10 +451,33 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             member.jump = jump.terminalId ? 'terminal' : 'workspace'
             nextJumps.set(key, jump)
           }
-          for (const { member, jump } of row.members) {
+          for (const { member, jump, rosterKey: matchedKey } of row.members) {
             if (next.members.length >= 120) break
-            next.members.push(member)
-            if (jump) nextJumps.set(member.key, jump)
+            const aligned = matchedKey && liveRoster.has(matchedKey) ? matchedKey : member.key
+            const alignedMember = aligned === member.key ? member : { ...member, key: aligned }
+            if (aligned !== member.key) {
+              const entry = liveRoster.get(aligned)
+              if (entry) {
+                if (alignedMember.role === 'member' && entry.role !== 'member') {
+                  alignedMember.role = entry.role
+                } else if (alignedMember.role !== 'member' && (entry.role === 'member' || alignedMember.role === 'reviewer')) {
+                  entry.role = alignedMember.role
+                }
+                entry.engine = entry.engine ?? alignedMember.engine
+                entry.model = entry.model ?? alignedMember.model
+                if (entry.since === null && alignedMember.since !== null) entry.since = alignedMember.since
+                if (alignedMember.since === null && entry.since !== null) alignedMember.since = entry.since
+                if (alignedMember.state !== 'unknown') entry.state = alignedMember.state
+                if (jump?.terminalId && entry.jump !== 'terminal') {
+                  entry.jump = 'terminal'
+                  nextJumps.set(aligned, jump)
+                }
+                const graphNode = next.graph.nodes.find((node) => node.kind === 'member' && node.id === aligned)
+                if (graphNode) graphNode.label = `@${entry.role} · ${entry.label}`
+              }
+            }
+            next.members.push(alignedMember)
+            if (jump && !nextJumps.has(aligned)) nextJumps.set(aligned, jump)
           }
         }
         if (list.partial) next.availability = 'unavailable'

@@ -150,6 +150,13 @@ function reviewReceipt(
   return 'pass'
 }
 
+function preDispatchId(pre: Record<string, unknown>): string | null {
+  const dispatch = asRecord(pre.dispatch)
+  const result = asRecord(dispatch.result)
+  const id = result.dispatch_id ?? result.dispatchId ?? dispatch.dispatchId
+  return typeof id === 'string' && id ? id : null
+}
+
 export async function readEvidence(root: string, slice: string, head: string | null, metrics: Metrics) {
   const audit = join(root, '.audit')
   const files = await auditFiles(root)
@@ -237,10 +244,12 @@ export async function readEvidence(root: string, slice: string, head: string | n
       decisions: report.fields.has('IMPLICIT_DECISIONS'), gaps: report.fields.has('NOT_COVERED_BY_TESTS')
     } : null,
     reviewDispatches: new Map(rounds.flatMap(({ pre }) => {
-      const dispatch = asRecord(pre.dispatch)
-      const result = asRecord(dispatch.result)
-      const id = result.dispatch_id ?? result.dispatchId ?? dispatch.dispatchId
-      return typeof id === 'string' ? [[id, { engine: pre.reviewer_agent, model: pre.model }] as const] : []
+      const id = preDispatchId(pre)
+      return id ? [[id, { engine: pre.reviewer_agent, model: pre.model }] as const] : []
+    })),
+    reviewDispatchByReviewId: new Map(rounds.flatMap(({ id: reviewKey, pre }) => {
+      const dispatchId = preDispatchId(pre)
+      return dispatchId ? [[reviewKey, dispatchId] as const] : []
     }))
   }
 }

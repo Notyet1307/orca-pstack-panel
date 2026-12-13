@@ -8,9 +8,21 @@ import { asRecord, emptySwarm, recordList, timestamp } from './protocol.ts'
 import type { BoardPost, Role, RosterMember, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact } from './redaction.ts'
 
-export type WorktreeView = { path: string | null; label: string; jump: RosterMember['jump'] }
+export type ReviewProvider = { engine: unknown; model: unknown }
+export type WorktreeView = {
+  path: string | null
+  label: string
+  jump: RosterMember['jump']
+  reviewDispatches?: ReadonlyMap<string, ReviewProvider>
+  reviewDispatchByReviewId?: ReadonlyMap<string, string>
+}
 type Key = (value: string) => string
 type Post = BoardPost & { thread: string }
+
+function effectiveRole(member: MemberObservation, trees: Map<string, WorktreeView>): Role {
+  if (trees.get(member.workspace)?.reviewDispatches?.has(member.dispatch)) return 'reviewer'
+  return member.role
+}
 
 const MAX_TASKS = 48
 const MAX_POSTS = 40
@@ -53,13 +65,17 @@ export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) 
   return recordList(page?.messages).slice(0, 200)
 }
 
-function inboxPosts(run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>, key: Key): Post[] {
+function inboxPosts(
+  run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
+  trees: Map<string, WorktreeView>, key: Key
+): Post[] {
   const actors = actorsFor(run)
   const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
   const seen = new Set<number>()
   const role = (value: string) => {
     const canonical = value.replace(/^structured:/, 'orca_session_id:')
-    return handle(actors.get(value)?.role ?? actors.get(canonical)?.role ??
+    const actor = actors.get(value) ?? actors.get(canonical)
+    return handle(actor ? effectiveRole(actor, trees) :
       (canonical === run.coordinator || value === `run:${run.id}` ? 'main' : 'member'))
   }
   const onRun = (endpoint: string, taskScoped: boolean) => !run.foreignHandles.has(endpoint) &&
@@ -97,8 +113,9 @@ function inboxPosts(run: RunObservation, rows: Record<string, unknown>[], taskId
 }
 
 function addReviewEvents(
-  paths: Map<string, string>, members: MemberObservation[], metrics: Metrics, trees: Map<string, WorktreeView>,
-  roster: Map<string, RosterMember>, tasks: SwarmTask[], posts: Post[], key: Key, completeInventory: boolean
+  paths: Map<string, string>, members: MemberObservation[], allMembers: MemberObservation[], selectedRunId: string | null,
+  metrics: Metrics, trees: Map<string, WorktreeView>, roster: Map<string, RosterMember>,
+  tasks: SwarmTask[], posts: Post[], key: Key, completeInventory: boolean
 ) {
   const matched = metrics.rows.flatMap((row, index) => {
     const workspace = typeof row.repo === 'string' ? paths.get(row.repo) : undefined
@@ -109,11 +126,20 @@ function addReviewEvents(
   const reviewTasks = new Map<string, SwarmTask>()
   for (const { row, workspace, index, type, at } of matched) {
     const circuit = type === 'CIRCUIT_UNLOCK'
-    const review = typeof row.review_id === 'string' && /^[a-f0-9]{12}$/.test(row.review_id) ? row.review_id : String(index)
+    const validReviewId = typeof row.review_id === 'string' && /^[a-f0-9]{12}$/.test(row.review_id) ? row.review_id : null
+    const review = validReviewId ?? String(index)
+    const mappedDispatch = (typeof row.dispatch_id === 'string' && row.dispatch_id) ||
+      (validReviewId ? trees.get(workspace)?.reviewDispatchByReviewId?.get(validReviewId) ?? null : null)
+    if (selectedRunId && mappedDispatch) {
+      const owner = allMembers.find((member) => member.workspace === workspace && member.dispatch === mappedDispatch)
+      if (owner && owner.run !== selectedRunId) continue
+    }
     const id = key(`review:${workspace}:${review}`)
     const engine = publicLabel(row.reviewer_agent, '') || null
     const model = safeModel(row.model ?? row.reviewer_model)
-    const candidate = members.find((member) => member.workspace === workspace && member.dispatch === row.dispatch_id)
+    const candidate = mappedDispatch
+      ? members.find((member) => member.workspace === workspace && member.dispatch === mappedDispatch)
+      : undefined
     const actor = candidate ? rosterKey(key, candidate) : key(`reviewer:${workspace}:${engine}:${model}`)
     const slice = key(workspace)
     const label = workspaceLabel(workspace, trees)
@@ -195,9 +221,12 @@ export function swarmView(
     const path = tree ? tree.path : workspacePath(member.workspace)
     if (path) paths.set(path, member.workspace)
     const id = rosterKey(key, member)
+    const reviewProvider = tree?.reviewDispatches?.get(member.dispatch)
+    const role: Role = reviewProvider ? 'reviewer' : member.role
     roster.set(id, {
-      key: id, slice: key(member.workspace), role: member.role, label: workspaceLabel(member.workspace, trees),
-      engine: member.engine, model: member.model, state: member.state, since: member.since,
+      key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
+      engine: member.engine || (reviewProvider ? publicLabel(reviewProvider.engine, '') || null : null),
+      model: member.model ?? safeModel(reviewProvider?.model), state: member.state, since: member.since,
       retired: completeInventory && !tree, jump: tree?.jump ?? null
     })
   }
@@ -206,7 +235,10 @@ export function swarmView(
   const posts: Post[] = []
   for (const run of visible) {
     const actors = actorsFor(run)
-    const role = (value: string) => handle(actors.get(value)?.role ?? 'member')
+    const role = (value: string) => {
+      const actor = actors.get(value)
+      return handle(actor ? effectiveRole(actor, trees) : 'member')
+    }
     const allowed = new Set<string>()
     for (const task of run.tasks.slice(0, MAX_TASKS)) if (typeof task.id === 'string') allowed.add(task.id)
     const byTask = new Map<string, string[]>()
@@ -226,9 +258,9 @@ export function swarmView(
         at: timestamp(task.created_at), completedAt: timestamp(task.completed_at)
       })
     }
-    posts.push(...inboxPosts(run, inbox.get(run.id) ?? [], allowed, key))
+    posts.push(...inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key))
   }
-  addReviewEvents(paths, members, metrics, trees, roster, tasks, posts, key, completeInventory)
+  addReviewEvents(paths, members, orchestration.members, selectedRun?.id ?? null, metrics, trees, roster, tasks, posts, key, completeInventory)
   const recent = posts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)).slice(0, MAX_POSTS)
   const threads = new Map<string, SwarmView['threads'][number]>()
   for (const { thread, ...post } of recent) {
