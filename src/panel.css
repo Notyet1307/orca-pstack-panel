@@ -1074,6 +1074,10 @@ body.swarm-sidebar .team-card {
   gap: 14px;
 }
 
+.members-view {
+  container-type: inline-size;
+}
+
 .filter-host:empty,
 .selection-host:empty {
   display: none;
@@ -1234,27 +1238,97 @@ body.swarm-sidebar .member-row .bee-avatar {
   align-items: baseline;
   justify-content: space-between;
   gap: 4px 12px;
+  min-width: 0;
 }
 
 .member-title-group {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 4px 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .member-handle {
+  min-width: 0;
   font-size: 14px;
   font-weight: 650;
 }
 
+.member-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  background: var(--sw-subtle);
+  color: var(--sw-fg-muted);
+}
+
+.member-state.is-working {
+  background: var(--sw-green-bg);
+  color: var(--sw-green-fg);
+}
+
+.member-state.is-waiting {
+  background: var(--sw-amber-bg);
+  color: var(--sw-amber);
+}
+
+.member-state.is-blocked {
+  background: var(--sw-red-bg);
+  color: var(--sw-red);
+}
+
+.member-state.is-done {
+  background: color-mix(in srgb, var(--sw-green-bar) 14%, var(--sw-subtle));
+  color: var(--sw-fg);
+}
+
 .member-role {
+  min-width: 0;
   font-size: 13px;
 }
 
 .member-meta {
+  min-inline-size: 0;
+  max-width: 100%;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.swarm-sidebar .member-meta,
+.is-sidebar .member-meta {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+@media (max-width: 340px) {
+  .member-meta {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
+}
+
+@container (max-width: 340px) {
+  .member-meta {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
 }
 
 .member-summary {

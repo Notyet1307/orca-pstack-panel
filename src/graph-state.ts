@@ -241,10 +241,23 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
   for (const row of snapshot.roster) {
     const existing = byKey.get(row.key)
     if (existing) {
+      const role: Role = existing.role === 'reviewer' || row.role === 'reviewer'
+        ? 'reviewer'
+        : existing.role !== 'member' && row.role === 'member'
+          ? existing.role
+          : row.role
+      const jump = existing.jump === 'terminal' || row.jump === 'terminal'
+        ? 'terminal'
+        : existing.jump ?? row.jump
       byKey.set(row.key, {
         ...row,
+        role,
+        engine: row.engine ?? existing.engine,
+        model: row.model ?? existing.model,
+        state: existing.state !== 'unknown' ? existing.state : row.state,
+        since: row.since ?? existing.since,
         retired: existing.retired && row.retired,
-        jump: existing.jump ?? row.jump
+        jump
       })
     } else {
       byKey.set(row.key, row)

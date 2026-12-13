@@ -64,9 +64,39 @@ for (const theme of ['light', 'dark']) {
   await page.waitForSelector('.member-row')
   const memberChecks = await page.evaluate(() => ({
     totalRows: document.querySelectorAll('.member-row').length,
-    retiredRows: document.querySelectorAll('.member-row.is-retired').length
+    retiredRows: document.querySelectorAll('.member-row.is-retired').length,
+    stateBadges: document.querySelectorAll('.member-row .member-state').length
   }))
-  assert(memberChecks.totalRows === 5 && memberChecks.retiredRows === 3, `members rendering failed (${theme})`)
+  assert(memberChecks.totalRows === 5 && memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5, `members rendering failed (${theme})`)
+  const canvasTransitions = await page.evaluate(() => {
+    const initial = structuredClone(snapshot)
+    const states = ['working', 'blocked', 'waiting', 'done']
+    const observed = states.map((state, idx) => {
+      const next = structuredClone(initial)
+      next.revision += idx + 1
+      next.roster.find((m) => m.key === 'member').state = state
+      listeners.get('swarm.snapshot')(next)
+      const row = [...document.querySelectorAll('.member-row')].find((el) => el.textContent?.includes('@issue-1b'))
+      const pill = row?.querySelector('.member-state')
+      return {
+        label: pill?.textContent ?? '',
+        tone: pill?.getAttribute('data-member-state') ?? '',
+        hasPostBody: row?.querySelector('.member-summary')?.textContent?.includes('载荷安全自检') ?? false,
+        hasFocusBtn: row?.querySelector('.ghost-btn')?.textContent === '定位终端'
+      }
+    })
+    const reset = structuredClone(initial)
+    reset.revision += 10
+    listeners.get('swarm.snapshot')(reset)
+    snapshot.revision = reset.revision
+    return observed
+  })
+  assert(
+    JSON.stringify(canvasTransitions.map((x) => [x.label, x.tone])) ===
+      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['已完成', 'done']]) &&
+      canvasTransitions.every((x) => x.hasPostBody && x.hasFocusBtn),
+    `canvas member state transitions failed (${theme}): ${JSON.stringify(canvasTransitions)}`
+  )
   await assertCleanLayout(`canvas-members-${theme}`)
   await capture(`canvas-members-${theme}`, 1100, 860, wideScale)
 
@@ -182,6 +212,52 @@ for (const theme of ['light', 'dark']) {
     if (details) details.open = false
   })
   await capture(`sidebar-overview-${theme}`, 280, 760, narrowScale)
+
+  await page.click('#tab-board', { label: 'open narrow sidebar Board tab' })
+  await page.waitForSelector('.board-post')
+  await assertCleanLayout(`sidebar-board-${theme}`)
+
+  await page.click('#tab-members', { label: 'open narrow sidebar Members tab' })
+  await page.waitForSelector('.member-row')
+  const sidebarMemberChecks = await page.evaluate(() => {
+    const initial = structuredClone(snapshot)
+    const states = ['working', 'blocked', 'waiting', 'done']
+    const observed = states.map((state, idx) => {
+      const next = structuredClone(initial)
+      next.revision += idx + 1
+      const target = next.roster.find((m) => m.key === 'member')
+      target.state = state
+      target.engine = 'antigravity'
+      target.model = 'gemini-4-neon-xhigh'
+      next.board.find((p) => p.member === 'member').sequence = 8
+      listeners.get('swarm.snapshot')(next)
+      const row = [...document.querySelectorAll('.member-row')].find((el) => el.textContent?.includes('@issue-1b'))
+      const pill = row?.querySelector('.member-state')
+      const meta = row?.querySelector('.member-meta')
+      return {
+        label: pill?.textContent ?? '',
+        tone: pill?.getAttribute('data-member-state') ?? '',
+        meta: meta?.textContent ?? '',
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        maxRight: Math.max(...[...document.querySelectorAll('main *')].map((el) => el.getBoundingClientRect().right))
+      }
+    })
+    const reset = structuredClone(initial)
+    reset.revision += 10
+    listeners.get('swarm.snapshot')(reset)
+    snapshot.revision = reset.revision
+    return observed
+  })
+  assert(
+    JSON.stringify(sidebarMemberChecks.map((x) => [x.label, x.tone])) ===
+      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['已完成', 'done']]) &&
+      sidebarMemberChecks.every((x) =>
+        x.meta === 'antigravity/gemini-4-neon-xhigh · #8' && x.scrollWidth <= 280 && x.maxRight <= 280),
+    `narrow sidebar member checks failed (${theme}): ${JSON.stringify(sidebarMemberChecks)}`
+  )
+  await assertCleanLayout(`sidebar-members-${theme}`)
+  await capture(`sidebar-members-${theme}`, 280, 760, narrowScale)
 
   await page.click('#tab-graph', { label: 'open narrow sidebar Graph tab' })
   await page.waitForSelector('.graph-svg')

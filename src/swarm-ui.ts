@@ -15,7 +15,7 @@ import {
 import type { GraphPacing, GraphSpeed, TabId, UiAction, UiState } from './graph-state.ts'
 import { renderGraphSvg, serializeGraphSvg } from './graph-svg.ts'
 import { CIRCUIT_LIMIT, emptySnapshot, STAGES } from './protocol.ts'
-import type { Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot } from './protocol.ts'
+import type { AgentState, Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot } from './protocol.ts'
 import { appendFormattedText } from './safe-text.ts'
 import { unlockConfirmation } from './unlock-ui.ts'
 
@@ -41,6 +41,19 @@ const ALERT_LABELS = {
 } as const
 const ROLE_LABELS: Record<Role, string> = {
   main: 'Coordinator', implementer: 'Implementer', reviewer: 'Reviewer', 'watch-pr': 'Watch-PR', member: 'Member'
+}
+const MEMBER_STATE_LABELS: Record<AgentState, string> = {
+  working: '工作中', waiting: '等待中', blocked: '阻塞', done: '已完成', unknown: '未知'
+}
+
+export type MemberStatusTone = AgentState | 'retired'
+
+export function memberStatusBadge(member: Pick<RosterMember, 'state' | 'retired'>): {
+  label: string
+  tone: MemberStatusTone
+} {
+  if (member.retired) return { label: '已退出', tone: 'retired' }
+  return { label: MEMBER_STATE_LABELS[member.state], tone: member.state }
 }
 const BOARD_KINDS = [
   { id: 'all', label: '全部' },
@@ -921,7 +934,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     const matches = (member: RosterMember) => {
       if (!needle) return true
       const task = snapshot.tasks.find((t) => t.members.includes(member.key))
-      const hay = `@${displayHandle(member)} ${member.label} ${member.role} ${member.engine ?? ''} ${member.model ?? ''} ${task?.title ?? ''}`.toLowerCase()
+      const status = memberStatusBadge(member)
+      const hay = `@${displayHandle(member)} ${member.label} ${member.role} ${member.state} ${status.label} ${member.engine ?? ''} ${member.model ?? ''} ${task?.title ?? ''}`.toLowerCase()
       return hay.includes(needle)
     }
 
@@ -938,8 +952,12 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       const titleGroup = element('div', undefined, 'member-title-group')
       const task = snapshot.tasks.find((t) => t.members.includes(member.key))
       const roleSubtitle = member.role === 'main' ? 'Coordinator' : (task?.title || member.label || ROLE_LABELS[member.role])
+      const status = memberStatusBadge(member)
+      const statusPill = element('span', status.label, `member-state is-${status.tone}`)
+      statusPill.dataset.memberState = status.tone
       titleGroup.append(
         element('strong', `@${displayHandle(member)}`, 'member-handle'),
+        statusPill,
         element('span', roleSubtitle, 'member-role muted')
       )
 
@@ -950,7 +968,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       top.append(titleGroup, element('span', [modelMeta, seq].filter(Boolean).join(' · '), 'member-meta mono muted'))
       info.append(top)
 
-      const summaryText = lastPost?.body || task?.summary || `${sliceName(member.slice)} · ${member.retired ? '已完成并退出' : member.state}`
+      const summaryText = lastPost?.body || task?.summary || `${sliceName(member.slice)} · ${status.label}`
       info.append(element('p', summaryText, 'member-summary'))
 
       if (member.jump && !member.retired) {

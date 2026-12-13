@@ -17,7 +17,7 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptySnapshot } from './protocol.ts'
 import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
-import { playbackTimerSignature, postMatchesMemberFilter, sliceStatus } from './swarm-ui.ts'
+import { memberStatusBadge, playbackTimerSignature, postMatchesMemberFilter, sliceStatus } from './swarm-ui.ts'
 
 test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
   const MAX_POSTS = 2
@@ -310,4 +310,37 @@ test('playbackTimerSignature stays unchanged across status-only snapshot pushes'
   assert.equal(sig1, sig2)
   const afterTick = reduceUiState(afterStatusPush, { type: 'tick' })
   assert.notEqual(playbackTimerSignature(afterTick, posts), sig1)
+})
+
+test('normalizedRoster preserves verified reviewer role and terminal jump when merging with generic roster rows', () => {
+  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base,
+    selectedRun: null,
+    slices: [{ key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 3, implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pending', decisions: 0, report: null, unlockable: false }],
+    members: [{ key: 'same-key', slice: 's-1', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: base, jump: 'terminal' }],
+    roster: [{ key: 'same-key', slice: 's-1', label: 'issue-1b', role: 'member', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: null, retired: false, jump: 'workspace' }]
+  }
+  const merged = normalizedRoster(snapshot)
+  const reviewer = merged.find((m) => m.key === 'same-key')
+  assert.ok(reviewer)
+  assert.equal(reviewer.role, 'reviewer')
+  assert.equal(reviewer.jump, 'terminal')
+  assert.equal(reviewer.since, base)
+})
+
+test('memberStatusBadge surfaces working -> blocked -> waiting -> done and retired distinctly', () => {
+  const transitions = (['working', 'blocked', 'waiting', 'done'] as const).map((state) =>
+    memberStatusBadge({ state, retired: false })
+  )
+  assert.deepEqual(transitions, [
+    { label: '工作中', tone: 'working' },
+    { label: '阻塞', tone: 'blocked' },
+    { label: '等待中', tone: 'waiting' },
+    { label: '已完成', tone: 'done' }
+  ])
+  assert.deepEqual(memberStatusBadge({ state: 'unknown', retired: false }), { label: '未知', tone: 'unknown' })
+  assert.deepEqual(memberStatusBadge({ state: 'done', retired: true }), { label: '已退出', tone: 'retired' })
 })

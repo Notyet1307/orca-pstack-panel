@@ -419,7 +419,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           slice.stage = main && !tier && !gate1 && linked === null && !slice.implementation ?
             null : stageOf(slice, gate1, linked, ready, hasCommit)
           const treeView: WorktreeView = {
-            path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null
+            path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null,
+            reviewDispatches: evidence?.reviewDispatches,
+            reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId
           }
           const rosterJumps = new Map<string, Jump>()
           if (workspace) for (const member of observed) {
@@ -456,14 +458,22 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             if (aligned !== member.key) {
               const entry = liveRoster.get(aligned)
               if (entry) {
+                if (alignedMember.role === 'member' && entry.role !== 'member') {
+                  alignedMember.role = entry.role
+                } else if (alignedMember.role !== 'member' && (entry.role === 'member' || alignedMember.role === 'reviewer')) {
+                  entry.role = alignedMember.role
+                }
                 entry.engine = entry.engine ?? alignedMember.engine
                 entry.model = entry.model ?? alignedMember.model
                 if (entry.since === null && alignedMember.since !== null) entry.since = alignedMember.since
+                if (alignedMember.since === null && entry.since !== null) alignedMember.since = entry.since
                 if (alignedMember.state !== 'unknown') entry.state = alignedMember.state
                 if (jump?.terminalId && entry.jump !== 'terminal') {
                   entry.jump = 'terminal'
                   nextJumps.set(aligned, jump)
                 }
+                const graphNode = next.graph.nodes.find((node) => node.kind === 'member' && node.id === aligned)
+                if (graphNode) graphNode.label = `@${entry.role} · ${entry.label}`
               }
             }
             next.members.push(alignedMember)
