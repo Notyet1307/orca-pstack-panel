@@ -3,29 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Pstack Swarm</title>
   <link rel="stylesheet" href="./panel.css">
 </head>
-<body>
-  <header>
-    <h1>Pstack Swarm</h1>
-    <div class="toolbar">
-      <select id="project" aria-label="选择项目"></select>
-      <button id="refresh" type="button">刷新</button>
-    </div>
-    <div class="toolbar">
-      <select id="run" aria-label="选择运行"></select>
-      <button id="open-canvas" type="button">打开全宽面板</button>
-    </div>
-  </header>
-  <div id="feedback" role="status" class="muted" hidden></div>
-  <aside id="alerts" aria-label="待处理事项" hidden></aside>
-  <nav role="tablist" aria-label="项目进展">
-    <button role="tab" type="button" id="overview" aria-selected="true" aria-controls="content">总览</button>
-    <button role="tab" type="button" id="timeline" aria-selected="false" aria-controls="content" tabindex="-1">轮次流</button>
-    <button role="tab" type="button" id="evidence" aria-selected="false" aria-controls="content" tabindex="-1">证据 &amp; 指标</button>
-  </nav>
-  <main id="content" role="tabpanel" aria-labelledby="overview" tabindex="0"></main>
+<body class="swarm-sidebar">
+  <div class="swarm-shell">
+    <header class="swarm-header">
+      <div class="header-top">
+        <div class="header-title-wrap">
+          <h1 id="swarm-title">Pstack Swarm</h1>
+        </div>
+        <span id="live-pill" class="status-pill"><span class="status-dot"></span><span>Done</span></span>
+      </div>
+      <div class="header-controls">
+        <select id="project" aria-label="选择项目"></select>
+        <select id="run" aria-label="选择运行"></select>
+        <button id="refresh" type="button" class="toolbar-btn">刷新</button>
+        <button id="open-canvas" type="button" class="primary-btn">打开全宽画布</button>
+      </div>
+    </header>
+    <nav class="swarm-tabs" role="tablist" aria-label="Swarm 视图">
+      <button role="tab" type="button" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="content">Overview</button>
+      <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">Board <span id="count-board" class="tab-count"></span></button>
+      <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">Members <span id="count-members" class="tab-count"></span></button>
+      <button role="tab" type="button" id="tab-graph" data-tab="graph" aria-selected="false" aria-controls="content" tabindex="-1">Graph</button>
+    </nav>
+    <div id="feedback" role="status" class="muted" hidden></div>
+    <aside id="alerts" aria-label="待处理事项" hidden></aside>
+    <main id="content" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></main>
+  </div>
   <dialog id="unlock-dialog" aria-labelledby="unlock-heading" aria-describedby="unlock-risk">
     <h2 id="unlock-heading">确认解除熔断</h2>
     <dl id="unlock-target"></dl>

@@ -2,18 +2,18 @@
 
 ## Sub-features
 
-Project-scoped run selection, retired worktrees, task and member attribution, scrubbed mail and review events, and the main editor canvas.
+Project-scoped run selection, Antigravity-style four-tab navigation (`Overview`, `Board`, `Members` with `RETIRED`, `Graph`), inline pixel-art bee avatars (`src/bees.ts`), chronological message feed with safe inline-code pills (`src/safe-text.ts`), interactive Graph timeline playback (`src/graph-state.ts`, `src/graph-svg.ts`) with `Hive` / `Mentions` modes and pure-local SVG export, and synchronized sidebar (`src/panel.html`) + full-width editor canvas (`src/swarm-canvas.html`).
 
 ## How to get to it (user POV)
 
-In the sidebar choose 全部运行 or a specific run, then click 打开全宽面板. The command palette also offers 打开全宽 Swarm 面板. Orca opens the pointer in the local workspace as Pstack Swarm.
+In the sidebar or full-width canvas, choose a project (`跟随` or pinned) and `全部运行` or a specific Run. Click `打开全宽画布` in the sidebar or run `打开全宽 Swarm 面板` from the command palette to open the workspace pointer in Orca's main editor area. Switch across `Overview`, `Board`, `Members`, and `Graph` via click or keyboard arrows (`ArrowLeft`/`ArrowRight`/`Home`/`End`).
 
 ## Driving it with Orca
 
-Run `bash scripts/verify.sh`. The stand-in host exercises the button and command request paths in `src/worker.test.ts`. Check pagination, deleted worktrees, mixed-project mail and exact review metric paths in `src/orchestration.test.ts`. Check the writer against symlink and hard-link targets, tracked files and concurrent opens in `src/canvas.test.ts`. Verify the canvas actor can prepare and consume its own test challenge in `src/unlock.test.ts`.
+Run `bash scripts/verify.sh`. Unit tests in `src/ui.test.ts` run an exhaustive BFS state-machine check on `reduceUiState`, verify zero `innerHTML`/`eval` sinks or external asset URLs across all runtime modules, validate hostile payload neutralization in `src/safe-text.ts`, and verify non-overlapping Graph layouts in both `Mentions` and `Hive` modes. Worker and boundary tests remain in `src/worker.test.ts`, `src/orchestration.test.ts`, `src/canvas.test.ts`, and `src/unlock.test.ts`.
 
-In an approved local install, choose a run in either view and check the other selector updates. Choose a retired run to see its tasks, RETIRED members, board and relationships. Check an active roster entry can navigate to the observed terminal or workspace. Serve the synthetic fixture with `bun .agents/skills/verify/fixtures/panel-server.mjs`. The root is the sidebar and `/canvas` is the full-width page. Use the fixture to exercise cancellation, the confirmation checkbox and reason, current and retired Runs, and safe rendering of message bodies.
+For real rendered verification, serve `.agents/skills/verify/fixtures/panel-server.mjs` with Bun and run `.agents/skills/verify/fixtures/drive-swarm-ui.mjs` followed by `.agents/skills/verify/fixtures/drive-unlock.mjs` in `ego-browser nodejs`. Verify zero horizontal overflow (`scrollWidth <= clientWidth`), zero XSS execution, light/dark contrast across 1100 px canvas and 280 px sidebar, and clean confirmation-only unlock cancellation and submission.
 
 ## Gotchas
 
-The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs. Selecting a Run reads that Run's inbox. Orca's isolated custom editor runs on desktop.
+The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. `Export SVG` serializes only the local SVG DOM via `Blob` + object URL with zero network traffic.
