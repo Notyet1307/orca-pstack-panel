@@ -658,97 +658,161 @@ for (const theme of ['light', 'dark']) {
 
   await page.goto(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)
-  await page.waitForSelector('.situation-card')
-  const sidebarMetrics = await assertCleanLayout(`sidebar-now-${theme}`)
-  assert(sidebarMetrics.scrollHeight <= 760,
-    `sidebar-now-${theme}: first screen must fit 280x760 without vertical scroll (${sidebarMetrics.scrollHeight} > 760)`)
+  await page.waitForSelector('.situation-strip')
+  await page.waitForSelector('.board-post')
+  await assertCleanLayout(`sidebar-board-280-${theme}`)
 
   const sidebarAudit = await page.evaluate(() => {
-    const card = document.querySelector('.situation-card')
-    const cardHeight = card ? Math.round(card.getBoundingClientRect().height) : 0
-    const unlockOnHome = Boolean(document.querySelector('.unlock-offer'))
-    const tabLabels = [...document.querySelectorAll('[role="tab"]')].map((b) => b.textContent?.trim() ?? '')
-    const reportedBadges = [...document.querySelectorAll('[data-task-state="reported"]')].map((el) => ({
-      text: el.textContent?.trim() ?? '',
+    const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
+      tab: b.getAttribute('data-tab'),
+      selected: b.getAttribute('aria-selected')
+    }))
+    const stripEl = document.querySelector('#situation-strip')
+    const stripDisplay = stripEl ? getComputedStyle(stripEl).display : 'none'
+    const inspEl = document.querySelector('#inspector')
+    const inspDisplay = inspEl ? getComputedStyle(inspEl).display : 'none'
+    const openCanvasBtn = document.querySelector('#open-canvas')
+    const unlockVisibleOnHome = [...document.querySelectorAll('.unlock-offer')].some((el) => {
+      const rect = el.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0
+    })
+    const shellText = [
+      document.querySelector('.breadcrumb-actions')?.textContent ?? '',
+      document.querySelector('#live-pill')?.textContent ?? '',
+      document.querySelector('.swarm-tabs')?.textContent ?? '',
+      document.querySelector('.board-mode-seg')?.textContent ?? '',
+      document.querySelector('.strip-btn')?.textContent ?? ''
+    ].join(' ')
+    const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'Pstack', 'Swarm'])
+    const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
+    const neutralOutcomes = [...document.querySelectorAll('.board-post .outcome-pill.is-neutral')].map((el) => ({
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color
     }))
-    const shellText = [
-      document.querySelector('.sidebar-meta-row')?.textContent ?? '',
-      document.querySelector('.sidebar-seg')?.textContent ?? '',
-      document.querySelector('.situation-btn')?.textContent ?? '',
-      ...[...document.querySelectorAll('.sb-heading, .sb-count, .sb-badge, .sb-canvas-btn')].map((el) => el.textContent ?? '')
-    ].join(' ')
-    const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG'])
-    const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
     return {
-      cardHeight,
-      unlockOnHome,
-      tabCount: tabLabels.length,
-      reportedBadges,
-      badEnglish,
-      hasNoise: Boolean(document.querySelector('.goal-card, .stage-nodes, .timeline-card, .team-card, .graph-svg'))
+      tabs,
+      stripDisplay,
+      inspDisplay,
+      hasOpenCanvas: Boolean(openCanvasBtn && !openCanvasBtn.disabled),
+      unlockVisibleOnHome,
+      keyPostCount: document.querySelectorAll('.board-post').length,
+      hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
+        .some((button) => button.textContent === '已截断 · 查看完整内容'),
+      neutralOutcomes,
+      badEnglish
     }
   })
-  assert(sidebarAudit.cardHeight > 0 && sidebarAudit.cardHeight <= 168,
-    `situation card height ${sidebarAudit.cardHeight}px exceeds 168px (${theme})`)
-  assert(!sidebarAudit.unlockOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
-  assert(sidebarAudit.tabCount === 2, `sidebar must have 2 tabs, got ${sidebarAudit.tabCount}`)
-  assert(!sidebarAudit.hasNoise, `sidebar still contains removed noise cards (${theme})`)
+  assert(
+    JSON.stringify(sidebarAudit.tabs) === JSON.stringify([
+      { tab: 'board', selected: 'true' },
+      { tab: 'members', selected: 'false' },
+      { tab: 'graph', selected: 'false' }
+    ]),
+    `sidebar 3-tab structure mismatch (${theme}): ${JSON.stringify(sidebarAudit.tabs)}`
+  )
+  assert(sidebarAudit.stripDisplay !== 'none' && sidebarAudit.inspDisplay === 'none',
+    `280px sidebar must show situation strip and collapse inspector into drawer (${theme}): ${JSON.stringify(sidebarAudit)}`)
+  assert(sidebarAudit.hasOpenCanvas, `sidebar must expose enabled #open-canvas button (${theme})`)
+  assert(!sidebarAudit.unlockVisibleOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
+  assert(sidebarAudit.keyPostCount >= 2 && sidebarAudit.hasTruncatedTag,
+    `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.badEnglish.length === 0, `sidebar shell English leak (${theme}): ${sidebarAudit.badEnglish.join(', ')}`)
-  assert(sidebarAudit.reportedBadges.length === 2, `expected 2 reported task badges (${theme})`)
-  for (const badge of sidebarAudit.reportedBadges) {
-    assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
-    assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
-    assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
+  for (const c of sidebarAudit.neutralOutcomes) {
+    assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
+    assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
   }
-  await capture(`sidebar-now-${theme}`, 280, 760, narrowScale)
+  await capture(`sidebar-board-280-${theme}`, 280, 760, narrowScale)
 
   for (const w of [240, 320, 400, 480]) {
     await setViewport(w, 760)
     await assertCleanLayout(`sidebar-w${w}-${theme}`)
   }
+
+  await setViewport(1024, 760)
+  const wideSidebarCheck = await page.evaluate(() => {
+    const inspEl = document.querySelector('#inspector')
+    return {
+      inspDisplay: inspEl ? getComputedStyle(inspEl).display : 'none',
+      inspWidth: Math.round(inspEl?.getBoundingClientRect().width ?? 0)
+    }
+  })
+  assert(wideSidebarCheck.inspDisplay !== 'none' && Math.abs(wideSidebarCheck.inspWidth - 320) <= 2,
+    `dragging sidebar wide to 1024px must auto-expand 2-column workbench (${theme}): ${JSON.stringify(wideSidebarCheck)}`)
+  await assertCleanLayout(`sidebar-w1024-${theme}`)
+
   await setViewport(280, 760)
+  await page.click('[data-action="strip-inspect-evidence"]', { label: 'open 280px sidebar evidence drawer' })
+  await page.waitForSelector('.inspector-evidence-card')
+  const sidebarDrawerAudit = await page.evaluate(() => {
+    const insp = document.querySelector('#inspector')
+    return {
+      openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+      inspWidth: Math.round(insp?.getBoundingClientRect().width ?? 0),
+      rows: document.querySelectorAll('.inspector-evidence-card .inspector-dl dt').length,
+      hasUnlock: Boolean(document.querySelector('.inspector-evidence-actions .unlock-offer')),
+      hasOpenCanvasLink: Boolean(document.querySelector('[data-action="inspector-open-canvas"]')),
+      hasBack: Boolean(document.querySelector('[data-action="inspector-back"]'))
+    }
+  })
+  assert(
+    sidebarDrawerAudit.openClass && sidebarDrawerAudit.inspWidth <= 280 &&
+      sidebarDrawerAudit.rows === 5 && sidebarDrawerAudit.hasUnlock &&
+      sidebarDrawerAudit.hasOpenCanvasLink && sidebarDrawerAudit.hasBack,
+    `280px sidebar evidence drawer check failed (${theme}): ${JSON.stringify(sidebarDrawerAudit)}`
+  )
+  await assertCleanLayout(`sidebar-drawer-280-${theme}`)
+  await capture(`sidebar-drawer-280-${theme}`, 280, 760, narrowScale)
 
-  await page.click('[data-action="inspect-evidence"]', { label: 'open sidebar evidence subview' })
-  await page.waitForSelector('.evidence-card')
-  const evidenceAudit = await page.evaluate(() => ({
-    rows: document.querySelectorAll('.evidence-dl dt').length,
-    hasUnlock: Boolean(document.querySelector('.evidence-actions .unlock-offer')),
-    hasBack: Boolean(document.querySelector('.back-btn'))
-  }))
-  assert(evidenceAudit.rows === 5 && evidenceAudit.hasUnlock && evidenceAudit.hasBack,
-    `evidence subview check failed (${theme}): ${JSON.stringify(evidenceAudit)}`)
-  await assertCleanLayout(`sidebar-evidence-${theme}`)
-  await capture(`sidebar-evidence-${theme}`, 280, 760, narrowScale)
-
-  await page.click('.back-btn', { label: 'return to sidebar now view' })
-  await page.waitForSelector('.situation-card')
-
-  await page.click('#tab-board', { label: 'open sidebar handoffs tab' })
-  await page.waitForSelector('.sb-post')
-  const handoffAudit = await page.evaluate(() => {
-    const keyCount = document.querySelectorAll('.sb-post').length
-    const hasTruncatedTag = [...document.querySelectorAll('.sb-post button')]
-      .some((button) => button.textContent === '已截断 · 查看完整内容')
-    const neutralOutcomes = [...document.querySelectorAll('.sb-post .sb-badge.is-neutral')].map((el) => ({
+  await page.click('[data-action="inspector-back"]', { label: 'view task list inside 280px sidebar drawer' })
+  await page.waitForSelector('.inspector-task-row')
+  const sidebarReportedBadges = await page.evaluate(() =>
+    [...document.querySelectorAll('.inspector-task-row [data-task-state="reported"]')].map((el) => ({
+      text: el.textContent?.trim() ?? '',
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color
     }))
-    return { keyCount, hasTruncatedTag, neutralOutcomes }
-  })
-  assert(handoffAudit.keyCount >= 2 && handoffAudit.hasTruncatedTag,
-    `sidebar handoffs check failed (${theme}): ${JSON.stringify(handoffAudit)}`)
-  for (const c of handoffAudit.neutralOutcomes) {
-    assertNotGreenRgb(c.bg, `handoff neutral badge bg (${theme})`)
-    assertNotGreenRgb(c.fg, `handoff neutral badge fg (${theme})`)
+  )
+  assert(sidebarReportedBadges.length === 2, `expected 2 reported task badges in sidebar drawer (${theme})`)
+  for (const badge of sidebarReportedBadges) {
+    assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
+    assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
+    assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
   }
-  await assertCleanLayout(`sidebar-handoffs-${theme}`)
-  await capture(`sidebar-handoffs-${theme}`, 280, 760, narrowScale)
 
-  await page.click('.handoff-mode-bar .seg-btn:last-child', { label: 'switch to all handoffs' })
-  const allCount = await page.evaluate(() => document.querySelectorAll('.sb-post').length)
-  assert(allCount === 5, `expected 5 total handoffs, got ${allCount}`)
+  await page.press('body', 'Escape')
+  const sidebarEscAudit = await page.evaluate(() => ({
+    openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+    focusRestored: document.activeElement === document.querySelector('[data-action="strip-inspect-evidence"]')
+  }))
+  assert(!sidebarEscAudit.openClass && sidebarEscAudit.focusRestored,
+    `280px sidebar drawer Esc close & focus restore failed (${theme}): ${JSON.stringify(sidebarEscAudit)}`)
+
+  await page.click('#tab-members', { label: 'open 280px sidebar Members & Worktrees tab' })
+  await page.waitForSelector('.worktree-card')
+  await assertCleanLayout(`sidebar-members-280-${theme}`)
+  await capture(`sidebar-members-280-${theme}`, 280, 760, narrowScale)
+
+  await page.click('#tab-graph', { label: 'open 280px sidebar Graph tab' })
+  await page.waitForSelector('.graph-svg')
+  const sidebarGraphAudit = await page.evaluate(() => ({
+    controlsHeight: Math.round(document.querySelector('.graph-controls')?.getBoundingClientRect().height ?? 0),
+    moreVisible: getComputedStyle(document.querySelector('.graph-more-btn')).display !== 'none',
+    openCanvasHint: getComputedStyle(document.querySelector('.graph-open-canvas-btn')).display !== 'none'
+  }))
+  assert(
+    sidebarGraphAudit.controlsHeight <= 44 && sidebarGraphAudit.moreVisible && sidebarGraphAudit.openCanvasHint,
+    `280px sidebar Graph toolbar check failed (${theme}): ${JSON.stringify(sidebarGraphAudit)}`
+  )
+  await page.click('.graph-more-btn', { label: 'open 280px Graph options popover' })
+  await assertCleanLayout(`sidebar-graph-popover-280-${theme}`)
+  await page.press('body', 'Escape')
+  await assertCleanLayout(`sidebar-graph-280-${theme}`)
+  await capture(`sidebar-graph-280-${theme}`, 280, 760, narrowScale)
+
+  await page.click('#tab-board', { label: 'return to board tab for all handoffs check' })
+  await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch sidebar board to all handoffs' })
+  const allCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
+  assert(allCount === 5, `expected 5 total handoffs in sidebar, got ${allCount}`)
 
   await page.evaluate(() => {
     const nonPstack = structuredClone(snapshot)

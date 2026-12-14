@@ -12,21 +12,24 @@ for (const theme of ['light', 'dark']) {
   await viewport(1)
   const scale = 280 / await page.evaluate(() => innerWidth)
   if (scale !== 1) await viewport(scale)
-  await page.waitForSelector('[data-action="inspect-evidence"]')
+  await page.waitForSelector('[data-action="strip-inspect-evidence"]')
   const home = await page.evaluate(() => ({
-    unlockOnHome: Boolean(document.querySelector('.unlock-offer')),
-    situation: document.querySelector('.situation-title')?.textContent ?? '',
+    unlockVisibleOnHome: [...document.querySelectorAll('.unlock-offer')].some((el) => {
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }),
+    situation: document.querySelector('#situation-strip')?.textContent ?? '',
     width: innerWidth
   }))
-  assert(!home.unlockOnHome && home.situation.includes('已熔断') && home.width === 280, 'sidebar home must route unlock via evidence subview')
-  await page.click('[data-action="inspect-evidence"]', { label: 'open evidence subview' })
-  await page.waitForSelector('.evidence-actions .unlock-offer')
-  await page.click('.evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
+  assert(!home.unlockVisibleOnHome && home.situation.includes('已熔断') && home.width === 280, 'sidebar home must route unlock via evidence drawer')
+  await page.click('[data-action="strip-inspect-evidence"]', { label: 'open evidence drawer' })
+  await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
+  await page.click('.inspector-evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.press('#unlock-reason', 'Escape')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
-  await page.click('.evidence-actions .unlock-offer', { label: 'reopen synthetic unlock dialog' })
+  await page.click('.inspector-evidence-actions .unlock-offer', { label: 'reopen synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
   assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')

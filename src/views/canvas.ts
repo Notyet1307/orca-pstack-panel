@@ -18,11 +18,12 @@ import {
   reconcileKeyedChildren,
   renderReviewExcerpts,
   renderVerifySummary,
+  resolveEffectiveTaskState,
+  resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
   sliceName,
   sliceReviewHistory,
   sliceStatus,
-  taskStateBadge,
   visibleSlices
 } from './format.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
@@ -30,6 +31,7 @@ import type { SwarmSurfaceConfig } from './surface.ts'
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
   defaultTab: 'board',
+  canOpenCanvas: false,
   noProjectMessage: '请从上方或右侧栏选择本机 Git 项目。'
 }
 
@@ -283,7 +285,8 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
   const tasks = ctx.snapshot.tasks
   const roster = normalizedRoster(ctx.snapshot)
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const reportedCount = tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
+  const taskBadges = new Map(tasks.map((t) => [t.id, resolveEffectiveTaskState(t, tasks, roster)]))
+  const reportedCount = tasks.filter((t) => taskBadges.get(t.id)?.kind === 'reported').length
   state.taskCountEl!.textContent = tasks.length ? `${reportedCount} / ${tasks.length} 已回报` : '暂无派工'
 
   if (!tasks.length) {
@@ -298,7 +301,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
     const activeIds = new Set<string>()
     for (const task of tasks) {
       activeIds.add(task.id)
-      const badge = taskStateBadge(task)
+      const badge = taskBadges.get(task.id)!
       const selected = ctx.boardTaskFilter?.id === task.id
       const subText = taskMetaText(ctx, task, rosterByKey)
       let entry = state.taskRows.get(task.id)
@@ -392,7 +395,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     history: history.map((h) => [h.id, h.desc.code, h.desc.label, h.at]),
     decisions: decisionRows,
     decisionTotal: slice.decisions,
-    sliceKeys: slices.map((s) => [s.key, s.label])
+    sliceKeys: slices.map((s) => [s.key, s.label]),
+    canOpenCanvas: ctx.canOpenCanvas,
+    availability: ctx.snapshot.availability
   })
   if (state.mode === 'evidence' && state.evidenceSig === nextSig && inspectorEl.childNodes.length > 0) {
     return
@@ -527,7 +532,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   card.append(decisionsSection)
 
   const unlock = ctx.unlock.offer(slice)
-  if (unlock || slice.reportRef) {
+  if (unlock || slice.reportRef || ctx.canOpenCanvas) {
     const actions = element('div', undefined, 'inspector-actions inspector-evidence-actions')
     if (unlock) actions.append(unlock)
     if (slice.reportRef) {
@@ -535,6 +540,14 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       report.type = 'button'
       report.addEventListener('click', () => void ctx.openReport(slice.key))
       actions.append(report)
+    }
+    if (ctx.canOpenCanvas) {
+      const fullBtn = element('button', '在全宽画布中核对 →', 'sb-canvas-btn')
+      fullBtn.type = 'button'
+      fullBtn.dataset.action = 'inspector-open-canvas'
+      fullBtn.disabled = ctx.snapshot.availability !== 'ready'
+      fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey: slice.key, tab: 'board', detail: true }))
+      actions.append(fullBtn)
     }
     card.append(actions)
   }
@@ -589,10 +602,7 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   stripEl.hidden = false
   const situation = pickPrimarySituation(ctx.snapshot)
   const pill = headerStatus(ctx.snapshot)
-  const slices = visibleSlices(ctx.snapshot)
-  const slice = (situation.slice && slices.some((s) => s.key === situation.slice!.key) ? situation.slice : null) ??
-    slices[0] ??
-    null
+  const slice = resolveSituationTargetSlice(ctx.snapshot, situation)
   const sliceKey = slice?.key ?? null
   const worktreeLabel = slice?.label ??
     (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??

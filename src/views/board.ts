@@ -22,7 +22,8 @@ import {
   postDetailControl,
   postReference,
   reconcileKeyedChildren,
-  taskStateBadge,
+  resolveEffectiveTaskState,
+  resolveSituationTargetSlice,
   visibleSlices
 } from './format.ts'
 import type { BoardMemberFilter } from './format.ts'
@@ -112,9 +113,10 @@ function hasActiveBoardFilters(ctx: SwarmViewContext): boolean {
 
 function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   const situation = pickPrimarySituation(ctx.snapshot)
+  const roster = normalizedRoster(ctx.snapshot)
   const taskFilter = ctx.boardTaskFilter
   const filteredTask = taskFilter ? ctx.snapshot.tasks.find((t) => t.id === taskFilter.id) ?? null : null
-  const filteredTaskBadge = filteredTask ? taskStateBadge(filteredTask) : null
+  const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster) : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
   const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked')
@@ -129,6 +131,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     taskBadgeLabel: filteredTaskBadge?.label ?? null,
     taskBadgeTone: filteredTaskBadge?.tone ?? null,
     primaryIsBlocking,
+    canOpenCanvas: ctx.canOpenCanvas,
     kind: situation.kind,
     tone: situation.tone,
     title: situation.title,
@@ -142,8 +145,8 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (mount.situationSig === nextSig && mount.situationHost.childNodes.length > 0) return
   mount.situationSig = nextSig
 
-  if (showTaskBanner && filteredTask) {
-    const badge = taskStateBadge(filteredTask)
+  if (showTaskBanner && filteredTask && filteredTaskBadge) {
+    const badge = filteredTaskBadge
     const card = element('section', undefined, `canvas-situation-card is-${badge.tone}`)
     card.dataset.situationKind = 'task-filter'
     card.dataset.tone = badge.tone
@@ -158,6 +161,21 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     main.append(element('p', filteredTask.summary || '正在查看该派工相关的交接与回报记录。', 'canvas-situation-body'))
 
     const actions = element('div', undefined, 'canvas-situation-actions')
+    if (ctx.canOpenCanvas) {
+      const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+      const owner = filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
+        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))
+      const openFullBtn = element('button', '在全宽画布中查看', 'toolbar-btn')
+      openFullBtn.type = 'button'
+      openFullBtn.dataset.action = 'task-open-canvas'
+      openFullBtn.addEventListener('click', () => void ctx.openCanvas({
+        taskId: filteredTask.id,
+        sliceKey: owner?.slice ?? null,
+        tab: 'board',
+        detail: false
+      }))
+      actions.append(openFullBtn)
+    }
     const backBtn = element('button', primaryIsBlocking ? '回到当前阻塞' : '清除派工筛选', primaryIsBlocking ? 'primary-btn' : 'toolbar-btn')
     backBtn.type = 'button'
     backBtn.dataset.action = 'clear-task-filter'
@@ -206,10 +224,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   }
   if (metaRow.childNodes.length > 0) main.append(metaRow)
 
-  const strictOwnership = situation.kind !== 'idle' && situation.kind !== 'retired'
-  const targetSliceKey = strictOwnership
-    ? (situation.slice?.key ?? null)
-    : (situation.slice?.key ?? visibleSlices(ctx.snapshot)[0]?.key ?? null)
+  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
 
   const actions = element('div', undefined, 'canvas-situation-actions')
   const inspectBtn = element('button', '核对证据', 'primary-btn')

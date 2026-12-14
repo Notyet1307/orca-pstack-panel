@@ -1,25 +1,35 @@
-const task = await taskSpace(SPACE)
-const page = task.page('p1')
+const task = SPACE === null ? await taskSpace('Pstack evidence proof') : await taskSpace(SPACE)
+const page = (await task.pages())[0] ?? task.page('p1')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
+const setViewport = async (width, height) => {
+  const apply = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
+    width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: 1, mobile: false
+  })
+  await apply(1)
+  const scale = width / await page.evaluate(() => innerWidth)
+  if (Math.abs(scale - 1) > 0.01) await apply(scale)
+}
 const load = async (scenario, canvas = false) => {
   await page.goto(URL + (canvas ? 'canvas' : '') + '?scenario=' + scenario)
+  await setViewport(canvas ? 1280 : 280, 760)
   await page.waitForFunction(() => !document.querySelector('#refresh').disabled && Boolean(document.querySelector('#content').textContent))
 }
 const text = (selector) => page.evaluate((selector) => document.querySelector(selector)?.textContent ?? '', selector)
 
 await load('quota')
-await page.click('[data-action="inspect-evidence"]')
-const evidence = await text('.evidence-card')
+await page.click('[data-action="strip-inspect-evidence"]')
+await page.waitForSelector('.inspector-evidence-card')
+const evidence = await text('.inspector-evidence-card')
 assert(evidence.includes('面板验证 · 退出码 0 · 耗时 42 ms') &&
   evidence.includes('先复核工作树归属与当前 HEAD。') && evidence.includes('只打开当前项目报告'), 'sidebar evidence excerpts')
-await page.click('.evidence-actions button:text-is("打开终审报告")')
+await page.click('.inspector-evidence-actions button:text-is("打开终审报告")')
 assert(await page.evaluate(() => window.proof.reports === 1), 'report opened using slice key and revision')
-await page.click('.evidence-actions .unlock-offer')
+await page.click('.inspector-evidence-actions .unlock-offer')
 await page.waitForSelector('#unlock-dialog[open]')
 const unlock = await text('#unlock-target')
 assert(unlock.includes('已用 1 / 2 次，剩余 1 次') && unlock.includes('先复核工作树归属与当前 HEAD。'), 'unlock quota and failure reason')
 await page.click('#unlock-cancel')
-await page.click('.evidence-actions .sb-canvas-btn')
+await page.click('[data-action="inspector-open-canvas"]')
 await load('quota', true)
 await page.waitForSelector('.inspector-evidence-card')
 assert((await text('.inspector-evidence-card')).includes('演示工作树'), 'canvas consumed sidebar evidence intent')
@@ -29,7 +39,13 @@ assert(passed.includes('隐含决策沿用当前工作树归属。') && passed.i
   passed.includes('独立验证 · 已执行'), 'structured L3 pass evidence')
 
 await load('long')
-await page.click('.sb-task-row[data-task-id="task-1"]')
+await page.click('[data-action="strip-inspect-evidence"]')
+await page.waitForSelector('[data-action="inspector-back"]')
+await page.click('[data-action="inspector-back"]')
+await page.waitForSelector('.inspector-task-row[data-task-id="task-1"]')
+await page.click('.inspector-task-row[data-task-id="task-1"]')
+await page.waitForSelector('[data-action="task-open-canvas"]')
+await page.click('[data-action="task-open-canvas"]')
 await load('long', true)
 await page.waitForSelector('[aria-label^="清除派工筛选"]')
 assert((await text('#content')).includes('像素小蜜蜂与四视图 UI 组件'), 'canvas consumed sidebar task intent')
@@ -61,9 +77,11 @@ for (const [scenario, expected] of scenarios) {
   const body = await text('body')
   assert(body.includes(expected), scenario + ' missing ' + expected)
   if (scenario === 'unknown-quota') {
-    await page.click('[data-action="inspect-evidence"]')
+    await page.click('[data-action="strip-inspect-evidence"]')
+    await page.waitForSelector('.inspector-evidence-card')
     assert(await page.evaluate(() => document.querySelector('.unlock-offer')?.disabled === true &&
-      document.querySelector('.evidence-card').textContent.includes('缺：阻塞项摘要')), 'unknown quota blocks unlock')
+      document.querySelector('.inspector-evidence-card').textContent.includes('缺：阻塞项摘要')), 'unknown quota blocks unlock')
   }
 }
+await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 console.log({taskSpaceId:task.spaceId, scenarios:[...scenarios.keys()], evidence, unlock, detailListItems:detail.list})

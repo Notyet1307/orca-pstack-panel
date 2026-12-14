@@ -22,6 +22,8 @@ export {
   playbackTimerSignature,
   postMatchesMemberFilter,
   postReference,
+  resolveEffectiveTaskState,
+  resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
   sliceReviewHistory,
   sliceStatus,

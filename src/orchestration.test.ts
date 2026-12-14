@@ -312,3 +312,43 @@ test('task summaries use the latest scoped progress or completion and strip disp
   ])
   assert.doesNotMatch(JSON.stringify(view), /msg_a1b2c3d4e5f6|task_1234abcdefed|structworker_abc|worker_report|private\.md|filesModified/)
 })
+
+test('worker.md preamble task_title falls back to clean Markdown heading or sentence from spec', async () => {
+  const id = 'run_preambles'
+  const tasks = [
+    {
+      id: 'task_goal_heading',
+      task_title: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.',
+      spec: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.\n\n## 任务目标（Issue #10 · L2：修复已救援任务误报受阻）\n\n在独立子工作树完成修复。',
+      status: 'running'
+    },
+    {
+      id: 'task_md_heading',
+      task_title: 'Read /Users/fixture/ops/official-pstack/build/skills/poteto-mode/worker.md before anything else.',
+      spec: 'Read /Users/fixture/ops/official-pstack/build/skills/poteto-mode/worker.md before anything else.\n\n### 修复右侧栏工作台\n补充回归验证。',
+      status: 'completed'
+    },
+    {
+      id: 'task_empty_fallback',
+      task_title: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.',
+      spec: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.',
+      status: 'pending'
+    }
+  ]
+  const workers = tasks.map((task) => worker(id, main, task.id.slice('task_'.length)))
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { workers, scope: { source: 'all' }, page: { total: workers.length } }
+    if (query.kind === 'runs') return { runs: [{ id }] }
+    if (query.kind === 'run') return { run: { id, coordinator_handle: 'coordinator' } }
+    if (query.kind === 'gates') return { runId: id, gates: [] }
+    if (query.kind === 'tasks') return { runId: id, tasks }
+    throw new Error('unexpected CLI query')
+  }, project, signal)
+  const view = swarmView(data, id, new Map(), parseMetrics(null), new Map(), key, true)
+  assert.deepEqual(view.tasks.map((t) => t.title), [
+    'Issue #10 · L2：修复已救援任务误报受阻',
+    '修复右侧栏工作台',
+    '任务'
+  ])
+  assert.doesNotMatch(JSON.stringify(view), /worker\.md|before anything else|\/Users/)
+})

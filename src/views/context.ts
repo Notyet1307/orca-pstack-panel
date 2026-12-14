@@ -15,6 +15,7 @@ export type DrawerFocusTarget = {
 
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId
+  readonly canOpenCanvas: boolean
   snapshot: Snapshot
   ui: UiState
   readonly contentEl: HTMLElement
@@ -28,9 +29,6 @@ export type SwarmViewContext = {
   boardMemberFilter: BoardMemberFilter | null
   boardTaskFilter: { id: string; label: string } | null
   boardKindFilter: BoardKindFilter
-  sidebarEvidenceSlice: string | null
-  sidebarTasksExpanded: boolean
-  sidebarHandoffMode: 'key' | 'all'
   inspectorMode: 'default' | 'evidence'
   inspectorSliceKey: string | null
   inspectorDrawerOpen: boolean

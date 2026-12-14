@@ -6,7 +6,7 @@ Collapsing a worktree retains its current stage. A coordinator can open a timed 
 
 ## How to get to it (user POV)
 
-Choose Pstack Swarm while the same project's primary worktree is focused. On the 280 px sidebar, open `核对证据` from the circuit situation card and select `申请解锁` inside the evidence subview (or directly from the full-width canvas alert banner). The dialog gives the project, worktree, full HEAD and the consequence of resetting the failure streak.
+Choose Pstack Swarm while the same project's primary worktree is focused. On the 280 px sidebar, open `核对证据` from the circuit situation strip to slide out the evidence drawer and select `申请解除熔断` inside the evidence actions (or from the full-width canvas inspector). The dialog gives the project, worktree, full HEAD and the consequence of resetting the failure streak.
 
 ## Driving it with Orca
 

@@ -193,13 +193,26 @@ function graphOf(roster: RosterMember[], tasks: SwarmTask[], posts: BoardPost[])
   }
 }
 
+const PREAMBLE_LINE = /^(?:\[Task\]|={3}\s*TASK\s*={3}|---+|Read\s+.*(?:\.agents\/|AGENTS\.md|CLAUDE\.md|worker\.md|SKILL\.md|before anything else)|(?:请)?先(?:阅读|读|查看).*?(?:AGENTS\.md|CLAUDE\.md|\.agents\/|worker\.md|SKILL\.md))/i
+
+function cleanTaskLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^(?:#{1,6}\s*|[-*>]\s+)/, '')
+    .replace(/^\[Task\]\s*/i, '')
+    .trim()
+}
+
 function taskAction(value: unknown): string {
   if (typeof value !== 'string') return ''
   const text = value.replace(/^\s*(?:\[Task\]|={3}\s*TASK\s*={3})\s*/i, '')
-  const goal = /^#{1,6}\s*(?:任务目标|Task objective).*$/im.exec(text)
+  const goal = /^#{1,6}\s*(?:任务目标|Task objective)(.*)$/im.exec(text)
+  if (goal) {
+    const inlineGoal = goal[1].trim().replace(/^[（(:：\-—\s]+/, '').replace(/[）)\s]+$/, '').trim()
+    if (inlineGoal && !PREAMBLE_LINE.test(inlineGoal)) return inlineGoal
+  }
   const lines = (goal ? text.slice(goal.index + goal[0].length) : text).split(/\r?\n/)
-  return lines.map((line) => line.trim().replace(/^(?:#{1,6}|[-*])\s+/, '').replace(/^\[Task\]\s*/i, ''))
-    .find((line) => line && !/^(?:\[Task\]|={3}\s*TASK\s*={3}|---+|Read\s+.*(?:\.agents\/|AGENTS\.md)|(?:请)?先(?:阅读|读|查看).*?(?:AGENTS\.md|\.agents\/))/i.test(line)) ?? ''
+  return lines.map(cleanTaskLine).find((line) => line && !PREAMBLE_LINE.test(line)) ?? ''
 }
 
 function firstSentence(value: unknown) {
@@ -286,7 +299,7 @@ export function swarmView(
       const state = publicLabel(task.status, 'unknown')
       const completedAt = timestamp(task.completed_at)
       const action = taskAction(task.spec) || taskAction(task.summary)
-      const title = taskAction(taskTitle(task)) || action
+      const title = taskAction(taskTitle(task)) || firstSentence(action)
       const complete = taskOutcome({ state, completedAt }) !== 'active'
       const message = runPosts.find((post) => post.taskId === id && (complete ? post.type === 'worker_done'
         : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
