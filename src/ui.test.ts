@@ -92,7 +92,7 @@ test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invaria
 
 test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks or external URLs', async () => {
   const dir = new URL('.', import.meta.url).pathname
-  const entries = (await readdir(dir)).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
+  const entries = (await readdir(dir, { recursive: true })).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
   const forbidden = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\s*\(|new\s+Function)\b/
   const svgNsAllowed = /^https?:\/\/www\.w3\.org\/2000\/svg$/
   for (const name of entries) {
