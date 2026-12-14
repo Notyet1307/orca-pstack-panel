@@ -195,6 +195,7 @@ export function renderBoardFeed(ctx: SwarmViewContext, host: HTMLElement, roster
         verdict: post.outcome,
         reasonCode: post.reasonCode,
         round: post.round,
+        head: post.head,
         tamperKind: post.tamperKind,
         unlock: post.unlock
       })

@@ -209,6 +209,26 @@ for (const theme of ['light', 'dark']) {
     await page.waitForSelector('.board-post')
     const taskBoardCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
     assert(taskBoardCount === 2, `expected 2 posts bound to task-1 via post.taskId, got ${taskBoardCount}`)
+
+    const searchFocusKept = await page.evaluate(() => {
+      const input = document.querySelector('.search-input')
+      input.focus()
+      window.pushStatusOnlySnapshot()
+      return document.activeElement === input
+    })
+    assert(searchFocusKept, 'Board search input lost focus on background snapshot push')
+
+    await page.click('#tab-graph', { label: 'test Graph playback under rapid status pushes' })
+    await page.waitForSelector('.ctrl-play')
+    await page.click('.ctrl-play', { label: 'start Graph replay' })
+    await page.evaluate(async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await new Promise((r) => setTimeout(r, 300))
+        window.pushStatusOnlySnapshot()
+      }
+    })
+    const advanced = await page.evaluate(() => Number(document.querySelector('.graph-scrubber')?.value ?? '0'))
+    assert(advanced >= 1, `Graph replay starved under status-only pushes (cursor=${advanced})`)
   }
 
   await page.goto(`${URL}?theme=${theme}`)

@@ -66,6 +66,7 @@ function postSummaryLine(post: BoardPost): string {
       verdict: post.outcome,
       reasonCode: post.reasonCode,
       round: post.round,
+      head: post.head,
       tamperKind: post.tamperKind,
       unlock: post.unlock
     })
@@ -125,10 +126,8 @@ function renderSidebarNow(ctx: SwarmViewContext) {
       const moreBtn = element('button', `另有 ${situation.otherCount} 项待处理 →`, 'sb-inline-link')
       moreBtn.type = 'button'
       moreBtn.addEventListener('click', () => {
-        const slices = visibleSlices(ctx.snapshot)
-        const nextSlice = slices.find((s) => s.key !== targetSliceKey) ?? slices[0]
-        if (nextSlice) {
-          ctx.sidebarEvidenceSlice = nextSlice.key
+        if (situation.nextPendingSliceKey) {
+          ctx.sidebarEvidenceSlice = situation.nextPendingSliceKey
           ctx.renderActiveTab()
         } else {
           void ctx.openCanvas()
@@ -314,11 +313,15 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
     pill.dataset.tone = rTone
     dd.append(pill)
     if (slice.lastRound) {
+      const roundHead = slice.lastRound.head ?? slice.receiptHead
       const desc = describeReviewState({
         status: slice.lastRound.status,
         verdict: slice.lastRound.verdict,
         reasonCode: slice.lastRound.reasonCode,
         round: slice.lastRound.round,
+        head: roundHead,
+        currentHead: slice.head,
+        stale: slice.crossReview === 'stale',
         unlockLimit: slice.unlockLimit
       })
       const roundPrefix = slice.lastRound.round !== null ? `第 ${slice.lastRound.round} 轮 · ` : ''
@@ -420,6 +423,7 @@ function renderSidebarHandoffs(ctx: SwarmViewContext) {
           verdict: post.outcome,
           reasonCode: post.reasonCode,
           round: post.round,
+          head: post.head,
           tamperKind: post.tamperKind,
           unlock: post.unlock
         })

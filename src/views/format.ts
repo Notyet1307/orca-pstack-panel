@@ -114,6 +114,9 @@ export type ReviewStateInput = {
   verdict?: string | null
   reasonCode?: string | null
   round?: number | null
+  head?: string | null
+  currentHead?: string | null
+  stale?: boolean
   tamperKind?: string | null
   unlock?: CircuitReset | null
   unlockLimit?: number | null
@@ -255,7 +258,20 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   ['VERIFIED/PASS', {
     code: 'VERIFIED/PASS',
     label: '终审已通过',
-    detail: () => '当前 HEAD 已通过独立跨家族终审核验',
+    detail: (input) => {
+      const stale = input.stale === true || Boolean(input.currentHead && input.head && input.head !== input.currentHead)
+      if (stale) {
+        return input.head
+          ? `旧提交 ${input.head} 曾通过终审，当前 HEAD 需重新终审`
+          : '旧提交曾通过终审，当前 HEAD 需重新终审'
+      }
+      if (input.currentHead && input.head && input.head === input.currentHead) {
+        return '当前 HEAD 已通过独立跨家族终审核验'
+      }
+      return input.head
+        ? `提交 ${input.head} 已通过独立跨家族终审核验`
+        : '该轮已通过独立跨家族终审核验'
+    },
     tone: 'pass',
     countsForBreaker: false,
     isVoid: false
@@ -295,11 +311,13 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
       isVoid: false
     }
   }
+  const isStalePass = entry.code === 'VERIFIED/PASS' &&
+    (input.stale === true || Boolean(input.currentHead && input.head && input.head !== input.currentHead))
   return {
     code: entry.code,
-    label: entry.label,
+    label: isStalePass ? '旧 HEAD 曾通过' : entry.label,
     detail: entry.detail(input),
-    tone: entry.tone,
+    tone: isStalePass ? 'warn' : entry.tone,
     countsForBreaker: entry.countsForBreaker,
     isVoid: entry.isVoid
   }
@@ -407,15 +425,16 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: '审核中', tone: 'active', done: 4, total }
   if (slice.stage === 3) {
-    const verifiedPass = slice.crossReview === 'pass' && slice.verify === 'pass'
-    return {
-      label: slice.crossReview === 'pass' ? '终审已通过' : '终审中',
-      tone: verifiedPass ? 'pass' : 'active',
-      done: slice.crossReview === 'pass' ? 4 : 3,
-      total
+    if (slice.crossReview === 'pass') {
+      const verifiedPass = slice.verify === 'pass'
+      return { label: '终审已通过', tone: verifiedPass ? 'pass' : 'active', done: 4, total }
     }
+    if (slice.crossReview === 'pending') {
+      return { label: '终审中', tone: 'active', done: 3, total }
+    }
+    return { label: '待终审', tone: 'active', done: 3, total }
   }
-  if (slice.stage === 2) return { label: '待终审', tone: 'active', done: 2, total }
+  if (slice.stage === 2) return { label: '待验证', tone: 'active', done: 2, total }
   if (slice.stage === 1) return { label: '进行中', tone: 'active', done: 1, total }
   if (slice.stage === 0) return { label: '待 Gate 1', tone: 'warn', done: 0, total }
   return { label: '空闲', tone: 'idle', done: 0, total }
@@ -432,6 +451,7 @@ export type SituationKind =
   | 'stale-head'
   | 'gate1'
   | 'gate2'
+  | 'blocked'
   | 'active'
   | 'idle'
   | 'retired'
@@ -443,6 +463,7 @@ export type PrimarySituation = {
   body: string
   sourceLine: string | null
   slice: Slice | null
+  nextPendingSliceKey: string | null
   postId: string | null
   otherCount: number
   externalAlertCount: number
@@ -513,6 +534,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (pending.length > 0) {
     const top = pending[0]
     const otherCount = Math.max(0, pending.length - 1)
+    const nextPendingSliceKey = pending[1]?.slice.key ?? null
     const slice = top.slice
     const head = slice.head ?? 'HEAD 未知'
     const refPost = findLatestSlicePost(posts, slice.key, top.kind === 'circuit' || top.kind === 'review-fail' || top.kind === 'stale-head')
@@ -523,7 +545,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         : slice.failuresLowerBound !== null
           ? `连续至少 ${slice.failuresLowerBound} 轮终审未通过`
           : '连续终审失败已达熔断阈值'
-      const roundDesc = slice.lastRound ? describeReviewState(slice.lastRound) : null
+      const roundDesc = slice.lastRound ? describeReviewState({ ...slice.lastRound, currentHead: slice.head }) : null
       const body = roundDesc
         ? roundDesc.label === '终审未通过'
           ? `${failText}，请核对证据后决定下一步。`
@@ -543,6 +565,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
+        nextPendingSliceKey,
         postId: refPost?.id ?? null,
         otherCount,
         externalAlertCount
@@ -550,7 +573,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'review-fail') {
-      const roundDesc = slice.lastRound ? describeReviewState(slice.lastRound) : null
+      const roundDesc = slice.lastRound ? describeReviewState({ ...slice.lastRound, currentHead: slice.head }) : null
       const streak = slice.failures !== null ? `（连续 ${slice.failures} / ${CIRCUIT_LIMIT} 轮）` : ''
       const body = roundDesc
         ? `${roundDesc.detail}${streak}`
@@ -571,6 +594,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
+        nextPendingSliceKey,
         postId: refPost?.id ?? null,
         otherCount,
         externalAlertCount
@@ -594,6 +618,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
+        nextPendingSliceKey,
         postId: refPost?.id ?? null,
         otherCount,
         externalAlertCount
@@ -620,6 +645,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
+        nextPendingSliceKey,
         postId: refPost?.id ?? null,
         otherCount,
         externalAlertCount
@@ -634,6 +660,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body: 'L3 变更尚未确认三行边界与方案，请确认后再推进实现。',
         sourceLine: ['L3', head, snapshot.at !== null ? formatClock(snapshot.at, now) : null].filter(Boolean).join(' · '),
         slice,
+        nextPendingSliceKey,
         postId: refPost?.id ?? null,
         otherCount,
         externalAlertCount
@@ -655,6 +682,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         ciEvent?.at !== null && ciEvent?.at !== undefined ? formatClock(ciEvent.at, now) : null
       ].filter(Boolean).join(' · '),
       slice,
+      nextPendingSliceKey,
       postId: refPost?.id ?? null,
       otherCount,
       externalAlertCount
@@ -663,12 +691,45 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
   const roster = normalizedRoster(snapshot)
   const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
+  const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
   const activeTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'active')
+  const blockedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'blocked')
   const activeSlices = visibleSlices(snapshot).filter((s) => !s.main && s.stage !== null)
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
   const isRetiredRun = selectedRun?.retired === true ||
-    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && activeTasks.length === 0)
+    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0)
+
+  if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
+    const blockedTask = blockedTasks[0] ?? null
+    const blockedMember = blockedMembers[0] ?? null
+    const targetSlice = (blockedMember ? visibleSlices(snapshot).find((s) => s.key === blockedMember.slice) : null) ??
+      visibleSlices(snapshot)[0] ?? null
+    const blockedPost = (blockedTask ? posts.find((p) => p.taskId === blockedTask.id) : null) ??
+      (blockedMember ? posts.find((p) => p.member === blockedMember.key) : null) ??
+      posts[0] ?? null
+    const targetLabel = blockedMember?.label || targetSlice?.label || '当前运行'
+    const body = blockedTask
+      ? `派工受阻：${blockedTask.title}${blockedTask.summary && blockedTask.summary !== blockedTask.title ? `（${blockedTask.summary}）` : ''}`
+      : `${displayHandle(blockedMember!)} 处于受阻状态，请查看交接或核对证据。`
+    const sourceLine = blockedPost
+      ? [postReference(blockedPost), formatClock(blockedPost.at, now)].filter(Boolean).join(' · ')
+      : snapshot.at !== null
+        ? `快照 ${formatClock(snapshot.at, now)}`
+        : null
+    return {
+      kind: 'blocked',
+      tone: 'danger',
+      title: `运行受阻 · ${targetLabel}`,
+      body,
+      sourceLine,
+      slice: targetSlice,
+      nextPendingSliceKey: null,
+      postId: blockedPost?.id ?? null,
+      otherCount: Math.max(0, blockedTasks.length - 1),
+      externalAlertCount
+    }
+  }
 
   if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
     const primarySlice = activeSlices[0] ?? visibleSlices(snapshot)[0] ?? null
@@ -696,6 +757,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       body,
       sourceLine,
       slice: primarySlice,
+      nextPendingSliceKey: null,
       postId: latestPost?.id ?? null,
       otherCount: 0,
       externalAlertCount
@@ -716,6 +778,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
           ? `快照 ${formatClock(snapshot.at, now)}`
           : null,
       slice: primarySlice,
+      nextPendingSliceKey: null,
       postId: latestPost?.id ?? null,
       otherCount: 0,
       externalAlertCount
@@ -734,6 +797,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       : '当前没有活跃派工或待处理提醒。',
     sourceLine: snapshot.at !== null ? `快照 ${formatClock(snapshot.at, now)}` : null,
     slice: primarySlice,
+    nextPendingSliceKey: null,
     postId: posts[0]?.id ?? null,
     otherCount: 0,
     externalAlertCount
@@ -851,6 +915,8 @@ export function headerStatus(snapshot: Snapshot): { text: string; tone: Semantic
     case 'review-fail':
     case 'verify-fail':
       return { text: '未通过', tone: 'danger' }
+    case 'blocked':
+      return { text: '受阻', tone: 'danger' }
     case 'stale-head':
     case 'gate1':
     case 'gate2':

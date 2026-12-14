@@ -250,6 +250,17 @@ test('describeReviewState maps all 12 review states plus CIRCUIT_ACK with exact 
   })
   assert.ok(unlocked.detail.includes('1 / 2') && unlocked.detail.includes('已调整边界并补齐测试'))
   assert.notEqual(unlocked.tone, 'pass')
+
+  const historicalPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa' })
+  assert.ok(historicalPass.detail.includes('aaaaaaaa') && !historicalPass.detail.includes('当前 HEAD'))
+
+  const stalePass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa', currentHead: 'bbbbbbbb', stale: true })
+  assert.equal(stalePass.tone, 'warn')
+  assert.ok(stalePass.detail.includes('旧提交 aaaaaaaa') && !stalePass.detail.includes('当前 HEAD 已通过'))
+
+  const currentPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb' })
+  assert.equal(currentPass.tone, 'pass')
+  assert.ok(currentPass.detail.includes('当前 HEAD 已通过'))
 })
 
 test('taskStateBadge and formatOutcome enforce neutral reported semantics (never green)', () => {
@@ -306,6 +317,34 @@ test('pickPrimarySituation follows strict 9-level priority order and counts seco
 
   assert.equal(pickPrimarySituation({ ...base, slices: [gate2, gate1] }, now).kind, 'gate1')
   assert.equal(pickPrimarySituation({ ...base, slices: [gate2] }, now).kind, 'gate2')
+
+  const idleMain = mkSlice({ key: 's-main', label: 'main', main: true, stage: null })
+  const orderedPending = pickPrimarySituation({
+    ...base,
+    slices: [idleMain, circuit, verifyFail]
+  }, now)
+  assert.equal(orderedPending.kind, 'circuit')
+  assert.equal(orderedPending.otherCount, 1)
+  assert.equal(orderedPending.nextPendingSliceKey, 's-ver')
+
+  const blockedRun = pickPrimarySituation({
+    ...base,
+    runs: [{ id: 'r-live', label: '活跃运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [idleMain],
+    roster: [{ key: 'm-blk', slice: 's-main', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'blocked', since: now, retired: false, jump: null }],
+    tasks: [{ id: 't-blk', title: '受阻派工', summary: '缺少凭证', state: 'blocked', members: ['m-blk'], dependsOn: [], at: now, completedAt: null }]
+  }, now)
+  assert.equal(blockedRun.kind, 'blocked')
+  assert.equal(blockedRun.tone, 'danger')
+  assert.deepEqual(headerStatus({
+    ...base,
+    runs: [{ id: 'r-live', label: '活跃运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [idleMain],
+    roster: [{ key: 'm-blk', slice: 's-main', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'blocked', since: now, retired: false, jump: null }],
+    tasks: [{ id: 't-blk', title: '受阻派工', summary: '缺少凭证', state: 'blocked', members: ['m-blk'], dependsOn: [], at: now, completedAt: null }]
+  }), { text: '受阻', tone: 'danger' })
 
   const active = pickPrimarySituation({
     ...base,
@@ -490,6 +529,21 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
 })
 
 test('sliceStatus and headerStatus emit Chinese semantic states without premature 6/6 Done', () => {
+  const stage2Commit = sliceStatus(mkSlice({ stage: 2, verify: 'unknown', crossReview: 'unknown' }))
+  assert.equal(stage2Commit.label, '待验证')
+  assert.equal(stage2Commit.tone, 'active')
+  assert.equal(stage2Commit.done, 2)
+
+  const stage3VerifiedOnly = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'unknown' }))
+  assert.equal(stage3VerifiedOnly.label, '待终审')
+  assert.equal(stage3VerifiedOnly.tone, 'active')
+  assert.equal(stage3VerifiedOnly.done, 3)
+
+  const stage3ReviewPending = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' }))
+  assert.equal(stage3ReviewPending.label, '终审中')
+  assert.equal(stage3ReviewPending.tone, 'active')
+  assert.equal(stage3ReviewPending.done, 3)
+
   const stage3Pass = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pass' }))
   assert.equal(stage3Pass.label, '终审已通过')
   assert.equal(stage3Pass.tone, 'pass')
