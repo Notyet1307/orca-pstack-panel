@@ -3,34 +3,63 @@ import type { BeePaletteName } from '../bees.ts'
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { UiState } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, STAGES, taskOutcome } from '../protocol.ts'
-import type { AgentState, Assessment, BoardPost, EventKind, Role, RosterMember, Slice, Snapshot } from '../protocol.ts'
+import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES } from '../protocol.ts'
+import type { AgentState, Assessment, BoardPost, CircuitReset, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+
+export type SemanticTone = 'pass' | 'danger' | 'warn' | 'active' | 'neutral'
+
+export const STAGE_LABELS = [
+  'Gate 1 / 规划',
+  '实现 / 修复',
+  '提交与验证',
+  '跨家族终审',
+  'PR 与 CI 监听',
+  'Gate 2 / 放行'
+] as const
 
 export const ASSESSMENT_LABELS: Record<Assessment, string> = {
-  pass: '通过', fail: '失败', pending: '待核验', unknown: '未知', stale: '旧 HEAD', invalid: '证据不一致'
+  pass: '已通过',
+  fail: '未通过',
+  pending: '待核验',
+  unknown: '未知',
+  stale: '旧 HEAD',
+  invalid: '证据不一致'
 }
+
 export const HEALTH_LABELS = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' } as const
-export const SOURCE_LABELS = { available: '完整', partial: '仅部分可见', unknown: '未知' } as const
+export const SOURCE_LABELS = { available: '完整', partial: '部分可见', unknown: '未知' } as const
+
 export const EVENT_LABELS: Record<EventKind, string> = {
   commit: '提交',
   'verify-pass': '验证通过',
   'verify-fail': '验证失败',
   'review-start': '终审派发',
   'review-pass': '终审通过',
-  'review-fail': '终审失败',
+  'review-fail': '终审未通过',
   pr: '工作树已关联 PR',
-  'ci-ready': 'Watch-PR 记录 CI 就绪'
+  'ci-ready': 'PR 监听记录 CI 就绪'
 }
+
 export const ALERT_LABELS = {
-  gate1: 'L3 Gate 1 待确认',
-  circuit: '已记录连续三轮或以上终审失败',
-  gate2: 'Watch-PR 记录待 Gate 2 放行'
+  gate1: 'L3 待 Gate 1 确认',
+  circuit: '连续三轮或以上终审未通过已熔断',
+  gate2: 'CI 已就绪，待 Gate 2 放行'
 } as const
+
 export const ROLE_LABELS: Record<Role, string> = {
-  main: 'Coordinator', implementer: 'Implementer', reviewer: 'Reviewer', 'watch-pr': 'Watch-PR', member: 'Member'
+  main: '主管',
+  implementer: '执行方',
+  reviewer: '终审方',
+  'watch-pr': 'PR 监听',
+  member: '成员'
 }
+
 export const MEMBER_STATE_LABELS: Record<AgentState, string> = {
-  working: '工作中', waiting: '等待中', blocked: '阻塞', done: '已完成', unknown: '未知'
+  working: '工作中',
+  waiting: '等待中',
+  blocked: '阻塞',
+  done: '已回报',
+  unknown: '未知'
 }
 
 export type MemberStatusTone = AgentState | 'retired'
@@ -43,17 +72,249 @@ export function memberStatusBadge(member: Pick<RosterMember, 'state' | 'retired'
   return { label: MEMBER_STATE_LABELS[member.state], tone: member.state }
 }
 
+export function assessmentTone(assessment: Assessment): SemanticTone {
+  if (assessment === 'pass') return 'pass'
+  if (assessment === 'fail' || assessment === 'invalid') return 'danger'
+  if (assessment === 'stale' || assessment === 'pending') return 'warn'
+  return 'neutral'
+}
+
+export type TaskStateKind = 'pending' | 'active' | 'reported' | 'blocked' | 'cancelled' | 'unknown'
+export type TaskStateBadge = { label: string; tone: SemanticTone; kind: TaskStateKind }
+
+export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskStateBadge {
+  const state = task.state.trim().toLowerCase()
+  if (/^(pending|queued)$/.test(state)) return { label: '待开始', tone: 'neutral', kind: 'pending' }
+  if (/^(running|working|in_progress|started|open|waiting)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
+  if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已回报', tone: 'neutral', kind: 'reported' }
+  if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
+  if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
+  return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
+}
+
+export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'kind' | 'type'>): { label: string; tone: SemanticTone } | null {
+  if (!outcome) return null
+  const normalized = outcome.trim().toLowerCase()
+  if (!normalized) return null
+  if (normalized === 'succeeded') return { label: '成功', tone: 'neutral' }
+  if (normalized === 'failed') return { label: '失败', tone: 'danger' }
+  if (normalized === 'fail') return { label: '未通过', tone: 'danger' }
+  if (normalized === 'blocked') return { label: '受阻', tone: 'danger' }
+  if (normalized === 'pass') {
+    const verified = post?.kind === 'review' && post.type.trim().toUpperCase() === 'VERIFIED'
+    return verified ? { label: '已通过', tone: 'pass' } : { label: '待核验', tone: 'warn' }
+  }
+  if (normalized === 'pending') return { label: '待核验', tone: 'warn' }
+  if (normalized === 'cancelled' || normalized === 'canceled' || normalized === 'abandoned') return { label: '已放弃', tone: 'neutral' }
+  return null
+}
+
+export type ReviewStateInput = {
+  status: string
+  verdict?: string | null
+  reasonCode?: string | null
+  round?: number | null
+  tamperKind?: string | null
+  unlock?: CircuitReset | null
+  unlockLimit?: number | null
+}
+
+export type ReviewStateDescription = {
+  code: string
+  label: string
+  detail: string
+  tone: SemanticTone
+  countsForBreaker: boolean
+  isVoid: boolean
+}
+
+const TAMPER_KIND_LABELS: Record<string, string> = {
+  tree_changed: '工作树文件变动',
+  head_changed: 'HEAD 发生变更',
+  verify_changed: '验证回执变动',
+  report_changed: '终审报告变动'
+}
+
+type ReviewRuleEntry = {
+  code: string
+  label: string
+  detail: (input: ReviewStateInput) => string
+  tone: SemanticTone
+  countsForBreaker: boolean
+  isVoid: boolean
+}
+
+function formatUnlockDetail(input: ReviewStateInput, fallback: string): string {
+  const unlock = input.unlock
+  if (!unlock) return fallback
+  const limit = input.unlockLimit ?? CIRCUIT_UNLOCK_LIMIT
+  const quota = unlock.forceHuman
+    ? '人工强制解锁'
+    : unlock.unlockNumber !== null
+      ? `已用额度 ${unlock.unlockNumber} / ${limit}`
+      : null
+  const parts = [quota, unlock.reason ? `理由：${unlock.reason}` : unlock.action ? `操作：${unlock.action}` : null].filter(Boolean)
+  return parts.length ? parts.join(' · ') : fallback
+}
+
+const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
+  ['STARTED/PENDING', {
+    code: 'STARTED',
+    label: '终审进行中',
+    detail: () => '已派发独立终审，等待终审结论',
+    tone: 'active',
+    countsForBreaker: false,
+    isVoid: false
+  }],
+  ['STARTED', {
+    code: 'STARTED',
+    label: '终审进行中',
+    detail: () => '已派发独立终审，等待终审结论',
+    tone: 'active',
+    countsForBreaker: false,
+    isVoid: false
+  }],
+  ['REJECTED/FAIL', {
+    code: 'REJECTED/FAIL',
+    label: '终审未通过',
+    detail: () => '独立终审判定未通过，计入连续失败次数',
+    tone: 'danger',
+    countsForBreaker: true,
+    isVoid: false
+  }],
+  ['REJECTED/MISSING_REPORT', {
+    code: 'REJECTED/MISSING_REPORT',
+    label: '终审缺少报告',
+    detail: () => '终审对账未找到报告文件，计入连续失败次数',
+    tone: 'danger',
+    countsForBreaker: true,
+    isVoid: false
+  }],
+  ['INCOMPLETE/MISSING_REPORT', {
+    code: 'INCOMPLETE/MISSING_REPORT',
+    label: '终审未交报告',
+    detail: () => '本轮终审未提交报告，已作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['FORMAT_ERROR/MISSING_VERDICT', {
+    code: 'FORMAT_ERROR/MISSING_VERDICT',
+    label: '报告缺少结论',
+    detail: () => '终审报告缺少结论行，本轮作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['FORMAT_ERROR/MISSING_L3_AUDIT_LINES', {
+    code: 'FORMAT_ERROR/MISSING_L3_AUDIT_LINES',
+    label: '缺少 L3 审计项',
+    detail: () => '终审报告缺少 L3 必填审计项，本轮作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['TAMPERED', {
+    code: 'TAMPERED',
+    label: '工作树被改动',
+    detail: (input) => {
+      const raw = input.tamperKind?.trim()
+      const kind = raw ? TAMPER_KIND_LABELS[raw.toLowerCase()] ?? '树状态不一致' : null
+      return kind
+        ? `终审期间检测到${kind}，本轮作废（不计入熔断）`
+        : '终审期间工作树被改动，本轮作废（不计入熔断）'
+    },
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['HEAD_MISMATCH', {
+    code: 'HEAD_MISMATCH',
+    label: 'HEAD 已变更',
+    detail: () => '终审期间 HEAD 发生变化，本轮作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['SAME_FAMILY', {
+    code: 'SAME_FAMILY',
+    label: '同家族终审作废',
+    detail: () => '作者与终审方属同一模型家族，本轮作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['UNVERIFIED_PASS', {
+    code: 'UNVERIFIED_PASS',
+    label: '通过待核验',
+    detail: () => '终审报告写明通过，但尚未完成核验回执（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['VERIFIED/PASS', {
+    code: 'VERIFIED/PASS',
+    label: '终审已通过',
+    detail: () => '当前 HEAD 已通过独立跨家族终审核验',
+    tone: 'pass',
+    countsForBreaker: false,
+    isVoid: false
+  }],
+  ['CIRCUIT_UNLOCK', {
+    code: 'CIRCUIT_UNLOCK',
+    label: '已解除熔断',
+    detail: (input) => formatUnlockDetail(input, '已重置连续失败计数，仍需重新发起终审'),
+    tone: 'neutral',
+    countsForBreaker: false,
+    isVoid: false
+  }],
+  ['CIRCUIT_ACK', {
+    code: 'CIRCUIT_ACK',
+    label: '已确认解除熔断',
+    detail: (input) => formatUnlockDetail(input, '已记录熔断解除确认，需重新发起终审'),
+    tone: 'neutral',
+    countsForBreaker: false,
+    isVoid: false
+  }]
+])
+
+export function describeReviewState(input: ReviewStateInput): ReviewStateDescription {
+  const status = input.status.trim().toUpperCase()
+  const verdict = input.verdict?.trim().toUpperCase() || null
+  const reasonCode = input.reasonCode?.trim().toUpperCase() || null
+  const entry = (verdict ? REVIEW_STATE_TABLE.get(`${status}/${verdict}`) : undefined)
+    ?? (reasonCode ? REVIEW_STATE_TABLE.get(`${status}/${reasonCode}`) : undefined)
+    ?? REVIEW_STATE_TABLE.get(status)
+  if (!entry) {
+    return {
+      code: status || 'UNKNOWN',
+      label: '终审状态未知',
+      detail: '未识别的终审状态记录',
+      tone: 'neutral',
+      countsForBreaker: false,
+      isVoid: false
+    }
+  }
+  return {
+    code: entry.code,
+    label: entry.label,
+    detail: entry.detail(input),
+    tone: entry.tone,
+    countsForBreaker: entry.countsForBreaker,
+    isVoid: entry.isVoid
+  }
+}
+
 export const BOARD_KINDS = [
   { id: 'all', label: '全部' },
   { id: 'dispatch', label: '派发 / 交棒' },
   { id: 'question', label: '提问 / 回复' },
   { id: 'review', label: '终审' },
   { id: 'verify', label: '验证' },
-  { id: 'done', label: '完成' }
+  { id: 'done', label: '已回报' }
 ] as const
 
 export type BoardKindFilter = typeof BOARD_KINDS[number]['id']
-
 export type BoardMemberFilter = { key: string; label: string; isMain: boolean }
 
 export function iconSvg(pathD: string, size = 14, viewBox = '0 0 16 16'): SVGSVGElement {
@@ -93,13 +354,23 @@ export function beeAvatar(palette: BeePaletteName, options: { size: number; slee
   return wrap
 }
 
-export function formatClock(at: number): string {
-  return new Date(at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n)
 }
 
-export function formatDateTime(at: number | null): string {
+export function formatClock(at: number, now = Date.now()): string {
+  const d = new Date(at)
+  const ref = new Date(now)
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  const sameDay = d.getFullYear() === ref.getFullYear() &&
+    d.getMonth() === ref.getMonth() &&
+    d.getDate() === ref.getDate()
+  return sameDay ? hhmm : `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`
+}
+
+export function formatDateTime(at: number | null, now = Date.now()): string {
   if (at === null) return '时间未知'
-  return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
+  return formatClock(at, now)
 }
 
 export function classifyPostKind(post: BoardPost): BoardKindFilter {
@@ -121,48 +392,484 @@ export function isDarkModeActive(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
-export function sliceStatus(slice: Slice): { label: string; tone: 'done' | 'active' | 'blocked' | 'idle'; done: number; total: number } {
+export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
-  const blocked = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) || slice.crossReview === 'fail' || slice.verify === 'fail'
+  const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
+    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const blocked = circuit || slice.crossReview === 'fail' || slice.crossReview === 'invalid' ||
+    slice.verify === 'fail' || slice.verify === 'invalid'
   if (blocked) {
-    return { label: 'Blocked', tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
+    return { label: circuit ? '已熔断' : '受阻', tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
-  if (slice.stage === 5) return { label: 'Gate 2', tone: 'active', done: 5, total }
-  if (slice.stage === 4) return { label: 'In Review', tone: 'active', done: 4, total }
-  if (slice.stage === 3) return { label: 'Active', tone: 'active', done: slice.crossReview === 'pass' ? 4 : 3, total }
-  if (slice.stage === 2) return { label: 'Active', tone: 'active', done: 2, total }
-  if (slice.stage === 1) return { label: 'Active', tone: 'active', done: 1, total }
-  if (slice.stage === 0) return { label: 'Gate 1', tone: 'active', done: 0, total }
-  return { label: 'Idle', tone: 'idle', done: 0, total }
+  if (slice.verify === 'stale' || slice.crossReview === 'stale') {
+    return { label: '旧 HEAD', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
+  }
+  if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
+  if (slice.stage === 4) return { label: '审核中', tone: 'active', done: 4, total }
+  if (slice.stage === 3) {
+    const verifiedPass = slice.crossReview === 'pass' && slice.verify === 'pass'
+    return {
+      label: slice.crossReview === 'pass' ? '终审已通过' : '终审中',
+      tone: verifiedPass ? 'pass' : 'active',
+      done: slice.crossReview === 'pass' ? 4 : 3,
+      total
+    }
+  }
+  if (slice.stage === 2) return { label: '待终审', tone: 'active', done: 2, total }
+  if (slice.stage === 1) return { label: '进行中', tone: 'active', done: 1, total }
+  if (slice.stage === 0) return { label: '待 Gate 1', tone: 'warn', done: 0, total }
+  return { label: '空闲', tone: 'idle', done: 0, total }
 }
 
 export function visibleSlices(snapshot: Snapshot) {
   return snapshot.selectedRun ? snapshot.slices.filter((slice) => slice.runScope === 'current') : snapshot.slices
 }
 
-export function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is-done' | 'is-warn' } {
-  if (snapshot.availability === 'loading') return { text: 'Loading', tone: 'is-done' }
-  if (snapshot.availability === 'unavailable') return { text: 'Unavailable', tone: 'is-warn' }
-  if (snapshot.availability === 'no-project' || snapshot.availability === 'non-pstack') return { text: 'Idle', tone: 'is-done' }
-  if (snapshot.selectedRun) {
-    const selected = snapshot.runs.find((r) => r.id === snapshot.selectedRun)
-    if (selected?.retired) return { text: 'Done', tone: 'is-done' }
-  }
-  const roster = normalizedRoster(snapshot)
-  const hasActiveWork = roster.some((m) => !m.retired && ['working', 'waiting', 'blocked'].includes(m.state)) ||
-    snapshot.tasks.some((t) => taskOutcome(t) === 'active') ||
-    snapshot.alerts.length > 0
-  if (snapshot.runs.length && snapshot.runs.every((r) => r.retired) && !hasActiveWork) {
-    return { text: 'Done', tone: 'is-done' }
-  }
-  return hasActiveWork || visibleSlices(snapshot).some((slice) => !slice.main && slice.stage !== null)
-    ? { text: 'Live', tone: 'is-live' }
-    : { text: snapshot.runs.length ? 'Done' : 'Idle', tone: 'is-done' }
+export type SituationKind =
+  | 'circuit'
+  | 'review-fail'
+  | 'verify-fail'
+  | 'stale-head'
+  | 'gate1'
+  | 'gate2'
+  | 'active'
+  | 'idle'
+  | 'retired'
+
+export type PrimarySituation = {
+  kind: SituationKind
+  tone: SemanticTone
+  title: string
+  body: string
+  sourceLine: string | null
+  slice: Slice | null
+  postId: string | null
+  otherCount: number
+  externalAlertCount: number
 }
 
-export function postReference(post: Pick<BoardPost, 'sequence' | 'round'>) {
+type PendingCandidate = {
+  priority: number
+  kind: 'circuit' | 'review-fail' | 'verify-fail' | 'stale-head' | 'gate1' | 'gate2'
+  slice: Slice
+}
+
+function isCircuitSlice(slice: Slice, alertSlices: Set<string>): boolean {
+  return alertSlices.has(slice.key) ||
+    (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
+    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+}
+
+function newestBoard(snapshot: Snapshot): BoardPost[] {
+  return [...snapshot.board].sort((a, b) =>
+    b.at - a.at || (b.sequence ?? -1) - (a.sequence ?? -1) || a.id.localeCompare(b.id)
+  )
+}
+
+function findLatestSlicePost(posts: BoardPost[], sliceKey: string, preferReview: boolean): BoardPost | null {
+  if (preferReview) {
+    const rev = posts.find((p) => p.sliceKey === sliceKey && (p.kind === 'review' || p.kind === 'unlock'))
+    if (rev) return rev
+  }
+  return posts.find((p) => p.sliceKey === sliceKey) ?? null
+}
+
+function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
+  const slices = visibleSlices(snapshot)
+  const circuitAlerts = new Set(snapshot.alerts.filter((a) => a.kind === 'circuit').map((a) => a.slice))
+  const gate1Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate1').map((a) => a.slice))
+  const gate2Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate2').map((a) => a.slice))
+  const out: PendingCandidate[] = []
+
+  for (const slice of slices) {
+    if (isCircuitSlice(slice, circuitAlerts)) {
+      out.push({ priority: 1, kind: 'circuit', slice })
+    } else if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') {
+      out.push({ priority: 2, kind: 'review-fail', slice })
+    } else if (slice.verify === 'fail' || slice.verify === 'invalid') {
+      out.push({ priority: 3, kind: 'verify-fail', slice })
+    } else if (
+      slice.verify === 'stale' ||
+      slice.crossReview === 'stale' ||
+      slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS'
+    ) {
+      out.push({ priority: 4, kind: 'stale-head', slice })
+    } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
+      out.push({ priority: 5, kind: 'gate1', slice })
+    } else if (gate2Alerts.has(slice.key) || slice.stage === 5) {
+      out.push({ priority: 6, kind: 'gate2', slice })
+    }
+  }
+
+  out.sort((a, b) => a.priority - b.priority)
+  return out
+}
+
+export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): PrimarySituation {
+  const posts = newestBoard(snapshot)
+  const pending = buildPendingCandidates(snapshot)
+  const externalAlertCount = snapshot.externalAlerts.length
+
+  if (pending.length > 0) {
+    const top = pending[0]
+    const otherCount = Math.max(0, pending.length - 1)
+    const slice = top.slice
+    const head = slice.head ?? 'HEAD 未知'
+    const refPost = findLatestSlicePost(posts, slice.key, top.kind === 'circuit' || top.kind === 'review-fail' || top.kind === 'stale-head')
+
+    if (top.kind === 'circuit') {
+      const failText = slice.failures !== null
+        ? `连续 ${slice.failures} 轮终审未通过`
+        : slice.failuresLowerBound !== null
+          ? `连续至少 ${slice.failuresLowerBound} 轮终审未通过`
+          : '连续终审失败已达熔断阈值'
+      const roundDesc = slice.lastRound ? describeReviewState(slice.lastRound) : null
+      const body = roundDesc
+        ? roundDesc.label === '终审未通过'
+          ? `${failText}，请核对证据后决定下一步。`
+          : `${failText}（${roundDesc.label}），请核对证据后决定下一步。`
+        : `${failText}，未载入本轮具体原因明细，请核对证据。`
+      const roundNum = slice.lastRound?.round ?? refPost?.round ?? slice.review
+      const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
+      const sourceLine = [
+        roundNum !== null ? `终审 R${roundNum}` : '终审熔断',
+        slice.lastRound?.head ?? head,
+        at !== null ? formatClock(at, now) : null
+      ].filter(Boolean).join(' · ')
+      return {
+        kind: 'circuit',
+        tone: 'danger',
+        title: `已熔断 · ${slice.label}`,
+        body,
+        sourceLine,
+        slice,
+        postId: refPost?.id ?? null,
+        otherCount,
+        externalAlertCount
+      }
+    }
+
+    if (top.kind === 'review-fail') {
+      const roundDesc = slice.lastRound ? describeReviewState(slice.lastRound) : null
+      const streak = slice.failures !== null ? `（连续 ${slice.failures} / ${CIRCUIT_LIMIT} 轮）` : ''
+      const body = roundDesc
+        ? `${roundDesc.detail}${streak}`
+        : slice.crossReview === 'invalid'
+          ? '终审回执与当前工作树证据不一致，请核对后重新终审。'
+          : `当前 HEAD 终审未通过${streak}，未载入具体失败原因。`
+      const roundNum = slice.lastRound?.round ?? refPost?.round ?? slice.review
+      const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
+      const sourceLine = [
+        roundNum !== null ? `终审 R${roundNum}` : '独立终审',
+        slice.lastRound?.head ?? head,
+        at !== null ? formatClock(at, now) : null
+      ].filter(Boolean).join(' · ')
+      return {
+        kind: 'review-fail',
+        tone: 'danger',
+        title: `终审未通过 · ${slice.label}`,
+        body,
+        sourceLine,
+        slice,
+        postId: refPost?.id ?? null,
+        otherCount,
+        externalAlertCount
+      }
+    }
+
+    if (top.kind === 'verify-fail') {
+      const verifyEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && e.kind === 'verify-fail')
+      const body = slice.verify === 'invalid'
+        ? `当前 HEAD ${head} 的验证回执格式或字段不一致，需重新验证。`
+        : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
+      const sourceLine = [
+        '本地验证',
+        slice.verifyHead ?? head,
+        verifyEvent?.at !== null && verifyEvent?.at !== undefined ? formatClock(verifyEvent.at, now) : null
+      ].filter(Boolean).join(' · ')
+      return {
+        kind: 'verify-fail',
+        tone: 'danger',
+        title: `验证失败 · ${slice.label}`,
+        body,
+        sourceLine,
+        slice,
+        postId: refPost?.id ?? null,
+        otherCount,
+        externalAlertCount
+      }
+    }
+
+    if (top.kind === 'stale-head') {
+      const unverified = slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS'
+      const body = unverified
+        ? '终审报告写明通过，但尚未完成核验回执（不计入熔断）。'
+        : slice.verify === 'stale'
+          ? `当前 HEAD ${head}，验单指向旧 HEAD ${slice.verifyHead ?? '未知'}，需重新验证。`
+          : `当前 HEAD ${head}，终审回执指向旧 HEAD ${slice.receiptHead ?? '未知'}，需重新终审。`
+      const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
+      const sourceLine = [
+        unverified ? '通过待核验' : '旧 HEAD 需重验',
+        head,
+        at !== null ? formatClock(at, now) : null
+      ].filter(Boolean).join(' · ')
+      return {
+        kind: 'stale-head',
+        tone: 'warn',
+        title: `${unverified ? '通过待核验' : '旧 HEAD 需重验'} · ${slice.label}`,
+        body,
+        sourceLine,
+        slice,
+        postId: refPost?.id ?? null,
+        otherCount,
+        externalAlertCount
+      }
+    }
+
+    if (top.kind === 'gate1') {
+      return {
+        kind: 'gate1',
+        tone: 'warn',
+        title: `待 Gate 1 · ${slice.label}`,
+        body: 'L3 变更尚未确认三行边界与方案，请确认后再推进实现。',
+        sourceLine: ['L3', head, snapshot.at !== null ? formatClock(snapshot.at, now) : null].filter(Boolean).join(' · '),
+        slice,
+        postId: refPost?.id ?? null,
+        otherCount,
+        externalAlertCount
+      }
+    }
+
+    const ciEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && (e.kind === 'ci-ready' || e.kind === 'pr'))
+    const bothPass = slice.verify === 'pass' && slice.crossReview === 'pass'
+    return {
+      kind: 'gate2',
+      tone: 'warn',
+      title: `待 Gate 2 · ${slice.label}`,
+      body: bothPass
+        ? '验证与独立终审均已通过当前 HEAD，等待人工确认放行。'
+        : '已进入 Gate 2 阶段，请核对当前 HEAD 的验证与终审回执。',
+      sourceLine: [
+        'Gate 2',
+        head,
+        ciEvent?.at !== null && ciEvent?.at !== undefined ? formatClock(ciEvent.at, now) : null
+      ].filter(Boolean).join(' · '),
+      slice,
+      postId: refPost?.id ?? null,
+      otherCount,
+      externalAlertCount
+    }
+  }
+
+  const roster = normalizedRoster(snapshot)
+  const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
+  const activeTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'active')
+  const activeSlices = visibleSlices(snapshot).filter((s) => !s.main && s.stage !== null)
+
+  const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
+  const isRetiredRun = selectedRun?.retired === true ||
+    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && activeTasks.length === 0)
+
+  if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
+    const primarySlice = activeSlices[0] ?? visibleSlices(snapshot)[0] ?? null
+    const latestPost = posts[0] ?? null
+    const countLabel = workingMembers.length > 0
+      ? `${workingMembers.length} 人工作中`
+      : activeTasks.length > 0
+        ? `${activeTasks.length} 项派工进行中`
+        : primarySlice?.label ?? '推进中'
+    const activeTask = activeTasks[0]
+    const body = activeTask
+      ? `正在推进：${activeTask.title}`
+      : primarySlice
+        ? `${primarySlice.label} 当前处于${primarySlice.stage !== null ? STAGE_LABELS[primarySlice.stage] : '活跃阶段'}。`
+        : '成员正在处理当前运行任务。'
+    const sourceLine = latestPost
+      ? [postReference(latestPost), formatClock(latestPost.at, now)].filter(Boolean).join(' · ')
+      : snapshot.at !== null
+        ? `快照 ${formatClock(snapshot.at, now)}`
+        : null
+    return {
+      kind: 'active',
+      tone: 'active',
+      title: `进行中 · ${countLabel}`,
+      body,
+      sourceLine,
+      slice: primarySlice,
+      postId: latestPost?.id ?? null,
+      otherCount: 0,
+      externalAlertCount
+    }
+  }
+
+  if (isRetiredRun) {
+    const primarySlice = visibleSlices(snapshot)[0] ?? null
+    const latestPost = posts[0] ?? null
+    return {
+      kind: 'retired',
+      tone: 'neutral',
+      title: '已结束',
+      body: '当前运行关联的工作树均已退出，可打开全宽画布回看历史交接与证据。',
+      sourceLine: selectedRun?.at !== null && selectedRun?.at !== undefined
+        ? `运行时间 ${formatClock(selectedRun.at, now)}`
+        : snapshot.at !== null
+          ? `快照 ${formatClock(snapshot.at, now)}`
+          : null,
+      slice: primarySlice,
+      postId: latestPost?.id ?? null,
+      otherCount: 0,
+      externalAlertCount
+    }
+  }
+
+  const reportedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
+  const allReported = snapshot.tasks.length > 0 && reportedTasks === snapshot.tasks.length
+  const primarySlice = visibleSlices(snapshot)[0] ?? null
+  return {
+    kind: 'idle',
+    tone: 'neutral',
+    title: allReported ? '全部已回报' : '当前空闲',
+    body: allReported
+      ? `本次 ${reportedTasks} 项派工均已回报（尚待独立验审确认），可核对证据或发起下一步。`
+      : '当前没有活跃派工或待处理提醒。',
+    sourceLine: snapshot.at !== null ? `快照 ${formatClock(snapshot.at, now)}` : null,
+    slice: primarySlice,
+    postId: posts[0]?.id ?? null,
+    otherCount: 0,
+    externalAlertCount
+  }
+}
+
+export function pickKeyHandoffs(snapshot: Snapshot, limit = 8): BoardPost[] {
+  const posts = newestBoard(snapshot)
+  if (!posts.length || limit <= 0) return []
+  const selectedIds = new Set<string>()
+
+  const latestExecByKey = new Set<string>()
+  for (const post of posts) {
+    if (post.kind !== 'inbox') continue
+    const groupKey = post.taskId ?? post.dispatchId
+    if (!groupKey || latestExecByKey.has(groupKey)) continue
+    if (/^(worker_done|escalation|question|ask)$/i.test(post.type)) {
+      latestExecByKey.add(groupKey)
+      selectedIds.add(post.id)
+    }
+  }
+
+  const blockedTaskKeys = new Set<string>()
+  for (const task of snapshot.tasks) {
+    if (taskStateBadge(task).kind === 'blocked') blockedTaskKeys.add(task.id)
+  }
+  for (const post of posts) {
+    if (post.kind !== 'inbox') continue
+    const isBlockedPost = /^(escalation)$/i.test(post.type) ||
+      /^(fail|failed|blocked|rejected)$/i.test(post.outcome ?? '')
+    if (!isBlockedPost) continue
+    if (post.taskId) blockedTaskKeys.add(post.taskId)
+    if (post.dispatchId) blockedTaskKeys.add(post.dispatchId)
+  }
+  if (blockedTaskKeys.size > 0) {
+    const oldestFirst = [...posts].reverse()
+    for (const key of blockedTaskKeys) {
+      const candidates = oldestFirst.filter((p) => p.kind === 'inbox' && (p.taskId === key || p.dispatchId === key))
+      const original = candidates.find((p) => /^(dispatch|assignment|worker_start)/i.test(p.type)) ?? candidates[0]
+      if (original) selectedIds.add(original.id)
+    }
+  }
+
+  const latestReviewBySlice = new Set<string>()
+  const circuitTriggerBySlice = new Set<string>()
+  for (const post of posts) {
+    if (post.kind !== 'review' && post.kind !== 'unlock') continue
+    const sliceKey = post.sliceKey ?? '__default__'
+    if (!latestReviewBySlice.has(sliceKey)) {
+      latestReviewBySlice.add(sliceKey)
+      selectedIds.add(post.id)
+    }
+    const isCircuitTrigger = post.kind === 'review' &&
+      post.round !== null && post.round >= CIRCUIT_LIMIT &&
+      (post.type.toUpperCase() === 'REJECTED' || post.outcome?.toUpperCase() === 'FAIL')
+    if (isCircuitTrigger && !circuitTriggerBySlice.has(sliceKey)) {
+      circuitTriggerBySlice.add(sliceKey)
+      selectedIds.add(post.id)
+    }
+  }
+
+  const situation = pickPrimarySituation(snapshot)
+  if (situation.postId) selectedIds.add(situation.postId)
+
+  return posts.filter((p) => selectedIds.has(p.id)).slice(0, limit)
+}
+
+export function nextStepSuggestion(slice: Slice): string {
+  const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
+    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  if (circuit) {
+    return slice.unlockable
+      ? '先核对未通过原因与方案方向；确认必要后可申请解除熔断并重新发起终审。'
+      : '连续失败已熔断，请在主工作区核对原因与解锁额度后再决定是否重置。'
+  }
+  if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') {
+    return '根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。'
+  }
+  if (slice.verify === 'fail' || slice.verify === 'invalid') {
+    return '修复失败项并在当前 HEAD 重新运行本地验证签发有效验单。'
+  }
+  if (slice.verify === 'stale') {
+    return '当前 HEAD 晚于验单提交，请重新运行本地验证更新验单。'
+  }
+  if (slice.crossReview === 'stale') {
+    return '当前 HEAD 晚于终审回执，请重新验证并再次发起独立终审。'
+  }
+  if (slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS') {
+    return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
+  }
+  if (slice.tier === 'L3' && slice.stage === 0) {
+    return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
+  }
+  if (slice.stage === 5) {
+    return slice.verify === 'pass' && slice.crossReview === 'pass'
+      ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
+      : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
+  }
+  if (slice.verify === 'pass' && slice.crossReview === 'pass') {
+    return '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
+  }
+  return '继续当前阶段推进，提交后依次完成本地验证与独立终审。'
+}
+
+export function headerStatus(snapshot: Snapshot): { text: string; tone: SemanticTone } {
+  if (snapshot.availability === 'loading') return { text: '载入中', tone: 'neutral' }
+  if (snapshot.availability === 'unavailable') return { text: '来源不可用', tone: 'warn' }
+  if (snapshot.availability === 'non-pstack') return { text: '非工作流项目', tone: 'neutral' }
+  if (snapshot.availability === 'no-project') return { text: '空闲', tone: 'neutral' }
+
+  const situation = pickPrimarySituation(snapshot)
+  switch (situation.kind) {
+    case 'circuit':
+      return { text: '已熔断', tone: 'danger' }
+    case 'review-fail':
+    case 'verify-fail':
+      return { text: '未通过', tone: 'danger' }
+    case 'stale-head':
+    case 'gate1':
+    case 'gate2':
+      return { text: '待确认', tone: 'warn' }
+    case 'active':
+      return { text: '进行中', tone: 'active' }
+    case 'retired':
+      return { text: '已结束', tone: 'neutral' }
+    case 'idle':
+      return { text: '空闲', tone: 'neutral' }
+  }
+}
+
+export function postReference(post: Pick<BoardPost, 'sequence' | 'round' | 'kind'>): string | null {
+  if (post.kind === 'inbox' && post.sequence !== null) return `#${post.sequence}`
+  if (post.kind === 'unlock') return '熔断解锁'
+  if (post.round !== null) return `终审 R${post.round}`
   if (post.sequence !== null) return `#${post.sequence}`
-  return post.round === null ? null : `终审 R${post.round}`
+  return null
 }
 
 export function postMatchesMemberFilter(post: BoardPost, filter: BoardMemberFilter): boolean {
@@ -201,34 +908,64 @@ export function paletteForHandle(from: string, memberKey: string | null, roster:
   return beePaletteFor('implementer', lower)
 }
 
+const RAW_HANDLE_LABELS: Record<string, string> = {
+  main: '主管',
+  coordinator: '主管',
+  implementer: '执行方',
+  reviewer: '终审方',
+  'watch-pr': 'PR 监听',
+  member: '成员',
+  project: '全部成员',
+  all: '全部成员',
+  broadcast: '全部成员'
+}
+
 export function formatHandleLabel(raw: string, memberKey: string | null, roster: RosterMember[]): string {
   if (memberKey) {
     const match = roster.find((m) => m.key === memberKey)
-    if (match) return `@${displayHandle(match)}`
+    if (match) return displayHandle(match)
   }
-  if (raw === '@main' || raw === 'main') return '@coordinator'
-  return raw.startsWith('@') ? raw : `@${raw}`
+  const clean = raw.replace(/^@+/, '').trim()
+  const mapped = RAW_HANDLE_LABELS[clean.toLowerCase()]
+  if (mapped) return mapped
+  return clean || '成员'
 }
 
-export function renderSourceNotice(snapshot: Snapshot): HTMLElement | null {
+export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLElement | null {
   const incomplete = snapshot.availability === 'unavailable' ||
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||
-    snapshot.inboxScope.truncated
+    snapshot.inboxScope.truncated ||
+    snapshot.inventoryTruncated
   if (!incomplete) return null
-  const notice = element('div', undefined, `data-notice${snapshot.availability === 'unavailable' ? ' is-error' : ''}`)
-  notice.setAttribute('role', 'status')
-  const lead = snapshot.availability === 'unavailable'
-    ? '项目来源不可用'
-    : '部分数据源仅部分可见或未知'
+
   const details = [
     snapshot.inventoryTruncated ? '工作树清单不完整' : null,
-    `编排 ${SOURCE_LABELS[snapshot.orchestration]}`,
-    snapshot.metricsReason === 'size-limit' ? '指标超过读取上限' :
-      snapshot.metricsReason === 'malformed' ? '指标包含无法读取的记录' : `指标 ${SOURCE_LABELS[snapshot.metrics]}`,
-    snapshot.inboxScope.truncated ? `已载入 ${snapshot.inboxScope.loadedRuns}/${snapshot.inboxScope.totalRuns} 个运行的消息` : null,
-    `本机健康 ${HEALTH_LABELS[snapshot.health]}`
+    snapshot.orchestration !== 'available' ? `编排${SOURCE_LABELS[snapshot.orchestration]}` : null,
+    snapshot.metricsReason === 'size-limit'
+      ? '指标超出上限'
+      : snapshot.metricsReason === 'malformed'
+        ? '指标含无效行'
+        : snapshot.metrics !== 'available'
+          ? `指标${SOURCE_LABELS[snapshot.metrics]}`
+          : null,
+    snapshot.inboxScope.truncated ? `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息` : null
   ].filter(Boolean)
-  notice.append(element('strong', lead), element('span', details.join(' · '), 'muted'))
+
+  if (compact) {
+    const line = element('div', undefined, `source-line-compact${snapshot.availability === 'unavailable' ? ' is-error' : ''}`)
+    line.setAttribute('role', 'status')
+    const summary = snapshot.availability === 'unavailable'
+      ? '项目来源不可用'
+      : `数据不完整：${details.join(' · ') || '部分来源未就绪'}`
+    line.textContent = summary
+    return line
+  }
+
+  const notice = element('div', undefined, `data-notice${snapshot.availability === 'unavailable' ? ' is-error' : ''}`)
+  notice.setAttribute('role', 'status')
+  const lead = snapshot.availability === 'unavailable' ? '项目来源不可用' : '部分数据源不完整'
+  const fullDetails = [...details, `本机健康 ${HEALTH_LABELS[snapshot.health]}`]
+  notice.append(element('strong', lead), element('span', fullDetails.join(' · '), 'muted'))
   return notice
 }

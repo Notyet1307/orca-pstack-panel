@@ -6,26 +6,29 @@ import type { Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import type { SwarmViewContext } from './context.ts'
-import { ALERT_LABELS, headerStatus, playbackTimerSignature, renderSourceNotice } from './format.ts'
+import { ALERT_LABELS, formatClock, headerStatus, playbackTimerSignature, renderSourceNotice } from './format.ts'
 import { renderGraph } from './graph.ts'
 import { renderMembers } from './members.ts'
 import { renderOverview } from './overview.ts'
+import { renderSidebarContent } from './sidebar.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export function mountSwarmView(config: SwarmSurfaceConfig) {
-  const titleEl = document.querySelector<HTMLElement>('#swarm-title')!
+  const isSidebar = config.id === 'panel'
+  const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
+  const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
   const projectSelect = document.querySelector<HTMLSelectElement>('#project')
   const projectBadge = document.querySelector<HTMLElement>('#canvas-project')
   const runSelect = document.querySelector<HTMLSelectElement>('#run')!
   const refreshBtn = document.querySelector<HTMLButtonElement>('#refresh')!
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
   const feedbackEl = document.querySelector<HTMLElement>('#feedback')!
-  const alertsEl = document.querySelector<HTMLElement>('#alerts')!
+  const alertsEl = document.querySelector<HTMLElement>('#alerts')
   const contentEl = document.querySelector<HTMLElement>('#content')!
   const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
-  const boardCountEl = document.querySelector<HTMLElement>('#count-board')!
-  const membersCountEl = document.querySelector<HTMLElement>('#count-members')!
+  const boardCountEl = document.querySelector<HTMLElement>('#count-board')
+  const membersCountEl = document.querySelector<HTMLElement>('#count-members')
 
   const accept = snapshotOrder()
   let pending = false
@@ -65,6 +68,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function dispatch(action: UiAction, skipRender = false) {
     const next = reduceUiState(ctx.ui, action)
     if (next === ctx.ui) return
+    if (action.type === 'switchTab') ctx.sidebarEvidenceSlice = null
     ctx.ui = next
     syncTabAttributes()
     syncPlayTimer()
@@ -95,7 +99,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function renderActiveTab() {
-    alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
+    if (alertsEl) alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
     if (ctx.snapshot.availability === 'loading') {
       resetMounts()
       contentEl.replaceChildren(element('p', '正在读取项目进度…', 'empty-state'))
@@ -103,7 +107,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
     if (ctx.snapshot.availability === 'non-pstack') {
       resetMounts()
-      contentEl.replaceChildren(element('p', '当前项目未启用 pstack 工作流。可从上方切换 pstack 项目。', 'empty-state'))
+      contentEl.replaceChildren(element('p', '当前项目未启用 pstack 工作流，可从上方切换 pstack 项目。', 'empty-state'))
       return
     }
     if (ctx.snapshot.availability === 'no-project') {
@@ -114,6 +118,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (ctx.snapshot.availability === 'unavailable' && !ctx.snapshot.project) {
       resetMounts()
       contentEl.replaceChildren(element('p', '项目来源不可用。', 'empty-state'))
+      return
+    }
+    if (isSidebar) {
+      resetMounts()
+      renderSidebarContent(ctx)
       return
     }
     if (ctx.ui.tab === 'graph') {
@@ -142,7 +151,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function renderHeader() {
     const activeProject = ctx.snapshot.projects.find((p) => p.key === ctx.snapshot.project)
     const activeRun = ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun) : null
-    titleEl.textContent = activeRun?.label || activeProject?.label || 'Pstack Swarm'
+    if (titleEl) {
+      titleEl.textContent = activeRun?.label || activeProject?.label || '协作画布'
+    }
     if (projectBadge) {
       const parts = [
         activeProject?.label ?? (ctx.snapshot.availability === 'non-pstack' ? '非 pstack 工作流项目' : '未聚焦本机 Git 项目'),
@@ -150,9 +161,23 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ].filter(Boolean)
       projectBadge.textContent = parts.join(' · ')
     }
+
     const pill = headerStatus(ctx.snapshot)
-    statusPill.className = `status-pill ${pill.tone}`
+    statusPill.className = `status-pill is-${pill.tone}`
+    statusPill.dataset.tone = pill.tone
     statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', pill.text))
+
+    if (snapshotTimeEl) {
+      snapshotTimeEl.replaceChildren()
+      if (ctx.snapshot.at !== null && ctx.snapshot.availability === 'ready') {
+        snapshotTimeEl.append(document.createTextNode('快照 '), element('span', formatClock(ctx.snapshot.at), 'mono'))
+      } else {
+        snapshotTimeEl.textContent = ''
+      }
+      const goalTip = ctx.snapshot.goal || activeRun?.label || activeProject?.label || ''
+      if (goalTip) snapshotTimeEl.title = goalTip
+      else snapshotTimeEl.removeAttribute('title')
+    }
 
     renderRuns(runSelect, ctx.snapshot)
     runSelect.disabled = pending || !ctx.snapshot.runs.length
@@ -179,26 +204,28 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
     const roster = normalizedRoster(ctx.snapshot)
     const activeMembers = roster.filter((m) => !m.retired).length
-    boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
-    membersCountEl.textContent = String(activeMembers)
+    if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
+    if (membersCountEl) membersCountEl.textContent = String(activeMembers)
 
-    alertsEl.replaceChildren(...ctx.snapshot.alerts.map((alert) => {
-      const tree = ctx.snapshot.slices.find((s) => s.key === alert.slice)
-      const label = tree?.label ?? '工作树'
-      const box = element('div', undefined, `alert-banner ${alert.kind}`)
-      const copy = element('div', undefined, 'alert-copy')
-      copy.append(
-        element('span', 'NEEDS YOU', 'alert-tag'),
-        element('strong', label),
-        element('span', ALERT_LABELS[alert.kind], 'alert-text')
-      )
-      box.append(copy)
-      if (alert.kind === 'circuit' && tree?.unlockable) {
-        box.append(ctx.unlock.offer(alert.slice, label))
-      }
-      return box
-    }))
-    alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
+    if (alertsEl) {
+      alertsEl.replaceChildren(...ctx.snapshot.alerts.map((alert) => {
+        const tree = ctx.snapshot.slices.find((s) => s.key === alert.slice)
+        const label = tree?.label ?? '工作树'
+        const box = element('div', undefined, `alert-banner ${alert.kind}`)
+        const copy = element('div', undefined, 'alert-copy')
+        copy.append(
+          element('span', '待处理', 'alert-tag'),
+          element('strong', label),
+          element('span', ALERT_LABELS[alert.kind], 'alert-text')
+        )
+        box.append(copy)
+        if (alert.kind === 'circuit' && tree?.unlockable) {
+          box.append(ctx.unlock.offer(alert.slice, label))
+        }
+        return box
+      }))
+      alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
+    }
   }
 
   function redraw(next: Snapshot) {
@@ -211,9 +238,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardTaskFilter = null
       ctx.boardQuery = ''
       ctx.memberQuery = ''
+      ctx.sidebarEvidenceSlice = null
+      ctx.sidebarTasksExpanded = false
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
+      ctx.sidebarEvidenceSlice = null
+      ctx.sidebarTasksExpanded = false
     }
     ctx.snapshot = next
     ctx.ui = reduceUiState(ctx.ui, { type: 'snapshot', postCount: next.board.length })
@@ -224,6 +255,19 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   function selectTab(tab: TabId) {
     dispatch({ type: 'switchTab', tab })
+  }
+
+  async function openCanvas() {
+    if (ctx.snapshot.availability !== 'ready') return
+    if (openCanvasBtn) openCanvasBtn.disabled = true
+    try {
+      const { opened } = await orca.plugin.request('swarm.openCanvas', {})
+      if (!opened) setStatus('无法打开全宽画布，请检查工作树及 .orca 指针。')
+    } catch {
+      setStatus('无法打开全宽画布。')
+    } finally {
+      if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+    }
   }
 
   const unlock = unlockConfirmation(
@@ -252,6 +296,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     boardMemberFilter: null,
     boardTaskFilter: null,
     boardKindFilter: 'all',
+    sidebarEvidenceSlice: null,
+    sidebarTasksExpanded: false,
+    sidebarHandoffMode: 'key',
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
     graphMount: null,
@@ -260,7 +307,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     setStatus,
     dispatch,
     renderActiveTab,
-    syncSourceNotice
+    syncSourceNotice,
+    openCanvas
   }
 
   tabButtons.forEach((button, index) => {
@@ -287,7 +335,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       setStatus('')
       redraw(await load())
     } catch {
-      setStatus('无法读取项目进度。请刷新后重试。')
+      setStatus('无法读取项目进度，请刷新后重试。')
       runSelect.value = ctx.snapshot.selectedRun ?? ''
       if (projectSelect) projectSelect.value = ctx.snapshot.pinned ?? ''
     } finally {
@@ -311,17 +359,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     })
   }
   if (openCanvasBtn) {
-    openCanvasBtn.addEventListener('click', async () => {
-      openCanvasBtn.disabled = true
-      try {
-        const { opened } = await orca.plugin.request('swarm.openCanvas', {})
-        if (!opened) setStatus('无法打开全宽画布。请检查工作树及 .orca 指针。')
-      } catch {
-        setStatus('无法打开全宽画布。')
-      } finally {
-        openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
-      }
-    })
+    openCanvasBtn.addEventListener('click', () => void openCanvas())
   }
 
   if (typeof window.matchMedia === 'function') {

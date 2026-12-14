@@ -7,8 +7,10 @@ import {
   beeAvatar,
   BOARD_KINDS,
   classifyPostKind,
+  describeReviewState,
   formatClock,
   formatHandleLabel,
+  formatOutcome,
   iconSvg,
   paletteForHandle,
   postMatchesMemberFilter,
@@ -32,7 +34,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
   searchWrap.append(iconSvg('M11 11 L14 14 M7 11.5 A4.5 4.5 0 1 1 7 2.5 A4.5 4.5 0 0 1 7 11.5', 14))
   const searchInput = element('input', undefined, 'search-input')
   searchInput.type = 'search'
-  searchInput.placeholder = 'Search'
+  searchInput.placeholder = '搜索消息'
   searchInput.setAttribute('aria-label', '搜索消息')
   searchInput.value = ctx.boardQuery
   searchInput.addEventListener('input', () => {
@@ -105,8 +107,9 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount) {
       memberOptions.push({ key, label: count > 1 ? `${label} (${count})` : label, isMain })
     }
     for (const member of roster) {
-      const hasPosts = allPosts.some((p) => postMatchesMemberFilter(p, { key: member.key, label: `@${displayHandle(member)}`, isMain: member.role === 'main' }))
-      if (hasPosts) addParticipant(member.key, `@${displayHandle(member)}`, member.role === 'main')
+      const label = displayHandle(member)
+      const hasPosts = allPosts.some((p) => postMatchesMemberFilter(p, { key: member.key, label, isMain: member.role === 'main' }))
+      if (hasPosts) addParticipant(member.key, label, member.role === 'main')
     }
     if (ctx.boardMemberFilter && !seenKeys.has(ctx.boardMemberFilter.key)) {
       addParticipant(ctx.boardMemberFilter.key, ctx.boardMemberFilter.label, ctx.boardMemberFilter.isMain)
@@ -186,13 +189,39 @@ export function renderBoardFeed(ctx: SwarmViewContext, host: HTMLElement, roster
     const head = element('div', undefined, 'post-head')
     const route = element('div', undefined, 'post-route')
     route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
-    if (post.outcome) route.append(element('span', post.outcome, 'outcome-pill'))
-    const seqLabel = [postReference(post), formatClock(post.at)].filter(Boolean).join(' · ')
-    head.append(route, element('span', seqLabel, 'post-time mono muted'))
+    if (post.kind === 'review' || post.kind === 'unlock') {
+      const desc = describeReviewState({
+        status: post.type,
+        verdict: post.outcome,
+        reasonCode: post.reasonCode,
+        round: post.round,
+        tamperKind: post.tamperKind,
+        unlock: post.unlock
+      })
+      const pill = element('span', desc.label, `outcome-pill is-${desc.tone}`)
+      pill.dataset.tone = desc.tone
+      route.append(pill)
+    } else {
+      const out = formatOutcome(post.outcome, post)
+      if (out) {
+        const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
+        pill.dataset.tone = out.tone
+        route.append(pill)
+      }
+    }
+    const timeWrap = element('span', undefined, 'post-time muted')
+    const ref = postReference(post)
+    if (ref) {
+      if (ref.startsWith('#')) timeWrap.append(element('span', ref, 'mono'))
+      else timeWrap.append(document.createTextNode(ref))
+      timeWrap.append(document.createTextNode(' · '))
+    }
+    timeWrap.append(element('span', formatClock(post.at), 'mono'))
+    head.append(route, timeWrap)
     right.append(head)
 
     const fullText = post.body || post.subject
-    const isLong = fullText.length > 260 || fullText.split('\n').length > 5
+    const isLong = !post.truncated && (fullText.length > 260 || fullText.split('\n').length > 5)
     const expanded = ctx.expandedPosts.has(post.id)
     const bodyWrap = element('div', undefined, `post-body-wrap${isLong && !expanded ? ' is-clamped' : ''}`)
     if (post.subject && post.body && post.subject !== post.type && !post.body.startsWith(post.subject)) {
@@ -201,7 +230,9 @@ export function renderBoardFeed(ctx: SwarmViewContext, host: HTMLElement, roster
     appendFormattedText(bodyWrap, fullText)
     right.append(bodyWrap)
 
-    if (isLong) {
+    if (post.truncated) {
+      right.append(element('span', '仅载入片段', 'truncated-tag'))
+    } else if (isLong) {
       const toggle = element('button', expanded ? '收起' : '展开全文', 'link-btn')
       toggle.type = 'button'
       toggle.addEventListener('click', () => {

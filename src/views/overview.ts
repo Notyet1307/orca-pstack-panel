@@ -1,7 +1,7 @@
 import { createBeeSvg } from '../bees.ts'
 import { element } from '../frame.ts'
 import { chronologicalBoard, displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, STAGES, taskOutcome } from '../protocol.ts'
+import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { RosterMember, Slice } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
@@ -17,19 +17,21 @@ import {
   sliceName,
   sliceStatus,
   SOURCE_LABELS,
+  STAGE_LABELS,
+  taskStateBadge,
   visibleSlices
 } from './format.ts'
 
 function renderGoalCard(ctx: SwarmViewContext, roster: RosterMember[]): HTMLElement {
   const card = element('section', undefined, 'surface-card goal-card')
-  card.append(element('p', 'GOAL', 'section-eyebrow'))
+  card.append(element('p', '目标', 'section-eyebrow'))
   const activeRun = ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun) : null
   const activeProject = ctx.snapshot.projects.find((p) => p.key === ctx.snapshot.project)
-  const headline = ctx.snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : 'Pstack Swarm 交付总览')
+  const headline = ctx.snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : '并发交付总览')
   card.append(element('h2', headline, 'goal-title'))
 
-  const passedTasks = ctx.snapshot.tasks.filter((t) => taskOutcome(t) === 'passed').length
-  const failedTasks = ctx.snapshot.tasks.filter((t) => taskOutcome(t) === 'failed').length
+  const reportedTasks = ctx.snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
+  const failedTasks = ctx.snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'blocked').length
   const slices = visibleSlices(ctx.snapshot)
   const reviewPass = slices.filter((s) => s.crossReview === 'pass').length
   const reviewFail = slices.filter((s) => s.crossReview === 'fail').length
@@ -38,12 +40,12 @@ function renderGoalCard(ctx: SwarmViewContext, roster: RosterMember[]): HTMLElem
     ? '工作树清单不可用'
     : ctx.snapshot.tasks.length
       ? failedTasks
-        ? `${passedTasks}/${ctx.snapshot.tasks.length} 项任务通过 · ${failedTasks} 项失败`
-        : `${passedTasks}/${ctx.snapshot.tasks.length} 项任务已完成`
+        ? `${reportedTasks} / ${ctx.snapshot.tasks.length} 项派工已回报 · ${failedTasks} 项受阻`
+        : `${reportedTasks} / ${ctx.snapshot.tasks.length} 项派工已回报`
       : `${slices.length} 棵工作树`
   const summaryParts = [
     taskPart,
-    reviewFail ? `${reviewFail} 棵终审待修复` : reviewPass ? `${reviewPass} 棵跨家族终审通过` : ctx.snapshot.configuredReviewer ? `终审模型 ${ctx.snapshot.configuredReviewer}` : '跨家族终审待触发',
+    reviewFail ? `${reviewFail} 棵终审待修复` : reviewPass ? `${reviewPass} 棵独立终审已通过` : ctx.snapshot.configuredReviewer ? `终审模型 ${ctx.snapshot.configuredReviewer}` : '独立终审待触发',
     `本机健康 ${HEALTH_LABELS[ctx.snapshot.health]}`,
     `编排 ${SOURCE_LABELS[ctx.snapshot.orchestration]}`,
     `指标 ${SOURCE_LABELS[ctx.snapshot.metrics]}`,
@@ -56,22 +58,22 @@ function renderGoalCard(ctx: SwarmViewContext, roster: RosterMember[]): HTMLElem
 function renderTasksCard(ctx: SwarmViewContext, roster: RosterMember[]): HTMLElement {
   const card = element('section', undefined, 'surface-card tasks-card')
   const total = ctx.snapshot.tasks.length
-  const passed = ctx.snapshot.tasks.filter((t) => taskOutcome(t) === 'passed').length
-  const failed = ctx.snapshot.tasks.filter((t) => taskOutcome(t) === 'failed').length
+  const reported = ctx.snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
+  const failed = ctx.snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'blocked').length
   const headerBtn = element('button', undefined, 'tasks-toggle')
   headerBtn.type = 'button'
   headerBtn.setAttribute('aria-expanded', String(ctx.tasksExpanded))
 
   const left = element('span', undefined, 'tasks-toggle-left')
-  const allPassed = total > 0 && passed === total && failed === 0
-  const badgeClass = failed > 0 ? 'is-fail' : allPassed ? 'is-done' : 'is-active'
-  const badgePath = failed > 0 ? 'M5 5 L11 11 M11 5 L5 11' : allPassed ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 3.5 A4.5 4.5 0 1 1 3.5 8'
+  const allReported = total > 0 && reported === total && failed === 0
+  const badgeClass = failed > 0 ? 'is-fail' : allReported ? 'is-done' : 'is-active'
+  const badgePath = failed > 0 ? 'M5 5 L11 11 M11 5 L5 11' : allReported ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 3.5 A4.5 4.5 0 1 1 3.5 8'
   const badge = element('span', undefined, `task-icon ${badgeClass}`)
   badge.append(iconSvg(badgePath, 13))
   const countText = element('span', undefined, 'tasks-count')
   countText.append(
-    element('strong', `${passed} of ${total}`),
-    document.createTextNode(failed > 0 ? ` tasks done · ${failed} failed` : ' tasks done')
+    element('strong', `${reported} / ${total}`),
+    document.createTextNode(failed > 0 ? ` 已回报 · ${failed} 项受阻` : ' 已回报')
   )
   left.append(badge, countText)
 
@@ -87,15 +89,17 @@ function renderTasksCard(ctx: SwarmViewContext, roster: RosterMember[]): HTMLEle
   if (!ctx.tasksExpanded) return card
   const list = element('div', undefined, 'tasks-list')
   if (!ctx.snapshot.tasks.length) {
-    list.append(element('p', '当前运行暂无可归属任务。', 'empty-inline'))
+    list.append(element('p', '当前运行暂无可归属派工。', 'empty-inline'))
   } else {
     const rosterByKey = new Map(roster.map((m) => [m.key, m]))
     for (const task of ctx.snapshot.tasks) {
       const row = element('div', undefined, 'task-row')
-      const outcome = taskOutcome(task)
-      const stateIcon = element('span', undefined, `task-icon ${outcome === 'failed' ? 'is-fail' : outcome === 'passed' ? 'is-done' : 'is-active'}`)
+      const state = taskStateBadge(task)
+      const iconClass = state.kind === 'blocked' ? 'is-fail' : state.kind === 'active' ? 'is-active' : 'is-done'
+      const stateIcon = element('span', undefined, `task-icon ${iconClass}`)
+      stateIcon.dataset.taskState = state.kind
       stateIcon.append(iconSvg(
-        outcome === 'failed' ? 'M5 5 L11 11 M11 5 L5 11' : outcome === 'passed' ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 4.2 A3.8 3.8 0 1 1 4.2 8',
+        state.kind === 'blocked' ? 'M5 5 L11 11 M11 5 L5 11' : state.kind === 'reported' ? 'M4 8.2 L6.8 11 L12 5.4' : 'M8 4.2 A3.8 3.8 0 1 1 4.2 8',
         12
       ))
       const body = element('div', undefined, 'task-body')
@@ -137,15 +141,15 @@ function renderSliceThreadCard(ctx: SwarmViewContext, slice: Slice): HTMLElement
   if (slice.tier) titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
 
   const subRow = element('span', undefined, 'thread-subtitle')
-  const stageText = slice.stage === null ? '当前阶段未知' : STAGES[slice.stage]
+  const stageText = slice.stage === null ? '当前阶段未知' : STAGE_LABELS[slice.stage]
   subRow.append(
-    element('span', slice.head ?? 'HEAD 未知', 'mono'),
+    element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : undefined),
     document.createTextNode(` · 验证 ${ASSESSMENT_LABELS[slice.verify]} · 终审 ${ASSESSMENT_LABELS[slice.crossReview]} · `),
     element('span', stageText, 'stage-label')
   )
   const stageNodes = element('span', undefined, 'stage-nodes')
   stageNodes.setAttribute('aria-hidden', 'true')
-  for (const idx of STAGES.keys()) {
+  for (const idx of STAGE_LABELS.keys()) {
     const doneStep = slice.stage !== null && idx < slice.stage
     stageNodes.append(element('span', undefined, idx === slice.stage ? 'current' : doneStep ? 'done' : undefined))
   }
@@ -163,14 +167,14 @@ function renderSliceThreadCard(ctx: SwarmViewContext, slice: Slice): HTMLElement
   summary.append(left, right)
 
   const body = element('div', undefined, 'thread-detail')
-  const metaLine = `实现 ${slice.implementation === null ? '?' : `R${slice.implementation}`} · 终审 ${slice.review === null ? '?' : `R${slice.review}`}/3 · ${
-    slice.failures !== null ? `连续 FAIL ${slice.failures}（距熔断 ${Math.max(0, CIRCUIT_LIMIT - slice.failures)} 轮）`
-      : slice.failuresLowerBound !== null ? `连续 FAIL ≥${slice.failuresLowerBound}` : '连续 FAIL 状态未知'
+  const metaLine = `实现 ${slice.implementation === null ? '未知' : `第 ${slice.implementation} 轮`} · 终审 ${slice.review === null ? '未知' : `第 ${slice.review} / 3 轮`} · ${
+    slice.failures !== null ? `连续未通过 ${slice.failures} 轮（距熔断 ${Math.max(0, CIRCUIT_LIMIT - slice.failures)} 轮）`
+      : slice.failuresLowerBound !== null ? `连续未通过 ≥ ${slice.failuresLowerBound} 轮` : '连续未通过状态未知'
   }`
   body.append(element('p', metaLine, 'detail-meta'))
 
   const pipeline = element('ol', undefined, 'pipeline')
-  for (const [idx, label] of STAGES.entries()) {
+  for (const [idx, label] of STAGE_LABELS.entries()) {
     const skipped = idx === 0 && (slice.tier === 'L1' || slice.tier === 'L2')
     const completed = !skipped && slice.stage !== null && idx < slice.stage
     const active = !skipped && slice.stage === idx
@@ -189,11 +193,11 @@ function renderSliceThreadCard(ctx: SwarmViewContext, slice: Slice): HTMLElement
       'detail-meta'
     ))
   } else if (slice.tier === 'L3') {
-    evidenceBox.append(element('p', `L3 Blast-Radius 独立验收待记录 · TSV 决策 ${slice.decisions} 条`, 'detail-meta'))
+    evidenceBox.append(element('p', `L3 影响面独立验收待记录 · 决策记录 ${slice.decisions} 条`, 'detail-meta'))
   }
   const rows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   if (rows.length) {
-    evidenceBox.append(element('p', `TSV 决策记录（${rows.length} 条）`, 'evidence-subhead'))
+    evidenceBox.append(element('p', `决策记录（${rows.length} 条）`, 'evidence-subhead'))
     const list = element('ul', undefined, 'tsv-list')
     for (const row of rows) {
       list.append(element('li', `${formatDateTime(row.at)} · ${row.phase} · ${row.result}`))
@@ -231,7 +235,7 @@ export function renderOverview(ctx: SwarmViewContext) {
   ctx.contentEl.append(renderTasksCard(ctx, roster))
 
   const threadsSection = element('section', undefined, 'overview-group')
-  threadsSection.append(element('h2', 'Threads', 'group-heading'))
+  threadsSection.append(element('h2', '交付工作树', 'group-heading'))
   const slices = visibleSlices(ctx.snapshot)
   if (slices.length) {
     for (const slice of slices) threadsSection.append(renderSliceThreadCard(ctx, slice))
@@ -240,7 +244,7 @@ export function renderOverview(ctx: SwarmViewContext) {
       const card = element('div', undefined, 'surface-card thread-fallback')
       const left = element('div', undefined, 'thread-main')
       const row = element('div', undefined, 'thread-title-row')
-      row.append(element('span', undefined, 'thread-dot is-done'), element('strong', thread.subject, 'thread-title'), element('span', 'Done', 'thread-status is-done'))
+      row.append(element('span', undefined, 'thread-dot is-idle'), element('strong', thread.subject, 'thread-title'), element('span', '已回报', 'thread-status'))
       left.append(row, element('p', `${thread.posts.length} 条记录`, 'thread-subtitle'))
       const right = element('div', undefined, 'thread-progress')
       right.append(element('span', `${thread.posts.length}/${thread.posts.length}`, 'mono muted'))
@@ -257,14 +261,20 @@ export function renderOverview(ctx: SwarmViewContext) {
 
   if (ctx.snapshot.timeline.length) {
     const timelineSection = element('section', undefined, 'overview-group')
-    timelineSection.append(element('h2', `Timeline · ${ctx.snapshot.timeline.length}`, 'group-heading'))
+    timelineSection.append(element('h2', `时间线 · ${ctx.snapshot.timeline.length}`, 'group-heading'))
     const card = element('div', undefined, 'surface-card timeline-card')
     const list = element('ul', undefined, 'timeline-list')
     for (const ev of ctx.snapshot.timeline) {
       const li = element('li', undefined, 'timeline-row')
       const left = element('div', undefined, 'timeline-main')
       left.append(element('strong', EVENT_LABELS[ev.kind]), element('span', sliceName(ctx.snapshot, ev.slice), 'muted'))
-      const right = element('span', [formatDateTime(ev.at), ev.head, ev.round ? `终审 R${ev.round}` : null].filter(Boolean).join(' · '), 'mono muted')
+      const right = element('span', undefined, 'muted')
+      const parts = [formatDateTime(ev.at), ev.head, ev.round ? `终审 R${ev.round}` : null].filter(Boolean)
+      parts.forEach((p, idx) => {
+        if (idx > 0) right.append(document.createTextNode(' · '))
+        if (/^(?:[a-f0-9]{7,40}|\d{2}:\d{2})$/i.test(p!)) right.append(element('span', p!, 'mono'))
+        else right.append(document.createTextNode(p!))
+      })
       li.append(left, right)
       list.append(li)
     }
@@ -274,7 +284,7 @@ export function renderOverview(ctx: SwarmViewContext) {
   }
 
   const teamSection = element('section', undefined, 'overview-group')
-  teamSection.append(element('h2', 'The team', 'group-heading'))
+  teamSection.append(element('h2', '成员动态', 'group-heading'))
   const teamMembers = roster.filter((m) => !m.retired).sort((a, b) => Number(b.role === 'main') - Number(a.role === 'main'))
   const shown = teamMembers.length ? teamMembers.slice(0, 4) : roster.slice(0, 2)
   if (!shown.length) {
@@ -288,10 +298,10 @@ export function renderOverview(ctx: SwarmViewContext) {
       const copy = element('div', undefined, 'team-copy')
       const nameRow = element('div', undefined, 'team-name-row')
       nameRow.append(
-        element('strong', member.role === 'main' ? 'Coordinator' : `@${displayHandle(member)}`, 'team-name'),
-        element('span', [member.engine, member.model].filter(Boolean).join(' / ') || ROLE_LABELS[member.role], 'mono muted')
+        element('strong', displayHandle(member), 'team-name'),
+        element('span', [member.engine, member.model].filter(Boolean).join(' / ') || (member.role === 'main' ? ROLE_LABELS.main : '引擎未知'), 'muted')
       )
-      const latestText = latestPost?.body || latestPost?.subject || `${member.label} · ${member.retired ? '已归档' : member.state === 'working' ? '执行中' : '待命中'}`
+      const latestText = latestPost?.body || latestPost?.subject || `${member.label} · ${member.retired ? '已结束' : member.state === 'working' ? '执行中' : '待命中'}`
       copy.append(nameRow, element('p', latestText, 'team-summary'))
       card.append(copy)
       teamSection.append(card)

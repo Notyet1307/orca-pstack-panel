@@ -11,7 +11,7 @@ export function renderRuns(select: HTMLSelectElement, snapshot: Snapshot) {
   const all = element('option', '全部运行')
   all.value = ''
   select.replaceChildren(all, ...snapshot.runs.map((run) => {
-    const option = element('option', run.retired ? `${run.label} · RETIRED` : run.label)
+    const option = element('option', run.retired ? `${run.label} · 已结束` : run.label)
     option.value = run.id
     return option
   }))

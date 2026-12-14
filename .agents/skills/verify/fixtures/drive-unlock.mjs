@@ -12,19 +12,21 @@ for (const theme of ['light', 'dark']) {
   await viewport(1)
   const scale = 280 / await page.evaluate(() => innerWidth)
   if (scale !== 1) await viewport(scale)
-  await page.waitForSelector('#alerts .unlock-offer')
-  const stage = await page.evaluate(() => ({
-    label: document.querySelector('main details .stage-label')?.textContent,
-    nodes: document.querySelector('main details .stage-nodes')?.querySelectorAll('span').length ?? 0,
-    collapsed: !document.querySelector('main details').open, width: innerWidth
+  await page.waitForSelector('[data-action="inspect-evidence"]')
+  const home = await page.evaluate(() => ({
+    unlockOnHome: Boolean(document.querySelector('.unlock-offer')),
+    situation: document.querySelector('.situation-title')?.textContent ?? '',
+    width: innerWidth
   }))
-  assert(stage.label === '跨家族终审' && stage.nodes === 6 && stage.collapsed && stage.width === 280, 'collapsed stages')
-  await page.click('#alerts .unlock-offer', { label: 'open synthetic unlock dialog' })
+  assert(!home.unlockOnHome && home.situation.includes('已熔断') && home.width === 280, 'sidebar home must route unlock via evidence subview')
+  await page.click('[data-action="inspect-evidence"]', { label: 'open evidence subview' })
+  await page.waitForSelector('.evidence-actions .unlock-offer')
+  await page.click('.evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.press('#unlock-reason', 'Escape')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
-  await page.click('#alerts .unlock-offer', { label: 'reopen synthetic unlock dialog' })
+  await page.click('.evidence-actions .unlock-offer', { label: 'reopen synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
   assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')
@@ -43,7 +45,7 @@ for (const theme of ['light', 'dark']) {
   await page.press('#unlock-confirm', 'Enter')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.submitted === 1 &&
     document.querySelector('#feedback').textContent.includes('已核实'))
-  evidence.push({ theme, ...await page.evaluate(() => window.proof), stage, dialog })
+  evidence.push({ theme, ...await page.evaluate(() => window.proof), home, dialog })
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(OUTPUT + '/unlock-mock-ui.json', JSON.stringify(evidence, null, 2) + '\n')

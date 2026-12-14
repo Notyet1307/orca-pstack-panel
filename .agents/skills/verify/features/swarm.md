@@ -2,7 +2,7 @@
 
 ## Sub-features
 
-Project-scoped run selection, Antigravity-style four-tab navigation (`Overview`, `Board`, `Members` with `RETIRED`, `Graph`), inline pixel-art bee avatars (`src/bees.ts`), chronological message feed with safe inline-code pills (`src/safe-text.ts`), interactive Graph timeline playback (`src/graph-state.ts`, `src/graph-svg.ts`) with `Hive` / `Mentions` modes and pure-local SVG export, and synchronized sidebar (`src/panel.html`) + full-width editor canvas (`src/swarm-canvas.html`).
+Project-scoped run selection, two-segment 280 px sidebar (`现况` with single priority situation card + inline evidence subview, `交接` with key/all handoffs), full-width four-tab canvas (`总览`, `消息板`, `成员` with `已结束`, `关系图`), inline pixel-art bee avatars (`src/bees.ts`), safe inline-code pills (`src/safe-text.ts`), interactive Graph timeline playback (`src/graph-state.ts`, `src/graph-svg.ts`) with `按派工` / `按消息` modes and pure-local SVG export, 5-level font-size tokens, and strict semantic color rules.
 
 ## How to get to it (user POV)
 

@@ -25,7 +25,7 @@ export function createMembersMount(ctx: SwarmViewContext): MembersMount {
   searchWrap.append(iconSvg('M11 11 L14 14 M7 11.5 A4.5 4.5 0 1 1 7 2.5 A4.5 4.5 0 0 1 7 11.5', 14))
   const searchInput = element('input', undefined, 'search-input')
   searchInput.type = 'search'
-  searchInput.placeholder = 'Search members'
+  searchInput.placeholder = '搜索成员'
   searchInput.setAttribute('aria-label', '搜索成员')
   searchInput.value = ctx.memberQuery
   searchInput.addEventListener('input', () => {
@@ -76,12 +76,12 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     const top = element('div', undefined, 'member-top')
     const titleGroup = element('div', undefined, 'member-title-group')
     const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
-    const roleSubtitle = member.role === 'main' ? 'Coordinator' : (task?.title || member.label || ROLE_LABELS[member.role])
+    const roleSubtitle = member.role === 'main' ? ROLE_LABELS.main : (task?.title || member.label || ROLE_LABELS[member.role])
     const status = memberStatusBadge(member)
     const statusPill = element('span', status.label, `member-state is-${status.tone}`)
     statusPill.dataset.memberState = status.tone
     titleGroup.append(
-      element('strong', `@${displayHandle(member)}`, 'member-handle'),
+      element('strong', displayHandle(member), 'member-handle'),
       statusPill,
       element('span', roleSubtitle, 'member-role muted')
     )
@@ -89,8 +89,13 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     const memberPosts = posts.filter((p) => p.member === member.key || (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator')))
     const lastPost = memberPosts.at(-1)
     const seq = lastPost ? postReference(lastPost) : null
-    const modelMeta = [member.engine, member.model].filter(Boolean).join('/') || (member.role === 'main' ? 'coordinator' : 'local')
-    top.append(titleGroup, element('span', [modelMeta, seq].filter(Boolean).join(' · '), 'member-meta mono muted'))
+    const modelMeta = [member.engine, member.model].filter(Boolean).join('/') || (member.role === 'main' ? '主管' : '引擎未知')
+    const metaEl = element('span', undefined, 'member-meta muted')
+    metaEl.append(document.createTextNode(modelMeta))
+    if (seq) {
+      metaEl.append(document.createTextNode(' · '), element('span', seq, seq.startsWith('#') ? 'mono' : undefined))
+    }
+    top.append(titleGroup, metaEl)
     info.append(top)
 
     const summaryText = lastPost?.body || task?.summary || `${sliceName(ctx.snapshot, member.slice)} · ${status.label}`
@@ -135,7 +140,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     header.type = 'button'
     header.setAttribute('aria-expanded', String(ctx.retiredExpanded))
     const label = element('span', undefined, 'retired-label')
-    label.append(element('span', 'RETIRED'), element('span', String(retired.length), 'muted'))
+    label.append(element('span', '已结束'), element('span', String(retired.length), 'muted'))
     const chevron = element('span', undefined, `chevron${ctx.retiredExpanded ? ' is-open' : ''}`)
     chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 14))
     header.append(label, chevron)
