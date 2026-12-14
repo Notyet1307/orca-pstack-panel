@@ -254,11 +254,15 @@ test('describeReviewState maps all 12 review states plus CIRCUIT_ACK with exact 
   const historicalPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa' })
   assert.ok(historicalPass.detail.includes('aaaaaaaa') && !historicalPass.detail.includes('当前 HEAD'))
 
-  const stalePass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa', currentHead: 'bbbbbbbb', stale: true })
+  const stalePass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa', currentHead: 'bbbbbbbb', currentAssessment: 'stale' })
   assert.equal(stalePass.tone, 'warn')
   assert.ok(stalePass.detail.includes('旧提交 aaaaaaaa') && !stalePass.detail.includes('当前 HEAD 已通过'))
 
-  const currentPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb' })
+  const invalidPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'invalid' })
+  assert.equal(invalidPass.tone, 'danger')
+  assert.ok(!invalidPass.detail.includes('当前 HEAD 已通过') && invalidPass.detail.includes('不一致'))
+
+  const currentPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'pass' })
   assert.equal(currentPass.tone, 'pass')
   assert.ok(currentPass.detail.includes('当前 HEAD 已通过'))
 })
@@ -345,6 +349,47 @@ test('pickPrimarySituation follows strict 9-level priority order and counts seco
     roster: [{ key: 'm-blk', slice: 's-main', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'blocked', since: now, retired: false, jump: null }],
     tasks: [{ id: 't-blk', title: '受阻派工', summary: '缺少凭证', state: 'blocked', members: ['m-blk'], dependsOn: [], at: now, completedAt: null }]
   }), { text: '受阻', tone: 'danger' })
+
+  const invalidSameHead = pickPrimarySituation({
+    ...base,
+    slices: [mkSlice({
+      key: 's-inv', label: 'wt-inv', head: 'bbbbbbbb', verify: 'pass', verifyHead: 'bbbbbbbb',
+      crossReview: 'invalid', receiptHead: 'bbbbbbbb',
+      lastRound: { round: 1, head: 'bbbbbbbb', status: 'VERIFIED', verdict: 'PASS', reasonCode: null, at: now }
+    })]
+  }, now)
+  assert.equal(invalidSameHead.kind, 'review-fail')
+  assert.equal(invalidSameHead.title, '终审证据不一致 · wt-inv')
+  assert.ok(!invalidSameHead.body.includes('已通过') && invalidSameHead.body.includes('不一致'))
+
+  const apiSlice = mkSlice({ key: 's-api', label: 'api', stage: 1, runScope: 'current' })
+  const webSlice = mkSlice({ key: 's-web', label: 'web', stage: 1, runScope: 'current' })
+  const webFailedSnapshot: Snapshot = {
+    ...base,
+    runs: [{ id: 'r-live', label: '并发运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [apiSlice, webSlice],
+    roster: [
+      { key: 'm-api', slice: 's-api', label: 'api', role: 'implementer', engine: 'codex', model: null, state: 'working', since: now, retired: false, jump: null },
+      { key: 'm-web', slice: 's-web', label: 'web', role: 'implementer', engine: 'antigravity', model: null, state: 'done', since: now, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-api', title: '构建 API', summary: '', state: 'running', members: ['m-api'], dependsOn: [], at: now, completedAt: null },
+      { id: 't-web', title: '编译 Web', summary: '类型报错', state: 'failed', members: ['m-web'], dependsOn: [], at: now, completedAt: now }
+    ]
+  }
+  const webBlocked = pickPrimarySituation(webFailedSnapshot, now)
+  assert.equal(webBlocked.kind, 'blocked')
+  assert.equal(webBlocked.title, '运行受阻 · web')
+  assert.equal(webBlocked.slice?.key, 's-web')
+
+  const unknownOwnerBlocked = pickPrimarySituation({
+    ...webFailedSnapshot,
+    tasks: [{ id: 't-orphan', title: '无归属失败任务', summary: '', state: 'failed', members: [], dependsOn: [], at: now, completedAt: now }]
+  }, now)
+  assert.equal(unknownOwnerBlocked.kind, 'blocked')
+  assert.equal(unknownOwnerBlocked.slice, null)
+  assert.ok(!unknownOwnerBlocked.title.includes('api'))
 
   const active = pickPrimarySituation({
     ...base,

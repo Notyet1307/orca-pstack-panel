@@ -116,6 +116,7 @@ export type ReviewStateInput = {
   round?: number | null
   head?: string | null
   currentHead?: string | null
+  currentAssessment?: Assessment | null
   stale?: boolean
   tamperKind?: string | null
   unlock?: CircuitReset | null
@@ -259,18 +260,23 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
     code: 'VERIFIED/PASS',
     label: '终审已通过',
     detail: (input) => {
-      const stale = input.stale === true || Boolean(input.currentHead && input.head && input.head !== input.currentHead)
+      if (input.currentAssessment === 'invalid') {
+        return '历史终审记录与当前工作树或验单摘要不一致，需重新终审'
+      }
+      const stale = input.stale === true ||
+        input.currentAssessment === 'stale' ||
+        Boolean(input.currentHead && input.head && input.head !== input.currentHead)
       if (stale) {
         return input.head
           ? `旧提交 ${input.head} 曾通过终审，当前 HEAD 需重新终审`
           : '旧提交曾通过终审，当前 HEAD 需重新终审'
       }
-      if (input.currentHead && input.head && input.head === input.currentHead) {
+      if (input.currentAssessment === 'pass' && (!input.currentHead || !input.head || input.head === input.currentHead)) {
         return '当前 HEAD 已通过独立跨家族终审核验'
       }
       return input.head
-        ? `提交 ${input.head} 已通过独立跨家族终审核验`
-        : '该轮已通过独立跨家族终审核验'
+        ? `提交 ${input.head} 曾记录终审核验通过`
+        : '该轮曾记录终审核验通过'
     },
     tone: 'pass',
     countsForBreaker: false,
@@ -311,13 +317,16 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
       isVoid: false
     }
   }
-  const isStalePass = entry.code === 'VERIFIED/PASS' &&
-    (input.stale === true || Boolean(input.currentHead && input.head && input.head !== input.currentHead))
+  const isInvalidPass = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'invalid'
+  const isStalePass = entry.code === 'VERIFIED/PASS' && !isInvalidPass &&
+    (input.stale === true || input.currentAssessment === 'stale' || Boolean(input.currentHead && input.head && input.head !== input.currentHead))
+  const isUnverifiedCurrentPass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !isStalePass &&
+    input.currentAssessment !== undefined && input.currentAssessment !== null && input.currentAssessment !== 'pass'
   return {
     code: entry.code,
-    label: isStalePass ? '旧 HEAD 曾通过' : entry.label,
+    label: isInvalidPass ? '终审回执已失效' : isStalePass ? '旧 HEAD 曾通过' : entry.label,
     detail: entry.detail(input),
-    tone: isStalePass ? 'warn' : entry.tone,
+    tone: isInvalidPass ? 'danger' : isStalePass || isUnverifiedCurrentPass ? 'warn' : entry.tone,
     countsForBreaker: entry.countsForBreaker,
     isVoid: entry.isVoid
   }
@@ -414,10 +423,11 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   const total = STAGES.length
   const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
-  const blocked = circuit || slice.crossReview === 'fail' || slice.crossReview === 'invalid' ||
-    slice.verify === 'fail' || slice.verify === 'invalid'
+  const invalidEvidence = slice.crossReview === 'invalid' || slice.verify === 'invalid'
+  const blocked = circuit || invalidEvidence || slice.crossReview === 'fail' || slice.verify === 'fail'
   if (blocked) {
-    return { label: circuit ? '已熔断' : '受阻', tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
+    const label = circuit ? '已熔断' : invalidEvidence ? '证据不一致' : '受阻'
+    return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
   if (slice.verify === 'stale' || slice.crossReview === 'stale') {
     return { label: '旧 HEAD', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
@@ -545,8 +555,10 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         : slice.failuresLowerBound !== null
           ? `连续至少 ${slice.failuresLowerBound} 轮终审未通过`
           : '连续终审失败已达熔断阈值'
-      const roundDesc = slice.lastRound ? describeReviewState({ ...slice.lastRound, currentHead: slice.head }) : null
-      const body = roundDesc
+      const roundDesc = slice.lastRound
+        ? describeReviewState({ ...slice.lastRound, currentHead: slice.head, currentAssessment: slice.crossReview })
+        : null
+      const body = roundDesc && (roundDesc.countsForBreaker || roundDesc.isVoid)
         ? roundDesc.label === '终审未通过'
           ? `${failText}，请核对证据后决定下一步。`
           : `${failText}（${roundDesc.label}），请核对证据后决定下一步。`
@@ -573,15 +585,34 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'review-fail') {
-      const roundDesc = slice.lastRound ? describeReviewState({ ...slice.lastRound, currentHead: slice.head }) : null
-      const streak = slice.failures !== null ? `（连续 ${slice.failures} / ${CIRCUIT_LIMIT} 轮）` : ''
-      const body = roundDesc
-        ? `${roundDesc.detail}${streak}`
-        : slice.crossReview === 'invalid'
-          ? '终审回执与当前工作树证据不一致，请核对后重新终审。'
-          : `当前 HEAD 终审未通过${streak}，未载入具体失败原因。`
       const roundNum = slice.lastRound?.round ?? refPost?.round ?? slice.review
       const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
+      if (slice.crossReview === 'invalid') {
+        const sourceLine = [
+          '终审回执',
+          slice.receiptHead ?? head,
+          at !== null ? formatClock(at, now) : null
+        ].filter(Boolean).join(' · ')
+        return {
+          kind: 'review-fail',
+          tone: 'danger',
+          title: `终审证据不一致 · ${slice.label}`,
+          body: `当前 HEAD ${head} 的终审回执与工作树或验证回执摘要不一致，需重新终审。`,
+          sourceLine,
+          slice,
+          nextPendingSliceKey,
+          postId: refPost?.id ?? null,
+          otherCount,
+          externalAlertCount
+        }
+      }
+      const roundDesc = slice.lastRound
+        ? describeReviewState({ ...slice.lastRound, currentHead: slice.head, currentAssessment: slice.crossReview })
+        : null
+      const streak = slice.failures !== null ? `（连续 ${slice.failures} / ${CIRCUIT_LIMIT} 轮）` : ''
+      const body = roundDesc && roundDesc.code !== 'VERIFIED/PASS'
+        ? `${roundDesc.detail}${streak}`
+        : `当前 HEAD 终审未通过${streak}，未载入具体失败原因。`
       const sourceLine = [
         roundNum !== null ? `终审 R${roundNum}` : '独立终审',
         slice.lastRound?.head ?? head,
@@ -690,11 +721,27 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
 
   const roster = normalizedRoster(snapshot)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const currentSlices = visibleSlices(snapshot)
+  const sliceByKey = new Map(currentSlices.map((s) => [s.key, s]))
+  const resolveSliceForMember = (member: RosterMember | null | undefined): Slice | null => {
+    if (!member?.slice) return null
+    return sliceByKey.get(member.slice) ?? snapshot.slices.find((s) => s.key === member.slice) ?? null
+  }
+  const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
+    if (!task) return { member: null, slice: null }
+    for (const memberId of task.members) {
+      const member = rosterByKey.get(memberId)
+      if (member) return { member, slice: resolveSliceForMember(member) }
+    }
+    return { member: null, slice: null }
+  }
+
   const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
   const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
   const activeTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'active')
   const blockedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'blocked')
-  const activeSlices = visibleSlices(snapshot).filter((s) => !s.main && s.stage !== null)
+  const activeSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
   const isRetiredRun = selectedRun?.retired === true ||
@@ -702,21 +749,26 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
   if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
     const blockedTask = blockedTasks[0] ?? null
-    const blockedMember = blockedMembers[0] ?? null
-    const targetSlice = (blockedMember ? visibleSlices(snapshot).find((s) => s.key === blockedMember.slice) : null) ??
-      visibleSlices(snapshot)[0] ?? null
+    const taskOwner = resolveOwnerForTask(blockedTask)
+    const ownerMember = taskOwner.member ?? blockedMembers[0] ?? null
+    const targetSlice = taskOwner.slice ?? resolveSliceForMember(ownerMember)
     const blockedPost = (blockedTask ? posts.find((p) => p.taskId === blockedTask.id) : null) ??
-      (blockedMember ? posts.find((p) => p.member === blockedMember.key) : null) ??
-      posts[0] ?? null
-    const targetLabel = blockedMember?.label || targetSlice?.label || '当前运行'
+      (ownerMember ? posts.find((p) => p.member === ownerMember.key || p.recipient === ownerMember.key) : null) ??
+      null
+    const targetLabel = targetSlice?.label || ownerMember?.label || '当前运行'
     const body = blockedTask
       ? `派工受阻：${blockedTask.title}${blockedTask.summary && blockedTask.summary !== blockedTask.title ? `（${blockedTask.summary}）` : ''}`
-      : `${displayHandle(blockedMember!)} 处于受阻状态，请查看交接或核对证据。`
+      : `${displayHandle(ownerMember!)} 处于受阻状态，请查看交接或核对证据。`
     const sourceLine = blockedPost
       ? [postReference(blockedPost), formatClock(blockedPost.at, now)].filter(Boolean).join(' · ')
-      : snapshot.at !== null
-        ? `快照 ${formatClock(snapshot.at, now)}`
-        : null
+      : targetSlice?.head
+        ? [targetSlice.head, snapshot.at !== null ? formatClock(snapshot.at, now) : null].filter(Boolean).join(' · ')
+        : snapshot.at !== null
+          ? `快照 ${formatClock(snapshot.at, now)}`
+          : null
+    const secondBlockedSlice = blockedTasks.slice(1)
+      .map((t) => resolveOwnerForTask(t).slice)
+      .find((s) => s && s.key !== targetSlice?.key) ?? null
     return {
       kind: 'blocked',
       tone: 'danger',
@@ -724,7 +776,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       body,
       sourceLine,
       slice: targetSlice,
-      nextPendingSliceKey: null,
+      nextPendingSliceKey: secondBlockedSlice?.key ?? null,
       postId: blockedPost?.id ?? null,
       otherCount: Math.max(0, blockedTasks.length - 1),
       externalAlertCount
@@ -732,14 +784,18 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
 
   if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
-    const primarySlice = activeSlices[0] ?? visibleSlices(snapshot)[0] ?? null
+    const activeTask = activeTasks[0] ?? null
+    const activeOwner = resolveOwnerForTask(activeTask)
+    const primarySlice = activeOwner.slice ??
+      resolveSliceForMember(workingMembers[0]) ??
+      activeSlices[0] ??
+      null
     const latestPost = posts[0] ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`
       : activeTasks.length > 0
         ? `${activeTasks.length} 项派工进行中`
         : primarySlice?.label ?? '推进中'
-    const activeTask = activeTasks[0]
     const body = activeTask
       ? `正在推进：${activeTask.title}`
       : primarySlice

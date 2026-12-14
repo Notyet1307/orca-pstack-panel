@@ -107,10 +107,13 @@ function renderSidebarNow(ctx: SwarmViewContext) {
   }
 
   const actions = element('div', undefined, 'situation-actions')
+  const strictOwnership = situation.kind !== 'idle' && situation.kind !== 'retired'
+  const targetSliceKey = strictOwnership
+    ? (situation.slice?.key ?? null)
+    : (situation.slice?.key ?? visibleSlices(ctx.snapshot)[0]?.key ?? null)
   const inspectBtn = element('button', '核对证据', 'situation-btn')
   inspectBtn.type = 'button'
   inspectBtn.dataset.action = 'inspect-evidence'
-  const targetSliceKey = situation.slice?.key ?? visibleSlices(ctx.snapshot)[0]?.key ?? null
   inspectBtn.disabled = targetSliceKey === null
   inspectBtn.addEventListener('click', () => {
     if (!targetSliceKey) return
@@ -249,7 +252,9 @@ function renderEvidenceRow(dl: HTMLDListElement, label: string, build: (dd: HTML
 
 function renderSidebarEvidence(ctx: SwarmViewContext) {
   const slices = visibleSlices(ctx.snapshot)
-  const slice: Slice | undefined = slices.find((s) => s.key === ctx.sidebarEvidenceSlice) ?? slices[0]
+  const slice: Slice | undefined = slices.find((s) => s.key === ctx.sidebarEvidenceSlice) ??
+    ctx.snapshot.slices.find((s) => s.key === ctx.sidebarEvidenceSlice) ??
+    slices[0]
   if (!slice) {
     ctx.sidebarEvidenceSlice = null
     renderSidebarNow(ctx)
@@ -268,10 +273,11 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
   })
   topbar.append(backBtn)
 
-  if (slices.length > 1) {
+  const pickerSlices = slices.some((s) => s.key === slice.key) ? slices : [slice, ...slices]
+  if (pickerSlices.length > 1) {
     const picker = element('select', undefined, 'evidence-slice-select')
     picker.setAttribute('aria-label', '选择工作树')
-    for (const item of slices) {
+    for (const item of pickerSlices) {
       const opt = element('option', item.label)
       opt.value = item.key
       picker.append(opt)
@@ -312,7 +318,12 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
     const pill = element('span', ASSESSMENT_LABELS[slice.crossReview], `sb-badge is-${rTone}`)
     pill.dataset.tone = rTone
     dd.append(pill)
-    if (slice.lastRound) {
+    if (slice.crossReview === 'invalid') {
+      const roundPrefix = slice.lastRound?.round !== null && slice.lastRound?.round !== undefined
+        ? `最近指标第 ${slice.lastRound.round} 轮已失效：`
+        : ''
+      dd.append(element('p', `${roundPrefix}当前终审回执与工作树或验证回执摘要不一致，需重新终审。`, 'evidence-note'))
+    } else if (slice.lastRound) {
       const roundHead = slice.lastRound.head ?? slice.receiptHead
       const desc = describeReviewState({
         status: slice.lastRound.status,
@@ -321,6 +332,7 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
         round: slice.lastRound.round,
         head: roundHead,
         currentHead: slice.head,
+        currentAssessment: slice.crossReview,
         stale: slice.crossReview === 'stale',
         unlockLimit: slice.unlockLimit
       })
