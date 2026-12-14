@@ -45,9 +45,10 @@ export type BoardMount = {
   knownPostIds: Set<string>
   pendingNewIds: Set<string>
   renderedOrderIds: string[]
-  initialized: boolean
+  scopeSig: string | null
   situationSig: string
   filterSig: string
+  cleanup: () => void
 }
 
 function getScrollContainer(mount: BoardMount): HTMLElement | null {
@@ -85,6 +86,18 @@ function scrollBoardToTop(mount: BoardMount) {
   if (typeof document !== 'undefined' && document.documentElement && reduced) {
     document.documentElement.scrollTop = 0
   }
+}
+
+function boardScopeSignature(ctx: SwarmViewContext, effectiveMode: 'key' | 'all'): string {
+  return JSON.stringify([
+    ctx.snapshot.project,
+    ctx.snapshot.selectedRun,
+    effectiveMode,
+    ctx.boardTaskFilter?.id ?? null,
+    ctx.boardMemberFilter?.key ?? null,
+    ctx.boardKindFilter,
+    ctx.boardQuery.trim().toLowerCase()
+  ])
 }
 
 function hasActiveBoardFilters(ctx: SwarmViewContext): boolean {
@@ -149,7 +162,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     backBtn.dataset.action = 'clear-task-filter'
     backBtn.addEventListener('click', () => {
       ctx.boardTaskFilter = null
-      updateBoardMount(ctx, mount, true)
+      updateBoardMount(ctx, mount)
       ctx.renderInspector()
     })
     actions.append(backBtn)
@@ -378,6 +391,30 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
 
   root.append(situationHost, toolbar, filterHost, newPostsAnchor, feedHost)
 
+  let cleanedUp = false
+  const innerEl = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+    ? document.querySelector<HTMLElement>('.canvas-inner')
+    : null
+
+  const onScroll = () => {
+    if (!mount.root.isConnected) {
+      cleanup()
+      return
+    }
+    if (mount.pendingNewIds.size > 0 && getBoardScrollTop(mount) <= 40) {
+      updateBoardMount(ctx, mount, 'flush')
+    }
+  }
+
+  const cleanup = () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('scroll', onScroll)
+    }
+    innerEl?.removeEventListener('scroll', onScroll)
+  }
+
   const mount: BoardMount = {
     root,
     situationHost,
@@ -392,9 +429,10 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     knownPostIds: new Set(),
     pendingNewIds: new Set(),
     renderedOrderIds: [],
-    initialized: false,
+    scopeSig: null,
     situationSig: '',
-    filterSig: ''
+    filterSig: '',
+    cleanup
   }
 
   keyBtn.addEventListener('click', () => {
@@ -403,51 +441,33 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     ctx.boardMemberFilter = null
     ctx.boardKindFilter = 'all'
     ctx.boardQuery = ''
-    updateBoardMount(ctx, mount, true)
+    updateBoardMount(ctx, mount)
     ctx.renderInspector()
   })
 
   allBtn.addEventListener('click', () => {
     ctx.boardHandoffMode = 'all'
-    updateBoardMount(ctx, mount, true)
+    updateBoardMount(ctx, mount)
   })
 
   searchInput.addEventListener('input', () => {
     ctx.boardQuery = searchInput.value
-    updateBoardMount(ctx, mount, true)
+    updateBoardMount(ctx, mount)
   })
 
   filterBtn.addEventListener('click', () => {
     ctx.boardFiltersOpen = !ctx.boardFiltersOpen
-    updateBoardMount(ctx, mount, true)
+    updateBoardMount(ctx, mount)
   })
 
   newPostsBanner.addEventListener('click', () => {
-    mount.pendingNewIds.clear()
-    newPostsBanner.hidden = true
-    updateBoardMount(ctx, mount, true)
+    updateBoardMount(ctx, mount, 'flush')
     scrollBoardToTop(mount)
   })
 
-  const onScroll = () => {
-    if (!mount.root.isConnected) {
-      if (typeof window !== 'undefined') window.removeEventListener('scroll', onScroll)
-      const inner = typeof mount.root.closest === 'function' ? mount.root.closest<HTMLElement>('.canvas-inner') : null
-      inner?.removeEventListener('scroll', onScroll)
-      return
-    }
-    if (mount.pendingNewIds.size > 0 && getBoardScrollTop(mount) <= 40) {
-      mount.pendingNewIds.clear()
-      mount.newPostsBanner.hidden = true
-      updateBoardMount(ctx, mount, true)
-    }
-  }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('scroll', onScroll, { passive: true })
   }
-  const innerEl = typeof document !== 'undefined' && typeof document.querySelector === 'function'
-    ? document.querySelector<HTMLElement>('.canvas-inner')
-    : null
   innerEl?.addEventListener('scroll', onScroll, { passive: true })
 
   return mount
@@ -502,7 +522,7 @@ function updateFilterHost(
       chip.setAttribute('aria-label', `清除派工筛选 ${ctx.boardTaskFilter.label}`)
       chip.addEventListener('click', () => {
         ctx.boardTaskFilter = null
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
         ctx.renderInspector()
       })
       activeRow.append(chip)
@@ -513,7 +533,7 @@ function updateFilterHost(
       chip.setAttribute('aria-label', `清除成员筛选 ${ctx.boardMemberFilter.label}`)
       chip.addEventListener('click', () => {
         ctx.boardMemberFilter = null
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
       })
       activeRow.append(chip)
     }
@@ -523,7 +543,7 @@ function updateFilterHost(
       chip.type = 'button'
       chip.addEventListener('click', () => {
         ctx.boardKindFilter = 'all'
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
       })
       activeRow.append(chip)
     }
@@ -535,7 +555,7 @@ function updateFilterHost(
       ctx.boardKindFilter = 'all'
       ctx.boardQuery = ''
       mount.searchInput.value = ''
-      updateBoardMount(ctx, mount, true)
+      updateBoardMount(ctx, mount)
       ctx.renderInspector()
     })
     activeRow.append(clearAllBtn)
@@ -551,7 +571,7 @@ function updateFilterHost(
       chip.addEventListener('click', () => {
         ctx.boardKindFilter = item.id
         if (item.id !== 'all') ctx.boardHandoffMode = 'all'
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
       })
       kindGroup.append(chip)
     }
@@ -564,7 +584,7 @@ function updateFilterHost(
       allChip.setAttribute('aria-pressed', String(!ctx.boardMemberFilter))
       allChip.addEventListener('click', () => {
         ctx.boardMemberFilter = null
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
       })
       memberGroup.append(allChip)
       for (const opt of memberOptions) {
@@ -575,7 +595,7 @@ function updateFilterHost(
         chip.addEventListener('click', () => {
           ctx.boardMemberFilter = selected ? null : opt
           if (!selected) ctx.boardHandoffMode = 'all'
-          updateBoardMount(ctx, mount, true)
+          updateBoardMount(ctx, mount)
         })
         memberGroup.append(chip)
       }
@@ -586,7 +606,7 @@ function updateFilterHost(
   mount.filterHost.append(panel)
 }
 
-export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromUserAction = false) {
+export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode: 'sync' | 'flush' = 'sync') {
   const roster = normalizedRoster(ctx.snapshot)
   const memberLabels = disambiguateMemberLabels(roster)
   const allPosts = newestBoard(ctx.snapshot)
@@ -621,14 +641,16 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
   })
 
   const allPostsById = new Map(allPosts.map((post) => [post.id, post]))
+  const nextScopeSig = boardScopeSignature(ctx, effectiveMode)
+  const scopeChanged = mount.scopeSig !== nextScopeSig
   const scrolledAway = getBoardScrollTop(mount) > 40
 
-  if (fromUserAction || !mount.initialized || !scrolledAway) {
+  if (scopeChanged || mode === 'flush' || !scrolledAway) {
     mount.pendingNewIds.clear()
     mount.knownPostIds.clear()
     for (const post of filtered) mount.knownPostIds.add(post.id)
     mount.renderedOrderIds = filtered.map((post) => post.id)
-    mount.initialized = true
+    mount.scopeSig = nextScopeSig
   } else {
     const newlyArrived = filtered.filter((post) => !mount.knownPostIds.has(post.id))
     for (const post of newlyArrived) {
@@ -653,7 +675,9 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
     mount.newPostsBanner.hidden = true
   }
 
-  const visiblePosts = !fromUserAction && scrolledAway && mount.pendingNewIds.size > 0 && mount.renderedOrderIds.length > 0
+  const useFrozenOrder = !scopeChanged && mode !== 'flush' && scrolledAway &&
+    mount.pendingNewIds.size > 0 && mount.renderedOrderIds.length > 0
+  const visiblePosts = useFrozenOrder
     ? mount.renderedOrderIds.map((id) => allPostsById.get(id)).filter((post): post is BoardPost => Boolean(post))
     : filtered
 
@@ -682,7 +706,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
       showAll.type = 'button'
       showAll.addEventListener('click', () => {
         ctx.boardHandoffMode = 'all'
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
       })
       emptyBox.append(showAll)
     } else {
@@ -695,7 +719,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
         ctx.boardKindFilter = 'all'
         ctx.boardQuery = ''
         mount.searchInput.value = ''
-        updateBoardMount(ctx, mount, true)
+        updateBoardMount(ctx, mount)
         ctx.renderInspector()
       })
       emptyBox.append(clearBtn)
@@ -719,7 +743,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
     }
     const article = cached?.el ?? element('article', undefined, 'board-post')
     article.dataset.postId = post.id
-    renderPostContent(ctx, article, post, roster, memberLabels, () => updateBoardMount(ctx, mount, true))
+    renderPostContent(ctx, article, post, roster, memberLabels, () => updateBoardMount(ctx, mount))
     mount.postCache.set(post.id, { el: article, sig })
     desiredEls.push(article)
   }
@@ -732,11 +756,12 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
 
 export function renderBoard(ctx: SwarmViewContext) {
   if (ctx.boardMount && ctx.contentEl.contains(ctx.boardMount.root)) {
-    updateBoardMount(ctx, ctx.boardMount, false)
+    updateBoardMount(ctx, ctx.boardMount)
     return
   }
+  ctx.boardMount?.cleanup()
   ctx.contentEl.replaceChildren()
   ctx.boardMount = createBoardMount(ctx)
   ctx.contentEl.append(ctx.boardMount.root)
-  updateBoardMount(ctx, ctx.boardMount, true)
+  updateBoardMount(ctx, ctx.boardMount)
 }

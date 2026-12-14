@@ -44,7 +44,7 @@ import {
   sliceStatus,
   taskStateBadge
 } from './swarm-ui.ts'
-import { renderCanvasInspector } from './views/canvas.ts'
+import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
 import { renderSourceNotice } from './views/format.ts'
 import { renderMemberLists } from './views/members.ts'
@@ -752,6 +752,11 @@ class StubDomNode {
 
   addEventListener() {}
 
+  contains(other: StubDomNode): boolean {
+    if (other === this) return true
+    return this.childNodes.some((child) => child.contains(other))
+  }
+
   setAttribute(name: string, value: string) {
     this.attributes[name] = value
   }
@@ -815,6 +820,7 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         renderActiveTab() {},
         renderInspector() {},
         inspectSliceEvidence() {},
+        openInspectorDefault() {},
         closeInspectorDrawer() {},
         syncSourceNotice() {},
         async openCanvas() {}
@@ -1371,6 +1377,17 @@ test('canvas inspector restricts focus and evidence strictly to visibleSlices of
     assert.equal(ctx.inspectorSliceKey, null)
     assert.match(inspector.textContent, /当前运行暂无可核对工作树/)
     assert.doesNotMatch(inspector.textContent, /申请解锁|先核对未通过原因/)
+
+    const strip = new StubDomNode('div')
+    const stripWithTasks: Snapshot = {
+      ...snapshot,
+      tasks: [{ id: 't-1', title: '历史派工', summary: '', state: 'done', members: [], dependsOn: [], at: 1000, completedAt: 2000 }]
+    }
+    ctx.snapshot = stripWithTasks
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    const stripBtn = strip.childNodes.at(-1)
+    assert.equal(stripBtn?.textContent, '查看派工')
+    assert.equal(stripBtn?.disabled, false)
   })
 })
 

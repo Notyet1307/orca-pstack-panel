@@ -593,7 +593,13 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??
     '当前运行'
 
-  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, worktreeLabel, situation.body, sliceKey])
+  const actionLabel = sliceKey !== null
+    ? '核对证据'
+    : ctx.snapshot.tasks.length > 0
+      ? '查看派工'
+      : '打开检查栏'
+
+  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, worktreeLabel, situation.body, sliceKey, actionLabel])
   let state = stripStates.get(stripEl)
   if (!state || !stripEl.contains(state.btn)) {
     const left = element('div', undefined, 'strip-main')
@@ -603,14 +609,14 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     const factEl = element('span', situation.body, 'strip-fact')
     left.append(badgeEl, treeEl, sep, factEl)
 
-    const btn = element('button', '核对证据', 'toolbar-btn strip-btn')
+    const btn = element('button', actionLabel, 'toolbar-btn strip-btn')
     btn.type = 'button'
     btn.dataset.action = 'strip-inspect-evidence'
     state = { sig: '', btn, sliceKey, badgeEl, treeEl, factEl }
     const ref = state
     btn.addEventListener('click', () => {
-      if (!ref.sliceKey) return
-      ctx.inspectSliceEvidence(ref.sliceKey, btn)
+      if (ref.sliceKey) ctx.inspectSliceEvidence(ref.sliceKey, btn)
+      else ctx.openInspectorDefault(btn)
     })
     stripEl.replaceChildren(left, btn)
     stripStates.set(stripEl, state)
@@ -627,5 +633,6 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   state.badgeEl.dataset.tone = pill.tone
   state.treeEl.textContent = worktreeLabel
   state.factEl.textContent = situation.body
-  state.btn.disabled = sliceKey === null
+  state.btn.textContent = actionLabel
+  state.btn.disabled = false
 }

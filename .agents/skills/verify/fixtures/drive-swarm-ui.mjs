@@ -247,11 +247,32 @@ for (const theme of ['light', 'dark']) {
     assert(afterFlushFirst.startsWith('p-live-'), `new post should appear at top after banner click, got ${afterFlushFirst}`)
     await page.evaluate(() => window.resetSnapshot())
 
-    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode 8-item scroll freeze' })
+    await page.evaluate(() => window.seedBulkPosts(12))
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'select task-3 with 13 posts' })
+    await page.evaluate(() => {
+      document.querySelector('.canvas-inner').scrollTop = 230
+    })
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'switch to task-1 while scrolled away' })
+    const switchTaskWhileScrolled = await page.evaluate(() => {
+      const ids = [...document.querySelectorAll('.board-post')].map((el) => el.getAttribute('data-post-id'))
+      const banner = document.querySelector('.new-posts-banner')
+      return { ids, bannerHidden: Boolean(banner?.hidden) }
+    })
+    assert(
+      JSON.stringify(switchTaskWhileScrolled.ids) === JSON.stringify(['p-2', 'p-1']) && switchTaskWhileScrolled.bannerHidden,
+      `switching task while scrolled away showed stale posts: ${JSON.stringify(switchTaskWhileScrolled)}`
+    )
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear task-1 filter' })
+    await page.evaluate(() => window.resetSnapshot())
+
+    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode 8-item scroll freeze and expand' })
     const keyFreeze = await page.evaluate(() => {
       const next = structuredClone(snapshot)
       next.revision += 1
       for (let i = 1; i <= 8; i += 1) {
+        const longLines = i === 1
+          ? ['第 1 行：关键回报正文', '第 2 行：检查 8 条截断边界', '第 3 行：展开按钮只更新当前条目', '第 4 行：不得清空待展示集合', '第 5 行：不得挤掉末条记录', '第 6 行：保持阅读位置稳定', '第 7 行：验证结束'].join('\n')
+          : '关键回报正文 #' + i + '：验证 8 条关键交接在离顶阅读时不被新回报挤出导致跳位。'
         next.board.push({
           ...postDefaults,
           id: 'p-key-' + i,
@@ -259,7 +280,7 @@ for (const theme of ['light', 'dark']) {
           at: base + 70_000 + i * 1000,
           type: 'worker_done',
           subject: '关键回报 #' + i,
-          body: '关键回报正文 #' + i + '：验证 8 条关键交接在离顶阅读时不被新回报挤出导致跳位。',
+          body: longLines,
           from: '@implementer',
           to: '@main',
           member: 'member',
@@ -303,6 +324,10 @@ for (const theme of ['light', 'dark']) {
       const afterPosts = [...document.querySelectorAll('.board-post')]
       const eighthAfter = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
       const banner = document.querySelector('.new-posts-banner')
+      const expandBtn = eighthAfter?.querySelector('.link-btn')
+      expandBtn?.click()
+      const afterExpandPosts = [...document.querySelectorAll('.board-post')]
+      const eighthAfterExpand = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
       const res = {
         beforeCount: beforePosts.length,
         afterCount: afterPosts.length,
@@ -310,7 +335,11 @@ for (const theme of ['light', 'dark']) {
         eighthTopBefore,
         eighthTopAfter: Math.round(eighthAfter?.getBoundingClientRect().top ?? -1),
         bannerVisible: Boolean(banner && !banner.hidden),
-        bannerText: banner?.textContent ?? ''
+        bannerText: banner?.textContent ?? '',
+        afterExpandCount: afterExpandPosts.length,
+        eighthStillPresentAfterExpand: Boolean(eighthAfterExpand),
+        eighthToggleTextAfterExpand: eighthAfterExpand?.querySelector('.link-btn')?.textContent ?? '',
+        bannerStillVisibleAfterExpand: Boolean(banner && !banner.hidden)
       }
       const clean = structuredClone(snapshot)
       clean.revision += 1
@@ -324,8 +353,10 @@ for (const theme of ['light', 'dark']) {
     assert(
       keyFreeze.beforeCount === 8 && keyFreeze.afterCount === 8 && keyFreeze.eighthPreserved &&
         Math.abs(keyFreeze.eighthTopAfter - keyFreeze.eighthTopBefore) <= 1 &&
-        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息'),
-      `key-mode 8-item scroll freeze failed: ${JSON.stringify(keyFreeze)}`
+        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息') &&
+        keyFreeze.afterExpandCount === 8 && keyFreeze.eighthStillPresentAfterExpand &&
+        keyFreeze.eighthToggleTextAfterExpand === '收起' && keyFreeze.bannerStillVisibleAfterExpand,
+      `key-mode 8-item scroll freeze or expand failed: ${JSON.stringify(keyFreeze)}`
     )
     await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'restore all mode' })
   }
@@ -585,6 +616,40 @@ for (const theme of ['light', 'dark']) {
     })
     assert(nonPstackCanvasNotice.hidden && !nonPstackCanvasNotice.text,
       `canvas non-pstack must not show source warning: ${JSON.stringify(nonPstackCanvasNotice)}`)
+
+    const retiredNoSliceDrawer = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const retiredNoSlice = structuredClone(snapshot)
+      retiredNoSlice.revision += 1
+      retiredNoSlice.selectedRun = 'retired'
+      retiredNoSlice.slices = retiredNoSlice.slices.map((s) => ({ ...s, runScope: 'other' }))
+      retiredNoSlice.alerts = []
+      retiredNoSlice.externalAlerts = [{ slice: 'slice', kind: 'circuit', label: '演示工作树', reason: 'other-run' }]
+      snapshot.revision = retiredNoSlice.revision
+      listeners.get('swarm.snapshot')(retiredNoSlice)
+      const btn = document.querySelector('[data-action="strip-inspect-evidence"]')
+      const btnText = btn?.textContent ?? ''
+      const btnDisabled = Boolean(btn?.disabled)
+      btn?.click()
+      const open = document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false
+      const taskCount = document.querySelectorAll('#inspector .inspector-task-row').length
+      const hasEmptyFocus = document.querySelector('#inspector')?.textContent?.includes('当前运行暂无可核对工作树') ?? false
+      const hasForeignUnlock = Boolean(document.querySelector('#inspector .unlock-offer'))
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      const closed = !(document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false)
+      const restored = document.activeElement === btn
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return { btnText, btnDisabled, open, taskCount, hasEmptyFocus, hasForeignUnlock, closed, restored }
+    })
+    assert(
+      retiredNoSliceDrawer.btnText === '查看派工' && !retiredNoSliceDrawer.btnDisabled &&
+        retiredNoSliceDrawer.open && retiredNoSliceDrawer.taskCount === 3 &&
+        retiredNoSliceDrawer.hasEmptyFocus && !retiredNoSliceDrawer.hasForeignUnlock &&
+        retiredNoSliceDrawer.closed && retiredNoSliceDrawer.restored,
+      `840px retired run without current slice drawer check failed: ${JSON.stringify(retiredNoSliceDrawer)}`
+    )
   }
 
   await setViewport(700, 860)

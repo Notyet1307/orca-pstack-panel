@@ -45,6 +45,7 @@ export type SwarmViewContext = {
   renderActiveTab(): void
   renderInspector(): void
   inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null): void
+  openInspectorDefault(triggerEl?: HTMLElement | null): void
   closeInspectorDrawer(restoreFocus?: boolean): void
   syncSourceNotice(): void
   openCanvas(): Promise<void>

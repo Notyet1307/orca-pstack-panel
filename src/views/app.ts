@@ -129,6 +129,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function resetMounts() {
+    ctx.boardMount?.cleanup()
     ctx.graphMount = null
     ctx.boardMount = null
     ctx.membersMount = null
@@ -145,20 +146,39 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     return shellEl.clientWidth > 0 && shellEl.clientWidth < 960
   }
 
+  function captureDrawerFocus(triggerEl?: HTMLElement | null) {
+    const el = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    const ownerSliceKey = el && typeof el.closest === 'function'
+      ? el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null
+      : null
+    ctx.drawerReturnFocus = {
+      el,
+      action: el?.dataset.action ?? null,
+      sliceKey: ownerSliceKey
+    }
+  }
+
+  function openInspectorDefault(triggerEl?: HTMLElement | null) {
+    ctx.inspectorMode = 'default'
+    ctx.inspectorSliceKey = null
+    const openDrawer = isDrawerBreakpoint()
+    if (openDrawer) {
+      captureDrawerFocus(triggerEl)
+      ctx.inspectorDrawerOpen = true
+    }
+    renderInspector()
+    if (openDrawer && inspectorEl) {
+      const target = inspectorEl.querySelector<HTMLElement>('.drawer-close-btn, .inspector-task-row')
+      target?.focus()
+    }
+  }
+
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
     if (sliceKey) ctx.inspectorSliceKey = sliceKey
     ctx.inspectorMode = 'evidence'
     const openDrawer = isDrawerBreakpoint()
     if (openDrawer) {
-      const el = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
-      const ownerSliceKey = el && typeof el.closest === 'function'
-        ? el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null
-        : null
-      ctx.drawerReturnFocus = {
-        el,
-        action: el?.dataset.action ?? null,
-        sliceKey: ownerSliceKey
-      }
+      captureDrawerFocus(triggerEl)
       ctx.inspectorDrawerOpen = true
     }
     renderInspector()
@@ -225,10 +245,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
 
     if (ctx.ui.tab === 'graph') {
+      ctx.boardMount?.cleanup()
       ctx.boardMount = null
       ctx.membersMount = null
       renderGraph(ctx)
     } else if (ctx.ui.tab === 'members') {
+      ctx.boardMount?.cleanup()
       ctx.graphMount = null
       ctx.boardMount = null
       renderMembers(ctx)
@@ -315,6 +337,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.inspectorMode = 'default'
       ctx.inspectorSliceKey = null
       closeInspectorDrawer(false)
+      ctx.boardMount?.cleanup()
       ctx.boardMount = null
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
       ctx.boardMemberFilter = null
@@ -325,6 +348,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.inspectorMode = 'default'
       ctx.inspectorSliceKey = null
       closeInspectorDrawer(false)
+      ctx.boardMount?.cleanup()
       ctx.boardMount = null
     }
     ctx.snapshot = next
@@ -396,6 +420,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     renderActiveTab,
     renderInspector,
     inspectSliceEvidence,
+    openInspectorDefault,
     closeInspectorDrawer,
     syncSourceNotice,
     openCanvas
