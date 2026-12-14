@@ -294,9 +294,11 @@ test('the canvas command and sidebar can open only the fresh local gitignored po
     assert.deepEqual(await worker.request('swarm.openCanvas', { ...intent, taskId: '0'.repeat(24) }, caller), { opened: false })
     await openIntent()
     await assert.rejects(worker.request('swarm.consumeIntent', undefined, caller))
+    const refreshed = await worker.request('swarm.refresh', undefined, caller)
     const navigation = await consume()
     assert.deepEqual(navigation?.intent, intent)
-    assert.equal(navigation?.revision, current.revision)
+    assert.ok(refreshed.revision > current.revision)
+    assert.equal(navigation?.revision, refreshed.revision)
     assert.equal(navigation?.project, current.project)
     assert.equal(await consume(), null)
     assert.equal((await worker.request('swarm.get', undefined, caller)).selectedRun, current.selectedRun)
@@ -306,6 +308,9 @@ test('the canvas command and sidebar can open only the fresh local gitignored po
       Date.now = () => clock() + CANVAS_INTENT_TTL
       assert.equal(await consume(), null)
     } finally { Date.now = clock }
+    await openIntent()
+    await worker.request('swarm.selectRun', { runId: current.runs[0].id }, caller)
+    assert.equal(await consume(), null)
     await worker.command(OPEN_CANVAS, { workspaceId: second.id, path: bravo })
     await openIntent()
     focused = second.id
@@ -314,8 +319,8 @@ test('the canvas command and sidebar can open only the fresh local gitignored po
     assert.deepEqual(await worker.request('swarm.openCanvas', intent, caller), { opened: false })
     assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: false })
     assert.equal(await readFile(join(alpha, '.orca/pstack-swarm.json'), 'utf8'), '{"version":1}\n')
-    assert.equal(worker.posts.filter((event) => event.event === 'swarm.intent').length, 3)
-    assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 5 }, () =>
+    assert.equal(worker.posts.filter((event) => event.event === 'swarm.intent').length, 4)
+    assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 6 }, () =>
       ({ workspaceId: first.id, path: '.orca/pstack-swarm.json' })))
     assert.deepEqual(host.refusals, [])
   } finally {
@@ -392,6 +397,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       '<script>fixture text</script>',
       'structworker_review ' + '甲'.repeat(3000)
     ].join('\n')
+    const longSubject = '仅有标题的审查交接。'.repeat(30)
     let inboxReads = 0
     let inboxAvailable = true
     const worker = await mountWorker({
@@ -422,6 +428,9 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
               messages: inboxAvailable ? [{
                 sequence: 1, created_at: now + 500, from_handle: 'structworker_review', to_handle: `run:${run}`,
                 type: 'message', subject: 'Review note', body: fullBody, payload: { taskId, dispatchId }
+              }, {
+                sequence: 2, created_at: now + 250, from_handle: 'structworker_review', to_handle: `run:${run}`,
+                type: 'message', subject: longSubject, body: '', payload: { taskId, dispatchId }
               }] : []
             }
           }
@@ -473,6 +482,9 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       assert.match(detail.body!, /Checking diff\.\n- 中文/)
       assert.match(detail.body!, /<script>fixture text<\/script>\n@reviewer/)
       assert.ok(!/\/(?:Users|private|tmp|var|Volumes|opt)\/|ghp_|structworker_/.test(detail.body!))
+      const subjectPost = all.board.find((row) => row.sequence === 2)!
+      assert.equal(subjectPost.truncated, true)
+      assert.deepEqual(await requestDetail(all.revision, subjectPost.id), { available: true, body: longSubject, truncated: false })
       assert.equal(inboxReads, reads)
       assert.equal((await requestDetail(selected.revision)).available, false)
       assert.equal((await requestDetail(all.revision, '0'.repeat(24))).available, false)

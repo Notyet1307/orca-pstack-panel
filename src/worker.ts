@@ -103,6 +103,11 @@ function assertCaller(context: PanelRequestContext) {
   if (!isSwarmSurface(context.panel.surface, context.panel.contributionId) || context.signal.aborted) throw invalid()
 }
 
+function canvasTargetsPresent(snapshot: Snapshot, intent: CanvasIntent): boolean {
+  return (!intent.sliceKey || snapshot.slices.some((slice) => slice.key === intent.sliceKey)) &&
+    (!intent.taskId || snapshot.tasks.some((task) => task.id === intent.taskId))
+}
+
 function limitExcerpts(snapshot: Snapshot) {
   const alerts = new Set(snapshot.alerts.map((alert) => alert.slice))
   const priority = (slice: Slice) => alerts.has(slice.key) ? 0 : slice.runScope === 'current' ? 1 : 2
@@ -246,8 +251,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
 
   function publish(next: Snapshot) {
     if (stopping) return
-    pendingCanvasIntent = null
+    const pending = pendingCanvasIntent
+    const sameScope = next.availability === 'ready' && next.project === snapshot.project &&
+      next.pinned === snapshot.pinned && next.selectedRun === snapshot.selectedRun
     snapshot = { ...next, stream, revision: snapshot.revision + 1 }
+    pendingCanvasIntent = pending && sameScope && pending.project === snapshot.project &&
+      pending.expiresAt > Date.now() && canvasTargetsPresent(snapshot, pending.intent)
+      ? { ...pending, revision: snapshot.revision } : null
     orca.panels.post('swarm.snapshot', snapshot)
     const item = summary(snapshot)
     const fingerprint = JSON.stringify(item)
@@ -748,9 +758,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const requestedPin = pin
     const revision = snapshot.revision
     const projectKey = snapshot.project
-    if (intent && (!readyRevision(revision) ||
-        (intent.sliceKey && !snapshot.slices.some((slice) => slice.key === intent.sliceKey)) ||
-        (intent.taskId && !snapshot.tasks.some((task) => task.id === intent.taskId)))) return { opened: false }
+    if (intent && (!readyRevision(revision) || !canvasTargetsPresent(snapshot, intent))) return { opened: false }
     const opening = ++canvasOpen
     pendingCanvasIntent = null
     try {

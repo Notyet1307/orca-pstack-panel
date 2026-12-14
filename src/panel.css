@@ -580,6 +580,7 @@ body.swarm-sidebar #content {
   border-radius: 0;
   border-inline-width: 0;
   border-top-width: 0;
+  background: transparent;
 }
 
 .sb-task-row:last-child { border-bottom: 0; }

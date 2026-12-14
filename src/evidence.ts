@@ -212,30 +212,48 @@ function verifySummary(receipt: Record<string, unknown>): VerifySummary | null {
   }
 }
 
-function reportLines(text: string) {
-  const lines: string[] = []
+function* reportLines(text: string) {
+  const lines = text.split(/\r\n?|\n/)
+  const scriptEnds = lines.flatMap((line, index) => /^\s*<\/script\s*>\s*$/i.test(line) ? [index] : [])
+  let scriptEnd = 0
   let fence = ''
-  for (const raw of text.split('\n')) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const raw = lines[index]
     const line = raw.trim()
     const candidate = fence ? line : line.replace(/^(?:[-*+]|\d+[.)])\s+/, '')
-    const mark = candidate.match(/^(?:`{3,}|~{3,})/)?.[0]
+    const mark = candidate.match(/^(`{3,}|~{3,})(.*)$/)
     if (fence) {
-      if (mark?.startsWith(fence) && !line.slice(mark.length).trim()) fence = ''
-    } else if (mark) fence = mark
-    else if (!line.startsWith('>') && !/^(?: {4}|\t)/.test(raw)) lines.push(line)
+      if (mark?.[1].startsWith(fence) && !mark[2].trim()) fence = ''
+      continue
+    }
+    if (line.startsWith('>') || /^(?: {4}|\t)/.test(raw)) continue
+    if (mark && (mark[1].startsWith('~') || !mark[2].includes('`'))) {
+      fence = mark[1]
+      continue
+    }
+    if (/^<script\b[^<>]*>/i.test(line)) {
+      if (/<\/script\s*>$/i.test(line)) continue
+      while (scriptEnd < scriptEnds.length && scriptEnds[scriptEnd] < index) scriptEnd += 1
+      if (scriptEnd < scriptEnds.length) {
+        index = scriptEnds[scriptEnd]
+        continue
+      }
+    }
+    yield line
   }
-  return lines.join('\n').replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '\n').split('\n')
 }
 
 function plainReportText(text: string): string {
-  const plain = text
-    .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '')
-    .replace(/!?\[([^[\]]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
-    .replace(/!?\[([^[\]]*)\]\[[^[\]]*\]/g, '$1')
-    .replace(/<[^>]*>/g, '')
-    .replace(/[`*]/g, '')
+  return text
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)|(?<![A-Za-z\d_.\]])!?\[([^[\]]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^[\]]*\])/g,
+      (match, code, label) => code ? match : label)
+    .replace(/<\/?[a-z][^<>]*>/gi, ' ')
     .trim()
-  return /\]\s*[(\[]/.test(plain) ? '' : plain.replace(/!?\[([^[\]]*)\]/g, '$1')
+}
+
+function redactReportText(text: unknown, limit: number): string {
+  return redact(text, limit).replace(/[`*]+/g, '').trim()
 }
 
 function reportSummary(text: string) {
@@ -269,7 +287,7 @@ function reportSummary(text: string) {
       ? raw.match(/^(?:[-*+]|\d+[.)])\s+(.+)$/)?.[1] : undefined
     if (point) {
       const first = plainReportText(point).match(/^.*?(?:[。！？]|[.!?](?=\s|$)|$)/)?.[0]
-      const chars = [...redact(first, 480)]
+      const chars = [...redactReportText(first, 480)]
       if (chars.length) blockers.push(chars.length <= 120 ? chars.join('') : chars.slice(0, 119).join('') + '…')
     }
   }
@@ -305,7 +323,7 @@ export async function boundReportPath(root: string, ref: ReportRef): Promise<str
 function auditExcerpts(value: unknown) {
   const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : []
   const excerpts = items.slice(0, 5).flatMap((item) => {
-    const text = typeof item === 'string' ? redact(plainReportText(item), 320) : ''
+    const text = typeof item === 'string' ? redactReportText(plainReportText(item), 320) : ''
     return text ? [text] : []
   })
   return excerpts.length ? excerpts : null
@@ -315,7 +333,7 @@ function independentVerification(value: unknown): EvidenceSummary['independentVe
   if (typeof value !== 'string' || !value.trim()) return null
   const prefix = value.trim().match(/^(EXECUTED|ENV_BLOCKED)(?=$|[\s:：(/—-])/)?.[1]
   const kind = prefix === 'EXECUTED' ? 'executed' : prefix === 'ENV_BLOCKED' ? 'env-blocked' : 'unknown'
-  const summary = redact(plainReportText(prefix ? value.trim().slice(prefix.length).replace(/^\s*[:：—-]\s*/, '') : value), 400)
+  const summary = redactReportText(plainReportText(prefix ? value.trim().slice(prefix.length).replace(/^\s*[:：—-]\s*/, '') : value), 400)
   return { kind, summary }
 }
 
@@ -402,10 +420,10 @@ export async function readEvidence(root: string, slice: string, head: string | n
     row.head === head && row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
   const settledMetric = latestMetrics.find((row) => row.review_id === latestCurrent?.id && row.status !== 'STARTED')
   if (crossReview === 'pending' && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
-  const verifiedMetric = latestMetrics.find((row) => row.status === 'VERIFIED' && row.verdict === 'PASS' && row.tree_unchanged === true)
-  const matchingReviewId = !verifiedMetric || verifiedMetric.review_id === receipt.review_id
+  const verifiedMetric = latestMetrics.find((row) => row.review_id === receipt.review_id && row.status === 'VERIFIED' &&
+    row.verdict === 'PASS' && row.tree_unchanged === true)
   const excerpts = crossReview === 'pass' && latestCurrent?.tier === 'L3' && report
-    ? reviewExcerpts(matchingReviewId ? receipt : {}, matchingReviewId ? verifiedMetric ?? {} : {}, report)
+    ? reviewExcerpts(receipt, verifiedMetric ?? {}, report)
     : { implicitDecisions: [], notCovered: [], independentVerification: null, diffScope: null }
   for (const entry of rounds) {
     const round = metrics.state === 'available' ? countFailures(scopedMetrics.filter((row) =>

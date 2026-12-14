@@ -436,7 +436,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       document.body.append(detailDialog)
     }
     const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
-    const body = element('pre', result?.available ? result.body : post.body || post.subject, 'post-detail-body')
+    const body = element('pre', result?.body || post.body || post.subject, 'post-detail-body')
     const actions = element('div', undefined, 'dialog-actions')
     const close = element('button', '关闭')
     close.type = 'button'
@@ -444,7 +444,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     actions.append(close)
     detailDialog.replaceChildren(title)
     if (!result?.available || result.truncated) {
-      detailDialog.append(element('p', result?.available ? '正文超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
+      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
     }
     detailDialog.append(body, actions)
     if (!detailDialog.open) detailDialog.showModal()

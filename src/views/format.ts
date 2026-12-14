@@ -103,7 +103,8 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
   }
 }
 
-export function postDetailButton(post: BoardPost, show: (post: BoardPost) => Promise<void>) {
+export function postDetailControl(post: BoardPost, show: (post: BoardPost) => Promise<void>) {
+  if (post.kind !== 'inbox') return element('span', '仅载入已缓存片段', 'evidence-note')
   const button = element('button', '已截断 · 查看完整内容', 'link-btn')
   button.type = 'button'
   button.addEventListener('click', () => void show(post))

@@ -116,9 +116,10 @@ test('a receipt binds the exact project, HEAD, round, tree fingerprint and verif
     verify_receipt_sha256: createHash('sha256').update(vr).digest('hex')
   }
   const receipt = { ...pre, verdict: 'PASS', tree_unchanged: true, verified_at: verifiedAt }
+  const passReport = 'IMPLICIT_DECISIONS: sk-private\nNOT_COVERED_BY_TESTS: /secret/path\nINDEPENDENT_VERIFICATION: pass\nCROSS_REVIEW_VERDICT: PASS\n'
   await Promise.all([
     writeFile(verifyPath, vr), writeFile(prePath, JSON.stringify(pre)), writeFile(receiptPath, JSON.stringify(receipt)),
-    writeFile(reportPath, 'IMPLICIT_DECISIONS: sk-private\nNOT_COVERED_BY_TESTS: /secret/path\nINDEPENDENT_VERIFICATION: pass\nCROSS_REVIEW_VERDICT: PASS\n'),
+    writeFile(reportPath, passReport),
     writeFile(join(audit, 'decisions.tsv'), `ts\tphase\tdecision\twhy\tevidence\tresult\n${verifiedAt}\tdesign\tsk-hidden\twhy\t/file\tPASS\n`)
   ])
   const metrics = parseMetrics({ text: '', partial: false })
@@ -135,6 +136,21 @@ test('a receipt binds the exact project, HEAD, round, tree fingerprint and verif
   assert.equal(matched.decisions[0].why, 'why')
   assert.deepEqual(matched.decisions.map(({ phase, result }) => ({ phase, result })), [{ phase: 'design', result: '通过' }])
   assert.ok(!JSON.stringify(matched).match(/sk-private|sk-hidden|\/secret\/path|show-password/))
+  for (const prefix of [
+    '文档提及 <script>\n',
+    '文档提及 `<script>`\n',
+    '<script>\n',
+    '- ```行内代码``` after the span\n',
+    '    ```只是缩进代码\n',
+    '<script>\n```\nCROSS_REVIEW_VERDICT: FAIL\n</script>\n'
+  ]) {
+    await writeFile(reportPath, prefix + passReport + '另有行内结束标签示例 </script>\n')
+    const afterPrefix = await readEvidence(root, 'tree', head, metrics)
+    assert.equal(afterPrefix.crossReview, 'pass', prefix)
+    assert.deepEqual(afterPrefix.implicitDecisions, matched.implicitDecisions)
+    assert.deepEqual(afterPrefix.notCovered, matched.notCovered)
+  }
+  await writeFile(reportPath, passReport)
   const stale = await readEvidence(root, 'tree', previous, metrics)
   assert.equal(stale.crossReview, 'stale')
   assert.equal(stale.verify, 'stale')
@@ -150,16 +166,20 @@ test('a receipt binds the exact project, HEAD, round, tree fingerprint and verif
     ...pre, status: 'VERIFIED', verdict: 'PASS', tree_unchanged: true, verified_at: verifiedAt,
     not_covered_by_tests: 'metrics clue', prod_added: 0, prod_files: 2
   }
-  const withMetrics = async (row: typeof passRow) =>
-    readEvidence(root, 'tree', head, parseMetrics({ text: JSON.stringify(row), partial: false }))
+  const withMetrics = async (...rows: (typeof passRow)[]) =>
+    readEvidence(root, 'tree', head, parseMetrics({ text: rows.map((row) => JSON.stringify(row)).join('\n'), partial: false }))
   const enriched = await withMetrics(passRow)
   assert.deepEqual(enriched.implicitDecisions, ['明确边界', '二', '三', '四', '五'])
   assert.deepEqual(enriched.notCovered, ['metrics clue'])
   assert.deepEqual(enriched.independentVerification, { kind: 'env-blocked', summary: '无外部服务' })
   assert.deepEqual(enriched.diffScope, { added: 0, files: 2 })
-  const wrong = await withMetrics({ ...passRow, review_id: '0123456789ab' })
-  assert.deepEqual(wrong.notCovered, matched.notCovered)
+  const unrelated = { ...passRow, review_id: '0123456789ab', verified_at: new Date(Date.parse(verifiedAt) + 10).toISOString() }
+  const wrong = await withMetrics(unrelated)
+  assert.deepEqual(wrong.notCovered, ['receipt clue'])
   assert.equal(wrong.diffScope, null)
+  const interleaved = await withMetrics(passRow, unrelated)
+  assert.deepEqual(interleaved.notCovered, enriched.notCovered)
+  assert.deepEqual(interleaved.diffScope, enriched.diffScope)
   await writeFile(receiptPath, JSON.stringify({ ...receipt, tree_unchanged: false }))
   assert.equal((await readEvidence(root, 'tree', head, metrics)).crossReview, 'invalid')
   await writeFile(receiptPath, JSON.stringify(receipt))
@@ -190,7 +210,7 @@ test('failure excerpts require a bound regular report and only read explicit blo
     '- ~~~markdown', '  ## BLOCKING', '  - 列表围栏里的假项目', '  ~~~',
     '## Non-Blocking / Secondary Notes', '- 次要意见', '### BLOCKING', '- 次要子标题',
     '## BLOCKING', '<script>', '- 脚本里的假项目', '</script>',
-    '- 核对 [输入](/var/private-target) 与 ![截图](/opt/picture)。后续说明不摘取。',
+    '- 核对[输入](/var/private-target)与![截图](/opt/picture)。后续说明不摘取。',
     '1. 隔离 /Users/sample/repo /private/sample/item /tmp/sample/file ghp_fixture。',
     '- ' + '长'.repeat(200), '- 超过三项', '## Other', '- 无关内容', 'CROSS_REVIEW_VERDICT: FAIL'
   ].join('\n')
@@ -205,13 +225,27 @@ test('failure excerpts require a bound regular report and only read explicit blo
   const evidence = await read()
   assert.deepEqual(evidence.reportRef, ref)
   assert.equal(evidence.crossReview, 'fail')
-  assert.equal(evidence.blockingFindings[0], '核对 输入 与 截图。')
+  assert.equal(evidence.blockingFindings[0], '核对输入与截图。')
   assert.match(evidence.blockingFindings[1], /隔离 ~\/repo \[本机路径\] \[本机路径\] \[已脱敏\]/)
   assert.equal([...evidence.blockingFindings[2]].length, 120)
   assert.equal(evidence.blockingFindings.length, 3)
   assert.equal(await boundReportPath(root, ref), '.audit/cross-review-report-' + suffix + '.md')
   await writeFile(reportPath, '## Secondary\n- 无关意见\nCROSS_REVIEW_VERDICT: FAIL')
   assert.deepEqual((await read()).blockingFindings, [])
+  await writeFile(reportPath, [
+    '提及 `<script>`', '## BLOCKING',
+    '- ```handlers[name](ctx)``` 和 matrix[i][j]。后续说明。',
+    '- 核对 `/Users/alice` 和 `/private/tmp/private-file`。',
+    '- 保留（输入/输出）与 /pstack-blast-radius，同时核对 **目录**/tmp/fixture。',
+    'CROSS_REVIEW_VERDICT: FAIL'
+  ].join('\n'))
+  const excerpts = await read()
+  assert.equal(excerpts.crossReview, 'fail')
+  assert.deepEqual(excerpts.blockingFindings, [
+    'handlers[name](ctx) 和 matrix[i][j]。',
+    '核对 [本机路径] 和 [本机路径]。',
+    '保留（输入/输出）与 /pstack-blast-radius，同时核对 目录[本机路径]。'
+  ])
   const outside = join(root, 'unbound.md')
   await writeFile(outside, text)
   await rm(reportPath)

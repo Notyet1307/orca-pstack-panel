@@ -19,7 +19,7 @@ import {
   pickKeyHandoffs,
   pickPrimarySituation,
   postMatchesMemberFilter,
-  postDetailButton,
+  postDetailControl,
   postReference,
   reconcileKeyedChildren,
   taskStateBadge,
@@ -312,7 +312,7 @@ function renderPostContent(
   }
 
   if (post.truncated) {
-    right.append(postDetailButton(post, ctx.openPostDetail))
+    right.append(postDetailControl(post, ctx.openPostDetail))
   }
 
   article.append(right)

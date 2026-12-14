@@ -16,7 +16,7 @@ import {
   nextStepSuggestion,
   pickKeyHandoffs,
   pickPrimarySituation,
-  postDetailButton,
+  postDetailControl,
   renderReviewExcerpts,
   renderSourceNotice,
   renderVerifySummary,
@@ -249,7 +249,7 @@ function renderSidebarNow(ctx: SwarmViewContext) {
       appendRefAndClock(meta, post)
       head.append(meta)
       row.append(head, element('p', postSummaryLine(post), 'sb-handoff-summary'))
-      if (post.truncated) row.append(postDetailButton(post, ctx.openPostDetail))
+      if (post.truncated) row.append(postDetailControl(post, ctx.openPostDetail))
       list.append(row)
     }
     handoffsSection.append(list)
@@ -496,7 +496,7 @@ function renderSidebarHandoffs(ctx: SwarmViewContext) {
     }
 
     if (post.truncated) {
-      article.append(postDetailButton(post, ctx.openPostDetail))
+      article.append(postDetailControl(post, ctx.openPostDetail))
     }
 
     feed.append(article)

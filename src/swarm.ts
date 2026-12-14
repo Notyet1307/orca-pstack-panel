@@ -114,6 +114,7 @@ function inboxPosts(
     const relatedTask = task ?? (dispatch ? dispatches.get(dispatch)?.task : sender?.task)
     const subject = redactText(row.subject, 144, role)
     const body = redactText(row.body, 384, role)
+    const detail = body.text ? row.body : row.subject
     return [{
       id, sequence, at, type, subject: subject.text || type, body: body.text,
       from: role(from), to: role(to), member: sender ? rosterKey(key, sender) : null,
@@ -123,7 +124,7 @@ function inboxPosts(
       outcome: publicLabel(payload.outcome, '') || null,
       kind: 'inbox', truncated: subject.truncated || body.truncated, reasonCode: null,
       round: null, sliceKey: null, head: null, tamperKind: null, unlock: null,
-      source: typeof row.body === 'string' ? { runId: run.id, sequence, body: row.body, role, rows, recheck } : undefined,
+      source: typeof detail === 'string' ? { runId: run.id, sequence, body: detail, role, rows, recheck } : undefined,
       thread: key(`thread:${run.id}:${thread}`)
     }]
   })

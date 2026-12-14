@@ -46,3 +46,34 @@ test('absolute local paths are scrubbed at both excerpt and inbox-detail budgets
   assert.equal(redact('核对/tmp/sample/file。', 80), '核对[本机路径]。')
   assert.equal(redact('</tmp/sample/file> <script>样例</script>', 80), '<[本机路径]> <script>样例</script>')
 })
+
+test('each absolute path stays bounded when shell assignments, prose and code share a line', () => {
+  const roots = ['private', 'tmp', 'var', 'Volumes', 'opt', 'Users']
+  for (const root of roots) {
+    const path = '/' + root + '/fixture/private-file'
+    for (const raw of [
+      'HOME=/Users/alice NEXT=' + path, 'Read /home/alice then ' + path,
+      'Copied /Users/alice to ' + path, '"HOME=/Users/alice NEXT=' + path + '"',
+      'Open `/Users/alice` and `' + path + '`', '核对（' + path + '）与（读/写）'
+    ]) {
+      for (const budget of [120, 8192]) {
+        const text = redact(raw, budget)
+        assert.doesNotMatch(text, /\/(?:Users|home|private|tmp|var|Volumes|opt)\/|alice|fixture/)
+        assert.match(text, /\[本机路径\]|~\/private-file/)
+      }
+    }
+  }
+  assert.equal(redact('/Users/Example Person/repo /tmp/fixture', 120), '~/repo [本机路径]')
+  assert.equal(redact('核对（/tmp/fixture）与【/opt/fixture】：读/写', 120), '核对（[本机路径]）与【[本机路径]】：读/写')
+})
+
+test('Chinese slash compounds and slash commands remain readable alongside absolute paths', () => {
+  for (const value of [
+    '优先指标行/回执字段', '检查名/退出码/耗时', '已用/剩余额度', '拆分侧栏/画布导航意图',
+    '核对（输入/输出）与（读/写）权限', '【新建/删除】与「读取/写入」',
+    '执行 /pstack-blast-radius 与 /pstack-statechart', '执行 `/pstack-architect` 或 "/pstack-correct"'
+  ]) {
+    assert.equal(redact(value + ' /tmp/fixture', 180), value + ' [本机路径]')
+  }
+  assert.equal(redact('/pstack-fixture/report.md', 120), '[本机路径]')
+})
