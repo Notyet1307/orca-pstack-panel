@@ -62,8 +62,18 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   playbackBar.append(btnStart, btnPrev, btnPlay, btnNext, slider, liveState)
   wrap.append(playbackBar)
 
-  const controls = element('div', undefined, 'graph-controls')
+  const metaRow = element('div', undefined, 'graph-meta-row')
   const stat = element('span', undefined, 'graph-stat')
+  metaRow.append(stat)
+  if (ctx.canOpenCanvas) {
+    const openFull = element('button', '在全宽打开 →', 'sb-inline-link graph-open-canvas-btn')
+    openFull.type = 'button'
+    openFull.addEventListener('click', () => void ctx.openCanvas({ tab: 'graph', detail: false }))
+    metaRow.append(openFull)
+  }
+  wrap.append(metaRow)
+
+  const controls = element('div', undefined, 'graph-controls')
 
   const seg = element('div', undefined, 'segmented')
   seg.setAttribute('role', 'group')
@@ -175,7 +185,9 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
 
   const exportBtn = element('button', undefined, 'export-btn')
   exportBtn.type = 'button'
-  exportBtn.append(iconSvg('M8 2.5 V10.5 M5 7.5 L8 10.5 L11 7.5 M3 13 H13', 13), element('span', '导出 SVG'))
+  exportBtn.setAttribute('aria-label', '导出 SVG')
+  exportBtn.title = '导出 SVG'
+  exportBtn.append(iconSvg('M8 2.5 V10.5 M5 7.5 L8 10.5 L11 7.5 M3 13 H13', 13), element('span', '导出 SVG', 'export-btn-label'))
   exportBtn.addEventListener('click', () => {
     if (!mount.lastSvg) return
     const xml = serializeGraphSvg(mount.lastSvg)
@@ -191,7 +203,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
     ctx.setStatus('已导出本地 SVG 拓扑图。')
   })
 
-  controls.append(stat, seg, moreWrap, exportBtn)
+  controls.append(seg, moreWrap, exportBtn)
   wrap.append(controls)
 
   wrap.append(mount.stage, mount.selectionHost)

@@ -23,7 +23,6 @@ import {
 } from './format.ts'
 import { renderGraph } from './graph.ts'
 import { renderMembers } from './members.ts'
-import { renderSidebarContent } from './sidebar.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export function mountSwarmView(config: SwarmSurfaceConfig) {
@@ -93,7 +92,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function dispatch(action: UiAction, skipRender = false) {
     const next = reduceUiState(ctx.ui, action)
     if (next === ctx.ui) return
-    if (action.type === 'switchTab') ctx.sidebarEvidenceSlice = null
     ctx.ui = next
     syncTabAttributes()
     syncPlayTimer()
@@ -138,7 +136,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function renderInspector() {
-    if (isSidebar) return
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl)
   }
@@ -240,12 +237,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
     workbenchEl?.classList.remove('is-empty')
 
-    if (isSidebar) {
-      resetMounts()
-      renderSidebarContent(ctx)
-      return
-    }
-
     if (ctx.ui.tab === 'graph') {
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
@@ -338,8 +329,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardQuery = ''
       ctx.memberQuery = ''
       ctx.boardHandoffMode = 'key'
-      ctx.sidebarEvidenceSlice = null
-      ctx.sidebarTasksExpanded = false
       ctx.inspectorMode = 'default'
       ctx.inspectorSliceKey = null
       closeInspectorDrawer(false)
@@ -349,8 +338,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
       ctx.boardHandoffMode = 'key'
-      ctx.sidebarEvidenceSlice = null
-      ctx.sidebarTasksExpanded = false
       ctx.inspectorMode = 'default'
       ctx.inspectorSliceKey = null
       closeInspectorDrawer(false)
@@ -464,6 +451,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   const ctx: SwarmViewContext = {
     surface: config.id,
+    canOpenCanvas: config.canOpenCanvas,
     snapshot: emptySnapshot(),
     ui: initialUiState(0, config.defaultTab),
     contentEl,
@@ -477,9 +465,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     boardMemberFilter: null,
     boardTaskFilter: null,
     boardKindFilter: 'all',
-    sidebarEvidenceSlice: null,
-    sidebarTasksExpanded: false,
-    sidebarHandoffMode: 'key',
     inspectorMode: 'default',
     inspectorSliceKey: null,
     inspectorDrawerOpen: false,

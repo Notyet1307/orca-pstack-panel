@@ -39,16 +39,17 @@ import {
   playbackTimerSignature,
   postMatchesMemberFilter,
   postReference,
+  resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
   sliceReviewHistory,
   sliceStatus,
   taskStateBadge
 } from './swarm-ui.ts'
+import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
 import { renderSourceNotice } from './views/format.ts'
 import { renderMemberLists } from './views/members.ts'
-import { renderSidebarContent } from './views/sidebar.ts'
 
 const postFields = {
   kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
@@ -171,15 +172,13 @@ test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral 
 
 test('HTML shell templates contain no unwhitelisted English labels', async () => {
   const dir = new URL('.', import.meta.url).pathname
-  const baseAllowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack'])
-  const canvasAllowed = new Set([...baseAllowed, 'Pstack', 'Swarm'])
+  const allowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack', 'Pstack', 'Swarm'])
   for (const file of ['panel.html', 'swarm-canvas.html'] as const) {
     const html = await readFile(join(dir, file), 'utf8')
     const stripped = html
       .replace(/<head[\s\S]*?<\/head>/i, '')
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<[^>]+>/g, ' ')
-    const allowed = file === 'swarm-canvas.html' ? canvasAllowed : baseAllowed
     const englishWords = [...stripped.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allowed.has(w))
     assert.deepEqual(englishWords, [], `Unexpected English shell words in ${file}: ${englishWords.join(', ')}`)
   }
@@ -716,17 +715,42 @@ class StubDomNode {
   className = ''
   type = ''
   value = ''
+  placeholder = ''
+  title = ''
   disabled = false
   hidden = false
   open = false
+  scrollTop = 0
+  scrollHeight = 0
+  clientHeight = 0
   dataset: Record<string, string> = {}
   attributes: Record<string, string> = {}
   childNodes: StubDomNode[] = []
+  parentNode: StubDomNode | null = null
   private ownText = ''
 
   constructor(tagName: string, text = '') {
     this.tagName = tagName
     this.ownText = text
+  }
+
+  get classList() {
+    return {
+      toggle: (name: string, force?: boolean) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean))
+        if (force === undefined ? set.has(name) : !force) set.delete(name)
+        else set.add(name)
+        this.className = [...set].join(' ')
+      },
+      remove: (name: string) => {
+        this.className = this.className.split(/\s+/).filter((n) => n && n !== name).join(' ')
+      },
+      add: (name: string) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean))
+        set.add(name)
+        this.className = [...set].join(' ')
+      }
+    }
   }
 
   set textContent(value: string) {
@@ -738,20 +762,59 @@ class StubDomNode {
     return this.ownText + this.childNodes.map((child) => child.textContent).join('')
   }
 
+  get firstChild(): StubDomNode | null {
+    return this.childNodes[0] ?? null
+  }
+
+  get nextSibling(): StubDomNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx >= 0 ? this.parentNode.childNodes[idx + 1] ?? null : null
+  }
+
+  remove() {
+    if (!this.parentNode) return
+    const idx = this.parentNode.childNodes.indexOf(this)
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1)
+    this.parentNode = null
+  }
+
+  insertBefore(node: StubDomNode, ref: StubDomNode | null) {
+    node.remove()
+    node.parentNode = this
+    if (!ref) {
+      this.childNodes.push(node)
+      return node
+    }
+    const idx = this.childNodes.indexOf(ref)
+    if (idx < 0) this.childNodes.push(node)
+    else this.childNodes.splice(idx, 0, node)
+    return node
+  }
+
   append(...children: StubDomNode[]) {
-    this.childNodes.push(...children)
+    for (const child of children) {
+      child.remove()
+      child.parentNode = this
+      this.childNodes.push(child)
+    }
   }
 
   appendChild(child: StubDomNode) {
+    child.remove()
+    child.parentNode = this
     this.childNodes.push(child)
     return child
   }
 
   replaceChildren(...children: StubDomNode[]) {
-    this.childNodes = [...children]
+    for (const existing of this.childNodes) existing.parentNode = null
+    this.childNodes = []
+    this.append(...children)
   }
 
   addEventListener() {}
+  removeEventListener() {}
 
   contains(other: StubDomNode): boolean {
     if (other === this) return true
@@ -772,7 +835,8 @@ function withStubDocument<T>(run: () => T): T {
   const stubDoc = {
     createElement: (tag: string) => new StubDomNode(tag),
     createElementNS: (_ns: string, tag: string) => new StubDomNode(tag),
-    createTextNode: (text: string) => new StubDomNode('#text', text)
+    createTextNode: (text: string) => new StubDomNode('#text', text),
+    querySelector: () => null
   }
   Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
   try {
@@ -783,64 +847,68 @@ function withStubDocument<T>(run: () => T): T {
   }
 }
 
+function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = {}): SwarmViewContext {
+  const content = new StubDomNode('main')
+  return {
+    surface: 'panel',
+    canOpenCanvas: true,
+    snapshot,
+    ui: initialUiState(snapshot.board.length, 'board'),
+    contentEl: content as unknown as HTMLElement,
+    unlock: {
+      offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
+    } as unknown as SwarmViewContext['unlock'],
+    retiredExpanded: false,
+    externalAlertsExpanded: false,
+    boardFiltersOpen: false,
+    boardHandoffMode: 'all',
+    boardQuery: '',
+    memberQuery: '',
+    boardMemberFilter: null,
+    boardTaskFilter: null,
+    boardKindFilter: 'all',
+    inspectorMode: 'default',
+    inspectorSliceKey: null,
+    inspectorDrawerOpen: false,
+    drawerReturnFocus: null,
+    expandedSlices: new Set(),
+    expandedPosts: new Set(),
+    graphMount: null,
+    boardMount: null,
+    membersMount: null,
+    setStatus() {},
+    dispatch() {},
+    renderActiveTab() {},
+    renderInspector() {},
+    inspectSliceEvidence() {},
+    openInspectorDefault() {},
+    closeInspectorDrawer() {},
+    syncSourceNotice() {},
+    async openCanvas() {},
+    async openReport() {},
+    async openPostDetail() {},
+    ...overrides
+  }
+}
+
 function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
   return withStubDocument(() => {
-    const mkCtx = (tab: TabId, sidebarEvidenceSlice: string | null, sidebarHandoffMode: 'key' | 'all' = 'all'): SwarmViewContext => {
-      const content = new StubDomNode('div')
-      return {
-        surface: 'panel',
-        snapshot,
-        ui: { ...initialUiState(snapshot.board.length), tab },
-        contentEl: content as unknown as HTMLElement,
-        unlock: {
-          offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
-        } as unknown as SwarmViewContext['unlock'],
-        retiredExpanded: false,
-        externalAlertsExpanded: false,
-        boardFiltersOpen: false,
-        boardHandoffMode: 'key',
-        boardQuery: '',
-        memberQuery: '',
-        boardMemberFilter: null,
-        boardTaskFilter: null,
-        boardKindFilter: 'all',
-        sidebarEvidenceSlice,
-        sidebarTasksExpanded: false,
-        sidebarHandoffMode,
-        inspectorMode: 'default',
-        inspectorSliceKey: null,
-        inspectorDrawerOpen: false,
-        drawerReturnFocus: null,
-        expandedSlices: new Set(),
-        expandedPosts: new Set(),
-        graphMount: null,
-        boardMount: null,
-        membersMount: null,
-        setStatus() {},
-        dispatch() {},
-        renderActiveTab() {},
-        renderInspector() {},
-        inspectSliceEvidence() {},
-        openInspectorDefault() {},
-        closeInspectorDrawer() {},
-        syncSourceNotice() {},
-        async openCanvas() {},
-        async openReport() {},
-        async openPostDetail() {}
-      }
-    }
+    const boardCtx = makeStubCtx(snapshot, { boardHandoffMode: 'all' })
+    renderBoard(boardCtx)
+    const defaultInspector = new StubDomNode('aside')
+    renderCanvasInspector(boardCtx, defaultInspector as unknown as HTMLElement, null, null)
 
-    const homeCtx = mkCtx('overview', null)
-    renderSidebarContent(homeCtx)
-    const evidenceCtx = mkCtx('overview', evidenceSliceKey)
-    renderSidebarContent(evidenceCtx)
-    const handoffCtx = mkCtx('board', null, 'all')
-    renderSidebarContent(handoffCtx)
+    const evidenceCtx = makeStubCtx(snapshot, {
+      inspectorMode: 'evidence',
+      inspectorSliceKey: evidenceSliceKey
+    })
+    const evidenceInspector = new StubDomNode('aside')
+    renderCanvasInspector(evidenceCtx, evidenceInspector as unknown as HTMLElement, null, null)
 
     return {
-      homeText: homeCtx.contentEl.textContent ?? '',
-      evidenceText: evidenceCtx.contentEl.textContent ?? '',
-      handoffText: handoffCtx.contentEl.textContent ?? ''
+      homeText: `${boardCtx.contentEl.textContent ?? ''}\n${defaultInspector.textContent}`,
+      evidenceText: evidenceInspector.textContent,
+      handoffText: boardCtx.contentEl.textContent ?? ''
     }
   })
 }
@@ -1311,16 +1379,25 @@ test('canvas format helpers hide Gate 1/2 for L1/L2, fallback unknown engines, s
   assert.equal(passHistory[0].head, '90a43bc1')
 })
 
-test('swarm-canvas.html and panel.css enforce 3-tab workbench, 1440px shell, and 4-tier @container breakpoints', async () => {
+test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workbench and responsive @container tiers', async () => {
   const dir = new URL('.', import.meta.url).pathname
-  const html = await readFile(join(dir, 'swarm-canvas.html'), 'utf8')
+  const panelHtml = await readFile(join(dir, 'panel.html'), 'utf8')
+  const canvasHtml = await readFile(join(dir, 'swarm-canvas.html'), 'utf8')
   const css = await readFile(join(dir, 'panel.css'), 'utf8')
 
-  const tabs = [...html.matchAll(/role="tab"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
-  assert.deepEqual(tabs, ['board', 'members', 'graph'])
-  assert.ok(html.includes('id="tab-board" data-tab="board" aria-selected="true"'))
-  assert.ok(!html.includes('id="tab-overview"'))
-  assert.ok(html.includes('id="brand-bee"') && html.includes('id="source-notice"') && html.includes('id="situation-strip"') && html.includes('id="inspector"'))
+  for (const [name, html] of [['panel.html', panelHtml], ['swarm-canvas.html', canvasHtml]] as const) {
+    const tabs = [...html.matchAll(/role="tab"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
+    assert.deepEqual(tabs, ['board', 'members', 'graph'], `${name} must declare 3 unified tabs`)
+    assert.ok(html.includes('id="tab-board" data-tab="board" aria-selected="true"'), `${name} default tab must be board`)
+    assert.ok(!html.includes('id="tab-overview"'), `${name} must not declare removed overview tab`)
+    assert.ok(
+      html.includes('id="brand-bee"') && html.includes('id="source-notice"') &&
+        html.includes('id="situation-strip"') && html.includes('id="inspector"'),
+      `${name} missing unified workbench anchors`
+    )
+  }
+  assert.ok(panelHtml.includes('id="open-canvas"'), 'panel.html must retain compact #open-canvas button')
+  assert.ok(!canvasHtml.includes('id="open-canvas"'), 'swarm-canvas.html must not duplicate #open-canvas button')
 
   assert.ok(!css.includes('max-width: 980px'), '980px cap must be removed from canvas shell')
   assert.ok(css.includes('max-width: 1440px'))
@@ -1329,6 +1406,7 @@ test('swarm-canvas.html and panel.css enforce 3-tab workbench, 1440px shell, and
   assert.ok(css.includes('@container canvas-shell (max-width: 1179px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 959px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 719px)'))
+  assert.ok(css.includes('@container canvas-shell (max-width: 520px)'))
 })
 
 test('renderSourceNotice suppresses incomplete-source warning on non-pstack, loading, and no-project states', () => {
@@ -1373,45 +1451,13 @@ test('canvas inspector restricts focus and evidence strictly to visibleSlices of
       slices: [foreignSlice],
       externalAlerts: [{ slice: 's-other', kind: 'circuit', label: 'foreign-wt', reason: 'other-run' }]
     }
-    const ctx: SwarmViewContext = {
+    const ctx = makeStubCtx(snapshot, {
       surface: 'canvas',
-      snapshot,
-      ui: initialUiState(0, 'board'),
-      contentEl: new StubDomNode('main') as unknown as HTMLElement,
-      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
-      retiredExpanded: false,
-      externalAlertsExpanded: false,
-      boardFiltersOpen: false,
+      canOpenCanvas: false,
       boardHandoffMode: 'key',
-      boardQuery: '',
-      memberQuery: '',
-      boardMemberFilter: null,
-      boardTaskFilter: null,
-      boardKindFilter: 'all',
-      sidebarEvidenceSlice: null,
-      sidebarTasksExpanded: false,
-      sidebarHandoffMode: 'key',
       inspectorMode: 'evidence',
-      inspectorSliceKey: 's-other',
-      inspectorDrawerOpen: false,
-      drawerReturnFocus: null,
-      expandedSlices: new Set(),
-      expandedPosts: new Set(),
-      graphMount: null,
-      boardMount: null,
-      membersMount: null,
-      setStatus() {},
-      dispatch() {},
-      renderActiveTab() {},
-      renderInspector() {},
-      inspectSliceEvidence() {},
-      openInspectorDefault() {},
-      closeInspectorDrawer() {},
-      syncSourceNotice() {},
-      async openCanvas() {},
-      async openReport() {},
-      async openPostDetail() {}
-    }
+      inspectorSliceKey: 's-other'
+    })
 
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     assert.equal(ctx.inspectorMode, 'default')
@@ -1446,49 +1492,105 @@ test('worktree folded commit summary shows newest commit hash when timeline is d
         { slice: 's-1', at: 1000, kind: 'commit', head: '1111aaaa', round: null }
       ]
     }
-    const ctx: SwarmViewContext = {
+    const ctx = makeStubCtx(snapshot, {
       surface: 'canvas',
-      snapshot,
+      canOpenCanvas: false,
       ui: initialUiState(0, 'members'),
       contentEl: host as unknown as HTMLElement,
-      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
-      retiredExpanded: false,
-      externalAlertsExpanded: false,
-      boardFiltersOpen: false,
       boardHandoffMode: 'key',
-      boardQuery: '',
-      memberQuery: '',
-      boardMemberFilter: null,
-      boardTaskFilter: null,
-      boardKindFilter: 'all',
-      sidebarEvidenceSlice: null,
-      sidebarTasksExpanded: false,
-      sidebarHandoffMode: 'key',
-      inspectorMode: 'default',
-      inspectorSliceKey: null,
-      inspectorDrawerOpen: false,
-      drawerReturnFocus: null,
-      expandedSlices: new Set(['s-1']),
-      expandedPosts: new Set(),
-      graphMount: null,
-      boardMount: null,
-      membersMount: null,
-      setStatus() {},
-      dispatch() {},
-      renderActiveTab() {},
-      renderInspector() {},
-      inspectSliceEvidence() {},
-      openInspectorDefault() {},
-      closeInspectorDrawer() {},
-      syncSourceNotice() {},
-      async openCanvas() {},
-      async openReport() {},
-      async openPostDetail() {}
-    }
+      expandedSlices: new Set(['s-1'])
+    })
 
     renderMemberLists(ctx, host as unknown as HTMLElement, [], [])
     assert.match(host.textContent, /2 次提交（已折叠）/)
     assert.match(host.textContent, /最新 2222bbbb/)
     assert.doesNotMatch(host.textContent, /1111aaaa/)
+  })
+})
+
+test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived failures, and marks concluded main-only runs retired', () => {
+  const now = Date.UTC(2026, 11, 14, 10, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, stage: null, runScope: 'current' })
+
+  const rescuedSnapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now + 60_000,
+    runs: [{ id: 'run-1', label: 'Issue 4b 交付与救援', at: now, retired: false }],
+    selectedRun: 'run-1',
+    slices: [mainSlice],
+    roster: [
+      { key: 'm-main-review', slice: 's-main', label: 'main', role: 'member', engine: 'codex', model: 'gpt-6', state: 'done', since: now, retired: false, jump: null },
+      { key: 'm-4b-1', slice: 's-4b', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'done', since: now + 5_000, retired: true, jump: null },
+      { key: 'm-4b-2', slice: 's-4b', label: 'issue-4b', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'done', since: now + 30_000, retired: true, jump: null }
+    ],
+    tasks: [
+      { id: 't-main', title: '只读复核', summary: '完成复核', state: 'completed', members: ['m-main-review'], dependsOn: [], at: now, completedAt: now + 4_000 },
+      { id: 't-4b-fail', title: '首次派工熔断', summary: '3 轮终审熔断退出', state: 'failed', members: ['m-4b-1'], dependsOn: [], at: now + 5_000, completedAt: now + 20_000 },
+      { id: 't-4b-rescue', title: '救援完成交付', summary: 'PR 合入并删树', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
+    ]
+  }
+
+  assert.deepEqual(
+    resolveEffectiveTaskState(rescuedSnapshot.tasks[1], rescuedSnapshot.tasks, rescuedSnapshot.roster),
+    { label: '已替代', tone: 'neutral', kind: 'superseded' }
+  )
+  const rescuedSit = pickPrimarySituation(rescuedSnapshot, now + 60_000)
+  assert.equal(rescuedSit.kind, 'retired')
+  assert.equal(rescuedSit.tone, 'neutral')
+  assert.equal(rescuedSit.title, '已结束')
+  assert.deepEqual(headerStatus(rescuedSnapshot), { text: '已结束', tone: 'neutral' })
+
+  const activeRescueSnapshot: Snapshot = {
+    ...rescuedSnapshot,
+    roster: [
+      rescuedSnapshot.roster[0],
+      { ...rescuedSnapshot.roster[1], retired: false },
+      { ...rescuedSnapshot.roster[2], state: 'working', retired: false }
+    ],
+    tasks: [
+      rescuedSnapshot.tasks[0],
+      rescuedSnapshot.tasks[1],
+      { id: 't-4b-rescue', title: '救援进行中', summary: '', state: 'running', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: null }
+    ]
+  }
+  assert.deepEqual(
+    resolveEffectiveTaskState(activeRescueSnapshot.tasks[1], activeRescueSnapshot.tasks, activeRescueSnapshot.roster),
+    { label: '已替代', tone: 'neutral', kind: 'superseded' }
+  )
+  assert.equal(pickPrimarySituation(activeRescueSnapshot, now + 60_000).kind, 'active')
+  assert.deepEqual(headerStatus(activeRescueSnapshot), { text: '进行中', tone: 'active' })
+
+  const archivedOnlySnapshot: Snapshot = {
+    ...rescuedSnapshot,
+    roster: [rescuedSnapshot.roster[0], rescuedSnapshot.roster[1]],
+    tasks: [rescuedSnapshot.tasks[0], rescuedSnapshot.tasks[1]]
+  }
+  assert.deepEqual(
+    resolveEffectiveTaskState(archivedOnlySnapshot.tasks[1], archivedOnlySnapshot.tasks, archivedOnlySnapshot.roster),
+    { label: '已归档失败', tone: 'neutral', kind: 'archived-failed' }
+  )
+  assert.equal(pickPrimarySituation(archivedOnlySnapshot, now + 60_000).kind, 'retired')
+  assert.deepEqual(headerStatus(archivedOnlySnapshot), { text: '已结束', tone: 'neutral' })
+
+  withStubDocument(() => {
+    const inspector = new StubDomNode('aside')
+    const ctx = makeStubCtx(rescuedSnapshot)
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.match(inspector.textContent, /已替代/)
+    assert.doesNotMatch(inspector.textContent, /受阻/)
+
+    const evInspector = new StubDomNode('aside')
+    const evCtx = makeStubCtx({
+      ...rescuedSnapshot,
+      slices: [mkSlice({ key: 's-clean', label: 'issue-10', runScope: 'current', reportRef: null, unlockable: false })]
+    }, {
+      canOpenCanvas: true,
+      unlock: { offer: () => null } as unknown as SwarmViewContext['unlock'],
+      inspectorMode: 'evidence',
+      inspectorSliceKey: 's-clean'
+    })
+    renderCanvasInspector(evCtx, evInspector as unknown as HTMLElement, null, null)
+    assert.match(evInspector.textContent, /在全宽画布中核对 →/)
   })
 })

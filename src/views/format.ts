@@ -161,7 +161,15 @@ export function assessmentTone(assessment: Assessment): SemanticTone {
   return 'neutral'
 }
 
-export type TaskStateKind = 'pending' | 'active' | 'reported' | 'blocked' | 'cancelled' | 'unknown'
+export type TaskStateKind =
+  | 'pending'
+  | 'active'
+  | 'reported'
+  | 'blocked'
+  | 'superseded'
+  | 'archived-failed'
+  | 'cancelled'
+  | 'unknown'
 export type TaskStateBadge = { label: string; tone: SemanticTone; kind: TaskStateKind }
 
 export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskStateBadge {
@@ -172,6 +180,49 @@ export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): 
   if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
   if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
   return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
+}
+
+function taskTimestamp(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
+  return task.completedAt ?? task.at
+}
+
+export function resolveEffectiveTaskState(
+  task: SwarmTask,
+  tasks: readonly SwarmTask[],
+  roster: readonly RosterMember[]
+): TaskStateBadge {
+  const base = taskStateBadge(task)
+  if (base.kind !== 'blocked') return base
+
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const taskMembers = task.members
+    .map((id) => rosterByKey.get(id))
+    .filter((m): m is RosterMember => Boolean(m))
+  const taskSlices = new Set(taskMembers.map((m) => m.slice).filter(Boolean))
+  const taskTime = taskTimestamp(task)
+
+  if (taskSlices.size > 0 && taskTime !== null) {
+    const hasLaterRescue = tasks.some((other) => {
+      if (other.id === task.id) return false
+      const otherKind = taskStateBadge(other).kind
+      if (otherKind !== 'reported' && otherKind !== 'active') return false
+      const otherTime = taskTimestamp(other)
+      if (otherTime === null || otherTime <= taskTime) return false
+      return other.members.some((id) => {
+        const member = rosterByKey.get(id)
+        return Boolean(member?.slice && taskSlices.has(member.slice))
+      })
+    })
+    if (hasLaterRescue) {
+      return { label: '已替代', tone: 'neutral', kind: 'superseded' }
+    }
+  }
+
+  if (taskMembers.length > 0 && taskMembers.length === task.members.length && taskMembers.every((m) => m.retired)) {
+    return { label: '已归档失败', tone: 'neutral', kind: 'archived-failed' }
+  }
+
+  return base
 }
 
 export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'kind' | 'type'>): { label: string; tone: SemanticTone } | null {
@@ -1107,14 +1158,30 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
 
   const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
+  const waitingMembers = roster.filter((m) => !m.retired && m.state === 'waiting')
   const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
-  const activeTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'active')
-  const blockedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'blocked')
+  const effectiveTaskKinds = new Map(
+    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster).kind])
+  )
+  const activeTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'active')
+  const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
+  const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
   const activeSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
+  const hasRunContext = selectedRun !== null || snapshot.runs.length > 0
+  const runConcluded = hasRunContext &&
+    workingMembers.length === 0 &&
+    waitingMembers.length === 0 &&
+    blockedMembers.length === 0 &&
+    activeTasks.length === 0 &&
+    pendingTasks.length === 0 &&
+    blockedTasks.length === 0 &&
+    snapshot.alerts.length === 0 &&
+    activeSlices.length === 0
   const isRetiredRun = selectedRun?.retired === true ||
-    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0)
+    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0) ||
+    runConcluded
 
   if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
     const blockedTask = blockedTasks[0] ?? null
@@ -1196,7 +1263,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       kind: 'retired',
       tone: 'neutral',
       title: '已结束',
-      body: '当前运行关联的工作树均已退出，可打开全宽画布回看历史交接与证据。',
+      body: selectedRun?.retired === true
+        ? '当前运行关联的工作树均已退出，可回看历史交接与证据。'
+        : '当前运行派工均已结束，无活跃子工作树，可回看历史交接与证据。',
       sourceLine: selectedRun?.at !== null && selectedRun?.at !== undefined
         ? `运行时间 ${formatClock(selectedRun.at, now)}`
         : snapshot.at !== null
@@ -1245,15 +1314,21 @@ export function pickKeyHandoffs(snapshot: Snapshot, limit = 8): BoardPost[] {
     }
   }
 
+  const roster = normalizedRoster(snapshot)
+  const resolvedTaskKind = new Map(
+    snapshot.tasks.map((task) => [task.id, resolveEffectiveTaskState(task, snapshot.tasks, roster).kind])
+  )
   const blockedTaskKeys = new Set<string>()
   for (const task of snapshot.tasks) {
-    if (taskStateBadge(task).kind === 'blocked') blockedTaskKeys.add(task.id)
+    if (resolvedTaskKind.get(task.id) === 'blocked') blockedTaskKeys.add(task.id)
   }
   for (const post of posts) {
     if (post.kind !== 'inbox') continue
     const isBlockedPost = /^(escalation)$/i.test(post.type) ||
       /^(fail|failed|blocked|rejected)$/i.test(post.outcome ?? '')
     if (!isBlockedPost) continue
+    const taskKind = post.taskId ? resolvedTaskKind.get(post.taskId) : undefined
+    if (taskKind === 'superseded' || taskKind === 'archived-failed') continue
     if (post.taskId) blockedTaskKeys.add(post.taskId)
     if (post.dispatchId) blockedTaskKeys.add(post.dispatchId)
   }
