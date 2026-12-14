@@ -13,6 +13,7 @@ import {
   iconSvg,
   memberPalette,
   renderSourceNotice,
+  resolveSliceReviewJudgment,
   ROLE_LABELS,
   sliceName,
   sliceStatus,
@@ -140,11 +141,12 @@ function renderSliceThreadCard(ctx: SwarmViewContext, slice: Slice): HTMLElement
   )
   if (slice.tier) titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
 
+  const judgment = resolveSliceReviewJudgment(slice)
   const subRow = element('span', undefined, 'thread-subtitle')
   const stageText = slice.stage === null ? '当前阶段未知' : STAGE_LABELS[slice.stage]
   subRow.append(
     element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : undefined),
-    document.createTextNode(` · 验证 ${ASSESSMENT_LABELS[slice.verify]} · 终审 ${ASSESSMENT_LABELS[slice.crossReview]} · `),
+    document.createTextNode(` · 验证 ${ASSESSMENT_LABELS[slice.verify]} · 终审 ${judgment.badgeLabel} · `),
     element('span', stageText, 'stage-label')
   )
   const stageNodes = element('span', undefined, 'stage-nodes')

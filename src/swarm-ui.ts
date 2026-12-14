@@ -17,6 +17,7 @@ export {
   playbackTimerSignature,
   postMatchesMemberFilter,
   postReference,
+  resolveSliceReviewJudgment,
   sliceStatus,
   taskStateBadge
 } from './views/format.ts'
@@ -27,6 +28,8 @@ export type {
   ReviewStateInput,
   SemanticTone,
   SituationKind,
+  SliceReviewJudgment,
+  SliceReviewJudgmentKind,
   TaskStateBadge,
   TaskStateKind
 } from './views/format.ts'

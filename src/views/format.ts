@@ -164,16 +164,16 @@ function formatUnlockDetail(input: ReviewStateInput, fallback: string): string {
 const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   ['STARTED/PENDING', {
     code: 'STARTED',
-    label: '终审进行中',
-    detail: () => '已派发独立终审，等待终审结论',
+    label: '终审已派发',
+    detail: () => '已发起独立跨家族终审轮次',
     tone: 'active',
     countsForBreaker: false,
     isVoid: false
   }],
   ['STARTED', {
     code: 'STARTED',
-    label: '终审进行中',
-    detail: () => '已派发独立终审，等待终审结论',
+    label: '终审已派发',
+    detail: () => '已发起独立跨家族终审轮次',
     tone: 'active',
     countsForBreaker: false,
     isVoid: false
@@ -419,27 +419,334 @@ export function isDarkModeActive(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
+export type SliceReviewJudgmentKind =
+  | 'pass'
+  | 'unsettled-fail'
+  | 'settled-fail'
+  | 'invalid-receipt'
+  | 'invalid-report'
+  | 'unverified-pass'
+  | 'settled-void'
+  | 'stale'
+  | 'in-progress'
+  | 'not-started'
+
+export type SliceReviewJudgment = {
+  kind: SliceReviewJudgmentKind
+  tone: SemanticTone
+  badgeLabel: string
+  label: string
+  detail: string
+  note: string | null
+  round: number | null
+  at: number | null
+  sourceHead: string | null
+  sourceLabel: string
+  pendingKind: 'review-fail' | 'stale-head' | null
+  cardTitle: string | null
+  cardBody: string | null
+}
+
+function formatSettledStreak(slice: Pick<Slice, 'failures' | 'failuresLowerBound'>, unsettled: boolean): string {
+  const prefix = unsettled ? '已对账连续' : '连续'
+  if (slice.failures !== null) return `（${prefix} ${slice.failures} / ${CIRCUIT_LIMIT} 轮）`
+  if (slice.failuresLowerBound !== null) return `（${prefix}至少 ${slice.failuresLowerBound} 轮）`
+  return ''
+}
+
+export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
+  const head = slice.head ?? 'HEAD 未知'
+  const lastRound = slice.lastRound
+  const roundMatchesCurrentHead = lastRound !== null &&
+    (slice.crossReview !== 'unknown' || slice.head !== null) &&
+    (!slice.head || !lastRound.head || lastRound.head === slice.head)
+  const currentRoundEvent = roundMatchesCurrentHead && lastRound
+    ? describeReviewState({
+        status: lastRound.status,
+        verdict: lastRound.verdict,
+        reasonCode: lastRound.reasonCode,
+        round: lastRound.round,
+        head: lastRound.head,
+        currentHead: slice.head,
+        currentAssessment: slice.crossReview,
+        unlockLimit: slice.unlockLimit
+      })
+    : null
+  const currentRoundNum = roundMatchesCurrentHead ? (lastRound?.round ?? slice.review) : slice.review
+  const currentAt = roundMatchesCurrentHead ? (lastRound?.at ?? null) : null
+  const roundPrefix = (round: number | null) => round !== null ? `第 ${round} 轮 · ` : ''
+  const roundSource = (round: number | null, fallback = '独立终审') => round !== null ? `终审 R${round}` : fallback
+  const unverifiedPass = (): SliceReviewJudgment => {
+    const label = '通过待核验'
+    const detail = '终审报告写明通过，但尚未完成核验回执（不计入熔断）'
+    return {
+      kind: 'unverified-pass',
+      tone: 'warn',
+      badgeLabel: ASSESSMENT_LABELS.pending,
+      label,
+      detail,
+      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+      round: currentRoundNum,
+      at: currentAt,
+      sourceHead: slice.head,
+      sourceLabel: label,
+      pendingKind: 'stale-head',
+      cardTitle: `${label} · ${slice.label}`,
+      cardBody: `${detail}。`
+    }
+  }
+
+  if (slice.crossReview === 'pass') {
+    const label = '终审已通过'
+    const detail = '当前 HEAD 已通过独立跨家族终审核验'
+    return {
+      kind: 'pass',
+      tone: 'pass',
+      badgeLabel: ASSESSMENT_LABELS.pass,
+      label,
+      detail,
+      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+      round: currentRoundNum,
+      at: currentAt,
+      sourceHead: slice.head ?? slice.receiptHead,
+      sourceLabel: roundSource(currentRoundNum),
+      pendingKind: null,
+      cardTitle: null,
+      cardBody: null
+    }
+  }
+
+  if (slice.crossReview === 'invalid') {
+    const isInvalidReport = slice.report?.verdict === 'invalid' && !slice.receiptHead && currentRoundEvent?.code !== 'VERIFIED/PASS'
+    if (isInvalidReport) {
+      const settledVoid = currentRoundEvent !== null && currentRoundEvent.isVoid
+      const label = settledVoid ? currentRoundEvent.label : '报告缺少结论'
+      const detail = settledVoid
+        ? currentRoundEvent.detail
+        : '终审报告缺少有效结论行，待核验作废后重新发起独立终审（不计入熔断）'
+      return {
+        kind: 'invalid-report',
+        tone: 'danger',
+        badgeLabel: ASSESSMENT_LABELS.invalid,
+        label,
+        detail,
+        note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+        round: currentRoundNum,
+        at: currentAt,
+        sourceHead: slice.head,
+        sourceLabel: roundSource(currentRoundNum, '终审报告'),
+        pendingKind: 'review-fail',
+        cardTitle: `终审证据不一致 · ${slice.label}`,
+        cardBody: `当前 HEAD ${head} 的终审报告格式或结论行不一致，需重新发起独立终审。`
+      }
+    }
+    const label = '终审回执已失效'
+    const detail = '当前终审回执与工作树或验证回执摘要不一致，需重新终审'
+    return {
+      kind: 'invalid-receipt',
+      tone: 'danger',
+      badgeLabel: ASSESSMENT_LABELS.invalid,
+      label,
+      detail,
+      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+      round: currentRoundNum,
+      at: currentAt ?? lastRound?.at ?? null,
+      sourceHead: slice.receiptHead ?? slice.head,
+      sourceLabel: '终审回执',
+      pendingKind: 'review-fail',
+      cardTitle: `终审证据不一致 · ${slice.label}`,
+      cardBody: `当前 HEAD ${head} 的终审回执与工作树或验证回执摘要不一致，需重新终审。`
+    }
+  }
+
+  if (slice.crossReview === 'fail') {
+    const hasSettledCurrentOutcome = currentRoundEvent !== null &&
+      (currentRoundEvent.countsForBreaker || currentRoundEvent.isVoid)
+    const isUnsettled = !hasSettledCurrentOutcome && (
+      currentRoundEvent?.code === 'STARTED' ||
+      lastRound?.status.trim().toUpperCase() === 'STARTED' ||
+      slice.report?.verdict === 'fail'
+    )
+    if (isUnsettled) {
+      const label = '终审未通过'
+      const detail = '报告判定未通过，待核验入账'
+      return {
+        kind: 'unsettled-fail',
+        tone: 'danger',
+        badgeLabel: ASSESSMENT_LABELS.fail,
+        label,
+        detail,
+        note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+        round: currentRoundNum,
+        at: currentAt ?? lastRound?.at ?? null,
+        sourceHead: slice.head,
+        sourceLabel: roundSource(currentRoundNum),
+        pendingKind: 'review-fail',
+        cardTitle: `终审未通过 · ${slice.label}`,
+        cardBody: `${detail}${formatSettledStreak(slice, true)}`
+      }
+    }
+    const label = hasSettledCurrentOutcome ? currentRoundEvent.label : '终审未通过'
+    const detail = hasSettledCurrentOutcome ? currentRoundEvent.detail : '当前 HEAD 终审未通过，未载入具体失败原因'
+    const streak = formatSettledStreak(slice, false)
+    const cardBody = hasSettledCurrentOutcome
+      ? `${currentRoundEvent.detail}${streak}`
+      : `当前 HEAD 终审未通过${streak}，未载入具体失败原因。`
+    return {
+      kind: 'settled-fail',
+      tone: 'danger',
+      badgeLabel: ASSESSMENT_LABELS.fail,
+      label,
+      detail,
+      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+      round: currentRoundNum,
+      at: currentAt,
+      sourceHead: (roundMatchesCurrentHead ? lastRound?.head : null) ?? slice.head,
+      sourceLabel: roundSource(currentRoundNum),
+      pendingKind: 'review-fail',
+      cardTitle: `终审未通过 · ${slice.label}`,
+      cardBody
+    }
+  }
+
+  if (slice.crossReview === 'pending') {
+    if (currentRoundEvent?.countsForBreaker) {
+      const streak = formatSettledStreak(slice, false)
+      return {
+        kind: 'settled-fail',
+        tone: 'danger',
+        badgeLabel: ASSESSMENT_LABELS.fail,
+        label: currentRoundEvent.label,
+        detail: currentRoundEvent.detail,
+        note: `${roundPrefix(currentRoundNum)}${currentRoundEvent.label}：${currentRoundEvent.detail}`,
+        round: currentRoundNum,
+        at: currentAt,
+        sourceHead: lastRound?.head ?? slice.head,
+        sourceLabel: roundSource(currentRoundNum),
+        pendingKind: 'review-fail',
+        cardTitle: `终审未通过 · ${slice.label}`,
+        cardBody: `${currentRoundEvent.detail}${streak}`
+      }
+    }
+    if (currentRoundEvent?.code === 'UNVERIFIED_PASS' || (slice.report?.verdict === 'pass' && !currentRoundEvent?.isVoid)) {
+      return unverifiedPass()
+    }
+    if (currentRoundEvent?.isVoid) {
+      return {
+        kind: 'settled-void',
+        tone: 'warn',
+        badgeLabel: '本轮作废',
+        label: currentRoundEvent.label,
+        detail: currentRoundEvent.detail,
+        note: `${roundPrefix(currentRoundNum)}${currentRoundEvent.label}：${currentRoundEvent.detail}`,
+        round: currentRoundNum,
+        at: currentAt,
+        sourceHead: lastRound?.head ?? slice.head,
+        sourceLabel: roundSource(currentRoundNum),
+        pendingKind: 'stale-head',
+        cardTitle: `终审本轮作废 · ${slice.label}`,
+        cardBody: `${currentRoundEvent.detail}，请重新发起独立终审。`
+      }
+    }
+    const label = '终审进行中'
+    const detail = '已派发独立终审，等待终审结论'
+    return {
+      kind: 'in-progress',
+      tone: 'active',
+      badgeLabel: '终审中',
+      label,
+      detail,
+      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
+      round: currentRoundNum,
+      at: currentAt,
+      sourceHead: slice.head,
+      sourceLabel: roundSource(currentRoundNum),
+      pendingKind: null,
+      cardTitle: null,
+      cardBody: null
+    }
+  }
+
+  if (currentRoundEvent?.code === 'UNVERIFIED_PASS') return unverifiedPass()
+
+  if (slice.crossReview === 'stale') {
+    const oldHead = slice.receiptHead ?? (lastRound?.head && lastRound.head !== slice.head ? lastRound.head : null)
+    const hadPassReceipt = Boolean(slice.receiptHead) ||
+      (lastRound?.status.trim().toUpperCase() === 'VERIFIED' && lastRound?.verdict?.trim().toUpperCase() === 'PASS')
+    const staleRound = lastRound && (!slice.head || !lastRound.head || lastRound.head !== slice.head) ? lastRound.round : null
+    const label = hadPassReceipt ? '旧 HEAD 曾通过' : '旧 HEAD 终审记录'
+    const detail = hadPassReceipt
+      ? (oldHead ? `旧提交 ${oldHead} 曾通过终审，当前 HEAD 需重新终审` : '旧提交曾通过终审，当前 HEAD 需重新终审')
+      : (oldHead ? `最近终审记录停留在旧提交 ${oldHead}，当前 HEAD 尚未发起终审` : '最近终审记录属于旧提交，当前 HEAD 尚未发起终审')
+    const cardBody = hadPassReceipt
+      ? `当前 HEAD ${head}，终审回执指向旧 HEAD ${oldHead ?? '未知'}，需重新终审。`
+      : `当前 HEAD ${head}，最近终审停留在旧 HEAD ${oldHead ?? '未知'}，需验证后重新终审。`
+    return {
+      kind: 'stale',
+      tone: 'warn',
+      badgeLabel: ASSESSMENT_LABELS.stale,
+      label,
+      detail,
+      note: `${roundPrefix(staleRound)}${label}：${detail}`,
+      round: staleRound,
+      at: lastRound?.at ?? null,
+      sourceHead: slice.head,
+      sourceLabel: '旧 HEAD 需重验',
+      pendingKind: 'stale-head',
+      cardTitle: `旧 HEAD 需重验 · ${slice.label}`,
+      cardBody
+    }
+  }
+
+  const histNote = lastRound
+    ? `仅见历史指标${lastRound.round !== null ? `第 ${lastRound.round} 轮` : '记录'}${lastRound.head ? `（提交 ${lastRound.head}）` : ''}，当前未载入有效终审文件`
+    : null
+  return {
+    kind: 'not-started',
+    tone: 'neutral',
+    badgeLabel: ASSESSMENT_LABELS.unknown,
+    label: '尚未终审',
+    detail: '当前 HEAD 尚未发起独立终审',
+    note: histNote,
+    round: null,
+    at: lastRound?.at ?? null,
+    sourceHead: slice.head,
+    sourceLabel: '独立终审',
+    pendingKind: null,
+    cardTitle: null,
+    cardBody: null
+  }
+}
+
 export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
   const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
-  const invalidEvidence = slice.crossReview === 'invalid' || slice.verify === 'invalid'
-  const blocked = circuit || invalidEvidence || slice.crossReview === 'fail' || slice.verify === 'fail'
+  const judgment = resolveSliceReviewJudgment(slice)
+  const invalidEvidence = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || slice.verify === 'invalid'
+  const reviewFailed = judgment.kind === 'unsettled-fail' || judgment.kind === 'settled-fail'
+  const blocked = circuit || invalidEvidence || reviewFailed || slice.verify === 'fail'
   if (blocked) {
     const label = circuit ? '已熔断' : invalidEvidence ? '证据不一致' : '受阻'
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
-  if (slice.verify === 'stale' || slice.crossReview === 'stale') {
+  if (slice.verify === 'stale' || judgment.kind === 'stale') {
     return { label: '旧 HEAD', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
+  }
+  if (judgment.kind === 'unverified-pass') {
+    return { label: '待核验', tone: 'warn', done: Math.min(total - 1, Math.max(3, slice.stage ?? 3)), total }
+  }
+  if (judgment.kind === 'settled-void') {
+    return { label: '本轮作废', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: '审核中', tone: 'active', done: 4, total }
   if (slice.stage === 3) {
-    if (slice.crossReview === 'pass') {
+    if (judgment.kind === 'pass') {
       const verifiedPass = slice.verify === 'pass'
       return { label: '终审已通过', tone: verifiedPass ? 'pass' : 'active', done: 4, total }
     }
-    if (slice.crossReview === 'pending') {
+    if (judgment.kind === 'in-progress') {
       return { label: '终审中', tone: 'active', done: 3, total }
     }
     return { label: '待终审', tone: 'active', done: 3, total }
@@ -513,17 +820,14 @@ function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   const out: PendingCandidate[] = []
 
   for (const slice of slices) {
+    const judgment = resolveSliceReviewJudgment(slice)
     if (isCircuitSlice(slice, circuitAlerts)) {
       out.push({ priority: 1, kind: 'circuit', slice })
-    } else if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') {
+    } else if (judgment.pendingKind === 'review-fail') {
       out.push({ priority: 2, kind: 'review-fail', slice })
     } else if (slice.verify === 'fail' || slice.verify === 'invalid') {
       out.push({ priority: 3, kind: 'verify-fail', slice })
-    } else if (
-      slice.verify === 'stale' ||
-      slice.crossReview === 'stale' ||
-      slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS'
-    ) {
+    } else if (slice.verify === 'stale' || judgment.pendingKind === 'stale-head') {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
@@ -585,44 +889,24 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'review-fail') {
-      const roundNum = slice.lastRound?.round ?? refPost?.round ?? slice.review
-      const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
-      if (slice.crossReview === 'invalid') {
-        const sourceLine = [
-          '终审回执',
-          slice.receiptHead ?? head,
-          at !== null ? formatClock(at, now) : null
-        ].filter(Boolean).join(' · ')
-        return {
-          kind: 'review-fail',
-          tone: 'danger',
-          title: `终审证据不一致 · ${slice.label}`,
-          body: `当前 HEAD ${head} 的终审回执与工作树或验证回执摘要不一致，需重新终审。`,
-          sourceLine,
-          slice,
-          nextPendingSliceKey,
-          postId: refPost?.id ?? null,
-          otherCount,
-          externalAlertCount
-        }
-      }
-      const roundDesc = slice.lastRound
-        ? describeReviewState({ ...slice.lastRound, currentHead: slice.head, currentAssessment: slice.crossReview })
-        : null
-      const streak = slice.failures !== null ? `（连续 ${slice.failures} / ${CIRCUIT_LIMIT} 轮）` : ''
-      const body = roundDesc && roundDesc.code !== 'VERIFIED/PASS'
-        ? `${roundDesc.detail}${streak}`
-        : `当前 HEAD 终审未通过${streak}，未载入具体失败原因。`
+      const judgment = resolveSliceReviewJudgment(slice)
+      const roundNum = judgment.round ?? refPost?.round ?? slice.review
+      const at = judgment.at ?? refPost?.at ?? snapshot.at
+      const sourceLabel = judgment.kind === 'invalid-receipt'
+        ? judgment.sourceLabel
+        : roundNum !== null
+          ? `终审 R${roundNum}`
+          : judgment.sourceLabel
       const sourceLine = [
-        roundNum !== null ? `终审 R${roundNum}` : '独立终审',
-        slice.lastRound?.head ?? head,
+        sourceLabel,
+        judgment.sourceHead ?? head,
         at !== null ? formatClock(at, now) : null
       ].filter(Boolean).join(' · ')
       return {
         kind: 'review-fail',
         tone: 'danger',
-        title: `终审未通过 · ${slice.label}`,
-        body,
+        title: judgment.cardTitle ?? `终审未通过 · ${slice.label}`,
+        body: judgment.cardBody ?? '当前 HEAD 终审未通过。',
         sourceLine,
         slice,
         nextPendingSliceKey,
@@ -657,22 +941,25 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'stale-head') {
-      const unverified = slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS'
-      const body = unverified
-        ? '终审报告写明通过，但尚未完成核验回执（不计入熔断）。'
-        : slice.verify === 'stale'
-          ? `当前 HEAD ${head}，验单指向旧 HEAD ${slice.verifyHead ?? '未知'}，需重新验证。`
-          : `当前 HEAD ${head}，终审回执指向旧 HEAD ${slice.receiptHead ?? '未知'}，需重新终审。`
-      const at = slice.lastRound?.at ?? refPost?.at ?? snapshot.at
+      const judgment = resolveSliceReviewJudgment(slice)
+      const useJudgment = judgment.pendingKind === 'stale-head' &&
+        (judgment.kind === 'settled-void' || slice.verify !== 'stale')
+      const title = useJudgment && judgment.cardTitle
+        ? judgment.cardTitle
+        : `旧 HEAD 需重验 · ${slice.label}`
+      const body = useJudgment && judgment.cardBody
+        ? judgment.cardBody
+        : `当前 HEAD ${head}，验单指向旧 HEAD ${slice.verifyHead ?? '未知'}，需重新验证。`
+      const at = judgment.at ?? slice.lastRound?.at ?? refPost?.at ?? snapshot.at
       const sourceLine = [
-        unverified ? '通过待核验' : '旧 HEAD 需重验',
-        head,
+        useJudgment ? judgment.sourceLabel : '旧 HEAD 需重验',
+        judgment.sourceHead ?? head,
         at !== null ? formatClock(at, now) : null
       ].filter(Boolean).join(' · ')
       return {
         kind: 'stale-head',
         tone: 'warn',
-        title: `${unverified ? '通过待核验' : '旧 HEAD 需重验'} · ${slice.label}`,
+        title,
         body,
         sourceLine,
         slice,
@@ -929,31 +1216,54 @@ export function nextStepSuggestion(slice: Slice): string {
       ? '先核对未通过原因与方案方向；确认必要后可申请解除熔断并重新发起终审。'
       : '连续失败已熔断，请在主工作区核对原因与解锁额度后再决定是否重置。'
   }
-  if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') {
+  const judgment = resolveSliceReviewJudgment(slice)
+  if (judgment.kind === 'invalid-receipt') {
+    return slice.verify === 'fail' || slice.verify === 'invalid'
+      ? '本地验证未通过或验单无效导致原终审回执已失效，请先修复并重跑本地验证，再重新发起独立终审。'
+      : '当前终审回执已失效，请核对验单与报告并基于当前 HEAD 重新发起独立终审。'
+  }
+  if (judgment.kind === 'invalid-report') {
+    return '当前终审报告缺少有效结论，请核对报告并基于当前 HEAD 重新发起独立终审。'
+  }
+  if (judgment.kind === 'unsettled-fail') {
+    return '先核验入账或根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。'
+  }
+  if (judgment.kind === 'settled-fail') {
     return '根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。'
   }
   if (slice.verify === 'fail' || slice.verify === 'invalid') {
     return '修复失败项并在当前 HEAD 重新运行本地验证签发有效验单。'
   }
+  if (judgment.kind === 'settled-void') {
+    return '当前终审轮次已作废（不计入熔断），请核对作废原因并基于当前 HEAD 重新发起独立终审。'
+  }
   if (slice.verify === 'stale') {
     return '当前 HEAD 晚于验单提交，请重新运行本地验证更新验单。'
   }
-  if (slice.crossReview === 'stale') {
-    return '当前 HEAD 晚于终审回执，请重新验证并再次发起独立终审。'
-  }
-  if (slice.lastRound?.status.toUpperCase() === 'UNVERIFIED_PASS') {
+  if (judgment.kind === 'unverified-pass') {
     return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
+  }
+  if (judgment.kind === 'stale') {
+    return slice.verify === 'pass'
+      ? '当前 HEAD 本地验证已通过，请基于当前 HEAD 重新发起独立终审。'
+      : '当前 HEAD 晚于终审回执，请重新验证并再次发起独立终审。'
+  }
+  if (judgment.kind === 'in-progress') {
+    return '独立终审进行中，待终审报告落盘后运行终审核验。'
   }
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
   }
   if (slice.stage === 5) {
-    return slice.verify === 'pass' && slice.crossReview === 'pass'
+    return slice.verify === 'pass' && judgment.kind === 'pass'
       ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
-  if (slice.verify === 'pass' && slice.crossReview === 'pass') {
+  if (slice.verify === 'pass' && judgment.kind === 'pass') {
     return '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
+  }
+  if (slice.verify === 'pass' && judgment.kind === 'not-started') {
+    return '当前 HEAD 本地验证已通过，可发起跨家族独立终审。'
   }
   return '继续当前阶段推进，提交后依次完成本地验证与独立终审。'
 }

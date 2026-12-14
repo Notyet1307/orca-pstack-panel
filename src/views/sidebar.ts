@@ -15,6 +15,7 @@ import {
   pickKeyHandoffs,
   pickPrimarySituation,
   renderSourceNotice,
+  resolveSliceReviewJudgment,
   sliceName,
   taskStateBadge,
   visibleSlices
@@ -314,34 +315,12 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
   })
 
   renderEvidenceRow(dl, '独立终审', (dd) => {
-    const rTone = assessmentTone(slice.crossReview)
-    const pill = element('span', ASSESSMENT_LABELS[slice.crossReview], `sb-badge is-${rTone}`)
-    pill.dataset.tone = rTone
+    const judgment = resolveSliceReviewJudgment(slice)
+    const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+    pill.dataset.tone = judgment.tone
     dd.append(pill)
-    if (slice.crossReview === 'invalid') {
-      const roundPrefix = slice.lastRound?.round !== null && slice.lastRound?.round !== undefined
-        ? `最近指标第 ${slice.lastRound.round} 轮已失效：`
-        : ''
-      dd.append(element('p', `${roundPrefix}当前终审回执与工作树或验证回执摘要不一致，需重新终审。`, 'evidence-note'))
-    } else if (slice.lastRound) {
-      const roundHead = slice.lastRound.head ?? slice.receiptHead
-      const desc = describeReviewState({
-        status: slice.lastRound.status,
-        verdict: slice.lastRound.verdict,
-        reasonCode: slice.lastRound.reasonCode,
-        round: slice.lastRound.round,
-        head: roundHead,
-        currentHead: slice.head,
-        currentAssessment: slice.crossReview,
-        stale: slice.crossReview === 'stale',
-        unlockLimit: slice.unlockLimit
-      })
-      const roundPrefix = slice.lastRound.round !== null ? `第 ${slice.lastRound.round} 轮 · ` : ''
-      dd.append(element('p', `${roundPrefix}${desc.label}：${desc.detail}`, 'evidence-note'))
-    } else if (slice.crossReview === 'stale' && slice.receiptHead) {
-      dd.append(element('p', undefined, 'evidence-note'))
-      const note = dd.lastElementChild!
-      note.append(document.createTextNode('回执旧 HEAD '), element('span', slice.receiptHead, 'mono'))
+    if (judgment.note) {
+      dd.append(element('p', judgment.note, 'evidence-note'))
     }
   })
 
