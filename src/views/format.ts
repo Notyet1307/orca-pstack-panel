@@ -4,7 +4,7 @@ import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { UiState } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES } from '../protocol.ts'
-import type { AgentState, Assessment, BoardPost, CircuitReset, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 export type SemanticTone = 'pass' | 'danger' | 'warn' | 'active' | 'neutral'
 
@@ -28,6 +28,88 @@ export const ASSESSMENT_LABELS: Record<Assessment, string> = {
 
 export const HEALTH_LABELS = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' } as const
 export const SOURCE_LABELS = { available: '完整', partial: '部分可见', unknown: '未知' } as const
+
+const DECISION_PHASES = new Map([
+  ['start', '启动'], ['frame', '界定问题'], ['boundary', '边界'], ['scope', '范围'],
+  ['design', '设计'], ['architecture', '架构'], ['harness', '验证夹具'], ['implementation', '实现'],
+  ['test', '测试'], ['verify', '本地验证'], ['verification', '本地验证'], ['review', '终审'],
+  ['delivery', '交付'], ['release', '发版'], ['fix', '修复'], ['gate1', 'Gate 1 规划'], ['gate2', 'Gate 2 放行']
+])
+
+export function formatDecision(row: Decision): string {
+  return [formatDateTime(row.at), DECISION_PHASES.get(row.phase) ?? '记录', row.decision, row.why, row.result]
+    .filter(Boolean).join(' · ')
+}
+
+export function renderVerifySummary(container: HTMLElement, slice: Slice) {
+  const summary = slice.verifySummary
+  if (summary) {
+    const { name, exitCode, durationMs, head } = summary
+    const match = !head || !slice.head ? null : head === slice.head ? `匹配 HEAD ${head}` : `旧 HEAD ${head}`
+    const line = [name, exitCode === null ? null : `退出码 ${exitCode}`,
+      durationMs === null ? null : `耗时 ${durationMs} ms`, match].filter(Boolean).join(' · ')
+    if (line) container.append(element('p', line, 'evidence-note'))
+  } else if (slice.verify === 'stale' && slice.verifyHead) {
+    container.append(element('p', `旧 HEAD ${slice.verifyHead}`, 'evidence-note'))
+  }
+}
+
+function reviewerExcerpt(snapshot: Snapshot, slice: Slice): string | null {
+  const post = snapshot.board.find((entry) => entry.id === slice.reviewMessageId && entry.kind === 'inbox' &&
+    entry.from === '@reviewer' && entry.sequence !== null)
+  const first = post?.body.trim().match(/^[^\r\n]+?([。！？]|[.!?](?=\s|$)|$)/m)?.[0]?.trim()
+  return post && first ? `#${post.sequence} · ${first}` : null
+}
+
+export function unlockFailureSummary(snapshot: Snapshot, slice: Slice): string {
+  const judgment = resolveSliceReviewJudgment(slice)
+  const reasonCode = slice.lastRound?.reasonCode
+  const knownReason = judgment.kind === 'settled-fail' && reasonCode && reasonCode !== 'FAIL' ? judgment.detail : null
+  return slice.blockingFindings[0] || reviewerExcerpt(snapshot, slice) || knownReason ||
+    '未提取到阻塞项摘要，请先打开终审报告核对'
+}
+
+export function formatUnlockQuota(slice: Slice): string {
+  return slice.unlocksUsed === null ? `解锁额度未知（上限 ${slice.unlockLimit} 次）`
+    : `已用 ${slice.unlocksUsed} / ${slice.unlockLimit} 次，剩余 ${Math.max(0, slice.unlockLimit - slice.unlocksUsed)} 次`
+}
+
+export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot, slice: Slice) {
+  const list = (title: string, entries: string[]) => {
+    container.append(element('p', title, 'evidence-note'))
+    const ul = element('ul', undefined, 'evidence-excerpts')
+    for (const entry of entries) ul.append(element('li', entry))
+    container.append(ul)
+  }
+  if (slice.crossReview === 'pass' && slice.tier === 'L3') {
+    if (slice.implicitDecisions.length) list('隐含决策', slice.implicitDecisions)
+    if (slice.notCovered.length) list('未覆盖项', slice.notCovered)
+    const independent = slice.independentVerification
+    if (independent) {
+      const kind = { executed: '已执行', 'env-blocked': '环境受阻', unknown: '执行状态未知' }[independent.kind]
+      container.append(element('p', ['独立验证', kind, independent.summary].filter(Boolean).join(' · '), 'evidence-note'))
+    }
+    if (slice.diffScope) {
+      container.append(element('p', `生产改动 · 新增 ${slice.diffScope.added} 行 · ${slice.diffScope.files} 个文件`, 'evidence-note'))
+    }
+  }
+  if (slice.crossReview === 'fail' || slice.report?.verdict === 'fail' ||
+      resolveSliceReviewJudgment(slice).kind === 'settled-fail') {
+    if (slice.blockingFindings.length) list('阻塞项', slice.blockingFindings)
+    else {
+      const known = slice.report?.verdict === 'fail' ? '已知：报告结论为 FAIL' : '已知：终审轮次失败'
+      container.append(element('p', reviewerExcerpt(snapshot, slice) ?? `${known}；缺：阻塞项摘要`, 'evidence-note'))
+    }
+  }
+}
+
+export function postDetailControl(post: BoardPost, show: (post: BoardPost) => Promise<void>) {
+  if (post.kind !== 'inbox') return element('span', '仅载入已缓存片段', 'evidence-note')
+  const button = element('button', '已截断 · 查看完整内容', 'link-btn')
+  button.type = 'button'
+  button.addEventListener('click', () => void show(post))
+  return button
+}
 
 export const EVENT_LABELS: Record<EventKind, string> = {
   commit: '提交',

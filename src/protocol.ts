@@ -25,8 +25,21 @@ export type ReviewRound = {
   reasonCode: string | null; at: number | null
 }
 export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
+export type VerifySummary = { name: string | null; exitCode: number | null; durationMs: number | null; head: string | null }
+export type IndependentVerification = { kind: 'executed' | 'env-blocked' | 'unknown'; summary: string }
+export type ReportRef = { reviewId: string; head: string }
+export type EvidenceSummary = {
+  verifySummary: VerifySummary | null
+  implicitDecisions: string[]
+  notCovered: string[]
+  independentVerification: IndependentVerification | null
+  diffScope: { added: number; files: number } | null
+  blockingFindings: string[]
+  reportRef: ReportRef | null
+  reviewMessageId: string | null
+}
 
-export type Slice = {
+export type Slice = EvidenceSummary & {
   key: string
   label: string
   main: boolean
@@ -60,7 +73,7 @@ export type Member = {
   jump: 'terminal' | 'workspace' | null
 }
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
-export type Decision = { slice: string; at: number; phase: string; result: string }
+export type Decision = { slice: string; at: number; phase: string; decision: string; why: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
 export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' }
 export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
@@ -131,6 +144,12 @@ export type Snapshot = SwarmView & {
 
 export type FocusInput = { revision: number; key: string }
 export type FocusResult = { result: 'terminal' | 'workspace' | 'unavailable' }
+export type PostDetail =
+  | { available: true; body: string; truncated: boolean }
+  | { available: false; body: null; truncated: false }
+export type CanvasIntent = { sliceKey?: string | null; taskId?: string | null; tab?: 'board' | 'members' | 'graph' | null; detail?: boolean }
+export type CanvasNavigation = { intent: CanvasIntent; stream: string; project: string; revision: number; expiresAt: number }
+export const CANVAS_INTENT_TTL = 15_000
 export type UnlockResult = 'armed' | 'cancelled' | 'stale' | 'busy' | 'invalid' | 'refused' | 'uncertain' | 'done'
 export type UnlockChallenge = { token: string; key: string; project: string; worktree: string; head: string; expiresAt: number }
 
@@ -146,7 +165,10 @@ declare module 'orca' {
     'swarm.refresh': { output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
     'swarm.selectRun': { input: { runId: string | null }; output: Snapshot }
-    'swarm.openCanvas': { input: Record<string, never>; output: { opened: boolean } }
+    'swarm.openCanvas': { input: CanvasIntent; output: { opened: boolean } }
+    'swarm.consumeIntent': { output: CanvasNavigation | null }
+    'swarm.openReport': { input: FocusInput; output: { opened: boolean } }
+    'swarm.post.detail': { input: { revision: number; postId: string }; output: PostDetail }
     'swarm.focus': { input: FocusInput; output: FocusResult }
     'swarm.unlock.prepare': { input: FocusInput; output: UnlockResult }
     'swarm.unlock.confirm': { input: { token: string; reason: string; confirmed: true }; output: UnlockResult }
@@ -154,6 +176,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'swarm.snapshot': Snapshot
+    'swarm.intent': CanvasNavigation
     'swarm.unlock.challenge': UnlockChallenge
   }
 }
@@ -179,6 +202,17 @@ export function emptySwarm(): SwarmView {
     goal: null, tasks: [], threads: [], board: [], roster: [],
     graph: { nodes: [], edges: [], posts: [], spanMs: 0 }
   }
+}
+
+export function emptyEvidence(): EvidenceSummary {
+  return {
+    verifySummary: null, implicitDecisions: [], notCovered: [], independentVerification: null,
+    diffScope: null, blockingFindings: [], reportRef: null, reviewMessageId: null
+  }
+}
+
+export function unlockQuotaAvailable(slice: Pick<Slice, 'unlocksUsed' | 'unlockLimit'>): boolean {
+  return slice.unlocksUsed !== null && slice.unlocksUsed < slice.unlockLimit
 }
 
 export function emptySnapshot(): Snapshot {

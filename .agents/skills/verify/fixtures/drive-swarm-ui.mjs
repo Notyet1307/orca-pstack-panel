@@ -144,7 +144,8 @@ for (const theme of ['light', 'dark']) {
       lastId: posts.at(-1)?.getAttribute('data-post-id'),
       codePills: document.querySelectorAll('.inline-code').length,
       hasRawXssText: document.querySelector('#content')?.textContent?.includes('<img src=x onerror="window.__xss=1">') ?? false,
-      hasTruncatedTag: Boolean(document.querySelector('.truncated-tag'))
+      hasTruncatedTag: [...document.querySelectorAll('button')]
+        .some((button) => button.textContent === '已截断 · 查看完整内容')
     }
   })
   assert(
@@ -728,7 +729,8 @@ for (const theme of ['light', 'dark']) {
   await page.waitForSelector('.sb-post')
   const handoffAudit = await page.evaluate(() => {
     const keyCount = document.querySelectorAll('.sb-post').length
-    const hasTruncatedTag = Boolean(document.querySelector('.truncated-tag'))
+    const hasTruncatedTag = [...document.querySelectorAll('.sb-post button')]
+      .some((button) => button.textContent === '已截断 · 查看完整内容')
     const neutralOutcomes = [...document.querySelectorAll('.sb-post .sb-badge.is-neutral')].map((el) => ({
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color

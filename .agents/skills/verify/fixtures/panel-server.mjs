@@ -19,6 +19,10 @@ const listeners = new Map()
 const head = '1e2f3a4b'.repeat(5)
 const base = Date.now() - 54_000
 const postDefaults = {kind:'inbox',truncated:false,reasonCode:null,round:null,sliceKey:null,head:null,tamperKind:null,unlock:null}
+const evidenceDefaults = {
+  verifySummary:null, implicitDecisions:[], notCovered:[], independentVerification:null,
+  diffScope:null, blockingFindings:[], reportRef:null, reviewMessageId:null
+}
 const snapshot = {
   stream:'synthetic', revision:1, project:'demo', pinned:null,
   projects:[{key:'demo',label:'orca-pstack-panel'},{key:'other',label:'demo-service'}],
@@ -26,16 +30,22 @@ const snapshot = {
   health:'pass', metrics:'available', metricsReason:null, orchestration:'available', inventoryTruncated:false,
   slices:[
     {
+      ...evidenceDefaults,
       key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), tier:'L3', stage:3,
-      implementation:2, review:3, failures:3, verify:'pass', crossReview:'fail', decisions:2,
+      implementation:2, review:3, failures:3, verify:'pass', crossReview:'fail', decisions:5,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
-      report:{ verdict:'fail', independent:true, decisions:true, gaps:true }, unlockable:true
+      report:{ verdict:'fail', independent:true, decisions:true, gaps:true }, unlockable:true,
+      verifySummary:{ name:'面板验证',exitCode:0,durationMs:42,head:head.slice(0,8) },
+      reportRef:{ head,reviewId:'aa11bb22cc33' }, blockingFindings:['先复核工作树归属与当前 HEAD。']
     },
     {
+      ...evidenceDefaults,
       key:'slice-a', label:'issue-1a', main:false, head:'90a43bc1', tier:'L3', stage:5,
       implementation:1, review:1, failures:0, verify:'pass', crossReview:'pass', decisions:3,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
-      report:{ verdict:'pass', independent:true, decisions:true, gaps:true }, unlockable:false
+      report:{ verdict:'pass', independent:true, decisions:true, gaps:true }, unlockable:false,
+      implicitDecisions:['沿用当前工作树归属。'], notCovered:['其他宿主机上的编辑器。'],
+      independentVerification:{kind:'executed',summary:'独立跑了面板验证。'}, diffScope:{added:32,files:2}
     }
   ],
   runs:[
@@ -82,18 +92,87 @@ const snapshot = {
     {slice:'slice-a',at:base+52_000,kind:'ci-ready',head:'90a43bc1',round:null}
   ],
   decisions:[
-    {slice:'slice',at:base+5_000,phase:'architect',result:'保持 worker 与 protocol 契约冻结'},
-    {slice:'slice',at:base+10_000,phase:'statechart',result:'BFS 验证状态机不变式'},
-    {slice:'slice',at:base+15_000,phase:'ui',result:'四视图与像素蜂组件落盘'},
-    {slice:'slice',at:base+20_000,phase:'graph',result:'时间轴回放与纯本地导出'},
-    {slice:'slice',at:base+25_000,phase:'theme',result:'亮暗双主题与窄侧栏适配'},
-    {slice:'slice',at:base+35_000,phase:'blast-radius',result:'验证零 innerHTML 注入'},
-    {slice:'slice',at:base+45_000,phase:'review',result:'阻塞项修复后重验审'}
+    {slice:'slice',at:base+5_000,phase:'architecture',decision:'保留工作树归属检查',why:'只打开当前项目报告',result:'通过'},
+    {slice:'slice',at:base+10_000,phase:'test',decision:'核对画布导航',why:'避免旧意图串项目',result:'通过'},
+    {slice:'slice',at:base+15_000,phase:'design',decision:'保留换行与列表',why:'便于阅读完整交接',result:'通过'},
+    {slice:'slice',at:base+20_000,phase:'verify',decision:'保留检查名与退出码',why:'核对本地验单',result:'通过'},
+    {slice:'slice',at:base+25_000,phase:'review',decision:'显示第一条阻塞项',why:'定位最近的终审问题',result:'通过'}
   ],
   alerts:[{slice:'slice',kind:'circuit'}], externalAlerts:[]
 }
+const scenario = new URL(location).searchParams.get('scenario')
+const [failed, passed] = snapshot.slices
+const ordinary = { verify:'unknown', crossReview:'unknown', failures:0, lastRound:null, report:null, unlockable:false, ...evidenceDefaults }
+const noAlert = () => { snapshot.alerts = [] }
+function emptyRuns() {
+  Object.assign(snapshot, {
+    runs:[], selectedRun:null, inboxScope:{loadedRuns:0,totalRuns:0,truncated:false},
+    tasks:[], threads:[], board:[], roster:[], goal:null, timeline:[], decisions:[]
+  })
+  snapshot.graph = { nodes:[],edges:[],posts:[],spanMs:0 }
+  noAlert()
+}
+switch (scenario) {
+  case 'empty': case 'non-pstack':
+    emptyRuns()
+    snapshot.availability = scenario === 'empty' ? 'no-project' : 'non-pstack'
+    snapshot.project = null
+    snapshot.slices = []
+    break
+  case 'tree-only':
+    emptyRuns()
+    snapshot.slices = [{ ...failed, ...ordinary, main:true, tier:null, stage:null, runScope:'project' }]
+    break
+  case 'active': case 'gate1':
+    noAlert()
+    snapshot.slices = [{ ...failed, ...ordinary, stage:scenario === 'gate1' ? 0 : 1 }]
+    if (scenario === 'gate1') snapshot.alerts = [{slice:'slice',kind:'gate1'}]
+    break
+  case 'local':
+    noAlert()
+    snapshot.slices = [{ ...passed, tier:'L1', stage:5 }, { ...failed, ...ordinary, tier:'L2', stage:5, verify:'pass', crossReview:'pass' }]
+    break
+  case 'gate2':
+    snapshot.slices = [passed]
+    snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
+    break
+  case 'failure':
+    noAlert()
+    Object.assign(failed, {failures:1,unlockable:false})
+    break
+  case 'quota':
+    Object.assign(failed, {unlocksUsed:1})
+    break
+  case 'unknown-quota':
+    Object.assign(failed, {unlocksUsed:null,unlockable:false,blockingFindings:[]})
+    break
+  case 'void':
+    noAlert()
+    Object.assign(failed, {...ordinary, crossReview:'pending', lastRound:{round:3,head:failed.head,status:'TAMPERED',verdict:'NONE',reasonCode:'TAMPERED',at:base}})
+    break
+  case 'old-head':
+    noAlert()
+    Object.assign(failed, {...ordinary, verify:'stale', crossReview:'stale', verifySummary:{name:'旧面板验单',exitCode:0,durationMs:10,head:'11112222'}})
+    break
+  case 'shared':
+    noAlert()
+    Object.assign(failed, {runScope:'shared',unlockable:false})
+    break
+  case 'external':
+    noAlert()
+    Object.assign(failed, {runScope:'other',unlockable:false})
+    snapshot.externalAlerts = [{slice:'slice',kind:'circuit',label:failed.label,reason:'other-run'}]
+    break
+  case 'partial':
+    Object.assign(snapshot, {metrics:'partial',metricsReason:'malformed',orchestration:'partial',inventoryTruncated:true})
+    Object.assign(failed, {unlocksUsed:null,unlockable:false,failures:null,failuresLowerBound:3})
+    break
+}
+const fullPost = '完整中文交接\n- 已核对审查结果。\n- ' + '确认记录已脱敏。'.repeat(100) +
+  '\n<script>window.__xss=2</script>\n- 保留最后一项。'
 let current = null
-window.proof = { prepared:0, cancelled:0, submitted:0, opened:0, focused:0 }
+window.proof = { prepared:0, cancelled:0, submitted:0, opened:0, focused:0, reports:0, details:0 }
+window.postDetailAvailable = true
 window.pushStatusOnlySnapshot = () => {
   snapshot.revision += 1
   snapshot.roster[0].state = snapshot.roster[0].state === 'working' ? 'waiting' : 'working'
@@ -161,7 +240,28 @@ window.orca = { plugin: {
     if (name === 'swarm.get' || name === 'swarm.refresh') return structuredClone(snapshot)
     if (name === 'swarm.openCanvas') {
       window.proof.opened += 1
+      if (Object.keys(data).length) {
+        const navigation = {intent:data,stream:snapshot.stream,project:snapshot.project,revision:snapshot.revision,expiresAt:Date.now()+15_000}
+        sessionStorage.setItem('canvasIntent', JSON.stringify(navigation))
+        listeners.get('swarm.intent')?.(navigation)
+      }
       return { opened:true }
+    }
+    if (name === 'swarm.consumeIntent') {
+      const intent = sessionStorage.getItem('canvasIntent')
+      sessionStorage.removeItem('canvasIntent')
+      return intent ? JSON.parse(intent) : null
+    }
+    if (name === 'swarm.openReport') {
+      const opened = data.revision === snapshot.revision && snapshot.slices.some((slice) => slice.key === data.key && slice.reportRef)
+      if (opened) window.proof.reports += 1
+      return { opened }
+    }
+    if (name === 'swarm.post.detail') {
+      window.proof.details += 1
+      return window.postDetailAvailable && data.revision === snapshot.revision && data.postId === 'p-2'
+        ? { available:true, body:fullPost, truncated:false }
+        : { available:false, body:null, truncated:false }
     }
     if (name === 'swarm.select') {
       snapshot.pinned = data.key

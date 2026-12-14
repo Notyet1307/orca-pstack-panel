@@ -169,6 +169,11 @@ test('one owner receives the nonce and confirm consumes it before any asynchrono
     assert.equal(await send(first.token, '   '), 'invalid')
     assert.equal(await send(first.token), 'stale')
     assert.equal(await prepare(), 'armed')
+    assert.equal(await h.request('swarm.unlock.confirm', {
+      token: h.challenge().token, reason: REASON, confirmed: false
+    }), 'invalid')
+    assert.equal(await send(h.challenge().token, '理由只有七个字'), 'invalid')
+    assert.equal(await prepare(), 'armed')
     const second = h.challenge()
     assert.equal(await h.request('swarm.unlock.cancel', { token: second.token }), 'cancelled')
     assert.equal(await send(second.token), 'stale')
@@ -287,6 +292,24 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
     available = false
     assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
     available = true
+    const assertQuota = async (used: number | null) => {
+      const state = await snapshot()
+      const slice = state.slices.find((item) => item.label === '演示切片')!
+      assert.equal(slice.unlocksUsed, used)
+      assert.equal(slice.unlockable, false)
+      assert.equal(await h.request('swarm.unlock.prepare', { key: slice.key, revision: state.revision }), 'stale')
+    }
+    await writeFile(metrics, '{bad record}\n' + baseline)
+    await assertQuota(null)
+    const oldReset = JSON.stringify({ repo: root, head: HEAD, status: 'CIRCUIT_UNLOCK', verdict: 'RESET', verified_at: nowTime() }) + '\n'
+    await writeFile(metrics, oldReset.repeat(2) + baseline)
+    await assertQuota(2)
+    await writeFile(metrics, baseline)
+    await arm()
+    await writeFile(metrics, oldReset.repeat(2) + baseline)
+    assert.equal(await send(), 'stale')
+    assert.equal(called, 0)
+    await writeFile(metrics, baseline)
     await arm()
     await writeFile(join(git, 'HEAD'), OLD)
     assert.equal(await send(), 'stale')

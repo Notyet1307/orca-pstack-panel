@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { auditFiles, gitHash, json, readFile } from './local.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { Assessment, BoardPost, Decision, Health, ReviewRound, Snapshot, TimelineEvent, Tier } from './protocol.ts'
-import { publicLabel, redactText } from './redaction.ts'
+import type { Assessment, BoardPost, Decision, EvidenceSummary, Health, ReportRef, ReviewRound, Snapshot, TimelineEvent, Tier, VerifySummary } from './protocol.ts'
+import { publicLabel, redact, redactText } from './redaction.ts'
 
 export function parseTier(value: unknown): Tier | null {
   return value === 'L1' || value === 'L2' || value === 'L3' ? value : null
@@ -108,7 +108,7 @@ export function circuitFailures(metrics: Pick<Metrics, 'rows' | 'state'>, root: 
   return metrics.state === 'available' ? countFailures(metrics.rows.filter((row) => row.repo === root), true) : null
 }
 
-function countUnlocks(rows: Metrics['rows']): number {
+export function countUnlocks(rows: Metrics['rows']): number {
   let count = 0
   for (const row of rows) {
     const { status, verdict } = reviewCodes(row)
@@ -174,10 +174,14 @@ function decisionsFrom(text: string, slice: string): Decision[] {
   if (header !== 'ts\tphase\tdecision\twhy\tevidence\tresult') return []
   return lines.flatMap((line) => {
     const columns = line.split('\t')
-    const [rawTime, phase, decision, , , result] = columns
+    const [rawTime, phase, decision, why, , result] = columns
     const at = timestamp(rawTime)
     if (columns.length !== 6 || at === null || !decision.trim()) return []
-    return [{ slice, at, phase: phaseNames.has(phase) ? phase : '记录', result: decisionResults.get(result.toLowerCase()) ?? '已记录' }]
+    return [{
+      slice, at, phase: phaseNames.has(phase) ? phase : '记录',
+      decision: redact(decision, 80), why: redact(why, 120),
+      result: decisionResults.get(result.toLowerCase()) ?? '已记录'
+    }]
   })
 }
 
@@ -193,32 +197,160 @@ function verification(receipt: Record<string, unknown>, head: string | null): As
   return passed && receipt.status === 'PASS' ? 'pass' : !passed && receipt.status === 'FAIL' ? 'fail' : 'invalid'
 }
 
+function count(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function verifySummary(receipt: Record<string, unknown>): VerifySummary | null {
+  const head = receipt.product_head
+  if (!gitHash(head) || !['pass', 'fail'].includes(verification(receipt, head))) return null
+  const check = recordList(receipt.checks)[0]
+  return {
+    name: redact(check.name, 96) || null,
+    exitCode: typeof check.exit_code === 'number' && Number.isSafeInteger(check.exit_code) ? check.exit_code : null,
+    durationMs: count(check.duration_ms), head: head.slice(0, 8)
+  }
+}
+
+function* reportLines(text: string) {
+  const lines = text.split(/\r\n?|\n/)
+  const scriptEnds = lines.flatMap((line, index) => /^\s*<\/script\s*>\s*$/i.test(line) ? [index] : [])
+  let scriptEnd = 0
+  let fence = ''
+  for (let index = 0; index < lines.length; index += 1) {
+    const raw = lines[index]
+    const line = raw.trim()
+    const candidate = fence ? line : line.replace(/^(?:[-*+]|\d+[.)])\s+/, '')
+    const mark = candidate.match(/^(`{3,}|~{3,})(.*)$/)
+    if (fence) {
+      if (mark?.[1].startsWith(fence) && !mark[2].trim()) fence = ''
+      continue
+    }
+    if (line.startsWith('>') || /^(?: {4}|\t)/.test(raw)) continue
+    if (mark && (mark[1].startsWith('~') || !mark[2].includes('`'))) {
+      fence = mark[1]
+      continue
+    }
+    if (/^<script\b[^<>]*>/i.test(line)) {
+      if (/<\/script\s*>$/i.test(line)) continue
+      while (scriptEnd < scriptEnds.length && scriptEnds[scriptEnd] < index) scriptEnd += 1
+      if (scriptEnd < scriptEnds.length) {
+        index = scriptEnds[scriptEnd]
+        continue
+      }
+    }
+    yield line
+  }
+}
+
+function plainReportText(text: string): string {
+  return text
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)|(?<![A-Za-z\d_.\]])!?\[([^[\]]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^[\]]*\])/g,
+      (match, code, label) => code ? match : label)
+    .replace(/<\/?[a-z][^<>]*>/gi, ' ')
+    .trim()
+}
+
+function redactReportText(text: unknown, limit: number): string {
+  return redact(text, limit).replace(/[`*]+/g, '').trim()
+}
+
 function reportSummary(text: string) {
   const verdicts: string[] = []
   const legacy: string[] = []
-  const fields = new Set<string>()
-  let fence = ''
-  for (const raw of text.split('\n')) {
-    const mark = raw.trim().match(/^`{3,}|^~{3,}/)?.[0]
-    if (mark) {
-      if (!fence) fence = mark
-      else if (mark.startsWith(fence)) fence = ''
+  const fields = new Map<string, string>()
+  const blockers: string[] = []
+  let blocking = false
+  let excludedLevel = 0
+  for (const raw of reportLines(text)) {
+    const heading = raw.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/)
+    const marker = raw.match(/^\*{0,2}(BLOCKING|NON[- ]BLOCKING|SECONDARY)(?:[^:]*:|\*{1,2})\**\s*$/i)?.[1]
+    const section = heading?.[2] ?? marker
+    if (section) {
+      const level = heading?.[1].length ?? 6
+      blocking = false
+      if (excludedLevel && level > excludedLevel) continue
+      excludedLevel = /^(?:NON[- ]BLOCKING|SECONDARY)\b/i.test(section) ? level : 0
+      blocking = /^BLOCKING(?:\s*[:(]|\s+(?:FINDINGS|ISSUES)\b|$)/i.test(section)
       continue
     }
-    if (fence) continue
     const clean = raw.trim().replace(/^[-*]\s+/, '').replace(/^[`*]{1,2}|[`*]{1,2}$/g, '')
     const verdict = clean.match(/^CROSS_REVIEW_VERDICT:\s*(PASS|FAIL)\s*$/)?.[1]
     const oldVerdict = clean.match(/^VERDICT:\s*(PASS|FAIL)\s*$/)?.[1]
-    const field = clean.match(/^[`*]{0,2}(IMPLICIT_DECISIONS|NOT_COVERED_BY_TESTS|INDEPENDENT_VERIFICATION)[`*]{0,2}:[`*]{0,2}\s*\S/)
+    const field = clean.match(/^[`*]{0,2}(IMPLICIT_DECISIONS|NOT_COVERED_BY_TESTS|INDEPENDENT_VERIFICATION)[`*]{0,2}:[`*]{0,2}\s*(\S.*)$/)
     if (verdict) verdicts.push(verdict)
     if (oldVerdict) legacy.push(oldVerdict)
-    if (field) fields.add(field[1])
+    if (field) fields.set(field[1].toLowerCase(), field[2])
+    if (verdict || oldVerdict) blocking = false
+    const point = blocking && blockers.length < 3 && !field && !verdict && !oldVerdict
+      ? raw.match(/^(?:[-*+]|\d+[.)])\s+(.+)$/)?.[1] : undefined
+    if (point) {
+      const first = plainReportText(point).match(/^.*?(?:[。！？]|[.!?](?=\s|$)|$)/)?.[0]
+      const chars = [...redactReportText(first, 480)]
+      if (chars.length) blockers.push(chars.length <= 120 ? chars.join('') : chars.slice(0, 119).join('') + '…')
+    }
   }
   const all = verdicts.length ? verdicts : legacy
   return {
     verdict: all.includes('FAIL') ? 'fail' : all.includes('PASS') ? 'pass' : 'invalid',
-    fields
+    fields, blockers
   } as const
+}
+
+function boundPre(root: string, name: string, pre: Record<string, unknown>) {
+  const at = timestamp(pre.created_at)
+  const tier = parseTier(pre.tier)
+  if (at === null || !tier || pre.repo !== root || !gitHash(pre.head) || !reviewId(pre.review_id) ||
+      typeof pre.author_agent !== 'string' || typeof pre.reviewer_agent !== 'string' ||
+      pre.author_agent === pre.reviewer_agent) return null
+  const short = pre.head.slice(0, 12)
+  const id = pre.review_id
+  const relativePath = '.audit/cross-review-report-' + short + '-' + id + '.md'
+  const path = join(root, relativePath)
+  if (name !== 'cross-review-pre-' + short + '-' + id + '.json' || pre.report_path !== path) return null
+  return { id, short, head: pre.head, at, tier, path, relativePath, pre }
+}
+
+export async function boundReportPath(root: string, ref: ReportRef): Promise<string | null> {
+  if (!gitHash(ref.head) || !reviewId(ref.reviewId)) return null
+  const name = 'cross-review-pre-' + ref.head.slice(0, 12) + '-' + ref.reviewId + '.json'
+  const pre = boundPre(root, name, json((await readFile(root, join(root, '.audit', name)))?.text))
+  if (pre?.head !== ref.head || !await readFile(root, pre.path)) return null
+  return pre.relativePath
+}
+
+function auditExcerpts(value: unknown) {
+  const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : []
+  const excerpts = items.slice(0, 5).flatMap((item) => {
+    const text = typeof item === 'string' ? redactReportText(plainReportText(item), 320) : ''
+    return text ? [text] : []
+  })
+  return excerpts.length ? excerpts : null
+}
+
+function independentVerification(value: unknown): EvidenceSummary['independentVerification'] {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const prefix = value.trim().match(/^(EXECUTED|ENV_BLOCKED)(?=$|[\s:：(/—-])/)?.[1]
+  const kind = prefix === 'EXECUTED' ? 'executed' : prefix === 'ENV_BLOCKED' ? 'env-blocked' : 'unknown'
+  const summary = redactReportText(plainReportText(prefix ? value.trim().slice(prefix.length).replace(/^\s*[:：—-]\s*/, '') : value), 400)
+  return { kind, summary }
+}
+
+function reviewExcerpts(receipt: Record<string, unknown>, metric: Record<string, unknown>, report: ReturnType<typeof reportSummary>) {
+  const field = <T>(name: string, read: (value: unknown) => T | null) =>
+    read(metric[name]) ?? read(receipt[name]) ?? read(report.fields.get(name))
+  const measure = (source: Record<string, unknown>) => {
+    const added = count(source.prod_added)
+    const files = count(source.prod_files)
+    return added === null || files === null ? null : { added, files }
+  }
+  return {
+    implicitDecisions: field('implicit_decisions', auditExcerpts) ?? [],
+    notCovered: field('not_covered_by_tests', auditExcerpts) ?? [],
+    independentVerification: field('independent_verification', independentVerification),
+    diffScope: measure(metric) ?? measure(receipt) ?? measure(asRecord(receipt.diff_scope))
+  }
 }
 
 function reviewReceipt(
@@ -237,7 +369,7 @@ function reviewReceipt(
       receipt.verify_receipt_sha256 !== pre.verify_receipt_sha256 ||
       (receipt.verify_receipt_sha256 != null && receipt.verify_receipt_sha256 !== verifyDigest) ||
       report.verdict !== 'pass' ||
-      (receipt.tier === 'L3' && (!report.fields.has('IMPLICIT_DECISIONS') || !report.fields.has('NOT_COVERED_BY_TESTS')))) return 'invalid'
+      (receipt.tier === 'L3' && (!report.fields.has('implicit_decisions') || !report.fields.has('not_covered_by_tests')))) return 'invalid'
   return 'pass'
 }
 
@@ -262,17 +394,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const matches = files.filter((name) => /^cross-review-pre-[a-f\d]{12}-[a-f\d]{12}\.json$/.test(name))
   const rounds = []
   for (const name of matches) {
-    const pre = json((await readFile(root, join(audit, name)))?.text)
-    const at = timestamp(pre.created_at)
-    const tier = parseTier(pre.tier)
-    if (at === null || !tier || pre.repo !== root || !gitHash(pre.head) || !reviewId(pre.review_id) ||
-        typeof pre.author_agent !== 'string' || typeof pre.reviewer_agent !== 'string' ||
-        pre.author_agent === pre.reviewer_agent) continue
-    const short = pre.head.slice(0, 12)
-    const id = pre.review_id
-    const path = join(audit, `cross-review-report-${short}-${id}.md`)
-    if (name !== `cross-review-pre-${short}-${id}.json` || pre.report_path !== path) continue
-    rounds.push({ id, short, head: pre.head, at, tier, path, pre })
+    const round = boundPre(root, name, json((await readFile(root, join(audit, name)))?.text))
+    if (round) rounds.push(round)
   }
   rounds.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   const timeline: TimelineEvent[] = []
@@ -293,6 +416,15 @@ export async function readEvidence(root: string, slice: string, head: string | n
 
   const roundById = new Map<string, number>()
   const scopedMetrics = metrics.rows.filter((row) => row.repo === root)
+  const latestMetrics = latestCurrent ? scopedMetrics.filter((row) =>
+    row.head === head && row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
+  const settledMetric = latestMetrics.find((row) => row.review_id === latestCurrent?.id && row.status !== 'STARTED')
+  if (crossReview === 'pending' && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
+  const verifiedMetric = latestMetrics.find((row) => row.review_id === receipt.review_id && row.status === 'VERIFIED' &&
+    row.verdict === 'PASS' && row.tree_unchanged === true)
+  const excerpts = crossReview === 'pass' && latestCurrent?.tier === 'L3' && report
+    ? reviewExcerpts(receipt, verifiedMetric ?? {}, report)
+    : { implicitDecisions: [], notCovered: [], independentVerification: null, diffScope: null }
   for (const entry of rounds) {
     const round = metrics.state === 'available' ? countFailures(scopedMetrics.filter((row) =>
       row.review_id !== entry.id && (timestamp(row.verified_at) ?? Infinity) <= entry.at), false) + 1 : null
@@ -347,6 +479,11 @@ export async function readEvidence(root: string, slice: string, head: string | n
     if (document) decisions.push(...decisionsFrom(document.text, slice))
   }
   return {
+    ...excerpts,
+    verifySummary: verifySummary(verificationReceipt),
+    blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
+    reportRef: latestCurrent && latestReportFile ? { reviewId: latestCurrent.id, head: latestCurrent.head } : null,
+    latestReview: latestCurrent && { at: latestCurrent.at, dispatch: preDispatchId(latestCurrent.pre) },
     tier: latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     failures: circuitFailures(metrics, root), verify, crossReview, timeline, decisions,
     lastRound, events,
@@ -356,8 +493,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     unlocksUsed: metrics.state === 'available' ? countUnlocks(scopedMetrics) : null,
     failuresLowerBound: intactTail.length ? countFailures(intactTail, true) : null,
     report: report ? {
-      verdict: report.verdict, independent: report.fields.has('INDEPENDENT_VERIFICATION'),
-      decisions: report.fields.has('IMPLICIT_DECISIONS'), gaps: report.fields.has('NOT_COVERED_BY_TESTS')
+      verdict: report.verdict, independent: report.fields.has('independent_verification'),
+      decisions: report.fields.has('implicit_decisions'), gaps: report.fields.has('not_covered_by_tests')
     } : null,
     reviewDispatches: new Map(rounds.flatMap(({ pre }) => {
       const id = preDispatchId(pre)

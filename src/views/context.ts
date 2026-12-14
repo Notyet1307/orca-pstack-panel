@@ -1,5 +1,5 @@
 import type { UiAction, UiState } from '../graph-state.ts'
-import type { Snapshot } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, Snapshot } from '../protocol.ts'
 import type { unlockConfirmation } from '../unlock-ui.ts'
 import type { BoardMount } from './board.ts'
 import type { BoardKindFilter, BoardMemberFilter } from './format.ts'
@@ -48,5 +48,7 @@ export type SwarmViewContext = {
   openInspectorDefault(triggerEl?: HTMLElement | null): void
   closeInspectorDrawer(restoreFocus?: boolean): void
   syncSourceNotice(): void
-  openCanvas(): Promise<void>
+  openCanvas(intent?: CanvasIntent): Promise<void>
+  openReport(key: string): Promise<void>
+  openPostDetail(post: BoardPost): Promise<void>
 }

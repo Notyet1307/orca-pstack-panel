@@ -1,6 +1,7 @@
 import { element } from './frame.ts'
-import { unlockReason } from './protocol.ts'
-import type { Snapshot, UnlockChallenge } from './protocol.ts'
+import { CIRCUIT_LIMIT, unlockQuotaAvailable, unlockReason } from './protocol.ts'
+import type { Slice, Snapshot, UnlockChallenge } from './protocol.ts'
+import { formatUnlockQuota, unlockFailureSummary } from './views/format.ts'
 
 export function unlockConfirmation(
   current: () => Snapshot,
@@ -36,12 +37,26 @@ export function unlockConfirmation(
     if (sendCancellation && token) void orca.plugin.request('swarm.unlock.cancel', { token }).catch(() => {})
   }
 
-  function offer(key: string, label: string) {
+  function eligible(snapshot: Snapshot, key: string) {
+    return snapshot.slices.find((slice) => slice.key === key && slice.unlockable && unlockQuotaAvailable(slice))
+  }
+
+  function offer(slice: Slice) {
+    const { key, label } = slice
+    const quotaKnown = unlockQuotaAvailable(slice)
+    const circuit = (slice.failures ?? slice.failuresLowerBound ?? 0) >= CIRCUIT_LIMIT
+    if (!slice.unlockable && (!circuit || quotaKnown)) return null
     const button = element('button', '申请解锁', 'unlock-offer')
     button.type = 'button'
     button.setAttribute('aria-label', `申请解锁 ${label}`)
+    if (!quotaKnown) {
+      button.disabled = true
+      button.textContent = slice.unlocksUsed === null ? '额度未知 · 无法解锁' : '额度已用尽'
+      button.setAttribute('aria-label', button.textContent)
+      return button
+    }
     button.addEventListener('click', async (event) => {
-      if (!event.isTrusted || submitting || challenge || requested) return
+      if (!event.isTrusted || submitting || challenge || requested || !eligible(current(), key)) return
       status('')
       requested = key
       try {
@@ -64,13 +79,18 @@ export function unlockConfirmation(
   }
 
   orca.plugin.on('swarm.unlock.challenge', (value) => {
-    if (requested !== value.key || challenge || !current().slices.some((slice) => slice.key === value.key && slice.unlockable)) {
+    const snapshot = current()
+    const slice = eligible(snapshot, value.key)
+    if (requested !== value.key || challenge || !slice) {
       void orca.plugin.request('swarm.unlock.cancel', { token: value.token }).catch(() => {})
       return
     }
     if (expires) clearTimeout(expires)
     challenge = value
-    for (const [label, text] of [['项目', value.project], ['工作树', value.worktree], ['HEAD', value.head]]) {
+    for (const [label, text] of [
+      ['项目', value.project], ['工作树', value.worktree], ['HEAD', value.head],
+      ['解锁额度', formatUnlockQuota(slice)], ['最近一轮失败原因', unlockFailureSummary(snapshot, slice)]
+    ]) {
       unlockTarget.append(element('dt', label), element('dd', text, label === 'HEAD' ? 'mono' : undefined))
     }
     reason.disabled = false
@@ -94,7 +114,7 @@ export function unlockConfirmation(
     if (!submitting) closeConfirmation(true)
   })
   confirm.addEventListener('click', async (event) => {
-    if (!event.isTrusted || !challenge || submitting || !check.checked) return
+    if (!event.isTrusted || !challenge || submitting || !check.checked || !eligible(current(), challenge.key)) return
     const decision = unlockReason(reason.value)
     if (!decision) return
     const { token } = challenge
@@ -123,7 +143,7 @@ export function unlockConfirmation(
     if (submitting) return
     if (current().stream && next.stream !== current().stream) {
       closeConfirmation(false)
-    } else if (challenge && !next.slices.some((slice) => slice.key === challenge?.key && slice.unlockable)) {
+    } else if (challenge && !eligible(next, challenge.key)) {
       closeConfirmation(true)
       status('解锁目标已变化，确认已取消。')
     }

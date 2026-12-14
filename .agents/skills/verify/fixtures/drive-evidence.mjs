@@ -1,0 +1,69 @@
+const task = await taskSpace(SPACE)
+const page = task.page('p1')
+const assert = (condition, message) => { if (!condition) throw new Error(message) }
+const load = async (scenario, canvas = false) => {
+  await page.goto(URL + (canvas ? 'canvas' : '') + '?scenario=' + scenario)
+  await page.waitForFunction(() => !document.querySelector('#refresh').disabled && Boolean(document.querySelector('#content').textContent))
+}
+const text = (selector) => page.evaluate((selector) => document.querySelector(selector)?.textContent ?? '', selector)
+
+await load('quota')
+await page.click('[data-action="inspect-evidence"]')
+const evidence = await text('.evidence-card')
+assert(evidence.includes('面板验证 · 退出码 0 · 耗时 42 ms') &&
+  evidence.includes('先复核工作树归属与当前 HEAD。') && evidence.includes('只打开当前项目报告'), 'sidebar evidence excerpts')
+await page.click('.evidence-actions button:text-is("打开终审报告")')
+assert(await page.evaluate(() => window.proof.reports === 1), 'report opened using slice key and revision')
+await page.click('.evidence-actions .unlock-offer')
+await page.waitForSelector('#unlock-dialog[open]')
+const unlock = await text('#unlock-target')
+assert(unlock.includes('已用 1 / 2 次，剩余 1 次') && unlock.includes('先复核工作树归属与当前 HEAD。'), 'unlock quota and failure reason')
+await page.click('#unlock-cancel')
+await page.click('.evidence-actions .sb-canvas-btn')
+await load('quota', true)
+await page.waitForSelector('.inspector-evidence-card')
+assert((await text('.inspector-evidence-card')).includes('演示工作树'), 'canvas consumed sidebar evidence intent')
+await page.selectOption('.inspector-slice-select', 'slice-a')
+const passed = await text('.inspector-evidence-card')
+assert(passed.includes('隐含决策沿用当前工作树归属。') && passed.includes('未覆盖项其他宿主机') &&
+  passed.includes('独立验证 · 已执行'), 'structured L3 pass evidence')
+
+await load('long')
+await page.click('.sb-task-row[data-task-id="task-1"]')
+await load('long', true)
+await page.waitForSelector('[aria-label^="清除派工筛选"]')
+assert((await text('#content')).includes('像素小蜜蜂与四视图 UI 组件'), 'canvas consumed sidebar task intent')
+await page.click('button:text-is("已截断 · 查看完整内容")')
+await page.waitForSelector('.post-detail-dialog[open]')
+const detail = await page.evaluate(() => {
+  const dialog = document.querySelector('.post-detail-dialog')
+  const body = dialog.querySelector('pre').textContent
+  return { body, parsed:dialog.querySelector('script, img'), xss:Boolean(window.__xss), list:body.split('\n- ').length - 1 }
+})
+assert(detail.body.includes('完整中文交接') && detail.body.includes('保留最后一项。') &&
+  detail.list >= 2 && !detail.parsed && !detail.xss, 'complete Chinese text and list with inert markup')
+await page.click('.post-detail-dialog button:text-is("关闭")')
+await page.evaluate(() => { window.postDetailAvailable = false })
+await page.click('button:text-is("已截断 · 查看完整内容")')
+await page.waitForSelector('.post-detail-dialog[open]')
+assert((await text('.post-detail-dialog')).includes('仅载入已缓存片段'), 'expired inbox detail uses the cached excerpt')
+
+const scenarios = new Map([
+  ['empty', '未聚焦本机 Git 项目'], ['non-pstack', '当前项目未启用 pstack'],
+  ['tree-only', '暂无派工'], ['active', '正在推进'], ['local', '本次派工'],
+  ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '终审未通过'],
+  ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '本次派工'],
+  ['old-head', '旧 HEAD'], ['shared', '本次派工'], ['external', '其他工作树'],
+  ['partial', '数据不完整'], ['long', '本次派工']
+])
+for (const [scenario, expected] of scenarios) {
+  await load(scenario)
+  const body = await text('body')
+  assert(body.includes(expected), scenario + ' missing ' + expected)
+  if (scenario === 'unknown-quota') {
+    await page.click('[data-action="inspect-evidence"]')
+    assert(await page.evaluate(() => document.querySelector('.unlock-offer')?.disabled === true &&
+      document.querySelector('.evidence-card').textContent.includes('缺：阻塞项摘要')), 'unknown quota blocks unlock')
+  }
+}
+console.log({taskSpaceId:task.spaceId, scenarios:[...scenarios.keys()], evidence, unlock, detailListItems:detail.list})

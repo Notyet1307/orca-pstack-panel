@@ -8,13 +8,16 @@ import {
   ASSESSMENT_LABELS,
   assessmentTone,
   formatClock,
-  formatDateTime,
+  formatDecision,
   formatEngineModel,
   formatSliceStageSummary,
+  formatUnlockQuota,
   headerStatus,
   nextStepSuggestion,
   pickPrimarySituation,
   reconcileKeyedChildren,
+  renderReviewExcerpts,
+  renderVerifySummary,
   resolveSliceReviewJudgment,
   sliceName,
   sliceReviewHistory,
@@ -369,6 +372,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     stage: slice.stage,
     verify: slice.verify,
     verifyHead: slice.verifyHead,
+    verifySummary: slice.verifySummary,
     crossReview: slice.crossReview,
     receiptHead: slice.receiptHead,
     failures: slice.failures,
@@ -377,9 +381,16 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     unlockLimit: slice.unlockLimit,
     unlockable: slice.unlockable,
     report: slice.report,
+    reportRef: slice.reportRef,
+    blockingFindings: slice.blockingFindings,
+    reviewMessage: ctx.snapshot.board.find((post) => post.id === slice.reviewMessageId),
+    implicitDecisions: slice.implicitDecisions,
+    notCovered: slice.notCovered,
+    independentVerification: slice.independentVerification,
+    diffScope: slice.diffScope,
     lastRound: slice.lastRound,
     history: history.map((h) => [h.id, h.desc.code, h.desc.label, h.at]),
-    decisions: decisionRows.map((d) => [d.at, d.phase, d.result]),
+    decisions: decisionRows,
     decisionTotal: slice.decisions,
     sliceKeys: slices.map((s) => [s.key, s.label])
   })
@@ -433,11 +444,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
     pill.dataset.tone = vTone
     dd.append(pill)
-    if (slice.verify === 'stale' && slice.verifyHead) {
-      dd.append(
-        element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧验单 ${slice.verifyHead}`, 'inspector-note')
-      )
-    }
+    renderVerifySummary(dd, slice)
   })
 
   renderDetailRow(dl, '独立终审', (dd) => {
@@ -452,13 +459,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
         element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧回执 ${slice.receiptHead}`, 'inspector-note')
       )
     }
-    if (slice.report) {
-      const r = slice.report
-      const reportLine = slice.tier === 'L3'
-        ? `报告：独立验收${r.independent ? '已记录' : '待补'} · 隐含决策${r.decisions ? '已记录' : '待补'} · 未覆盖项${r.gaps ? '已记录' : '待补'}`
-        : `报告：独立验收${r.independent ? '已记录' : '待补'}`
-      dd.append(element('p', reportLine, 'inspector-note'))
-    }
+    renderReviewExcerpts(dd, ctx.snapshot, slice)
   })
 
   renderDetailRow(dl, '熔断与额度', (dd) => {
@@ -467,10 +468,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       : slice.failuresLowerBound !== null
         ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
         : '失败计数未知'
-    const quotaPart = slice.unlocksUsed !== null
-      ? `已用解锁 ${slice.unlocksUsed} / ${slice.unlockLimit} 次`
-      : `解锁上限 ${slice.unlockLimit} 次`
-    dd.textContent = `${failPart} · ${quotaPart}`
+    dd.textContent = `${failPart} · ${formatUnlockQuota(slice)}`
   })
 
   renderDetailRow(dl, '下一步', (dd) => {
@@ -518,7 +516,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     const list = element('ul', undefined, 'tsv-list')
     const latest = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
     for (const row of latest) {
-      list.append(element('li', `${formatDateTime(row.at)} · ${row.phase} · ${row.result}`))
+      list.append(element('li', formatDecision(row)))
     }
     decisionsSection.append(list)
   } else if (decisionTotal > 0) {
@@ -528,9 +526,16 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
   card.append(decisionsSection)
 
-  if (slice.unlockable) {
+  const unlock = ctx.unlock.offer(slice)
+  if (unlock || slice.reportRef) {
     const actions = element('div', undefined, 'inspector-actions inspector-evidence-actions')
-    actions.append(ctx.unlock.offer(slice.key, slice.label))
+    if (unlock) actions.append(unlock)
+    if (slice.reportRef) {
+      const report = element('button', '打开终审报告', 'situation-btn')
+      report.type = 'button'
+      report.addEventListener('click', () => void ctx.openReport(slice.key))
+      actions.append(report)
+    }
     card.append(actions)
   }
 

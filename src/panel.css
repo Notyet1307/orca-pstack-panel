@@ -480,6 +480,9 @@ body.swarm-sidebar #content {
   margin-top: 2px;
 }
 
+.situation-actions .situation-btn { width: auto; flex: 1; }
+.situation-actions .sb-inline-link { flex-shrink: 0; white-space: nowrap; }
+
 .situation-btn {
   width: 100%;
   min-height: 28px;
@@ -572,9 +575,16 @@ body.swarm-sidebar #content {
   padding: 7px 9px;
   border-bottom: 1px solid var(--sw-border);
   min-width: 0;
+  width: 100%;
+  text-align: left;
+  border-radius: 0;
+  border-inline-width: 0;
+  border-top-width: 0;
+  background: transparent;
 }
 
 .sb-task-row:last-child { border-bottom: 0; }
+.sb-task-row:hover { background: var(--sw-subtle-hover); }
 
 .sb-task-main {
   flex: 1 1 0;
@@ -822,18 +832,6 @@ body.swarm-sidebar #content {
   font-size: var(--fs-body);
   line-height: 1.4;
   color: var(--sw-fg);
-}
-
-.truncated-tag {
-  display: inline-flex;
-  align-items: center;
-  width: fit-content;
-  margin-top: 2px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--sw-subtle);
-  color: var(--sw-fg-muted);
-  font-size: var(--fs-meta);
 }
 
 .swarm-header {
@@ -2254,6 +2252,10 @@ dialog {
 dialog:modal {
   overscroll-behavior: contain;
 }
+
+.post-detail-dialog { max-width: 640px; }
+.post-detail-body { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.evidence-excerpts { padding-inline-start: 18px; overflow-wrap: anywhere; }
 
 dialog::backdrop {
   background: rgb(0 0 0 / 0.42);

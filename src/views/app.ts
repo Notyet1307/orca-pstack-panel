@@ -10,7 +10,7 @@ import {
 } from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
 import { emptySnapshot } from '../protocol.ts'
-import type { Snapshot } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
@@ -56,6 +56,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   let pending = false
   let playTimer: ReturnType<typeof setTimeout> | undefined
   let playTimerSig = ''
+  let detailRequest = 0
+  let detailDialog: HTMLDialogElement | null = null
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
@@ -193,7 +195,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (target.el && target.el.isConnected) return target.el
     if (target.sliceKey && target.action) {
       const cards = document.querySelectorAll<HTMLElement>('[data-slice-key]')
-      for (const card of cards) {
+      for (const card of Array.from(cards)) {
         if (card.dataset.sliceKey !== target.sliceKey) continue
         const btn = card.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
         if (btn) return btn
@@ -324,6 +326,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function redraw(next: Snapshot) {
     if (!accept(ctx.snapshot, next)) return
     ctx.unlock.update(next)
+    if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
+      detailRequest += 1
+      if (detailDialog?.open) detailDialog.close()
+    }
     if (next.project !== ctx.snapshot.project && next.availability !== 'loading') {
       ctx.expandedSlices.clear()
       ctx.expandedPosts.clear()
@@ -363,17 +369,85 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     dispatch({ type: 'switchTab', tab })
   }
 
-  async function openCanvas() {
+  async function openCanvas(intent: CanvasIntent = {}) {
     if (ctx.snapshot.availability !== 'ready') return
     if (openCanvasBtn) openCanvasBtn.disabled = true
     try {
-      const { opened } = await orca.plugin.request('swarm.openCanvas', {})
+      const { opened } = await orca.plugin.request('swarm.openCanvas', intent)
       if (!opened) setStatus('无法打开全宽画布，请检查工作树及 .orca 指针。')
     } catch {
       setStatus('无法打开全宽画布。')
     } finally {
       if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
     }
+  }
+
+  async function consumeCanvasIntent() {
+    try {
+      const navigation = await orca.plugin.request('swarm.consumeIntent')
+      if (!navigation || navigation.expiresAt <= Date.now()) return
+      const { stream, project, revision, intent } = navigation
+      if (stream !== ctx.snapshot.stream || revision > ctx.snapshot.revision) {
+        redraw(await orca.plugin.request('swarm.get'))
+      }
+      if (stream !== ctx.snapshot.stream || project !== ctx.snapshot.project ||
+          revision !== ctx.snapshot.revision || navigation.expiresAt <= Date.now()) return
+      const task = ctx.snapshot.tasks.find((item) => item.id === intent.taskId)
+      const slice = ctx.snapshot.slices.find((item) => item.key === intent.sliceKey)
+      if ((intent.taskId && !task) || (intent.sliceKey && !slice)) return
+      if (task) {
+        ctx.boardTaskFilter = { id: task.id, label: task.title }
+        ctx.boardMemberFilter = null
+        ctx.boardKindFilter = 'all'
+        ctx.boardQuery = ''
+        ctx.boardHandoffMode = 'all'
+      } else if (intent.detail) {
+        ctx.boardTaskFilter = null
+      }
+      if (intent.tab) dispatch({ type: 'switchTab', tab: intent.tab }, true)
+      if (intent.detail && slice) ctx.inspectSliceEvidence(slice.key)
+      else if (intent.detail === false) {
+        ctx.inspectorMode = 'default'
+        ctx.inspectorSliceKey = slice?.key ?? null
+        ctx.closeInspectorDrawer(false)
+      }
+      renderActiveTab()
+    } catch {}
+  }
+
+  async function openReport(key: string) {
+    const revision = ctx.snapshot.revision
+    setStatus('')
+    try {
+      const { opened } = await orca.plugin.request('swarm.openReport', { revision, key })
+      if (opened) return
+    } catch {}
+    setStatus('终审报告暂时无法打开，请刷新后核对。')
+  }
+
+  async function openPostDetail(post: BoardPost) {
+    const token = ++detailRequest
+    const revision = ctx.snapshot.revision
+    const result = await orca.plugin.request('swarm.post.detail', { revision, postId: post.id }).catch(() => null)
+    if (token !== detailRequest) return
+    if (!detailDialog) {
+      detailDialog = element('dialog', undefined, 'post-detail-dialog')
+      detailDialog.setAttribute('aria-label', '交接消息详情')
+      document.body.append(detailDialog)
+    }
+    const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
+    const body = element('pre', result?.body || post.body || post.subject, 'post-detail-body')
+    const actions = element('div', undefined, 'dialog-actions')
+    const close = element('button', '关闭')
+    close.type = 'button'
+    close.addEventListener('click', () => detailDialog?.close())
+    actions.append(close)
+    detailDialog.replaceChildren(title)
+    if (!result?.available || result.truncated) {
+      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
+    }
+    detailDialog.append(body, actions)
+    if (!detailDialog.open) detailDialog.showModal()
   }
 
   const unlock = unlockConfirmation(
@@ -423,7 +497,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     openInspectorDefault,
     closeInspectorDrawer,
     syncSourceNotice,
-    openCanvas
+    openCanvas,
+    openReport,
+    openPostDetail
   }
 
   tabButtons.forEach((button, index) => {
@@ -495,7 +571,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   orca.plugin.on('swarm.snapshot', redraw)
+  if (!isSidebar) orca.plugin.on('swarm.intent', () => void consumeCanvasIntent())
   syncTabAttributes()
   redraw(ctx.snapshot)
-  void request(() => orca.plugin.request('swarm.get'))
+  void request(() => orca.plugin.request('swarm.get')).then(() => {
+    if (!isSidebar) void consumeCanvasIntent()
+  })
 }

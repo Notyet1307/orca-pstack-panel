@@ -34,9 +34,12 @@ for (const theme of ['light', 'dark']) {
   const dialog = await page.evaluate(() => {
     const box = document.querySelector('dialog')
     return { fits: box.scrollWidth <= box.clientWidth && box.getBoundingClientRect().right <= innerWidth,
-      ready: !document.querySelector('#unlock-confirm').disabled }
+      ready: !document.querySelector('#unlock-confirm').disabled,
+      evidence: document.querySelector('#unlock-target').textContent }
   })
   assert(dialog.ready && dialog.fits, 'narrow ready dialog')
+  assert(dialog.evidence.includes('已用 0 / 2 次，剩余 2 次') &&
+    dialog.evidence.includes('先复核工作树归属与当前 HEAD。'), 'narrow dialog presents quota and reason')
   const shot = await page.cdp('Page.captureScreenshot', {
     format: 'png', captureBeyondViewport: true,
     clip: { x: 0, y: 0, width: 280 * scale, height: 760 * scale, scale: 1 / scale }
