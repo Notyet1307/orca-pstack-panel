@@ -5,6 +5,7 @@ import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
 import { projectWorkspace, readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
+import { parseMetrics } from './evidence.ts'
 
 const at = Date.now() - 10_000
 const project = 'repo-a'
@@ -64,23 +65,24 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   const data = await readOrchestration(cli, project, signal)
   assert.equal(data.state, 'available')
   assert.deepEqual(calls.filter(({ kind }) => kind === 'workers'), [{ kind: 'workers' }, { kind: 'workers', cursor: 'next-fixture' }])
-  assert.deepEqual([...data.waitingGate1], [`${main}\u0000L3`])
+  assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [`${main}\u0000L3`])
   assert.deepEqual(data.runs.map(({ id }) => id), [run, history])
   assert.ok(calls.every((call) => !('id' in call) || call.id !== 'run_unrelated'))
   assert.equal(projectWorkspace(project, main, foreign), null)
   assert.equal(projectWorkspace(project, foreign), null)
-  const inbox = new Map([[run, await readInbox(cli, run, signal)]])
+  const inbox = new Map([[run, await readInbox(cli, run, signal) ?? []]])
   const trees = new Map([[main, { path: current, label: 'main', jump: 'workspace' as const }]])
   const metric = (repo: string, status: string, verified_at: number, review_id = '123456abcdef') =>
-    ({ repo, status, verified_at, review_id, reviewer_agent: 'antigravity', model: 'gemini-4-neon-high', verdict: 'PASS' })
-  const metrics = { state: 'available' as const, rows: [
+    ({ repo, status, verified_at, review_id, tree_unchanged: true, reviewer_agent: 'antigravity',
+      model: 'gemini-4-neon-high', verdict: { STARTED: 'PENDING', REJECTED: 'FAIL', CIRCUIT_UNLOCK: 'RESET' }[status] ?? 'PASS' })
+  const metrics = parseMetrics({ partial: false, text: [
     metric(deleted, 'STARTED', at + 100),
     metric(deleted, 'REJECTED', at + 500),
     metric(deleted, 'VERIFIED', at + 1000),
     { ...metric(deleted, 'CIRCUIT_UNLOCK', at + 3000, ''), reason: 'Bearer private-auth /home/test/note' },
     { ...metric(deleted + '2', 'STARTED', at + 500), model: 'foreign-near-match' },
     { ...metric(other, 'VERIFIED', at + 1000), model: 'foreign-metric' }
-  ] }
+  ].map((row) => JSON.stringify(row)).join('\n') })
   const all = swarmView(data, null, trees, metrics, inbox, key, true)
   assert.equal(all.runs[1].retired, true)
   assert.equal(all.selectedRun, null)
@@ -95,7 +97,10 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   assert.ok(mail?.dispatchId)
   assert.equal(all.threads.find(({ subject }) => subject === 'follow-up')?.posts.length, 2)
   assert.ok(all.roster.some(({ retired, label, jump }) => retired && label === 'project-old' && jump === null))
-  assert.ok(all.roster.some(({ model, retired, role, state }) => model === 'gemini-4-neon-high' && retired && role === 'reviewer' && state === 'done'))
+  assert.ok(all.roster.every(({ role }) => role !== 'reviewer'))
+  assert.equal(all.tasks.length, 3)
+  assert.ok(all.board.filter(({ kind }) => kind !== 'inbox').every(({ taskId, member, sliceKey }) => !taskId && !member && sliceKey === key(removed)))
+  assert.equal(all.board.find(({ sequence }) => sequence === 2)?.truncated, true)
   assert.ok(all.graph.edges.some(({ kind }) => kind === 'dependency'))
   assert.deepEqual(all.graph.posts, [...all.board].reverse().map(({ at: time, id }) => ({ id, offsetMs: time - at })))
   assert.equal(all.graph.spanMs, 3000)
@@ -206,7 +211,7 @@ for (const source of ['bound', 'all'] as const) {
       { sequence: 1, run_id: run, created_at: at, from_handle: `run:${run}`, to_handle: 'structworker_active', body: 'Run reply' },
       { sequence: 2, run_id: run, created_at: at, from_handle: coordinator, to_handle: 'structworker_active', body: 'Coordinator reply' }
     ]]])
-    const view = swarmView(data, run, new Map(), { state: 'available', rows: [] }, inbox, key, true)
+    const view = swarmView(data, run, new Map(), parseMetrics(null), inbox, key, true)
     assert.equal(view.goal, 'Project objective')
     assert.deepEqual(view.board.map(({ body, from }) => [body, from]), [
       ['Coordinator reply', '@main'], ['Run reply', '@main']
@@ -223,8 +228,9 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
     handles: ['structworker_active'], since: null, role: 'member' as const, engine: null, model: null, state: 'done' as const
   }
   const data = {
-    state: 'available' as const, members: [member], waitingGate1: new Set<string>(), runs: [{
+    state: 'available' as const, members: [member], runCount: 1, runs: [{
       id: run, goal: null, at: null, coordinator: null, foreignHandles: new Set<string>(), members: [member], exclusive: true,
+      waitingGate1: new Set<string>(), taskWorkspaces: new Set<string>(),
       tasks: [{ id: 'task_active', created_at: sqliteStart, completed_at: new Date(end).toISOString() }]
     }]
   }
@@ -237,7 +243,7 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
     for (const [tz, sign] of [['Asia/Shanghai', -1], ['America/Los_Angeles', 1]] as const) {
       process.env.TZ = tz
       assert.equal(Math.sign(new Date(start).getTimezoneOffset()), sign)
-      const view = swarmView(data, run, new Map(), { state: 'available', rows: [] }, inbox, key, true)
+      const view = swarmView(data, run, new Map(), parseMetrics(null), inbox, key, true)
       assert.equal(view.tasks[0].at, start, tz)
       assert.equal(view.tasks[0].completedAt, end, tz)
       assert.equal(view.graph.spanMs, 45_000, tz)
@@ -247,4 +253,44 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
     if (original === undefined) delete process.env.TZ
     else process.env.TZ = original
   }
+})
+
+test('task summaries use the latest scoped progress or completion and strip dispatch preambles', async () => {
+  const id = 'run_summaries'
+  const workers = ['active', 'finished', 'fallback', 'undispatched'].map((name) => worker(id, main, name))
+  const tasks = [
+    { id: 'task_active', task_title: '[Task] Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.',
+      spec: '先阅读仓库 AGENTS.md。\n实现运行隔离。', status: 'running' },
+    { id: 'task_finished', title: '[Task]\n修复熔断统计', spec: 'Read ~/.agents/skills/worker.md first.\n修复计数。',
+      status: 'succeeded', completed_at: at + 4, result: 'Use worker outcome first.' },
+    { id: 'task_fallback', title: '补齐状态', status: 'completed', result: '全部状态已覆盖。还有一个补充说明。' },
+    { id: 'task_undispatched', title: '[Task]', status: 'pending',
+      spec: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.\n[Task]\n## 任务目标\n补齐归属测试。' }
+  ]
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { workers, scope: { source: 'all' }, page: { total: workers.length } }
+    if (query.kind === 'runs') return { runs: [{ id }] }
+    if (query.kind === 'run') return { run: { id, coordinator_handle: 'coordinator' } }
+    if (query.kind === 'gates') return { runId: id, gates: [] }
+    if (query.kind === 'tasks') return { runId: id, tasks }
+    throw new Error('unexpected CLI query')
+  }, project, signal)
+  const mail = (sequence: number, name: string, type: string, body: string) => ({
+    sequence, created_at: at + sequence, from_handle: `structworker_${name}`, to_handle: 'coordinator',
+    type, body, payload: { taskId: `task_${name}` }
+  })
+  const inbox = new Map([[id, [
+    mail(1, 'active', 'note', 'An older progress report.'),
+    mail(2, 'active', 'message', '已完成归属判定。还在补主列表测试。'),
+    mail(3, 'finished', 'worker_done', '修复计数并验证。后续待审。'),
+    mail(4, 'finished', 'message', 'A later unrelated discussion.'),
+    mail(5, 'active', 'dispatch', 'Ignored dispatch boilerplate.')
+  ]]])
+  const view = swarmView(data, id, new Map(), parseMetrics(null), inbox, key, true)
+  assert.deepEqual(view.tasks.map(({ title, summary }) => [title, summary]), [
+    ['实现运行隔离。', '已完成归属判定。'],
+    ['修复熔断统计', '修复计数并验证。'],
+    ['补齐状态', '全部状态已覆盖。'],
+    ['补齐归属测试。', '补齐归属测试。']
+  ])
 })

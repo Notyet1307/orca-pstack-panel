@@ -232,6 +232,7 @@ test('a canvas can arm only its own challenge, and another frame cannot confirm 
 
 test('the Worker re-reads real linked HEAD, metrics, local identity and the primary workspace before execution', () => withHome(async (home) => {
   const { root, primary, git, metrics } = await setup(home)
+  await writeFile(join(primary, 'AGENTS.md'), '# Orca + pstack\n')
   const baseline = await readFile(metrics, 'utf8')
   const id = 'repo-fixture'
   const mainId = 'identity:main-key'

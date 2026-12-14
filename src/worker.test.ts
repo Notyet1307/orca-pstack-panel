@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { activateWorker } from './worker.ts'
+import { readEvidence } from './evidence.ts'
 import { buildGraphScene, initialUiState, normalizedRoster } from './graph-state.ts'
-import { OPEN_CANVAS, PANEL } from './protocol.ts'
-import type { CliQuery } from './local.ts'
+import { asRecord, OPEN_CANVAS, PANEL } from './protocol.ts'
+import { ignoreReposPath } from './local.ts'
+import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 
 const local = 'local'
@@ -22,6 +24,7 @@ async function fixture(run: (home: string, a: string, b: string) => Promise<void
     for (const root of roots) {
       await mkdir(join(root, '.git'), { recursive: true })
       await writeFile(join(root, '.git/HEAD'), head + '\n')
+      await writeFile(join(root, 'AGENTS.md'), '# Orca + pstack\n')
     }
     await run(home, roots[0], roots[1])
   } finally {
@@ -380,8 +383,8 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
     }, { host })
 
     try {
-      const all = await worker.request('swarm.refresh', undefined, caller)
-      const selected = await worker.request('swarm.selectRun', { runId: all.runs[0].id }, caller)
+      const selected = await worker.request('swarm.refresh', undefined, caller)
+      const all = await worker.request('swarm.selectRun', { runId: null }, caller)
       for (const snap of [all, selected]) {
         const rows = normalizedRoster(snap)
         const reviewers = rows.filter((m) => m.role === 'reviewer')
@@ -393,17 +396,214 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
           assert.equal(snap.members.find((m) => m.key === reviewerKey)?.role, 'reviewer')
         }
         const dispatched = snap.tasks.find((t) => t.state === 'dispatched')
-        const started = snap.tasks.find((t) => t.state === 'STARTED')
+        const started = snap.board.find((post) => post.type === 'STARTED')
         assert.deepEqual(dispatched?.members, [reviewerKey])
-        assert.deepEqual(started?.members, [reviewerKey])
+        assert.equal(snap.tasks.length, 1)
+        assert.equal(started?.member, reviewerKey)
+        assert.equal(started?.taskId, null)
         assert.ok(snap.board.length >= 2)
         assert.ok(snap.board.every((p) => p.member === reviewerKey && p.from === '@reviewer'))
         const hive = buildGraphScene(snap, { ...initialUiState(snap.board.length), tab: 'graph', mode: 'hive' })
         assert.deepEqual(hive.nodes.filter((n) => n.kind === 'member' && n.role === 'reviewer').map((n) => n.id), [reviewerKey])
       }
-      const focusKey = normalizedRoster(selected).find((m) => m.role === 'reviewer')!.key
-      assert.equal((await worker.request('swarm.focus', { revision: selected.revision, key: focusKey }, caller)).result, 'terminal')
+      const focusKey = normalizedRoster(all).find((m) => m.role === 'reviewer')!.key
+      assert.equal((await worker.request('swarm.focus', { revision: all.revision, key: focusKey }, caller)).result, 'terminal')
       assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'tty-review' }])
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('non-pstack and canonically ignored projects never reach CLI, audit reads, repository watches or canvas writes', () =>
+  fixture(async (home, alpha, bravo) => {
+    const learning = join(home, 'learning')
+    for (const root of [alpha, bravo, learning]) {
+      await mkdir(root, { recursive: true })
+      execFileSync('/usr/bin/git', ['init', '-q'], { cwd: root })
+      await writeFile(join(root, '.gitignore'), '.orca/\n')
+      await mkdir(join(root, '.audit'))
+      await writeFile(join(root, '.audit/verify-receipt.json'), '{"sentinel": "private evidence"}')
+    }
+    await writeFile(join(learning, 'AGENTS.md'), '# Ordinary upstream instructions\nUse the language formatter.\n')
+    const ignore = ignoreReposPath(home)
+    await mkdir(join(home, '.config/orca-pstack-kit'), { recursive: true })
+    const alias = join(home, 'ignored-alias')
+    await symlink(bravo, alias)
+    await writeFile(ignore, `# Local exclusions\n\n  ${alias}  \n`)
+    const repos = [project('alpha', alpha, '甲'), project('bravo', bravo, '乙'), project('learning', learning, '丙')]
+    const spaces = repos.map((repo) => workspace(`identity:${repo.id}`, repo))
+    let focused = spaces[2].id
+    let onChange = () => {}
+    let activeTargets: WatchTarget[] = []
+    const queries: CliQuery[] = []
+    const reads: string[] = []
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: repos, truncated: false },
+      'workspace.list': { workspaces: spaces, truncated: false },
+      'workspace.readContext': () => context(focused),
+      'statusBar.update': { ok: true },
+      'agents.list': { agents: [] }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, {
+        home,
+        cli: async (query) => {
+          queries.push(query)
+          if (query.kind === 'trees') return reply([{ ...cliWorktree(spaces[0]), isMainWorktree: true }])
+          return query.kind === 'runs' ? { runs: [] } : { scope: { source: 'all' }, workers: [], page: { total: 0 } }
+        },
+        evidence: (...args) => {
+          reads.push(args[0])
+          return readEvidence(...args)
+        },
+        watch: async (targets, change) => { activeTargets = targets; onChange = change }
+      }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      for (const index of [2, 1]) {
+        focused = spaces[index].id
+        const state = await worker.request('swarm.refresh', undefined, caller)
+        assert.equal(state.availability, 'non-pstack')
+        assert.equal(state.project, null)
+        assert.deepEqual(state.projects.map(({ label }) => label), ['甲'])
+        assert.deepEqual(state.slices, [])
+        assert.ok(activeTargets.every(({ root, audit }) => root === home && !audit))
+        assert.ok(activeTargets.some(({ path }) => path === ignore))
+        assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: false })
+        await worker.command(OPEN_CANVAS)
+        await assert.rejects(readFile(join(repos[index].path, '.orca/pstack-swarm.json')), (error) => asRecord(error).code === 'ENOENT')
+        assert.deepEqual(host.callsOf('statusBar.update').at(-1), {
+          id: 'pstack', text: 'Pstack · 非工作流项目', tone: 'neutral', tooltip: '当前项目未启用 pstack 工作流'
+        })
+      }
+      assert.equal(queries.length, 0)
+      assert.equal(reads.length, 0)
+      assert.deepEqual(host.callsOf('editor.open'), [])
+
+      const state = await worker.request('swarm.get', undefined, caller)
+      const pinned = await worker.request('swarm.select', { key: state.projects[0].key }, caller)
+      assert.equal(pinned.availability, 'ready')
+      assert.equal(pinned.project, pinned.pinned)
+      assert.deepEqual(reads, [alpha])
+      assert.ok(queries.some((query) => query.kind === 'trees' && query.projectPath === alpha))
+      const before = queries.length
+      await writeFile(ignore, `${alias}\n${alpha}\n`)
+      onChange()
+      for (let tryCount = 0; tryCount < 80 && !worker.posts.some(({ payload }) =>
+        (payload as Snapshot).availability === 'unavailable'); tryCount++) await delay(20)
+      const revoked = await worker.request('swarm.get', undefined, caller)
+      assert.equal(revoked.availability, 'unavailable')
+      assert.equal(revoked.project, null)
+      assert.deepEqual(revoked.projects, [])
+      assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: false })
+      await assert.rejects(readFile(join(alpha, '.orca/pstack-swarm.json')), (error) => asRecord(error).code === 'ENOENT')
+      assert.equal(queries.length, before)
+      assert.deepEqual(reads, [alpha])
+      assert.ok(activeTargets.every(({ root }) => root === home))
+      assert.equal((await worker.request('swarm.select', { key: null }, caller)).availability, 'non-pstack')
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
+  fixture(async (home, alpha) => {
+    const repo = project('alpha', alpha, '甲')
+    const paths = [alpha, join(home, 'shared'), join(home, 'other'), join(home, 'assigned')]
+    const spaces = paths.map((path, index) => workspace(`identity:tree-${index}`, { ...repo, path }))
+    const trees = spaces.map((item, index) => ({
+      ...cliWorktree(item), isMainWorktree: index === 0, displayName: ['main', 'shared', 'other', 'assigned'][index],
+      linkedPR: index + 1, workspaceStatus: 'in-review', comment: `[ready] demo/alpha#${index + 1} CI green; awaiting Gate 2`
+    }))
+    const now = Date.now() - 30_000
+    for (const [index, root] of paths.entries()) {
+      if (index) {
+        const gitDir = join(alpha, '.git/worktrees', `tree-${index}`)
+        await mkdir(gitDir, { recursive: true })
+        await mkdir(root)
+        await writeFile(join(gitDir, 'HEAD'), head)
+        await writeFile(join(gitDir, 'gitdir'), join(root, '.git'))
+        await writeFile(join(gitDir, 'commondir'), '../..')
+        await writeFile(join(root, '.git'), `gitdir: ${gitDir}\n`)
+      }
+      await mkdir(join(root, '.audit'))
+      await writeFile(join(root, '.audit/round.tsv'),
+        `ts\tphase\tdecision\twhy\tevidence\tresult\n${new Date(now).toISOString()}\tdesign\tIn scope\twhy\ttest\tPASS\n`)
+    }
+    const cache = join(home, '.cache/orca-pstack-kit')
+    await mkdir(cache, { recursive: true })
+    await writeFile(join(cache, 'review-metrics.jsonl'), paths.map((root) =>
+      JSON.stringify({ repo: root, head, status: 'STARTED', verdict: 'PENDING', verified_at: now, review_id: '123456789abc' })).join('\n'))
+
+    const ids = ['run_a', 'run_b', 'run_c', 'run_d', 'run_e', 'run_f']
+    const observations = [[0, 0], [1, 0], [1, 1], [2, 1], [2, 2], [3, 2], [4, 2], [5, 2]] as const
+    const queriedInboxes: string[] = []
+    let allDone = false
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: spaces, truncated: false },
+      'workspace.readContext': context(spaces[0].id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        if (query.kind === 'trees') return { ...reply(trees), truncated: true }
+        if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: observations.length },
+          workers: observations.map(([runIndex, treeIndex], index) => ({
+            runId: ids[runIndex], dispatchId: `dispatch_${index}`, taskId: `task_${index}`,
+            dispatchStatus: allDone || runIndex !== 1 && runIndex !== 2 ? 'released' : 'active',
+            resource: { worktreeId: trees[treeIndex].id }, projection: {
+              host: { id: local }, workspace: { id: trees[treeIndex].id }, stage: { activity: 'working' }
+            }
+          })) }
+        if (query.kind === 'runs') return { runs: ids.slice().reverse().map((id) => ({ id })) }
+        if (query.kind === 'run') {
+          const index = ids.indexOf(query.id)
+          return { run: { id: query.id, objective: `Run ${index + 1}`, created_at: index === 5 ? null : now - index } }
+        }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === ids[1]
+          ? [{ id: 'task_explicit', worktreeId: trees[3].id, title: '实现分配' }] : [] }
+        if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        queriedInboxes.push(query.id)
+        return { messages: [] }
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const auto = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(auto.availability, 'ready')
+      assert.equal(auto.inventoryTruncated, true)
+      assert.equal(auto.orchestration, 'partial')
+      assert.deepEqual(auto.runs.map(({ label }) => label), ['Run 1', 'Run 2', 'Run 3', 'Run 4', 'Run 5', 'Run 6'])
+      assert.equal(auto.selectedRun, auto.runs[1].id)
+      assert.deepEqual(queriedInboxes, [ids[1]])
+      const [main, shared, other, assigned] = auto.slices
+      assert.deepEqual(auto.slices.map(({ runScope }) => runScope), ['current', 'shared', 'other', 'current'])
+      assert.deepEqual(auto.alerts.map(({ slice }) => slice), [main.key, assigned.key])
+      assert.deepEqual(auto.externalAlerts, [
+        { slice: shared.key, label: 'shared', kind: 'gate2', reason: 'shared-worktree' },
+        { slice: other.key, label: 'other', kind: 'gate2', reason: 'other-run' }
+      ])
+      for (const section of [auto.timeline, auto.decisions]) {
+        assert.deepEqual([...new Set(section.map(({ slice }) => slice))].sort(), [main.key, assigned.key].sort())
+      }
+      assert.deepEqual(auto.board.map(({ sliceKey }) => sliceKey).sort(), [main.key, assigned.key].sort())
+      assert.ok(auto.board.every(({ taskId, kind }) => taskId === null && kind === 'review'))
+      assert.deepEqual(auto.tasks.map(({ title }) => title), ['实现分配'])
+
+      allDone = true
+      const finished = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(finished.selectedRun, finished.runs[0].id)
+      queriedInboxes.length = 0
+      const all = await worker.request('swarm.selectRun', { runId: null }, caller)
+      assert.equal(all.selectedRun, null)
+      assert.deepEqual(all.inboxScope, { loadedRuns: 4, totalRuns: 6, truncated: true })
+      assert.deepEqual(queriedInboxes, ids.slice(2, 4))
+      assert.equal(all.alerts.length, 4)
+      assert.deepEqual(all.externalAlerts, [])
+      assert.equal((await worker.request('swarm.refresh', undefined, caller)).selectedRun, null)
     } finally {
       await worker.deactivate()
     }

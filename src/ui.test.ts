@@ -17,7 +17,14 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptySnapshot } from './protocol.ts'
 import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
-import { memberStatusBadge, playbackTimerSignature, postMatchesMemberFilter, sliceStatus } from './swarm-ui.ts'
+import { headerStatus, memberStatusBadge, playbackTimerSignature, postMatchesMemberFilter, postReference, sliceStatus } from './swarm-ui.ts'
+
+const postFields = {
+  kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
+}
+const sliceFields = {
+  runScope: 'project' as const, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: null, unlockLimit: 2
+}
 
 test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
   const MAX_POSTS = 2
@@ -144,9 +151,9 @@ test('graph scene handles mentions, hive tasks, broadcast expansion, hideInactiv
       { id: 't-1', title: 'Build Swarm UI', summary: 'Implement 4 tabs', state: 'running', members: ['m-impl'], dependsOn: [], at: base, completedAt: null }
     ],
     board: [
-      { id: 'p-3', sequence: 3, at: base + 54_000, type: 'message', subject: 'Broadcast', body: 'Status update', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
-      { id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start issue-1b', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null },
-      { id: 'p-2', sequence: 2, at: base + 20_000, type: 'worker_done', subject: 'Done', body: 'Ready for review', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: null, outcome: 'succeeded' }
+      { ...postFields, id: 'p-3', sequence: 3, at: base + 54_000, type: 'message', subject: 'Broadcast', body: 'Status update', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+      { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start issue-1b', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null },
+      { ...postFields, id: 'p-2', sequence: 2, at: base + 20_000, type: 'worker_done', subject: 'Done', body: 'Ready for review', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: null, outcome: 'succeeded' }
     ],
     graph: {
       nodes: [],
@@ -213,7 +220,7 @@ test('hive mode preserves >10 tasks with dependencies and clears selection on mo
     ],
     tasks,
     board: [
-      { id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: null, recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null }
+      { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: null, recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null }
     ],
     graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
   }
@@ -234,7 +241,7 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
     at: base,
     selectedRun: null,
     runs: [{ id: 'r-old', label: 'Old Run', at: base, retired: true }],
-    slices: [{ key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 1, implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown', decisions: 0, report: null, unlockable: false }],
+    slices: [{ ...sliceFields, key: 's-1', label: 'main', main: true, head: '12345678', tier: 'L3', stage: 1, implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown', decisions: 0, report: null, unlockable: false }],
     members: [{ key: 'live-term', slice: 's-1', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'working', since: base, jump: 'terminal' }],
     roster: [{ key: 'old-worker', slice: 's-old', label: 'old-tree', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'done', since: base, retired: true, jump: null }]
   }
@@ -245,16 +252,18 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
   const retiredSelected: Snapshot = {
     ...projectWide,
     selectedRun: 'r-old',
-    board: [{ id: 'p-1', sequence: 1, at: base, type: 'message', subject: 'Note', body: 'Done', from: '@main', to: '@implementer', member: null, recipient: 'old-worker', taskId: null, dispatchId: null, outcome: null }]
+    board: [{ ...postFields, id: 'p-1', sequence: 1, at: base, type: 'message', subject: 'Note', body: 'Done', from: '@main', to: '@implementer', member: null, recipient: 'old-worker', taskId: null, dispatchId: null, outcome: null }]
   }
   const retiredRoster = normalizedRoster(retiredSelected)
   assert.equal(retiredRoster.filter((m) => !m.retired).length, 0)
   assert.equal(retiredRoster.some((m) => m.key === 'live-term'), false)
+  assert.equal(retiredRoster.find((m) => m.key === 'synthetic:coordinator')?.state, 'unknown')
+  assert.equal(merged.find((m) => m.key === 'synthetic:coordinator')?.state, 'unknown')
 })
 
 test('sliceStatus never reports Done 6/6 before Gate 2 release', () => {
   const mk = (overrides: Partial<Slice>): Slice => ({
-    key: 's', label: 'slice', main: false, head: 'abcdef01', tier: 'L3', stage: 3,
+    ...sliceFields, key: 's', label: 'slice', main: false, head: 'abcdef01', tier: 'L3', stage: 3,
     implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pass',
     decisions: 0, report: null, unlockable: false, ...overrides
   })
@@ -269,36 +278,47 @@ test('sliceStatus never reports Done 6/6 before Gate 2 release', () => {
   const blocked = sliceStatus(mk({ stage: 3, crossReview: 'fail', failures: 3 }))
   assert.equal(blocked.label, 'Blocked')
   assert.equal(blocked.done, 3)
+
+  const idle = { ...emptySnapshot(), availability: 'ready' as const, slices: [mk({ main: true, stage: null })] }
+  assert.equal(headerStatus(idle).text, 'Idle')
+  assert.equal(headerStatus({ ...idle, alerts: [{ slice: 's', kind: 'gate1' }] }).text, 'Live')
+  assert.equal(headerStatus({ ...idle, availability: 'non-pstack' }).text, 'Idle')
+  assert.equal(postReference({ sequence: 8, round: null }), '#8')
+  assert.equal(postReference({ sequence: null, round: 2 }), '终审 R2')
+  assert.equal(postReference({ sequence: null, round: null }), null)
 })
 
 test('same-worktree sibling sessions filter strictly by opaque member key, not display name', () => {
   const base = Date.UTC(2026, 11, 13, 8, 0, 0)
   const posts: BoardPost[] = [
-    { id: 'p-0', sequence: 1, at: base, type: 'message', subject: 'Progress 0', body: 'Progress 0', from: '@implementer', to: '@main', member: 'roster-a', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null },
-    { id: 'p-1', sequence: 2, at: base + 1000, type: 'message', subject: 'Progress 1', body: 'Progress 1', from: '@implementer', to: '@main', member: 'roster-b', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null }
+    { ...postFields, id: 'p-0', sequence: 1, at: base, type: 'message', subject: 'Progress 0', body: 'Progress 0', from: '@implementer', to: '@main', member: 'roster-a', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null },
+    { ...postFields, id: 'p-1', sequence: 2, at: base + 1000, type: 'message', subject: 'Progress 1', body: 'Progress 1', from: '@implementer', to: '@main', member: 'roster-b', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null }
   ]
   const onlyA = posts.filter((p) => postMatchesMemberFilter(p, { key: 'roster-a', label: '@issue-1b', isMain: false }))
   assert.deepEqual(onlyA.map((p) => p.id), ['p-0'])
 })
 
-test('REJECTED review task with completedAt is failed/blocked rather than green done', () => {
+test('a rejected dispatch remains blocked and system events do not count as passed tasks', () => {
   const base = Date.UTC(2026, 11, 13, 8, 0, 0)
   const task = {
-    id: 'rev-1', title: 'issue-1b · 跨家族终审', summary: 'codex', state: 'REJECTED',
+    id: 'dispatch-1', title: 'Rejected dispatch', summary: 'codex', state: 'REJECTED',
     members: ['m-rev'], dependsOn: [], at: base, completedAt: base + 5000
   }
   assert.equal(taskOutcome(task), 'failed')
+  for (const state of ['CIRCUIT_UNLOCK', 'CIRCUIT_ACK']) {
+    assert.notEqual(taskOutcome({ state, completedAt: base }), 'passed')
+  }
   const snapshot: Snapshot = {
     ...emptySnapshot(),
     availability: 'ready',
     at: base + 5000,
     roster: [{ key: 'm-rev', slice: 's-1', label: 'issue-1b', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base, retired: false, jump: null }],
     tasks: [task],
-    board: [{ id: 'p-1', sequence: null, at: base + 5000, type: 'REJECTED', subject: '终审未通过', body: 'codex', from: '@reviewer', to: '@project', member: 'm-rev', recipient: null, taskId: 'rev-1', dispatchId: null, outcome: 'FAIL' }],
+    board: [{ ...postFields, id: 'p-1', sequence: null, at: base + 5000, type: 'REJECTED', subject: '终审未通过', body: 'codex', from: '@reviewer', to: '@project', member: 'm-rev', recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', kind: 'review', round: 3 }],
     graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
   }
   const hive = buildGraphScene(snapshot, { ...initialUiState(1), tab: 'graph', mode: 'hive' })
-  assert.equal(hive.nodes.find((n) => n.id === 'rev-1')?.status, 'blocked')
+  assert.equal(hive.nodes.find((n) => n.id === 'dispatch-1')?.status, 'blocked')
 })
 
 test('playbackTimerSignature stays unchanged across status-only snapshot pushes', () => {
@@ -319,7 +339,7 @@ test('normalizedRoster preserves verified reviewer role and terminal jump when m
     availability: 'ready',
     at: base,
     selectedRun: null,
-    slices: [{ key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 3, implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pending', decisions: 0, report: null, unlockable: false }],
+    slices: [{ ...sliceFields, key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 3, implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pending', decisions: 0, report: null, unlockable: false }],
     members: [{ key: 'same-key', slice: 's-1', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: base, jump: 'terminal' }],
     roster: [{ key: 'same-key', slice: 's-1', label: 'issue-1b', role: 'member', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: null, retired: false, jump: 'workspace' }]
   }

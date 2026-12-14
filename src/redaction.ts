@@ -4,8 +4,8 @@ const SESSION_SECRET = /(["']?\b(?:ORCA_AGENT_SESSION_TOOL_TOKEN|ORCA_STRUCTURED
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi
 const HOME_PATH = /(?:\/(?:Users|home)\/[^/\r\n"'<>]+\/|[A-Z]:\\Users\\[^\\\r\n"'<>]+\\)/gi
 
-export function redact(value: unknown, maxBytes: number, roleFor = (_handle: string) => '@member'): string {
-  if (typeof value !== 'string') return ''
+export function redactText(value: unknown, maxBytes: number, roleFor = (_handle: string) => '@member') {
+  if (typeof value !== 'string') return { text: '', truncated: false }
   const clean = value.replace(PRIVATE_KEY, '[已脱敏]')
     .replace(SESSION_SECRET, '[已脱敏]')
     .replace(CREDENTIALS, '[已脱敏]')
@@ -13,8 +13,12 @@ export function redact(value: unknown, maxBytes: number, roleFor = (_handle: str
     .replace(HOST_HANDLE, roleFor)
     .replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
-  if (Buffer.byteLength(clean) <= maxBytes) return clean
-  return Buffer.from(clean).subarray(0, maxBytes - 3).toString().replace(/\uFFFD$/, '') + '…'
+  if (Buffer.byteLength(clean) <= maxBytes) return { text: clean, truncated: false }
+  return { text: Buffer.from(clean).subarray(0, maxBytes - 3).toString().replace(/\uFFFD$/, '') + '…', truncated: true }
+}
+
+export function redact(value: unknown, maxBytes: number, roleFor?: (handle: string) => string): string {
+  return redactText(value, maxBytes, roleFor).text
 }
 
 export function publicLabel(value: unknown, fallback: string): string {

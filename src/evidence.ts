@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { auditFiles, gitHash, json, readFile } from './local.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { Assessment, Decision, Health, TimelineEvent, Tier } from './protocol.ts'
+import type { Assessment, BoardPost, Decision, Health, ReviewRound, Snapshot, TimelineEvent, Tier } from './protocol.ts'
+import { publicLabel, redactText } from './redaction.ts'
 
 export function parseTier(value: unknown): Tier | null {
   return value === 'L1' || value === 'L2' || value === 'L3' ? value : null
@@ -18,47 +19,83 @@ export function healthStatus(value: Record<string, unknown>, now: number): Healt
   return value.orca_ready_ok === true ? 'pass' : 'unknown'
 }
 
-export type Metrics = { rows: Record<string, unknown>[]; state: 'available' | 'partial' | 'unknown' }
+export type Metrics = {
+  rows: Record<string, unknown>[]
+  state: Snapshot['metrics']
+  reason: Snapshot['metricsReason']
+  intactFrom: number
+}
 
 export function parseMetrics(file: { text: string; partial: boolean } | null): Metrics {
-  if (!file) return { rows: [], state: 'unknown' }
+  if (!file) return { rows: [], state: 'unknown', reason: null, intactFrom: 0 }
   const lines = file.text.split('\n')
   if (file.partial) lines.shift()
-  let malformed = false
-  const rows = lines.flatMap((line) => {
-    if (!line.trim()) return []
+  const rows: Metrics['rows'] = []
+  let reason: Metrics['reason'] = file.partial ? 'size-limit' : null
+  let intactFrom = 0
+  for (const line of lines) {
+    if (!line.trim()) continue
     const row = json(line)
-    if (typeof row.repo === 'string' && timestamp(row.verified_at) !== null) return [row]
-    malformed = true
-    return []
-  })
-  return { rows, state: file.partial || malformed ? 'partial' : 'available' }
+    if (typeof row.repo === 'string' && row.repo.trim() && timestamp(row.verified_at) !== null) rows.push(row)
+    else {
+      reason = 'malformed'
+      intactFrom = rows.length
+    }
+  }
+  return { rows, state: reason ? 'partial' : 'available', reason, intactFrom }
 }
 
-const ignored = new Set(['CIRCUIT_ACK', 'CIRCUIT_UNLOCK', 'STARTED', 'FORMAT_ERROR', 'INCOMPLETE',
-  'VERIFIED', 'UNVERIFIED_PASS', 'TAMPERED', 'HEAD_MISMATCH', 'SAME_FAMILY'])
+type ReviewRule = { subject: string; effect: 'start' | 'fail' | 'void' | 'pass' | 'reset'; reasonCode?: string }
+const reviewRules = new Map<string, ReviewRule>([
+  ['STARTED/PENDING', { subject: '终审发起', effect: 'start' }],
+  ['REJECTED/FAIL', { subject: '终审未通过', effect: 'fail', reasonCode: 'FAIL' }],
+  ['REJECTED/MISSING_REPORT', { subject: '终审对账缺失报告', effect: 'fail', reasonCode: 'MISSING_REPORT' }],
+  ['INCOMPLETE/MISSING_REPORT', { subject: '终审未提交报告', effect: 'void', reasonCode: 'MISSING_REPORT' }],
+  ['FORMAT_ERROR/MISSING_VERDICT', { subject: '终审报告缺少结论', effect: 'void', reasonCode: 'MISSING_VERDICT' }],
+  ['FORMAT_ERROR/MISSING_L3_AUDIT_LINES', { subject: '终审报告缺少 L3 审计行', effect: 'void', reasonCode: 'MISSING_L3_AUDIT_LINES' }],
+  ['TAMPERED', { subject: '终审期间工作树被改动', effect: 'void', reasonCode: 'TAMPERED' }],
+  ['HEAD_MISMATCH', { subject: '终审期间 HEAD 变化', effect: 'void', reasonCode: 'HEAD_MISMATCH' }],
+  ['SAME_FAMILY', { subject: '终审双方属于同一家族', effect: 'void', reasonCode: 'SAME_FAMILY' }],
+  ['UNVERIFIED_PASS', { subject: '终审报告通过待核验', effect: 'void', reasonCode: 'UNVERIFIED_PASS' }],
+  ['VERIFIED/PASS', { subject: '终审核验通过', effect: 'pass' }],
+  ['CIRCUIT_UNLOCK', { subject: '已记录解除熔断', effect: 'reset' }],
+  ['CIRCUIT_ACK', { subject: '已确认解除熔断', effect: 'reset' }]
+])
 
-function isMetricPass(row: Record<string, unknown>): boolean {
-  return row.status === 'VERIFIED' && row.verdict === 'PASS' && row.tree_unchanged === true
+function reviewCodes(row: Record<string, unknown>) {
+  return {
+    status: publicLabel(row.status, '').toUpperCase(),
+    verdict: publicLabel(row.verdict, '').toUpperCase() || null
+  }
 }
 
-function metricFailure(row: Record<string, unknown>): boolean {
-  return !ignored.has(String(row.status)) && (row.verdict === 'FAIL' ||
-    (row.status === 'REJECTED' && row.verdict === 'MISSING_REPORT'))
+function isCircuitReset(status: string) {
+  return reviewRules.get(status)?.effect === 'reset'
+}
+
+function isPassMarker(status: string, verdict: string | null) {
+  return status === 'VERIFIED' && verdict === 'PASS'
+}
+
+const nonBreakerStatuses = new Set(['STARTED', 'FORMAT_ERROR', 'INCOMPLETE', 'VERIFIED'])
+
+function metricFailure(status: string, verdict: string | null): boolean {
+  const rule = reviewRules.get(`${status}/${verdict}`) ?? reviewRules.get(status)
+  return rule ? rule.effect === 'fail' : !nonBreakerStatuses.has(status) && verdict === 'FAIL'
 }
 
 function reviewId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f\d]{12}$/.test(value)
 }
 
-function countFailures(rows: Record<string, unknown>[], resetOnUnlock: boolean): number {
+function countFailures(rows: Metrics['rows'], resetOnUnlock: boolean): number {
   const seen = new Set<string>()
   let count = 0
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]
-    if (row.status === 'VERIFIED' && row.verdict === 'PASS') break
-    if (resetOnUnlock && (row.status === 'CIRCUIT_UNLOCK' || row.status === 'CIRCUIT_ACK')) break
-    if (!metricFailure(row)) continue
+    const { status, verdict } = reviewCodes(row)
+    if (isPassMarker(status, verdict) || (resetOnUnlock && isCircuitReset(status))) break
+    if (!metricFailure(status, verdict)) continue
     const id = typeof row.review_id === 'string' ? row.review_id.trim() : ''
     if (id && seen.has(id)) continue
     if (id) seen.add(id)
@@ -67,8 +104,62 @@ function countFailures(rows: Record<string, unknown>[], resetOnUnlock: boolean):
   return count
 }
 
-export function circuitFailures(metrics: Metrics, root: string): number | null {
+export function circuitFailures(metrics: Pick<Metrics, 'rows' | 'state'>, root: string): number | null {
   return metrics.state === 'available' ? countFailures(metrics.rows.filter((row) => row.repo === root), true) : null
+}
+
+function countUnlocks(rows: Metrics['rows']): number {
+  let count = 0
+  for (const row of rows) {
+    const { status, verdict } = reviewCodes(row)
+    if (isPassMarker(status, verdict)) count = 0
+    else if (isCircuitReset(status)) count += 1
+  }
+  return count
+}
+
+export function reviewEvents(metrics: Metrics, root: string, roundById?: ReadonlyMap<string, number>) {
+  const seen = new Set<string>()
+  const assigned = new Map<string, number>()
+  let failures = 0
+  return metrics.rows.flatMap((row, index) => {
+    if (row.repo !== root) return []
+    const { status, verdict } = reviewCodes(row)
+    const rule = reviewRules.get(`${status}/${verdict}`) ?? reviewRules.get(status)
+    const at = timestamp(row.verified_at)
+    const id = reviewId(row.review_id) ? row.review_id : null
+    const countedId = typeof row.review_id === 'string' ? row.review_id.trim() : ''
+    const round = metrics.state === 'available' && rule?.effect !== 'reset'
+      ? (id ? roundById?.get(id) ?? assigned.get(id) ?? failures + 1 : failures + 1) : null
+    if (id && round !== null) assigned.set(id, round)
+    if (isPassMarker(status, verdict)) {
+      failures = 0
+      seen.clear()
+    } else if (metricFailure(status, verdict) && (!countedId || !seen.has(countedId))) {
+      failures += 1
+      if (countedId) seen.add(countedId)
+    }
+    if (!rule || at === null || (rule.effect === 'pass' && row.tree_unchanged !== true)) return []
+
+    const reason = redactText(row.reason, 384)
+    const action = redactText(row.action, 384)
+    const unlock: BoardPost['unlock'] = rule.effect === 'reset' ? {
+      reason: reason.text || null, action: action.text || null,
+      unlockNumber: typeof row.unlock_number === 'number' && Number.isSafeInteger(row.unlock_number) && row.unlock_number > 0
+        ? row.unlock_number : null,
+      forceHuman: typeof row.force_human === 'boolean' ? row.force_human : null
+    } : null
+    const details: ReviewRound = {
+      round, head: gitHash(row.head) ? row.head.slice(0, 8) : null, status, verdict, reasonCode: rule.reasonCode ?? null, at
+    }
+    return [{
+      id, index, at, details, effect: rule.effect, subject: rule.subject, unlock,
+      tamperKind: status === 'TAMPERED' ? publicLabel(row.tamper_kind, '') || null : null,
+      truncated: unlock !== null && (reason.truncated || action.truncated),
+      dispatch: typeof row.dispatch_id === 'string' ? row.dispatch_id : null,
+      engine: publicLabel(row.reviewer_agent, '') || null, model: row.model ?? row.reviewer_model
+    }]
+  })
 }
 
 const phaseNames = new Set(['start', 'frame', 'boundary', 'scope', 'design', 'architecture', 'harness', 'implementation',
@@ -208,17 +299,18 @@ export async function readEvidence(root: string, slice: string, head: string | n
     if (round !== null) roundById.set(entry.id, round)
     timeline.push({ slice, at: entry.at, kind: 'review-start', head: entry.short.slice(0, 8), round })
   }
+  const events = reviewEvents(metrics, root, roundById)
   const roundsById = new Map(rounds.map((round) => [round.id, round]))
   const settled = new Map<string, TimelineEvent>()
-  for (const row of scopedMetrics) {
-    if (!reviewId(row.review_id)) continue
-    const entry = roundsById.get(row.review_id)
-    const at = timestamp(row.verified_at)
-    if (!entry || entry.head !== row.head || row.tier !== entry.tier || at === null || at < entry.at) continue
-    if (metricFailure(row) || isMetricPass(row)) {
+  for (const event of events) {
+    if (!event.id) continue
+    const entry = roundsById.get(event.id)
+    const row = metrics.rows[event.index]
+    if (!entry || entry.head !== row.head || row.tier !== entry.tier || event.at < entry.at) continue
+    if (event.effect === 'fail' || event.effect === 'pass') {
       settled.set(entry.id, {
-        slice, at, kind: isMetricPass(row) ? 'review-pass' : 'review-fail',
-        head: entry.short.slice(0, 8), round: roundById.get(entry.id) ?? null
+        slice, at: event.at, kind: event.effect === 'pass' ? 'review-pass' : 'review-fail',
+        head: event.details.head, round: event.details.round
       })
     }
   }
@@ -231,6 +323,24 @@ export async function readEvidence(root: string, slice: string, head: string | n
     settled.delete(latestCurrent.id)
   }
   timeline.push(...settled.values())
+  const latestEvent = events.reduce<ReviewRound | null>((last, event) =>
+    event.effect !== 'reset' && (last?.at ?? -1) <= event.at ? event.details : last, null)
+  let lastRound: ReviewRound | null = latestEvent
+  if (latest && (latestEvent?.at ?? -1) < latest.at) {
+    lastRound = {
+      round: roundById.get(latest.id) ?? null, head: latest.short.slice(0, 8), status: 'STARTED',
+      verdict: 'PENDING', reasonCode: null, at: latest.at
+    }
+  }
+  const receiptAt = timestamp(receipt.verified_at)
+  if (crossReview === 'pass' && latestCurrent && receiptAt !== null && receiptAt >= (lastRound?.at ?? -1)) {
+    lastRound = {
+      round: roundById.get(latestCurrent.id) ?? null, head: latestCurrent.short.slice(0, 8), status: 'VERIFIED',
+      verdict: 'PASS', reasonCode: null, at: receiptAt
+    }
+  }
+  const intactTail = metrics.state === 'partial'
+    ? metrics.rows.slice(metrics.intactFrom).filter((row) => row.repo === root) : []
   const decisions: Decision[] = []
   for (const name of files.filter((name) => name.endsWith('.tsv'))) {
     const document = await readFile(root, join(audit, name))
@@ -239,6 +349,12 @@ export async function readEvidence(root: string, slice: string, head: string | n
   return {
     tier: latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     failures: circuitFailures(metrics, root), verify, crossReview, timeline, decisions,
+    lastRound, events,
+    receiptHead: receipt.verdict === 'PASS' && receipt.tree_unchanged === true && gitHash(receipt.head)
+      ? receipt.head.slice(0, 8) : null,
+    verifyHead: gitHash(verificationReceipt.product_head) ? verificationReceipt.product_head.slice(0, 8) : null,
+    unlocksUsed: metrics.state === 'available' ? countUnlocks(scopedMetrics) : null,
+    failuresLowerBound: intactTail.length ? countFailures(intactTail, true) : null,
     report: report ? {
       verdict: report.verdict, independent: report.fields.has('INDEPENDENT_VERIFICATION'),
       decisions: report.fields.has('IMPLICIT_DECISIONS'), gaps: report.fields.has('NOT_COVERED_BY_TESTS')
