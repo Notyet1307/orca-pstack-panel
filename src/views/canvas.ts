@@ -70,13 +70,16 @@ function getInspectorState(el: HTMLElement): InspectorState {
 
 function resolveFocusedSlice(ctx: SwarmViewContext): Slice | null {
   const slices = visibleSlices(ctx.snapshot)
+  if (!slices.length) return null
   if (ctx.inspectorSliceKey) {
-    const picked = slices.find((s) => s.key === ctx.inspectorSliceKey) ??
-      ctx.snapshot.slices.find((s) => s.key === ctx.inspectorSliceKey)
+    const picked = slices.find((s) => s.key === ctx.inspectorSliceKey)
     if (picked) return picked
   }
   const situation = pickPrimarySituation(ctx.snapshot)
-  return situation.slice ?? slices[0] ?? ctx.snapshot.slices[0] ?? null
+  if (situation.slice && slices.some((s) => s.key === situation.slice!.key)) {
+    return situation.slice
+  }
+  return slices[0]
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
@@ -350,6 +353,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
 function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
   const slice = resolveFocusedSlice(ctx)
   if (!slice) {
+    ctx.inspectorSliceKey = null
     ctx.inspectorMode = 'default'
     updateDefaultInspector(ctx, inspectorEl, state)
     return
@@ -580,7 +584,10 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   stripEl.hidden = false
   const situation = pickPrimarySituation(ctx.snapshot)
   const pill = headerStatus(ctx.snapshot)
-  const slice = situation.slice ?? visibleSlices(ctx.snapshot)[0] ?? null
+  const slices = visibleSlices(ctx.snapshot)
+  const slice = (situation.slice && slices.some((s) => s.key === situation.slice!.key) ? situation.slice : null) ??
+    slices[0] ??
+    null
   const sliceKey = slice?.key ?? null
   const worktreeLabel = slice?.label ??
     (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??

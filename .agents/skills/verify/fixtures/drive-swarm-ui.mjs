@@ -161,7 +161,28 @@ for (const theme of ['light', 'dark']) {
   }))
   assert(taskFilterCheck.posts === 2 && taskFilterCheck.selected && taskFilterCheck.hasBackToBlocker,
     `inspector task filter check failed (${theme}): ${JSON.stringify(taskFilterCheck)}`)
-  await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear inspector task filter' })
+  if (theme === 'light') {
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'filter board by running task' })
+    const summaryUpdated = await page.evaluate(() => {
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      const target = next.tasks.find((t) => t.id === 'task-3')
+      target.summary = '最新运行进度：已完成 840px 抽屉焦点回归'
+      snapshot.revision = next.revision
+      listeners.get('swarm.snapshot')(next)
+      const bodyText = document.querySelector('.canvas-situation-card .canvas-situation-body')?.textContent ?? ''
+      const restore = structuredClone(snapshot)
+      restore.revision += 1
+      snapshot.revision = restore.revision
+      listeners.get('swarm.snapshot')(restore)
+      return bodyText
+    })
+    assert(summaryUpdated.includes('最新运行进度：已完成 840px 抽屉焦点回归'),
+      `filtered running task summary did not refresh: ${summaryUpdated}`)
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'clear running task filter' })
+  } else {
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear inspector task filter' })
+  }
   assert((await page.evaluate(() => document.querySelectorAll('.board-post').length)) === 5,
     `re-clicking task should clear filter (${theme})`)
 
@@ -190,23 +211,30 @@ for (const theme of ['light', 'dark']) {
       window.__scrollBefore = scroller.scrollTop
       window.__focusBefore = document.activeElement
       window.__firstVisibleRef = document.querySelector('.board-post[data-post-id="p-4"]')
+      window.__anchorTopBefore = Math.round(window.__firstVisibleRef.getBoundingClientRect().top)
       window.pushNewPosts(2)
+      window.pushStatusOnlySnapshot()
     })
     const scrollPreserve = await page.evaluate(() => {
       const scroller = document.querySelector('.canvas-inner')
       const banner = document.querySelector('.new-posts-banner')
+      const anchor = document.querySelector('.board-post[data-post-id="p-4"]')
       return {
         before: window.__scrollBefore,
         after: scroller.scrollTop,
+        anchorBefore: window.__anchorTopBefore,
+        anchorAfter: Math.round(anchor?.getBoundingClientRect().top ?? -1),
         focusKept: document.activeElement === window.__focusBefore,
-        domReused: document.querySelector('.board-post[data-post-id="p-4"]') === window.__firstVisibleRef,
+        domReused: anchor === window.__firstVisibleRef,
         bannerVisible: Boolean(banner && !banner.hidden),
         bannerText: banner?.textContent ?? ''
       }
     })
     assert(
-      scrollPreserve.before > 100 && Math.abs(scrollPreserve.after - scrollPreserve.before) <= 1 && scrollPreserve.focusKept &&
-        scrollPreserve.domReused && scrollPreserve.bannerVisible && scrollPreserve.bannerText.includes('2 条新消息'),
+      scrollPreserve.before > 100 && Math.abs(scrollPreserve.after - scrollPreserve.before) <= 1 &&
+        Math.abs(scrollPreserve.anchorAfter - scrollPreserve.anchorBefore) <= 1 &&
+        scrollPreserve.focusKept && scrollPreserve.domReused &&
+        scrollPreserve.bannerVisible && scrollPreserve.bannerText.includes('2 条新消息'),
       `incremental scroll preservation failed: ${JSON.stringify(scrollPreserve)}`
     )
     await page.click('.new-posts-banner', { label: 'flush new posts and scroll to top' })
@@ -218,6 +246,88 @@ for (const theme of ['light', 'dark']) {
     const afterFlushFirst = await page.evaluate(() => document.querySelector('.board-post')?.getAttribute('data-post-id') ?? '')
     assert(afterFlushFirst.startsWith('p-live-'), `new post should appear at top after banner click, got ${afterFlushFirst}`)
     await page.evaluate(() => window.resetSnapshot())
+
+    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode 8-item scroll freeze' })
+    const keyFreeze = await page.evaluate(() => {
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      for (let i = 1; i <= 8; i += 1) {
+        next.board.push({
+          ...postDefaults,
+          id: 'p-key-' + i,
+          sequence: 200 + i,
+          at: base + 70_000 + i * 1000,
+          type: 'worker_done',
+          subject: '关键回报 #' + i,
+          body: '关键回报正文 #' + i + '：验证 8 条关键交接在离顶阅读时不被新回报挤出导致跳位。',
+          from: '@implementer',
+          to: '@main',
+          member: 'member',
+          recipient: 'm-main',
+          taskId: 'task-k-' + i,
+          dispatchId: 'd-k-' + i,
+          outcome: 'succeeded'
+        })
+      }
+      snapshot.revision = next.revision
+      snapshot.board = next.board
+      listeners.get('swarm.snapshot')(next)
+      const scroller = document.querySelector('.canvas-inner')
+      scroller.scrollTop = 260
+      const beforePosts = [...document.querySelectorAll('.board-post')]
+      const eighth = beforePosts.at(-1)
+      const eighthId = eighth?.getAttribute('data-post-id')
+      const eighthTopBefore = Math.round(eighth?.getBoundingClientRect().top ?? -1)
+      const arrival = structuredClone(snapshot)
+      arrival.revision += 1
+      arrival.board.push({
+        ...postDefaults,
+        id: 'p-key-9',
+        sequence: 209,
+        at: base + 90_000,
+        type: 'worker_done',
+        subject: '第 9 条关键回报',
+        body: '新到达的第 9 条独立派工回报。',
+        from: '@implementer',
+        to: '@main',
+        member: 'member',
+        recipient: 'm-main',
+        taskId: 'task-k-9',
+        dispatchId: 'd-k-9',
+        outcome: 'succeeded'
+      })
+      snapshot.revision = arrival.revision
+      snapshot.board = arrival.board
+      listeners.get('swarm.snapshot')(arrival)
+      window.pushStatusOnlySnapshot()
+      const afterPosts = [...document.querySelectorAll('.board-post')]
+      const eighthAfter = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
+      const banner = document.querySelector('.new-posts-banner')
+      const res = {
+        beforeCount: beforePosts.length,
+        afterCount: afterPosts.length,
+        eighthPreserved: Boolean(eighthAfter),
+        eighthTopBefore,
+        eighthTopAfter: Math.round(eighthAfter?.getBoundingClientRect().top ?? -1),
+        bannerVisible: Boolean(banner && !banner.hidden),
+        bannerText: banner?.textContent ?? ''
+      }
+      const clean = structuredClone(snapshot)
+      clean.revision += 1
+      clean.board = clean.board.filter((p) => !p.id.startsWith('p-key-'))
+      snapshot.revision = clean.revision
+      snapshot.board = clean.board
+      listeners.get('swarm.snapshot')(clean)
+      scroller.scrollTop = 0
+      return res
+    })
+    assert(
+      keyFreeze.beforeCount === 8 && keyFreeze.afterCount === 8 && keyFreeze.eighthPreserved &&
+        Math.abs(keyFreeze.eighthTopAfter - keyFreeze.eighthTopBefore) <= 1 &&
+        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息'),
+      `key-mode 8-item scroll freeze failed: ${JSON.stringify(keyFreeze)}`
+    )
+    await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'restore all mode' })
   }
 
   await page.click('#tab-members', { label: 'open Members & Worktrees tab' })
@@ -434,6 +544,48 @@ for (const theme of ['light', 'dark']) {
     !drawerClosedAudit.openClass && drawerClosedAudit.focusRestored,
     `840px Esc close & focus restoration failed (${theme}): ${JSON.stringify(drawerClosedAudit)}`
   )
+
+  if (theme === 'light') {
+    await page.click('#tab-members', { label: 'test 840px members drawer Esc focus restore after status snapshot' })
+    await page.waitForSelector('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]')
+    await page.click('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]', { label: 'open drawer from worktree card' })
+    await page.evaluate(() => window.pushStatusOnlySnapshot())
+    await page.press('body', 'Escape')
+    const memberFocusAfterPush = await page.evaluate(() => {
+      const expected = document.querySelector('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]')
+      return {
+        openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+        focusRestored: document.activeElement === expected,
+        activeTag: document.activeElement?.tagName ?? ''
+      }
+    })
+    assert(
+      !memberFocusAfterPush.openClass && memberFocusAfterPush.focusRestored,
+      `840px members drawer focus lost after status snapshot: ${JSON.stringify(memberFocusAfterPush)}`
+    )
+
+    const nonPstackCanvasNotice = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const nonPstack = structuredClone(snapshot)
+      nonPstack.revision += 1
+      nonPstack.availability = 'non-pstack'
+      nonPstack.orchestration = 'unknown'
+      nonPstack.metrics = 'unknown'
+      nonPstack.runs = []
+      nonPstack.selectedRun = null
+      nonPstack.slices = []
+      snapshot.revision = nonPstack.revision
+      listeners.get('swarm.snapshot')(nonPstack)
+      const notice = document.querySelector('#source-notice')
+      const res = { hidden: Boolean(notice?.hidden), text: notice?.textContent ?? '' }
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return res
+    })
+    assert(nonPstackCanvasNotice.hidden && !nonPstackCanvasNotice.text,
+      `canvas non-pstack must not show source warning: ${JSON.stringify(nonPstackCanvasNotice)}`)
+  }
 
   await setViewport(700, 860)
   await assertCleanLayout(`canvas-700-${theme}`)

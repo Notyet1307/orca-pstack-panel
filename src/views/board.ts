@@ -44,6 +44,7 @@ export type BoardMount = {
   postCache: Map<string, CachedPost>
   knownPostIds: Set<string>
   pendingNewIds: Set<string>
+  renderedOrderIds: string[]
   initialized: boolean
   situationSig: string
   filterSig: string
@@ -99,15 +100,20 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   const situation = pickPrimarySituation(ctx.snapshot)
   const taskFilter = ctx.boardTaskFilter
   const filteredTask = taskFilter ? ctx.snapshot.tasks.find((t) => t.id === taskFilter.id) ?? null : null
+  const filteredTaskBadge = filteredTask ? taskStateBadge(filteredTask) : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
-  const showTaskBanner = Boolean(taskFilter && filteredTask && taskStateBadge(filteredTask).kind !== 'blocked')
+  const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked')
 
   const nextSig = JSON.stringify({
     showTaskBanner,
     taskId: filteredTask?.id ?? null,
     taskState: filteredTask?.state ?? null,
     taskTitle: filteredTask?.title ?? null,
+    taskSummary: filteredTask?.summary ?? null,
+    taskCompletedAt: filteredTask?.completedAt ?? null,
+    taskBadgeLabel: filteredTaskBadge?.label ?? null,
+    taskBadgeTone: filteredTaskBadge?.tone ?? null,
     primaryIsBlocking,
     kind: situation.kind,
     tone: situation.tone,
@@ -362,13 +368,15 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
 
   const filterHost = element('div', undefined, 'filter-host')
 
+  const newPostsAnchor = element('div', undefined, 'new-posts-anchor')
   const newPostsBanner = element('button', '', 'new-posts-banner')
   newPostsBanner.type = 'button'
   newPostsBanner.hidden = true
+  newPostsAnchor.append(newPostsBanner)
 
   const feedHost = element('div', undefined, 'board-feed')
 
-  root.append(situationHost, toolbar, filterHost, newPostsBanner, feedHost)
+  root.append(situationHost, toolbar, filterHost, newPostsAnchor, feedHost)
 
   const mount: BoardMount = {
     root,
@@ -383,6 +391,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     postCache: new Map(),
     knownPostIds: new Set(),
     pendingNewIds: new Set(),
+    renderedOrderIds: [],
     initialized: false,
     situationSig: '',
     filterSig: ''
@@ -611,26 +620,29 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
     return true
   })
 
-  if (fromUserAction || !mount.initialized) {
+  const allPostsById = new Map(allPosts.map((post) => [post.id, post]))
+  const scrolledAway = getBoardScrollTop(mount) > 40
+
+  if (fromUserAction || !mount.initialized || !scrolledAway) {
     mount.pendingNewIds.clear()
     mount.knownPostIds.clear()
     for (const post of filtered) mount.knownPostIds.add(post.id)
+    mount.renderedOrderIds = filtered.map((post) => post.id)
     mount.initialized = true
   } else {
-    const scrolledAway = getBoardScrollTop(mount) > 40
     const newlyArrived = filtered.filter((post) => !mount.knownPostIds.has(post.id))
-    if (scrolledAway && newlyArrived.length > 0) {
-      for (const post of newlyArrived) {
-        mount.pendingNewIds.add(post.id)
-        mount.knownPostIds.add(post.id)
-      }
-    } else {
-      mount.pendingNewIds.clear()
-      for (const post of filtered) mount.knownPostIds.add(post.id)
+    for (const post of newlyArrived) {
+      mount.pendingNewIds.add(post.id)
+      mount.knownPostIds.add(post.id)
     }
     const filteredIds = new Set(filtered.map((p) => p.id))
     for (const id of [...mount.pendingNewIds]) {
       if (!filteredIds.has(id)) mount.pendingNewIds.delete(id)
+    }
+    if (mount.pendingNewIds.size === 0) {
+      mount.renderedOrderIds = filtered.map((post) => post.id)
+    } else {
+      mount.renderedOrderIds = mount.renderedOrderIds.filter((id) => allPostsById.has(id))
     }
   }
 
@@ -641,8 +653,8 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, fromU
     mount.newPostsBanner.hidden = true
   }
 
-  const visiblePosts = mount.pendingNewIds.size > 0
-    ? filtered.filter((post) => !mount.pendingNewIds.has(post.id))
+  const visiblePosts = !fromUserAction && scrolledAway && mount.pendingNewIds.size > 0 && mount.renderedOrderIds.length > 0
+    ? mount.renderedOrderIds.map((id) => allPostsById.get(id)).filter((post): post is BoardPost => Boolean(post))
     : filtered
 
   if (!visiblePosts.length) {

@@ -1364,6 +1364,13 @@ export function formatHandleLabel(raw: string, memberKey: string | null, roster:
 }
 
 export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLElement | null {
+  if (
+    snapshot.availability === 'loading' ||
+    snapshot.availability === 'non-pstack' ||
+    snapshot.availability === 'no-project'
+  ) {
+    return null
+  }
   const incomplete = snapshot.availability === 'unavailable' ||
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||

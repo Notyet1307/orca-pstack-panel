@@ -44,7 +44,10 @@ import {
   sliceStatus,
   taskStateBadge
 } from './swarm-ui.ts'
+import { renderCanvasInspector } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
+import { renderSourceNotice } from './views/format.ts'
+import { renderMemberLists } from './views/members.ts'
 import { renderSidebarContent } from './views/sidebar.ts'
 
 const postFields = {
@@ -713,6 +716,8 @@ class StubDomNode {
   type = ''
   value = ''
   disabled = false
+  hidden = false
+  open = false
   dataset: Record<string, string> = {}
   attributes: Record<string, string> = {}
   childNodes: StubDomNode[] = []
@@ -760,6 +765,7 @@ function withStubDocument<T>(run: () => T): T {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const stubDoc = {
     createElement: (tag: string) => new StubDomNode(tag),
+    createElementNS: (_ns: string, tag: string) => new StubDomNode(tag),
     createTextNode: (text: string) => new StubDomNode('#text', text)
   }
   Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
@@ -798,7 +804,7 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         inspectorMode: 'default',
         inspectorSliceKey: null,
         inspectorDrawerOpen: false,
-        drawerReturnFocusEl: null,
+        drawerReturnFocus: null,
         expandedSlices: new Set(),
         expandedPosts: new Set(),
         graphMount: null,
@@ -1279,4 +1285,149 @@ test('swarm-canvas.html and panel.css enforce 3-tab workbench, 1440px shell, and
   assert.ok(css.includes('@container canvas-shell (max-width: 1179px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 959px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 719px)'))
+})
+
+test('renderSourceNotice suppresses incomplete-source warning on non-pstack, loading, and no-project states', () => {
+  withStubDocument(() => {
+    for (const availability of ['non-pstack', 'loading', 'no-project'] as const) {
+      const snap: Snapshot = {
+        ...emptySnapshot(),
+        availability,
+        orchestration: 'unknown',
+        metrics: 'unknown'
+      }
+      assert.equal(renderSourceNotice(snap, true), null, `expected no notice for ${availability}`)
+      assert.equal(renderSourceNotice(snap, false), null, `expected no full notice for ${availability}`)
+    }
+    const partialReady: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      orchestration: 'partial',
+      metrics: 'unknown'
+    }
+    const notice = renderSourceNotice(partialReady, true)
+    assert.ok(notice && notice.textContent?.includes('数据不完整'))
+  })
+})
+
+test('canvas inspector restricts focus and evidence strictly to visibleSlices of the selected run', () => {
+  withStubDocument(() => {
+    const inspector = new StubDomNode('aside')
+    const foreignSlice = mkSlice({
+      key: 's-other',
+      label: 'foreign-wt',
+      runScope: 'other',
+      failures: 3,
+      crossReview: 'fail',
+      unlockable: true
+    })
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      selectedRun: 'run-retired',
+      runs: [{ id: 'run-retired', label: '历史运行', at: 1000, retired: true }],
+      slices: [foreignSlice],
+      externalAlerts: [{ slice: 's-other', kind: 'circuit', label: 'foreign-wt', reason: 'other-run' }]
+    }
+    const ctx: SwarmViewContext = {
+      surface: 'canvas',
+      snapshot,
+      ui: initialUiState(0, 'board'),
+      contentEl: new StubDomNode('main') as unknown as HTMLElement,
+      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
+      retiredExpanded: false,
+      externalAlertsExpanded: false,
+      boardFiltersOpen: false,
+      boardHandoffMode: 'key',
+      boardQuery: '',
+      memberQuery: '',
+      boardMemberFilter: null,
+      boardTaskFilter: null,
+      boardKindFilter: 'all',
+      sidebarEvidenceSlice: null,
+      sidebarTasksExpanded: false,
+      sidebarHandoffMode: 'key',
+      inspectorMode: 'evidence',
+      inspectorSliceKey: 's-other',
+      inspectorDrawerOpen: false,
+      drawerReturnFocus: null,
+      expandedSlices: new Set(),
+      expandedPosts: new Set(),
+      graphMount: null,
+      boardMount: null,
+      membersMount: null,
+      setStatus() {},
+      dispatch() {},
+      renderActiveTab() {},
+      renderInspector() {},
+      inspectSliceEvidence() {},
+      closeInspectorDrawer() {},
+      syncSourceNotice() {},
+      async openCanvas() {}
+    }
+
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.equal(ctx.inspectorMode, 'default')
+    assert.equal(ctx.inspectorSliceKey, null)
+    assert.match(inspector.textContent, /当前运行暂无可核对工作树/)
+    assert.doesNotMatch(inspector.textContent, /申请解锁|先核对未通过原因/)
+  })
+})
+
+test('worktree folded commit summary shows newest commit hash when timeline is descending', () => {
+  withStubDocument(() => {
+    const host = new StubDomNode('div')
+    const slice = mkSlice({ key: 's-1', label: 'issue-4c', runScope: 'current' })
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      selectedRun: 'run-1',
+      slices: [slice],
+      timeline: [
+        { slice: 's-1', at: 2000, kind: 'commit', head: '2222bbbb', round: null },
+        { slice: 's-1', at: 1000, kind: 'commit', head: '1111aaaa', round: null }
+      ]
+    }
+    const ctx: SwarmViewContext = {
+      surface: 'canvas',
+      snapshot,
+      ui: initialUiState(0, 'members'),
+      contentEl: host as unknown as HTMLElement,
+      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
+      retiredExpanded: false,
+      externalAlertsExpanded: false,
+      boardFiltersOpen: false,
+      boardHandoffMode: 'key',
+      boardQuery: '',
+      memberQuery: '',
+      boardMemberFilter: null,
+      boardTaskFilter: null,
+      boardKindFilter: 'all',
+      sidebarEvidenceSlice: null,
+      sidebarTasksExpanded: false,
+      sidebarHandoffMode: 'key',
+      inspectorMode: 'default',
+      inspectorSliceKey: null,
+      inspectorDrawerOpen: false,
+      drawerReturnFocus: null,
+      expandedSlices: new Set(['s-1']),
+      expandedPosts: new Set(),
+      graphMount: null,
+      boardMount: null,
+      membersMount: null,
+      setStatus() {},
+      dispatch() {},
+      renderActiveTab() {},
+      renderInspector() {},
+      inspectSliceEvidence() {},
+      closeInspectorDrawer() {},
+      syncSourceNotice() {},
+      async openCanvas() {}
+    }
+
+    renderMemberLists(ctx, host as unknown as HTMLElement, [], [])
+    assert.match(host.textContent, /2 次提交（已折叠）/)
+    assert.match(host.textContent, /最新 2222bbbb/)
+    assert.doesNotMatch(host.textContent, /1111aaaa/)
+  })
 })

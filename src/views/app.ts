@@ -150,7 +150,15 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.inspectorMode = 'evidence'
     const openDrawer = isDrawerBreakpoint()
     if (openDrawer) {
-      ctx.drawerReturnFocusEl = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+      const el = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+      const ownerSliceKey = el && typeof el.closest === 'function'
+        ? el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null
+        : null
+      ctx.drawerReturnFocus = {
+        el,
+        action: el?.dataset.action ?? null,
+        sliceKey: ownerSliceKey
+      }
       ctx.inspectorDrawerOpen = true
     }
     renderInspector()
@@ -160,15 +168,32 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
   }
 
+  function resolveDrawerReturnFocus(target: SwarmViewContext['drawerReturnFocus']): HTMLElement | null {
+    if (!target) return null
+    if (target.el && target.el.isConnected) return target.el
+    if (target.sliceKey && target.action) {
+      const cards = document.querySelectorAll<HTMLElement>('[data-slice-key]')
+      for (const card of cards) {
+        if (card.dataset.sliceKey !== target.sliceKey) continue
+        const btn = card.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
+        if (btn) return btn
+      }
+    }
+    if (target.action) {
+      return document.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
+    }
+    return null
+  }
+
   function closeInspectorDrawer(restoreFocus = true) {
     if (!ctx.inspectorDrawerOpen) return
     ctx.inspectorDrawerOpen = false
     workbenchEl?.classList.remove('is-drawer-open')
     if (backdropEl) backdropEl.hidden = true
-    const returnEl = ctx.drawerReturnFocusEl
-    ctx.drawerReturnFocusEl = null
-    if (restoreFocus && returnEl && returnEl.isConnected) {
-      returnEl.focus()
+    const saved = ctx.drawerReturnFocus
+    ctx.drawerReturnFocus = null
+    if (restoreFocus) {
+      resolveDrawerReturnFocus(saved)?.focus()
     }
   }
 
@@ -360,7 +385,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     inspectorMode: 'default',
     inspectorSliceKey: null,
     inspectorDrawerOpen: false,
-    drawerReturnFocusEl: null,
+    drawerReturnFocus: null,
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
     graphMount: null,

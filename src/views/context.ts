@@ -7,6 +7,12 @@ import type { GraphMount } from './graph.ts'
 import type { MembersMount } from './members.ts'
 import type { SwarmSurfaceId } from './surface.ts'
 
+export type DrawerFocusTarget = {
+  el: HTMLElement | null
+  action: string | null
+  sliceKey: string | null
+}
+
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId
   snapshot: Snapshot
@@ -28,7 +34,7 @@ export type SwarmViewContext = {
   inspectorMode: 'default' | 'evidence'
   inspectorSliceKey: string | null
   inspectorDrawerOpen: boolean
-  drawerReturnFocusEl: HTMLElement | null
+  drawerReturnFocus: DrawerFocusTarget | null
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   graphMount: GraphMount | null

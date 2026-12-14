@@ -152,7 +152,9 @@ function makeMemberRow(
 function renderWorktreeEvents(ctx: SwarmViewContext, slice: Slice, events: TimelineEvent[]): HTMLElement | null {
   if (!events.length) return null
   const commits = events.filter((ev) => ev.kind === 'commit')
-  const milestones = events.filter((ev) => ev.kind !== 'commit').reverse()
+  const milestones = events
+    .filter((ev) => ev.kind !== 'commit')
+    .sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
 
   const details = element('details', undefined, 'worktree-events')
   details.open = ctx.expandedSlices.has(slice.key)
@@ -188,11 +190,12 @@ function renderWorktreeEvents(ctx: SwarmViewContext, slice: Slice, events: Timel
     list.append(li)
   }
   if (commits.length) {
-    const latestCommit = commits[commits.length - 1]
+    const sortedCommits = [...commits].sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
+    const latestCommit = sortedCommits[0]
     const li = element('li', undefined, 'worktree-event-item is-commits')
     li.append(
       element('span', `${commits.length} 次提交（已折叠）`, 'muted'),
-      element('span', latestCommit.head ?? '', 'mono muted')
+      element('span', latestCommit.head ? `最新 ${latestCommit.head}` : '', 'mono muted')
     )
     list.append(li)
   }
@@ -221,6 +224,7 @@ function renderWorktreeCard(
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
   headMain.type = 'button'
+  headMain.dataset.action = 'worktree-head-inspect'
   headMain.addEventListener('click', () => ctx.inspectSliceEvidence(slice.key, headMain))
 
   const titleRow = element('div', undefined, 'worktree-title-row')

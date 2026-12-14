@@ -2930,11 +2930,21 @@ dialog dd {
   margin-left: auto;
 }
 
-.new-posts-banner {
+.new-posts-anchor {
   position: sticky;
   top: 8px;
   z-index: 15;
-  justify-self: center;
+  height: 0;
+  margin-top: -14px;
+  overflow: visible;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  pointer-events: none;
+}
+
+.new-posts-banner {
+  pointer-events: auto;
   min-height: 30px;
   padding: 4px 14px;
   border: 1px solid var(--sw-blue-border);
@@ -2943,7 +2953,7 @@ dialog dd {
   color: var(--sw-blue-fg);
   font-size: var(--fs-sub);
   font-weight: 600;
-  box-shadow: var(--sw-shadow);
+  box-shadow: 0 4px 14px rgb(15 23 42 / 0.14);
 }
 
 .new-posts-banner:hover {
