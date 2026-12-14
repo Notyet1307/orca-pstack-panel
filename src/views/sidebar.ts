@@ -9,12 +9,17 @@ import {
   assessmentTone,
   describeReviewState,
   formatClock,
+  formatDecision,
   formatHandleLabel,
   formatOutcome,
+  formatUnlockQuota,
   nextStepSuggestion,
   pickKeyHandoffs,
   pickPrimarySituation,
+  postDetailButton,
+  renderReviewExcerpts,
   renderSourceNotice,
+  renderVerifySummary,
   resolveSliceReviewJudgment,
   sliceName,
   taskStateBadge,
@@ -123,6 +128,12 @@ function renderSidebarNow(ctx: SwarmViewContext) {
     ctx.renderActiveTab()
   })
   actions.append(inspectBtn)
+  if (targetSliceKey) {
+    const full = element('button', '在全宽画布中核对', 'sb-inline-link')
+    full.type = 'button'
+    full.addEventListener('click', () => void ctx.openCanvas({ sliceKey: targetSliceKey, tab: 'board', detail: true }))
+    actions.append(full)
+  }
   card.append(actions)
 
   if (situation.otherCount > 0 || situation.externalAlertCount > 0) {
@@ -171,11 +182,18 @@ function renderSidebarNow(ctx: SwarmViewContext) {
     const list = element('div', undefined, 'sb-task-list')
     for (const task of shown) {
       const badge = taskStateBadge(task)
-      const row = element('div', undefined, 'sb-task-row')
-      const main = element('div', undefined, 'sb-task-main')
+      const row = element('button', undefined, 'sb-task-row')
+      row.type = 'button'
+      row.dataset.taskId = task.id
+      const member = task.members.map((id) => rosterByKey.get(id)).find((item) =>
+        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))
+      row.addEventListener('click', () => void ctx.openCanvas({
+        taskId: task.id, sliceKey: member?.slice ?? null, tab: 'board', detail: false
+      }))
+      const main = element('span', undefined, 'sb-task-main')
       main.append(
-        element('div', task.title, 'sb-task-title'),
-        element('div', taskMetaLine(ctx, task.members, rosterByKey), 'sb-task-sub')
+        element('span', task.title, 'sb-task-title'),
+        element('span', taskMetaLine(ctx, task.members, rosterByKey), 'sb-task-sub')
       )
       const pill = element('span', badge.label, `sb-badge is-${badge.tone}`)
       pill.dataset.taskState = badge.kind
@@ -231,6 +249,7 @@ function renderSidebarNow(ctx: SwarmViewContext) {
       appendRefAndClock(meta, post)
       head.append(meta)
       row.append(head, element('p', postSummaryLine(post), 'sb-handoff-summary'))
+      if (post.truncated) row.append(postDetailButton(post, ctx.openPostDetail))
       list.append(row)
     }
     handoffsSection.append(list)
@@ -310,9 +329,7 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
     const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
     pill.dataset.tone = vTone
     dd.append(pill)
-    if (slice.verify === 'stale' && slice.verifyHead) {
-      dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
-    }
+    renderVerifySummary(dd, slice)
   })
 
   renderEvidenceRow(dl, '独立终审', (dd) => {
@@ -323,6 +340,7 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
     if (judgment.note) {
       dd.append(element('p', judgment.note, 'evidence-note'))
     }
+    renderReviewExcerpts(dd, ctx.snapshot, slice)
   })
 
   renderEvidenceRow(dl, '熔断与额度', (dd) => {
@@ -331,10 +349,7 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
       : slice.failuresLowerBound !== null
         ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
         : '失败计数未知'
-    const quotaPart = slice.unlocksUsed !== null
-      ? `已用解锁 ${slice.unlocksUsed} / ${slice.unlockLimit} 次`
-      : `解锁上限 ${slice.unlockLimit} 次`
-    dd.textContent = `${failPart} · ${quotaPart}`
+    dd.textContent = `${failPart} · ${formatUnlockQuota(slice)}`
   })
 
   renderEvidenceRow(dl, '下一步', (dd) => {
@@ -343,14 +358,25 @@ function renderSidebarEvidence(ctx: SwarmViewContext) {
 
   card.append(dl)
 
+  const decisions = ctx.snapshot.decisions.filter((row) => row.slice === slice.key).slice(0, 5)
+  if (decisions.length) {
+    const list = element('ul', undefined, 'tsv-list')
+    for (const row of decisions) list.append(element('li', formatDecision(row)))
+    card.append(element('h3', '决策记录', 'sb-heading'), list)
+  }
   const actions = element('div', undefined, 'evidence-actions')
-  if (slice.unlockable) {
-    actions.append(ctx.unlock.offer(slice.key, slice.label))
+  const unlock = ctx.unlock.offer(slice)
+  if (unlock) actions.append(unlock)
+  if (slice.reportRef) {
+    const report = element('button', '打开终审报告', 'situation-btn')
+    report.type = 'button'
+    report.addEventListener('click', () => void ctx.openReport(slice.key))
+    actions.append(report)
   }
   const fullBtn = element('button', '在全宽画布中核对 →', 'sb-canvas-btn')
   fullBtn.type = 'button'
   fullBtn.disabled = ctx.snapshot.availability !== 'ready'
-  fullBtn.addEventListener('click', () => void ctx.openCanvas())
+  fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey: slice.key, tab: 'board', detail: true }))
   actions.append(fullBtn)
   card.append(actions)
 
@@ -470,7 +496,7 @@ function renderSidebarHandoffs(ctx: SwarmViewContext) {
     }
 
     if (post.truncated) {
-      article.append(element('span', '仅载入片段', 'truncated-tag'))
+      article.append(postDetailButton(post, ctx.openPostDetail))
     }
 
     feed.append(article)

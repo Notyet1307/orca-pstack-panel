@@ -19,7 +19,7 @@ import {
   taskOutcome
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
-import { emptySnapshot } from './protocol.ts'
+import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
@@ -54,6 +54,7 @@ const postFields = {
   kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
 }
 const sliceFields = {
+  ...emptyEvidence(),
   runScope: 'project' as const, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: null, unlockLimit: 2
 }
 
@@ -251,7 +252,7 @@ test('describeReviewState maps all 12 review states plus CIRCUIT_ACK with exact 
 
   for (const c of cases) {
     const res = describeReviewState(c.input)
-    assert.equal(res.tone, c.tone, `Tone mismatch for ${c.input.status}/${c.input.verdict ?? ''}`)
+    assert.equal(res.tone, c.tone, `Tone mismatch for ${c.input.status}`)
     assert.equal(res.countsForBreaker, c.breaker, `Breaker flag mismatch for ${c.input.status}`)
     assert.equal(res.isVoid, c.isVoid, `Void flag mismatch for ${c.input.status}`)
     if (c.isVoid) {
@@ -823,7 +824,9 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         openInspectorDefault() {},
         closeInspectorDrawer() {},
         syncSourceNotice() {},
-        async openCanvas() {}
+        async openCanvas() {},
+        async openReport() {},
+        async openPostDetail() {}
       }
     }
 
@@ -851,6 +854,39 @@ async function withAuditFixture(run: (root: string) => Promise<void>) {
     await rm(root, { recursive: true, force: true })
   }
 }
+
+test('sidebar evidence shows the first available bound failure detail and structured L3 checks', () => {
+  const at = Date.now()
+  const slice = mkSlice({
+    tier: 'L3', verify: 'pass', crossReview: 'pass', reportRef: { head: 'a'.repeat(40), reviewId: 'a1b2c3d4e5f6' },
+    verifySummary: { name: '面板测试', exitCode: 0, durationMs: 12, head: 'abcdef01' },
+    implicitDecisions: ['保留换行'], notCovered: ['桌面通道'],
+    independentVerification: { kind: 'env-blocked', summary: '无桌面' }, diffScope: { added: 10, files: 2 }
+  })
+  const reviewPost: BoardPost = {
+    ...postFields, id: 'review-post', sequence: 5, at, type: 'worker_done', subject: '审查回报',
+    body: '首句是阻塞原因。第二句不显示。', from: '@reviewer', to: '@main',
+    member: null, recipient: null, taskId: null, dispatchId: null, outcome: null
+  }
+  const base = {
+    ...emptySnapshot(), availability: 'ready' as const, board: [reviewPost],
+    decisions: [{ slice: slice.key, at, phase: 'design', decision: '保留记录', why: '追溯', result: '通过' }]
+  }
+  const evidence = (overrides: Partial<Slice> = {}) =>
+    renderSidebarViews({ ...base, slices: [{ ...slice, ...overrides }] }, slice.key).evidenceText
+  assert.match(evidence(), /面板测试 · 退出码 0 · 耗时 12 ms · 匹配 HEAD abcdef01/)
+  assert.match(evidence(), /隐含决策保留换行.*未覆盖项桌面通道.*独立验证 · 环境受阻 · 无桌面/)
+  assert.match(evidence(), /新增 10 行 · 2 个文件.*设计 · 保留记录 · 追溯 · 通过.*打开终审报告/)
+  const failed = {
+    crossReview: 'fail', report: { verdict: 'fail', independent: false, decisions: false, gaps: false },
+    reviewMessageId: reviewPost.id, reportRef: null
+  } as const
+  assert.match(evidence({ ...failed, blockingFindings: ['<script>惰性文本</script>'] }), /阻塞项<script>惰性文本<\/script>/)
+  assert.doesNotMatch(evidence({ ...failed, blockingFindings: ['阻塞证据'] }), /#5|打开终审报告/)
+  assert.match(evidence(failed), /#5 · 首句是阻塞原因。/)
+  assert.doesNotMatch(evidence(failed), /第二句不显示/)
+  assert.match(evidence({ ...failed, reviewMessageId: 'other' }), /已知：报告结论为 FAIL；缺：阻塞项摘要/)
+})
 
 test('three-step review lifecycle keeps primary card, sidebar home, evidence view, and handoff history consistent', () => withAuditFixture(async (root) => {
   const head = 'e5fbf75b51af18d978107b34adaed977437ddcc1'
@@ -921,6 +957,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
     )
     const slice: Slice = {
       ...ev,
+      reviewMessageId: null,
       key: 'child',
       label: 'issue-4b',
       head: short8,
@@ -1064,6 +1101,7 @@ test('re-signing verify receipt on same HEAD invalidates prior PASS receipt with
 
   const slice: Slice = {
     ...ev,
+    reviewMessageId: null,
     key: 'child',
     label: 'issue-4b',
     head: short8,
@@ -1367,9 +1405,12 @@ test('canvas inspector restricts focus and evidence strictly to visibleSlices of
       renderActiveTab() {},
       renderInspector() {},
       inspectSliceEvidence() {},
+      openInspectorDefault() {},
       closeInspectorDrawer() {},
       syncSourceNotice() {},
-      async openCanvas() {}
+      async openCanvas() {},
+      async openReport() {},
+      async openPostDetail() {}
     }
 
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
@@ -1437,9 +1478,12 @@ test('worktree folded commit summary shows newest commit hash when timeline is d
       renderActiveTab() {},
       renderInspector() {},
       inspectSliceEvidence() {},
+      openInspectorDefault() {},
       closeInspectorDrawer() {},
       syncSourceNotice() {},
-      async openCanvas() {}
+      async openCanvas() {},
+      async openReport() {},
+      async openPostDetail() {}
     }
 
     renderMemberLists(ctx, host as unknown as HTMLElement, [], [])

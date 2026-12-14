@@ -20,7 +20,15 @@ export type WorktreeView = {
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
 }
 type Key = (value: string) => string
-type Post = BoardPost & { thread: string }
+type Post = BoardPost & { thread: string; source?: InboxPostSource }
+export type InboxPostSource = {
+  runId: string
+  sequence: number
+  body: unknown
+  role: (value: string) => string
+  rows: Record<string, unknown>[]
+  recheck: (rows: Record<string, unknown>[], sequence: number) => InboxPostSource | undefined
+}
 
 function effectiveRole(member: MemberObservation, trees: Map<string, WorktreeView>): Role {
   if (trees.get(member.workspace)?.reviewDispatches?.has(member.dispatch)) return 'reviewer'
@@ -81,6 +89,8 @@ function inboxPosts(
   const onRun = (endpoint: string, taskScoped: boolean) => !run.foreignHandles.has(endpoint) &&
     (endpoint === run.coordinator || ((run.exclusive || taskScoped) && endpoint === `run:${run.id}`) ||
       (run.exclusive && (endpoint === 'system' || endpoint === 'orca')))
+  const recheck: InboxPostSource['recheck'] = (rows, sequence) =>
+    inboxPosts(run, rows, taskIds, trees, key).find((post) => post.sequence === sequence)?.source
 
   return rows.flatMap((row) => {
     const { sequence } = row
@@ -113,6 +123,7 @@ function inboxPosts(
       outcome: publicLabel(payload.outcome, '') || null,
       kind: 'inbox', truncated: subject.truncated || body.truncated, reasonCode: null,
       round: null, sliceKey: null, head: null, tamperKind: null, unlock: null,
+      source: typeof row.body === 'string' ? { runId: run.id, sequence, body: row.body, role, rows, recheck } : undefined,
       thread: key(`thread:${run.id}:${thread}`)
     }]
   })
@@ -210,7 +221,8 @@ function taskResultSummary(value: unknown): string {
 
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
-  inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean
+  inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
+  detailSources?: Map<string, InboxPostSource>
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
@@ -291,11 +303,12 @@ export function swarmView(
   posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, roster, key))
   const recent = posts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)).slice(0, MAX_POSTS)
   const threads = new Map<string, SwarmView['threads'][number]>()
-  for (const { thread, ...post } of recent) {
+  for (const { thread, source, ...post } of recent) {
     const grouped = threads.get(thread) ?? { id: thread, subject: post.subject, posts: [] }
     grouped.posts.push(post.id)
     threads.set(thread, grouped)
     view.board.push(post)
+    if (source && post.truncated) detailSources?.set(post.id, source)
   }
   const important = new Set(recent.flatMap(({ member, recipient }) => [member, recipient]).filter(Boolean))
   view.roster = [...roster.values()].sort((a, b) => Number(important.has(b.key)) - Number(important.has(a.key))).slice(0, MAX_ROSTER)

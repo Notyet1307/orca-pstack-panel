@@ -3,7 +3,7 @@ import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { circuitFailures, parseMetrics } from './evidence.ts'
+import { circuitFailures, countUnlocks, parseMetrics } from './evidence.ts'
 import { canonicalDirectory, cliEnvironment, gitHash, json, readFile, within } from './local.ts'
 import { CIRCUIT_LIMIT, isSwarmSurface, unlockReason } from './protocol.ts'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
@@ -95,7 +95,7 @@ export async function unlockMetrics(home: string, path: string, target: string) 
   const rows = metrics.rows.filter((row) => aliases.get(String(row.repo).trim()))
     .map((row) => ({ ...row, repo: target }))
   return {
-    rows, digest: digest(rows),
+    rows, digest: digest(rows), unlocksUsed: countUnlocks(rows),
     failures: circuitFailures({ rows, state: 'available' }, target) ?? 0
   }
 }

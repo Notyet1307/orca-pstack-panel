@@ -19,6 +19,7 @@ import {
   pickKeyHandoffs,
   pickPrimarySituation,
   postMatchesMemberFilter,
+  postDetailButton,
   postReference,
   reconcileKeyedChildren,
   taskStateBadge,
@@ -311,7 +312,7 @@ function renderPostContent(
   }
 
   if (post.truncated) {
-    right.append(element('span', '仅载入片段', 'truncated-tag'))
+    right.append(postDetailButton(post, ctx.openPostDetail))
   }
 
   article.append(right)

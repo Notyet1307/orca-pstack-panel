@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { publicLabel, redact } from './redaction.ts'
+import { publicLabel, redact, redactText } from './redaction.ts'
 
 test('sensitive inbox and evidence text is removed before byte truncation', () => {
   const samples = [
@@ -25,4 +25,24 @@ test('sensitive inbox and evidence text is removed before byte truncation', () =
   assert.ok(Buffer.byteLength(redact('阶段'.repeat(24), 11)) <= 11)
   assert.equal(publicLabel('gpt-6.2-sol', ''), 'gpt-6.2-sol')
   assert.equal(publicLabel('ap1-fixture', 'member'), 'member')
+})
+
+test('absolute local paths are scrubbed at both excerpt and inbox-detail budgets', () => {
+  const paths = [
+    '/Users/sample/project', '/home/sample/project', '/private/sample/file', '/tmp/sample/file',
+    '/var/sample/file', '/Volumes/sample/file', '/opt/sample/file', '/srv/sample/file',
+    'file:///var/sample/file', '"/tmp/Sample Folder/sub/file"'
+  ]
+  const raw = paths.map((path) => '- ' + path).join('\r\n') + '\r\nBearer fixture-value\r\norca_session_id:fixture'
+  for (const max of [384, 8192]) {
+    const { text, truncated } = redactText(raw, max, () => '@reviewer')
+    assert.equal(truncated, false)
+    assert.ok(paths.every((path) => !text.includes(path)))
+    assert.doesNotMatch(text, /sample|fixture|\/(?:Users|home|private|tmp|var|Volumes|opt|srv)\//i)
+    assert.match(text, /\n- /)
+    assert.match(text, /@reviewer$/)
+  }
+  assert.equal(redact('src/views/format.ts ../tests ~/ops', 80), 'src/views/format.ts ../tests ~/ops')
+  assert.equal(redact('核对/tmp/sample/file。', 80), '核对[本机路径]。')
+  assert.equal(redact('</tmp/sample/file> <script>样例</script>', 80), '<[本机路径]> <script>样例</script>')
 })
