@@ -204,8 +204,7 @@ export function resolveEffectiveTaskState(
   if (taskSlices.size > 0 && taskTime !== null) {
     const hasLaterRescue = tasks.some((other) => {
       if (other.id === task.id) return false
-      const otherKind = taskStateBadge(other).kind
-      if (otherKind !== 'reported' && otherKind !== 'active') return false
+      if (taskStateBadge(other).kind !== 'reported') return false
       const otherTime = taskTimestamp(other)
       if (otherTime === null || otherTime <= taskTime) return false
       return other.members.some((id) => {

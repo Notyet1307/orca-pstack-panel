@@ -1556,10 +1556,30 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
   }
   assert.deepEqual(
     resolveEffectiveTaskState(activeRescueSnapshot.tasks[1], activeRescueSnapshot.tasks, activeRescueSnapshot.roster),
+    { label: '受阻', tone: 'danger', kind: 'blocked' }
+  )
+  assert.equal(pickPrimarySituation(activeRescueSnapshot, now + 60_000).kind, 'blocked')
+  assert.deepEqual(headerStatus(activeRescueSnapshot), { text: '受阻', tone: 'danger' })
+
+  const completedRescueActiveTree: Snapshot = {
+    ...activeRescueSnapshot,
+    roster: [
+      activeRescueSnapshot.roster[0],
+      activeRescueSnapshot.roster[1],
+      { ...activeRescueSnapshot.roster[2], state: 'done', retired: false }
+    ],
+    tasks: [
+      activeRescueSnapshot.tasks[0],
+      activeRescueSnapshot.tasks[1],
+      { id: 't-4b-rescue', title: '救援完成交付', summary: '已修复', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
+    ]
+  }
+  assert.deepEqual(
+    resolveEffectiveTaskState(completedRescueActiveTree.tasks[1], completedRescueActiveTree.tasks, completedRescueActiveTree.roster),
     { label: '已替代', tone: 'neutral', kind: 'superseded' }
   )
-  assert.equal(pickPrimarySituation(activeRescueSnapshot, now + 60_000).kind, 'active')
-  assert.deepEqual(headerStatus(activeRescueSnapshot), { text: '进行中', tone: 'active' })
+  assert.equal(pickPrimarySituation(completedRescueActiveTree, now + 60_000).kind, 'retired')
+  assert.deepEqual(headerStatus(completedRescueActiveTree), { text: '已结束', tone: 'neutral' })
 
   const archivedOnlySnapshot: Snapshot = {
     ...rescuedSnapshot,
