@@ -727,6 +727,7 @@ class StubDomNode {
   attributes: Record<string, string> = {}
   childNodes: StubDomNode[] = []
   parentNode: StubDomNode | null = null
+  listeners = new Map<string, Array<() => void>>()
   private ownText = ''
 
   constructor(tagName: string, text = '') {
@@ -813,8 +814,15 @@ class StubDomNode {
     this.append(...children)
   }
 
-  addEventListener() {}
+  addEventListener(type: string, fn: () => void) {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
   removeEventListener() {}
+  click() {
+    for (const fn of this.listeners.get('click') ?? []) fn()
+  }
 
   contains(other: StubDomNode): boolean {
     if (other === this) return true
@@ -1612,5 +1620,66 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     })
     renderCanvasInspector(evCtx, evInspector as unknown as HTMLElement, null, null)
     assert.match(evInspector.textContent, /在全宽画布中核对 →/)
+  })
+})
+
+test('situation strip never attributes an unowned failed task to another visible worktree and routes click to task list', () => {
+  const now = Date.UTC(2026, 11, 14, 11, 0, 0)
+  const apiSlice = mkSlice({ key: 's-api', label: 'api', stage: 1, runScope: 'current' })
+  const webSlice = mkSlice({ key: 's-web', label: 'web', stage: 1, runScope: 'current' })
+  const orphanBlockedSnapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-live', label: '并发运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [apiSlice, webSlice],
+    roster: [
+      { key: 'm-api', slice: 's-api', label: 'api', role: 'implementer', engine: 'codex', model: null, state: 'working', since: now, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-api', title: '构建 API', summary: '', state: 'running', members: ['m-api'], dependsOn: [], at: now, completedAt: null },
+      { id: 't-web', title: '编译 Web', summary: '类型报错', state: 'failed', members: [], dependsOn: [], at: now, completedAt: now }
+    ]
+  }
+
+  withStubDocument(() => {
+    const strip = new StubDomNode('div')
+    const inspectedSlices: Array<string | null> = []
+    let defaultOpened = 0
+    const ctx = makeStubCtx(orphanBlockedSnapshot, {
+      inspectSliceEvidence(sliceKey) { inspectedSlices.push(sliceKey) },
+      openInspectorDefault() { defaultOpened += 1 }
+    })
+
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    assert.match(strip.textContent, /受阻/)
+    assert.match(strip.textContent, /并发运行/)
+    assert.match(strip.textContent, /派工受阻：编译 Web/)
+    assert.doesNotMatch(strip.textContent, /api/)
+    const stripBtn = strip.childNodes.at(-1)!
+    assert.equal(stripBtn.textContent, '查看派工')
+    stripBtn.click()
+    assert.equal(defaultOpened, 1)
+    assert.deepEqual(inspectedSlices, [])
+
+    const ownedBlockedSnapshot: Snapshot = {
+      ...orphanBlockedSnapshot,
+      roster: [
+        ...orphanBlockedSnapshot.roster,
+        { key: 'm-web', slice: 's-web', label: 'web', role: 'implementer', engine: 'antigravity', model: null, state: 'done', since: now, retired: false, jump: null }
+      ],
+      tasks: [
+        orphanBlockedSnapshot.tasks[0],
+        { ...orphanBlockedSnapshot.tasks[1], members: ['m-web'] }
+      ]
+    }
+    ctx.snapshot = ownedBlockedSnapshot
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    assert.match(strip.textContent, /web/)
+    assert.equal(stripBtn.textContent, '核对证据')
+    stripBtn.click()
+    assert.equal(defaultOpened, 1)
+    assert.deepEqual(inspectedSlices, ['s-web'])
   })
 })

@@ -19,6 +19,7 @@ import {
   renderReviewExcerpts,
   renderVerifySummary,
   resolveEffectiveTaskState,
+  resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
   sliceName,
   sliceReviewHistory,
@@ -601,10 +602,7 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   stripEl.hidden = false
   const situation = pickPrimarySituation(ctx.snapshot)
   const pill = headerStatus(ctx.snapshot)
-  const slices = visibleSlices(ctx.snapshot)
-  const slice = (situation.slice && slices.some((s) => s.key === situation.slice!.key) ? situation.slice : null) ??
-    slices[0] ??
-    null
+  const slice = resolveSituationTargetSlice(ctx.snapshot, situation)
   const sliceKey = slice?.key ?? null
   const worktreeLabel = slice?.label ??
     (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??

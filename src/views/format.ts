@@ -972,6 +972,16 @@ function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   return out
 }
 
+export function resolveSituationTargetSlice(snapshot: Snapshot, situation: PrimarySituation): Slice | null {
+  const slices = visibleSlices(snapshot)
+  const owned = situation.slice && slices.some((s) => s.key === situation.slice!.key)
+    ? situation.slice
+    : null
+  if (owned) return owned
+  const strictOwnership = situation.kind !== 'idle' && situation.kind !== 'retired'
+  return strictOwnership ? null : (slices[0] ?? null)
+}
+
 export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): PrimarySituation {
   const posts = newestBoard(snapshot)
   const pending = buildPendingCandidates(snapshot)
@@ -1185,8 +1195,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
     const blockedTask = blockedTasks[0] ?? null
     const taskOwner = resolveOwnerForTask(blockedTask)
-    const ownerMember = taskOwner.member ?? blockedMembers[0] ?? null
-    const targetSlice = taskOwner.slice ?? resolveSliceForMember(ownerMember)
+    const ownerMember = blockedTask ? taskOwner.member : (blockedMembers[0] ?? null)
+    const targetSlice = blockedTask ? taskOwner.slice : resolveSliceForMember(ownerMember)
     const blockedPost = (blockedTask ? posts.find((p) => p.taskId === blockedTask.id) : null) ??
       (ownerMember ? posts.find((p) => p.member === ownerMember.key || p.recipient === ownerMember.key) : null) ??
       null
@@ -1221,10 +1231,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
     const activeTask = activeTasks[0] ?? null
     const activeOwner = resolveOwnerForTask(activeTask)
-    const primarySlice = activeOwner.slice ??
-      resolveSliceForMember(workingMembers[0]) ??
-      activeSlices[0] ??
-      null
+    const primarySlice = activeTask
+      ? activeOwner.slice
+      : (resolveSliceForMember(workingMembers[0]) ?? activeSlices[0] ?? null)
     const latestPost = posts[0] ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`

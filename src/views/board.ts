@@ -23,6 +23,7 @@ import {
   postReference,
   reconcileKeyedChildren,
   resolveEffectiveTaskState,
+  resolveSituationTargetSlice,
   visibleSlices
 } from './format.ts'
 import type { BoardMemberFilter } from './format.ts'
@@ -223,10 +224,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   }
   if (metaRow.childNodes.length > 0) main.append(metaRow)
 
-  const strictOwnership = situation.kind !== 'idle' && situation.kind !== 'retired'
-  const targetSliceKey = strictOwnership
-    ? (situation.slice?.key ?? null)
-    : (situation.slice?.key ?? visibleSlices(ctx.snapshot)[0]?.key ?? null)
+  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
 
   const actions = element('div', undefined, 'canvas-situation-actions')
   const inspectBtn = element('button', '核对证据', 'primary-btn')
