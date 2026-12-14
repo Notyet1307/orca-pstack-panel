@@ -48,10 +48,10 @@ export type UiAction =
   | { type: 'unlockSubmit' }
   | { type: 'unlockSettled' }
 
-export function initialUiState(postCount = 0): UiState {
+export function initialUiState(postCount = 0, defaultTab: TabId = 'overview'): UiState {
   const safeCount = Math.max(0, Math.floor(postCount))
   return {
-    tab: 'overview',
+    tab: defaultTab,
     playback: 'live',
     cursor: safeCount,
     postCount: safeCount,
@@ -359,8 +359,44 @@ function placeRow(row: GraphSceneNode[], canvasWidth: number, y: number, gap: nu
   }
 }
 
+function resolveGraphEndpoint(
+  memberKey: string | null,
+  handleStr: string,
+  roster: readonly RosterMember[],
+  byKey: Map<string, RosterMember>,
+  mainNode: RosterMember | undefined
+): string | null {
+  if (memberKey && byKey.has(memberKey)) return memberKey
+  const normalized = handleStr.replace(/^@/, '').toLowerCase()
+  if ((normalized === 'main' || normalized === 'coordinator') && mainNode) return mainNode.key
+  for (const member of roster) {
+    if (member.role === normalized || displayHandle(member).toLowerCase() === normalized) return member.key
+  }
+  return null
+}
+
+export function graphHandoffPosts(snapshot: Snapshot): BoardPost[] {
+  const roster = normalizedRoster(snapshot)
+  const byKey = new Map(roster.map((m) => [m.key, m]))
+  const mainNode = roster.find((m) => m.role === 'main')
+  return chronologicalBoard(snapshot).filter((post) => {
+    if (post.kind !== 'inbox') return false
+    const fromId = resolveGraphEndpoint(post.member, post.from, roster, byKey, mainNode)
+    if (!fromId) return false
+    if (isBroadcastTarget(post.to)) return true
+    const toId = resolveGraphEndpoint(post.recipient, post.to, roster, byKey, mainNode)
+    return Boolean(toId && toId !== fromId)
+  })
+}
+
+export function graphTimelinePosts(snapshot: Snapshot): { id: string; offsetMs: number }[] {
+  const posts = graphHandoffPosts(snapshot)
+  const firstAt = posts[0]?.at ?? 0
+  return posts.map((post) => ({ id: post.id, offsetMs: Math.max(0, post.at - firstAt) }))
+}
+
 export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene {
-  const posts = chronologicalBoard(snapshot)
+  const posts = graphHandoffPosts(snapshot)
   const totalPostCount = posts.length
   const visibleCount = Math.max(0, Math.min(totalPostCount, state.cursor))
   const visiblePosts = posts.slice(0, visibleCount)
@@ -368,16 +404,7 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
   const roster = normalizedRoster(snapshot)
   const byKey = new Map(roster.map((m) => [m.key, m]))
   const mainNode = roster.find((m) => m.role === 'main')
-
-  const resolveEndpoint = (memberKey: string | null, handleStr: string): string | null => {
-    if (memberKey && byKey.has(memberKey)) return memberKey
-    const normalized = handleStr.replace(/^@/, '').toLowerCase()
-    if ((normalized === 'main' || normalized === 'coordinator') && mainNode) return mainNode.key
-    for (const member of roster) {
-      if (member.role === normalized || displayHandle(member).toLowerCase() === normalized) return member.key
-    }
-    return null
-  }
+  const spanMs = posts.length >= 2 ? Math.max(0, posts[posts.length - 1].at - posts[0].at) : 0
 
   const activeNodeIds = new Set<string>()
   const mentionCounts = new Map<string, { from: string; to: string; count: number }>()
@@ -385,14 +412,14 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
   const postedWithoutMention = new Set<string>()
 
   for (const post of visiblePosts) {
-    const fromId = resolveEndpoint(post.member, post.from)
+    const fromId = resolveGraphEndpoint(post.member, post.from, roster, byKey, mainNode)
     if (!fromId) continue
     activeNodeIds.add(fromId)
     if (isBroadcastTarget(post.to)) {
       broadcastBySender.set(fromId, (broadcastBySender.get(fromId) ?? 0) + 1)
       continue
     }
-    const toId = resolveEndpoint(post.recipient, post.to)
+    const toId = resolveGraphEndpoint(post.recipient, post.to, roster, byKey, mainNode)
     if (!toId || toId === fromId) {
       postedWithoutMention.add(fromId)
       continue
@@ -543,7 +570,7 @@ export function buildGraphScene(snapshot: Snapshot, state: UiState): GraphScene 
     edges,
     visiblePostCount: visibleCount,
     totalPostCount,
-    spanMs: snapshot.graph.spanMs,
+    spanMs,
     activePostId
   }
 }

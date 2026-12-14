@@ -13,9 +13,10 @@ export type SwarmViewContext = {
   ui: UiState
   readonly contentEl: HTMLElement
   readonly unlock: ReturnType<typeof unlockConfirmation>
-  tasksExpanded: boolean
   retiredExpanded: boolean
+  externalAlertsExpanded: boolean
   boardFiltersOpen: boolean
+  boardHandoffMode: 'key' | 'all'
   boardQuery: string
   memberQuery: string
   boardMemberFilter: BoardMemberFilter | null
@@ -24,6 +25,10 @@ export type SwarmViewContext = {
   sidebarEvidenceSlice: string | null
   sidebarTasksExpanded: boolean
   sidebarHandoffMode: 'key' | 'all'
+  inspectorMode: 'default' | 'evidence'
+  inspectorSliceKey: string | null
+  inspectorDrawerOpen: boolean
+  drawerReturnFocusEl: HTMLElement | null
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   graphMount: GraphMount | null
@@ -32,6 +37,9 @@ export type SwarmViewContext = {
   setStatus(text: string): void
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
+  renderInspector(): void
+  inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null): void
+  closeInspectorDrawer(restoreFocus?: boolean): void
   syncSourceNotice(): void
   openCanvas(): Promise<void>
 }

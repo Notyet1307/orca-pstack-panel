@@ -9,29 +9,41 @@
 </head>
 <body class="swarm-canvas">
   <div class="swarm-shell">
-    <header class="swarm-header">
-      <div class="header-top">
-        <div class="header-title-wrap">
-          <h1 id="swarm-title">协作画布</h1>
-          <p id="canvas-project" class="canvas-subtitle"></p>
+    <div class="canvas-inner">
+      <header class="canvas-header">
+        <div class="canvas-breadcrumb-bar">
+          <div class="breadcrumb-trail">
+            <span id="brand-bee" class="brand-bee" aria-hidden="true"></span>
+            <span class="brand-name">Pstack Swarm</span>
+            <span class="breadcrumb-sep" aria-hidden="true">›</span>
+            <select id="project" aria-label="选择项目"></select>
+            <span class="breadcrumb-sep" aria-hidden="true">›</span>
+            <select id="run" aria-label="选择运行"></select>
+          </div>
+          <div class="breadcrumb-actions">
+            <span id="snapshot-time" class="snapshot-time mono muted"></span>
+            <button id="refresh" type="button" class="toolbar-btn">刷新</button>
+          </div>
         </div>
-        <span id="live-pill" class="status-pill is-neutral"><span class="status-dot"></span><span>空闲</span></span>
+        <div class="canvas-title-row">
+          <h1 id="swarm-title">协作画布</h1>
+          <span id="live-pill" class="status-pill is-neutral"><span class="status-dot"></span><span>空闲</span></span>
+        </div>
+      </header>
+      <div id="source-notice" class="canvas-source-notice" role="status" hidden></div>
+      <nav class="swarm-tabs" role="tablist" aria-label="视图切换">
+        <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="true" aria-controls="content">交接记录 <span id="count-board" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">成员与工作树 <span id="count-members" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-graph" data-tab="graph" aria-selected="false" aria-controls="content" tabindex="-1">关系图</button>
+      </nav>
+      <div id="feedback" role="status" class="muted" hidden></div>
+      <div id="situation-strip" class="situation-strip" hidden></div>
+      <div id="canvas-workbench" class="canvas-workbench">
+        <main id="content" class="canvas-main" role="tabpanel" aria-labelledby="tab-board" tabindex="0"></main>
+        <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
+        <aside id="inspector" class="canvas-inspector" aria-label="检查栏"></aside>
       </div>
-      <div class="header-controls">
-        <select id="project" aria-label="选择项目"></select>
-        <select id="run" aria-label="选择运行"></select>
-        <button id="refresh" type="button" class="toolbar-btn">刷新</button>
-      </div>
-    </header>
-    <nav class="swarm-tabs" role="tablist" aria-label="视图切换">
-      <button role="tab" type="button" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="content">总览</button>
-      <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">消息板 <span id="count-board" class="tab-count"></span></button>
-      <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">成员 <span id="count-members" class="tab-count"></span></button>
-      <button role="tab" type="button" id="tab-graph" data-tab="graph" aria-selected="false" aria-controls="content" tabindex="-1">关系图</button>
-    </nav>
-    <div id="feedback" role="status" class="muted" hidden></div>
-    <aside id="alerts" aria-label="待处理事项" hidden></aside>
-    <main id="content" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></main>
+    </div>
   </div>
   <dialog id="unlock-dialog" aria-labelledby="unlock-heading" aria-describedby="unlock-risk">
     <h2 id="unlock-heading">确认解除熔断</h2>
