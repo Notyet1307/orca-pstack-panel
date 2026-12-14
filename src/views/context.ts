@@ -21,6 +21,9 @@ export type SwarmViewContext = {
   boardMemberFilter: BoardMemberFilter | null
   boardTaskFilter: { id: string; label: string } | null
   boardKindFilter: BoardKindFilter
+  sidebarEvidenceSlice: string | null
+  sidebarTasksExpanded: boolean
+  sidebarHandoffMode: 'key' | 'all'
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   graphMount: GraphMount | null
@@ -30,4 +33,5 @@ export type SwarmViewContext = {
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
   syncSourceNotice(): void
+  openCanvas(): Promise<void>
 }

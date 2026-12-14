@@ -4,33 +4,36 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Pstack Swarm</title>
+  <title>协作总览</title>
   <link rel="stylesheet" href="./panel.css">
 </head>
 <body class="swarm-sidebar">
   <div class="swarm-shell">
-    <header class="swarm-header">
-      <div class="header-top">
-        <div class="header-title-wrap">
-          <h1 id="swarm-title">Pstack Swarm</h1>
-        </div>
-        <span id="live-pill" class="status-pill"><span class="status-dot"></span><span>Done</span></span>
-      </div>
-      <div class="header-controls">
+    <header class="sidebar-header">
+      <div class="sidebar-bar">
         <select id="project" aria-label="选择项目"></select>
         <select id="run" aria-label="选择运行"></select>
-        <button id="refresh" type="button" class="toolbar-btn">刷新</button>
-        <button id="open-canvas" type="button" class="primary-btn">打开全宽画布</button>
+        <button id="refresh" type="button" class="icon-tool-btn" aria-label="刷新快照" title="刷新快照">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 8A5 5 0 1 1 11.4 4.3M13 2.8V5.6H10.2"></path>
+          </svg>
+        </button>
+        <button id="open-canvas" type="button" class="icon-tool-btn" aria-label="展开全宽画布" title="展开全宽画布">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.5 2.5H13.5V6.5M6.5 13.5H2.5V9.5M13.5 2.5L9 7M2.5 13.5L7 9"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="sidebar-meta-row">
+        <span id="live-pill" class="status-pill is-neutral"><span class="status-dot"></span><span>空闲</span></span>
+        <span id="snapshot-time" class="snapshot-time mono muted"></span>
       </div>
     </header>
-    <nav class="swarm-tabs" role="tablist" aria-label="Swarm 视图">
-      <button role="tab" type="button" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="content">Overview</button>
-      <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">Board <span id="count-board" class="tab-count"></span></button>
-      <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">Members <span id="count-members" class="tab-count"></span></button>
-      <button role="tab" type="button" id="tab-graph" data-tab="graph" aria-selected="false" aria-controls="content" tabindex="-1">Graph</button>
+    <nav class="sidebar-seg" role="tablist" aria-label="侧栏视图">
+      <button role="tab" type="button" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="content">现况</button>
+      <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">交接 <span id="count-board" class="tab-count"></span></button>
     </nav>
     <div id="feedback" role="status" class="muted" hidden></div>
-    <aside id="alerts" aria-label="待处理事项" hidden></aside>
     <main id="content" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></main>
   </div>
   <dialog id="unlock-dialog" aria-labelledby="unlock-heading" aria-describedby="unlock-risk">

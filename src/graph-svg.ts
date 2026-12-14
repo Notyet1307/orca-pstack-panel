@@ -41,11 +41,11 @@ function edgePath(from: GraphSceneNode, to: GraphSceneNode, bidirectional: boole
   }
 }
 
-function statusDotColor(status: GraphSceneNode['status']): string {
-  if (status === 'working') return '#4caf50'
-  if (status === 'blocked') return '#dc2626'
-  if (status === 'waiting') return '#94a3b8'
-  return '#cbd5e1'
+function statusDotColor(status: GraphSceneNode['status'], darkTheme: boolean): string {
+  if (status === 'working') return darkTheme ? '#60a5fa' : '#2563eb'
+  if (status === 'blocked') return darkTheme ? '#f87171' : '#dc2626'
+  if (status === 'waiting') return darkTheme ? '#fbbf24' : '#b45309'
+  return darkTheme ? '#94a3b8' : '#64748b'
 }
 
 export function renderGraphSvg(
@@ -86,12 +86,12 @@ export function renderGraphSvg(
     xmlns: SVG_NS,
     viewBox: `0 0 ${scene.width} ${scene.height}`,
     role: 'img',
-    'aria-label': `Swarm 协作拓扑图：${scene.nodes.length} 个节点，${scene.edges.length} 条连线`,
+    'aria-label': `协作拓扑图：${scene.nodes.length} 个节点，${scene.edges.length} 条连线`,
     class: 'graph-svg'
   })
 
   const title = document.createElementNS(SVG_NS, 'title')
-  title.textContent = `Swarm 拓扑图（${scene.visiblePostCount}/${scene.totalPostCount} 条消息）`
+  title.textContent = `协作拓扑图（${scene.visiblePostCount} / ${scene.totalPostCount} 条消息）`
   svg.appendChild(title)
 
   const defs = svgEl('defs', {})
@@ -175,7 +175,7 @@ export function renderGraphSvg(
         y: midY + 3,
         'text-anchor': 'middle',
         fill: palette.muted,
-        'font-size': 10,
+        'font-size': 11,
         'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace'
       })
       countText.textContent = String(edge.count)
@@ -219,7 +219,7 @@ export function renderGraphSvg(
         cx: left + 33,
         cy: top + 12,
         r: 3.4,
-        fill: statusDotColor(node.status),
+        fill: statusDotColor(node.status, darkTheme),
         stroke: palette.pillBg,
         'stroke-width': 1.5
       }))
@@ -229,7 +229,7 @@ export function renderGraphSvg(
         cx: left + 14,
         cy: node.y,
         r: 4,
-        fill: node.status === 'blocked' ? '#dc2626' : node.status === 'done' ? '#4caf50' : '#64748b'
+        fill: node.status === 'blocked' ? (darkTheme ? '#f87171' : '#dc2626') : node.status === 'working' ? (darkTheme ? '#60a5fa' : '#2563eb') : (darkTheme ? '#94a3b8' : '#64748b')
       }))
       labelX = left + 25
     }
@@ -261,11 +261,11 @@ export function renderGraphSvg(
         y: node.y + 3.5,
         'text-anchor': 'middle',
         fill: palette.badgeText,
-        'font-size': 10,
+        'font-size': 11,
         'font-weight': 600,
         'font-family': 'system-ui, sans-serif'
       })
-      bText.textContent = `@all ${node.broadcastCount}`
+      bText.textContent = `广播 ${node.broadcastCount}`
       g.appendChild(bText)
     }
 

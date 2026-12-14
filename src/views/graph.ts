@@ -67,7 +67,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   seg.setAttribute('role', 'group')
   seg.setAttribute('aria-label', '拓扑视图模式')
   const segButtons = new Map<'hive' | 'mentions', HTMLButtonElement>()
-  for (const [mode, label] of [['hive', 'Hive'], ['mentions', 'Mentions']] as const) {
+  for (const [mode, label] of [['hive', '按派工'], ['mentions', '按消息']] as const) {
     const btn = element('button', label, 'seg-btn')
     btn.type = 'button'
     btn.addEventListener('click', () => ctx.dispatch({ type: 'setMode', mode }))
@@ -87,12 +87,12 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
     return { label, input }
   }
 
-  const hideSw = makeSwitch(`sw-hide-${ctx.surface}`, 'Hide inactive', (value) => ctx.dispatch({ type: 'setHideInactive', value }))
-  const expandSw = makeSwitch(`sw-expand-${ctx.surface}`, 'Expand @all', (value) => ctx.dispatch({ type: 'setExpandAll', value }))
+  const hideSw = makeSwitch(`sw-hide-${ctx.surface}`, '隐藏非活跃', (value) => ctx.dispatch({ type: 'setHideInactive', value }))
+  const expandSw = makeSwitch(`sw-expand-${ctx.surface}`, '展开全员广播', (value) => ctx.dispatch({ type: 'setExpandAll', value }))
 
   const pacingSelect = element('select', undefined, 'compact-select')
   pacingSelect.setAttribute('aria-label', '回放节奏')
-  for (const [val, text] of [['even', 'Even pacing'], ['realtime', 'Real time']] as const) {
+  for (const [val, text] of [['even', '均匀节奏'], ['realtime', '真实间隔']] as const) {
     const opt = element('option', text)
     opt.value = val
     pacingSelect.append(opt)
@@ -129,7 +129,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
 
   const exportBtn = element('button', undefined, 'export-btn')
   exportBtn.type = 'button'
-  exportBtn.append(iconSvg('M8 2.5 V10.5 M5 7.5 L8 10.5 L11 7.5 M3 13 H13', 13), element('span', 'Export SVG'))
+  exportBtn.append(iconSvg('M8 2.5 V10.5 M5 7.5 L8 10.5 L11 7.5 M3 13 H13', 13), element('span', '导出 SVG'))
   exportBtn.addEventListener('click', () => {
     if (!mount.lastSvg) return
     const xml = serializeGraphSvg(mount.lastSvg)
@@ -152,13 +152,13 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
 
   const legend = element('div', undefined, 'graph-legend')
   const item1 = element('span', undefined, 'legend-item')
-  item1.append(iconSvg('M2 8 H13 M9.5 4.5 L13 8 L9.5 11.5', 14), document.createTextNode('@mention, width = count'))
+  item1.append(iconSvg('M2 8 H13 M9.5 4.5 L13 8 L9.5 11.5', 14), document.createTextNode('定向交接，线宽表示次数'))
   const item2 = element('span', undefined, 'legend-item')
-  item2.append(element('span', undefined, 'legend-dashed-arrow'), document.createTextNode('via @all'))
+  item2.append(element('span', undefined, 'legend-dashed-arrow'), document.createTextNode('全员广播连线'))
   const item3 = element('span', undefined, 'legend-item')
-  item3.append(element('span', undefined, 'legend-dashed-pill'), document.createTextNode('posted with no mention'))
+  item3.append(element('span', undefined, 'legend-dashed-pill'), document.createTextNode('无定向对象的发言'))
   const item4 = element('span', undefined, 'legend-item')
-  item4.append(element('span', '@all 2', 'legend-all-pill'), document.createTextNode('@all posts, drawn by Expand @all'))
+  item4.append(element('span', '广播 2', 'legend-all-pill'), document.createTextNode('全员广播数，开启展开全员广播后绘制连线'))
   legend.append(item1, item2, item3, item4)
   wrap.append(legend)
 
@@ -188,12 +188,12 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
   mount.liveState.className = `graph-live ${ctx.ui.playback === 'live' ? 'is-live' : ''}`
   mount.liveState.replaceChildren(
     element('span', undefined, 'status-dot'),
-    element('span', ctx.ui.playback === 'live' ? 'Live' : ctx.ui.playback === 'playing' ? `${ctx.ui.cursor}/${ctx.ui.postCount}` : `Paused ${ctx.ui.cursor}/${ctx.ui.postCount}`)
+    element('span', ctx.ui.playback === 'live' ? '实时' : ctx.ui.playback === 'playing' ? `${ctx.ui.cursor} / ${ctx.ui.postCount}` : `已暂停 ${ctx.ui.cursor} / ${ctx.ui.postCount}`)
   )
 
   mount.stat.replaceChildren(
-    element('strong', `${scene.visiblePostCount} posts`),
-    element('span', ` over ${formatDuration(scene.spanMs)}`, 'muted')
+    element('strong', `${scene.visiblePostCount} 条消息`),
+    element('span', ` · 跨度 ${formatDuration(scene.spanMs)}`, 'muted')
   )
 
   for (const [mode, btn] of mount.segButtons) {
@@ -220,12 +220,12 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
     const selectedNode = scene.nodes.find((n) => n.id === ctx.ui.selectedNodeId)
     if (selectedNode) {
       const bar = element('div', undefined, 'selection-bar')
-      bar.append(element('span', `已选中 ${selectedNode.kind === 'member' ? `@${selectedNode.label}` : selectedNode.label}`))
-      const jumpBtn = element('button', '在 Board 中筛选', 'ghost-btn')
+      bar.append(element('span', `已选中 ${selectedNode.label}`))
+      const jumpBtn = element('button', '在消息板中筛选', 'ghost-btn')
       jumpBtn.type = 'button'
       jumpBtn.addEventListener('click', () => {
         if (selectedNode.kind === 'member') {
-          ctx.boardMemberFilter = { key: selectedNode.id, label: `@${selectedNode.label}`, isMain: selectedNode.role === 'main' }
+          ctx.boardMemberFilter = { key: selectedNode.id, label: selectedNode.label, isMain: selectedNode.role === 'main' }
           ctx.boardTaskFilter = null
           ctx.boardQuery = ''
         } else {

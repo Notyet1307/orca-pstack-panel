@@ -178,13 +178,13 @@ export function computeStepDelayMs(
 
 export function formatDuration(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000))
-  if (seconds < 60) return `${seconds}s`
+  if (seconds < 60) return `${seconds} 秒`
   const minutes = Math.floor(seconds / 60)
   const rem = seconds % 60
-  if (minutes < 60) return rem ? `${minutes}m ${rem}s` : `${minutes}m`
+  if (minutes < 60) return rem ? `${minutes} 分 ${rem} 秒` : `${minutes} 分`
   const hours = Math.floor(minutes / 60)
   const remMin = minutes % 60
-  return remMin ? `${hours}h ${remMin}m` : `${hours}h`
+  return remMin ? `${hours} 小时 ${remMin} 分` : `${hours} 小时`
 }
 
 export function chronologicalBoard(snapshot: Snapshot): BoardPost[] {
@@ -272,11 +272,11 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
 }
 
 export function displayHandle(member: Pick<RosterMember, 'role' | 'label'>): string {
-  if (member.role === 'main') return 'coordinator'
+  if (member.role === 'main') return '主管'
   const clean = member.label.replace(/^@+/, '').trim()
-  if (member.role === 'reviewer') return clean ? `${clean}-reviewer` : 'reviewer'
-  if (member.role === 'watch-pr') return 'watch-pr'
-  return clean || member.role
+  if (member.role === 'reviewer') return clean ? `${clean} · 终审` : '终审方'
+  if (member.role === 'watch-pr') return 'PR 监听'
+  return clean || '成员'
 }
 
 export type GraphSceneNode = {

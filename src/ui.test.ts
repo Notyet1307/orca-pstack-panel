@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
-import { readdir, readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { beePaletteFor, beePixels } from './bees.ts'
+import { parseMetrics, readEvidence } from './evidence.ts'
 import {
   buildGraphScene,
   chronologicalBoard,
@@ -17,7 +20,25 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptySnapshot } from './protocol.ts'
 import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
-import { headerStatus, memberStatusBadge, playbackTimerSignature, postMatchesMemberFilter, postReference, sliceStatus } from './swarm-ui.ts'
+import {
+  describeReviewState,
+  formatClock,
+  formatHandleLabel,
+  formatOutcome,
+  headerStatus,
+  memberStatusBadge,
+  nextStepSuggestion,
+  pickKeyHandoffs,
+  pickPrimarySituation,
+  playbackTimerSignature,
+  postMatchesMemberFilter,
+  postReference,
+  resolveSliceReviewJudgment,
+  sliceStatus,
+  taskStateBadge
+} from './swarm-ui.ts'
+import type { SwarmViewContext } from './views/context.ts'
+import { renderSidebarContent } from './views/sidebar.ts'
 
 const postFields = {
   kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
@@ -25,6 +46,12 @@ const postFields = {
 const sliceFields = {
   runScope: 'project' as const, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: null, unlockLimit: 2
 }
+
+const mkSlice = (overrides: Partial<Slice> = {}): Slice => ({
+  ...sliceFields, key: 's-1', label: 'issue-4b', main: false, head: 'abcdef01', tier: 'L2', stage: 2,
+  implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown',
+  decisions: 0, report: null, unlockable: false, ...overrides
+})
 
 test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
   const MAX_POSTS = 2
@@ -106,6 +133,45 @@ test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks 
   }
 })
 
+test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral states green', async () => {
+  const dir = new URL('.', import.meta.url).pathname
+  const css = await readFile(join(dir, 'panel.css'), 'utf8')
+
+  const tokenSizes = new Set<number>()
+  for (const m of css.matchAll(/--fs-(?:meta|sub|body|h|title):\s*([0-9.]+)px/g)) {
+    const size = Number(m[1])
+    assert.ok(Number.isInteger(size) && size >= 11, `Expected integer font token >= 11px, got ${m[0]}`)
+    tokenSizes.add(size)
+  }
+  assert.deepEqual([...tokenSizes].sort((a, b) => a - b), [11, 12, 13, 14, 16])
+
+  const rawFontSizes = [...css.matchAll(/font-size:\s*([0-9.]+)px/g)]
+  assert.equal(rawFontSizes.length, 0, `Found raw pixel font-size instead of --fs-* token: ${rawFontSizes.map((m) => m[0]).join(', ')}`)
+
+  const doneBlock = css.match(/\.task-icon\.is-done\s*\{[^}]+\}/)?.[0] ?? ''
+  assert.ok(doneBlock && !doneBlock.includes('--sw-green'), '.task-icon.is-done must not use green')
+
+  const memberDoneBlock = css.match(/\.member-state\.is-done[\s\S]*?\{[^}]+\}/)?.[0] ?? ''
+  assert.ok(memberDoneBlock && !memberDoneBlock.includes('--sw-green'), '.member-state.is-done must not use green')
+
+  const memberWorkingBlock = css.match(/\.member-state\.is-working\s*\{[^}]+\}/)?.[0] ?? ''
+  assert.ok(memberWorkingBlock && memberWorkingBlock.includes('--sw-blue') && !memberWorkingBlock.includes('--sw-green'), '.member-state.is-working must use blue')
+})
+
+test('HTML shell templates contain no unwhitelisted English labels', async () => {
+  const dir = new URL('.', import.meta.url).pathname
+  const allowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack'])
+  for (const file of ['panel.html', 'swarm-canvas.html']) {
+    const html = await readFile(join(dir, file), 'utf8')
+    const stripped = html
+      .replace(/<head[\s\S]*?<\/head>/i, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<[^>]+>/g, ' ')
+    const englishWords = [...stripped.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allowed.has(w))
+    assert.deepEqual(englishWords, [], `Unexpected English shell words in ${file}: ${englishWords.join(', ')}`)
+  }
+})
+
 test('safe-text keeps hostile HTML/script payloads inert while highlighting code paths', () => {
   const hostile = [
     '<img src=x onerror=alert(1)>',
@@ -134,6 +200,259 @@ test('bee sprites differentiate coordinator, sleeping state, and worker palettes
   const awake = beePixels('coordinator', { sleeping: false })
   const asleep = beePixels('coordinator', { sleeping: true })
   assert.ok(asleep.length > awake.length, 'Sleeping coordinator renders Zzz pixels')
+})
+
+test('formatClock uses 24-hour HH:mm on same day and M月D日 HH:mm across days', () => {
+  const sameDayNow = new Date(2026, 11, 14, 15, 30, 0).getTime()
+  const morning = new Date(2026, 11, 14, 9, 5, 0).getTime()
+  const afternoon = new Date(2026, 11, 14, 14, 33, 0).getTime()
+  const prevDay = new Date(2026, 11, 13, 21, 7, 0).getTime()
+
+  assert.equal(formatClock(morning, sameDayNow), '09:05')
+  assert.equal(formatClock(afternoon, sameDayNow), '14:33')
+  assert.equal(formatClock(prevDay, sameDayNow), '12月13日 21:07')
+  assert.ok(!/[AP]M/i.test(formatClock(afternoon, sameDayNow)))
+})
+
+test('describeReviewState maps all 12 review states plus CIRCUIT_ACK with exact breaker and color semantics', () => {
+  const cases = [
+    { input: { status: 'STARTED', verdict: 'PENDING' }, tone: 'active', breaker: false, isVoid: false },
+    { input: { status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL' }, tone: 'danger', breaker: true, isVoid: false },
+    { input: { status: 'REJECTED', verdict: 'MISSING_REPORT', reasonCode: 'MISSING_REPORT' }, tone: 'danger', breaker: true, isVoid: false },
+    { input: { status: 'INCOMPLETE', verdict: 'MISSING_REPORT', reasonCode: 'MISSING_REPORT' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT', reasonCode: 'MISSING_VERDICT' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'FORMAT_ERROR', verdict: 'MISSING_L3_AUDIT_LINES', reasonCode: 'MISSING_L3_AUDIT_LINES' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'TAMPERED', tamperKind: 'tree_changed' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'HEAD_MISMATCH' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'SAME_FAMILY' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'UNVERIFIED_PASS' }, tone: 'warn', breaker: false, isVoid: true },
+    { input: { status: 'VERIFIED', verdict: 'PASS' }, tone: 'pass', breaker: false, isVoid: false },
+    {
+      input: { status: 'CIRCUIT_UNLOCK', unlock: { reason: '已拆分任务范围', action: null, unlockNumber: 1, forceHuman: false }, unlockLimit: 2 },
+      tone: 'neutral', breaker: false, isVoid: false
+    },
+    {
+      input: { status: 'CIRCUIT_ACK', unlock: { reason: '主管已确认', action: 'ack', unlockNumber: 1, forceHuman: false }, unlockLimit: 2 },
+      tone: 'neutral', breaker: false, isVoid: false
+    }
+  ] as const
+
+  for (const c of cases) {
+    const res = describeReviewState(c.input)
+    assert.equal(res.tone, c.tone, `Tone mismatch for ${c.input.status}/${c.input.verdict ?? ''}`)
+    assert.equal(res.countsForBreaker, c.breaker, `Breaker flag mismatch for ${c.input.status}`)
+    assert.equal(res.isVoid, c.isVoid, `Void flag mismatch for ${c.input.status}`)
+    if (c.isVoid) {
+      assert.ok(res.detail.includes('不计入熔断'), `Void state ${c.input.status} must declare 不计入熔断`)
+    }
+  }
+
+  const tampered = describeReviewState({ status: 'TAMPERED', tamperKind: 'tree_changed' })
+  assert.ok(tampered.detail.includes('工作树文件变动'))
+
+  const unlocked = describeReviewState({
+    status: 'CIRCUIT_UNLOCK',
+    unlock: { reason: '已调整边界并补齐测试', action: null, unlockNumber: 1, forceHuman: false },
+    unlockLimit: 2
+  })
+  assert.ok(unlocked.detail.includes('1 / 2') && unlocked.detail.includes('已调整边界并补齐测试'))
+  assert.notEqual(unlocked.tone, 'pass')
+
+  const historicalPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa' })
+  assert.ok(historicalPass.detail.includes('aaaaaaaa') && !historicalPass.detail.includes('当前 HEAD'))
+
+  const stalePass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa', currentHead: 'bbbbbbbb', currentAssessment: 'stale' })
+  assert.equal(stalePass.tone, 'warn')
+  assert.ok(stalePass.detail.includes('旧提交 aaaaaaaa') && !stalePass.detail.includes('当前 HEAD 已通过'))
+
+  const invalidPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'invalid' })
+  assert.equal(invalidPass.tone, 'danger')
+  assert.ok(!invalidPass.detail.includes('当前 HEAD 已通过') && invalidPass.detail.includes('不一致'))
+
+  const currentPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'pass' })
+  assert.equal(currentPass.tone, 'pass')
+  assert.ok(currentPass.detail.includes('当前 HEAD 已通过'))
+})
+
+test('taskStateBadge and formatOutcome enforce neutral reported semantics (never green)', () => {
+  assert.deepEqual(taskStateBadge({ state: 'pending', completedAt: null }), { label: '待开始', tone: 'neutral', kind: 'pending' })
+  assert.deepEqual(taskStateBadge({ state: 'queued', completedAt: null }), { label: '待开始', tone: 'neutral', kind: 'pending' })
+  assert.deepEqual(taskStateBadge({ state: 'running', completedAt: null }), { label: '进行中', tone: 'active', kind: 'active' })
+  assert.deepEqual(taskStateBadge({ state: 'in_progress', completedAt: null }), { label: '进行中', tone: 'active', kind: 'active' })
+  assert.deepEqual(taskStateBadge({ state: 'done', completedAt: 1 }), { label: '已回报', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'completed', completedAt: 1 }), { label: '已回报', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'succeeded', completedAt: 1 }), { label: '已回报', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'failed', completedAt: 1 }), { label: '受阻', tone: 'danger', kind: 'blocked' })
+  assert.deepEqual(taskStateBadge({ state: 'blocked', completedAt: null }), { label: '受阻', tone: 'danger', kind: 'blocked' })
+  assert.deepEqual(taskStateBadge({ state: 'cancelled', completedAt: 1 }), { label: '已放弃', tone: 'neutral', kind: 'cancelled' })
+  assert.deepEqual(taskStateBadge({ state: 'abandoned', completedAt: 1 }), { label: '已放弃', tone: 'neutral', kind: 'cancelled' })
+  assert.deepEqual(taskStateBadge({ state: 'mystery', completedAt: null }), { label: '状态未知', tone: 'neutral', kind: 'unknown' })
+
+  assert.deepEqual(formatOutcome('succeeded'), { label: '成功', tone: 'neutral' })
+  assert.deepEqual(formatOutcome('failed'), { label: '失败', tone: 'danger' })
+  assert.deepEqual(formatOutcome('blocked'), { label: '受阻', tone: 'danger' })
+  assert.deepEqual(formatOutcome('PASS', { kind: 'review', type: 'VERIFIED' }), { label: '已通过', tone: 'pass' })
+  assert.deepEqual(formatOutcome('PASS', { kind: 'review', type: 'UNVERIFIED_PASS' }), { label: '待核验', tone: 'warn' })
+  assert.equal(formatHandleLabel('@main', null, []), '主管')
+  assert.equal(formatHandleLabel('@implementer', null, []), '执行方')
+})
+
+test('pickPrimarySituation follows strict 9-level priority order and counts secondary items', () => {
+  const now = new Date(2026, 11, 14, 15, 0, 0).getTime()
+  const base: Snapshot = { ...emptySnapshot(), availability: 'ready', at: now }
+
+  const circuit = mkSlice({ key: 's-circuit', label: 'wt-circuit', failures: 3, crossReview: 'fail', verify: 'pass' })
+  const reviewFail = mkSlice({ key: 's-rev', label: 'wt-rev', failures: 1, crossReview: 'fail', verify: 'pass' })
+  const verifyFail = mkSlice({ key: 's-ver', label: 'wt-ver', verify: 'fail' })
+  const stale = mkSlice({ key: 's-stale', label: 'wt-stale', head: '2222bbbb', verify: 'stale', verifyHead: '1111aaaa' })
+  const gate1 = mkSlice({ key: 's-g1', label: 'wt-g1', tier: 'L3', stage: 0 })
+  const gate2 = mkSlice({ key: 's-g2', label: 'wt-g2', stage: 5, verify: 'pass', crossReview: 'pass' })
+
+  const all = pickPrimarySituation({
+    ...base,
+    slices: [gate2, gate1, stale, verifyFail, reviewFail, circuit],
+    externalAlerts: [{ slice: 'ext', kind: 'gate2', label: 'other-wt', reason: 'other-run' }]
+  }, now)
+  assert.equal(all.kind, 'circuit')
+  assert.equal(all.tone, 'danger')
+  assert.equal(all.otherCount, 5)
+  assert.equal(all.externalAlertCount, 1)
+
+  assert.equal(pickPrimarySituation({ ...base, slices: [gate2, gate1, stale, verifyFail, reviewFail] }, now).kind, 'review-fail')
+  assert.equal(pickPrimarySituation({ ...base, slices: [gate2, gate1, stale, verifyFail] }, now).kind, 'verify-fail')
+
+  const staleRes = pickPrimarySituation({ ...base, slices: [gate2, gate1, stale] }, now)
+  assert.equal(staleRes.kind, 'stale-head')
+  assert.equal(staleRes.tone, 'warn')
+  assert.ok(staleRes.body.includes('2222bbbb') && staleRes.body.includes('1111aaaa'))
+
+  assert.equal(pickPrimarySituation({ ...base, slices: [gate2, gate1] }, now).kind, 'gate1')
+  assert.equal(pickPrimarySituation({ ...base, slices: [gate2] }, now).kind, 'gate2')
+
+  const idleMain = mkSlice({ key: 's-main', label: 'main', main: true, stage: null })
+  const orderedPending = pickPrimarySituation({
+    ...base,
+    slices: [idleMain, circuit, verifyFail]
+  }, now)
+  assert.equal(orderedPending.kind, 'circuit')
+  assert.equal(orderedPending.otherCount, 1)
+  assert.equal(orderedPending.nextPendingSliceKey, 's-ver')
+
+  const blockedRun = pickPrimarySituation({
+    ...base,
+    runs: [{ id: 'r-live', label: '活跃运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [idleMain],
+    roster: [{ key: 'm-blk', slice: 's-main', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'blocked', since: now, retired: false, jump: null }],
+    tasks: [{ id: 't-blk', title: '受阻派工', summary: '缺少凭证', state: 'blocked', members: ['m-blk'], dependsOn: [], at: now, completedAt: null }]
+  }, now)
+  assert.equal(blockedRun.kind, 'blocked')
+  assert.equal(blockedRun.tone, 'danger')
+  assert.deepEqual(headerStatus({
+    ...base,
+    runs: [{ id: 'r-live', label: '活跃运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [idleMain],
+    roster: [{ key: 'm-blk', slice: 's-main', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'blocked', since: now, retired: false, jump: null }],
+    tasks: [{ id: 't-blk', title: '受阻派工', summary: '缺少凭证', state: 'blocked', members: ['m-blk'], dependsOn: [], at: now, completedAt: null }]
+  }), { text: '受阻', tone: 'danger' })
+
+  const invalidSameHead = pickPrimarySituation({
+    ...base,
+    slices: [mkSlice({
+      key: 's-inv', label: 'wt-inv', head: 'bbbbbbbb', verify: 'pass', verifyHead: 'bbbbbbbb',
+      crossReview: 'invalid', receiptHead: 'bbbbbbbb',
+      lastRound: { round: 1, head: 'bbbbbbbb', status: 'VERIFIED', verdict: 'PASS', reasonCode: null, at: now }
+    })]
+  }, now)
+  assert.equal(invalidSameHead.kind, 'review-fail')
+  assert.equal(invalidSameHead.title, '终审证据不一致 · wt-inv')
+  assert.ok(!invalidSameHead.body.includes('已通过') && invalidSameHead.body.includes('不一致'))
+
+  const apiSlice = mkSlice({ key: 's-api', label: 'api', stage: 1, runScope: 'current' })
+  const webSlice = mkSlice({ key: 's-web', label: 'web', stage: 1, runScope: 'current' })
+  const webFailedSnapshot: Snapshot = {
+    ...base,
+    runs: [{ id: 'r-live', label: '并发运行', at: now, retired: false }],
+    selectedRun: 'r-live',
+    slices: [apiSlice, webSlice],
+    roster: [
+      { key: 'm-api', slice: 's-api', label: 'api', role: 'implementer', engine: 'codex', model: null, state: 'working', since: now, retired: false, jump: null },
+      { key: 'm-web', slice: 's-web', label: 'web', role: 'implementer', engine: 'antigravity', model: null, state: 'done', since: now, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-api', title: '构建 API', summary: '', state: 'running', members: ['m-api'], dependsOn: [], at: now, completedAt: null },
+      { id: 't-web', title: '编译 Web', summary: '类型报错', state: 'failed', members: ['m-web'], dependsOn: [], at: now, completedAt: now }
+    ]
+  }
+  const webBlocked = pickPrimarySituation(webFailedSnapshot, now)
+  assert.equal(webBlocked.kind, 'blocked')
+  assert.equal(webBlocked.title, '运行受阻 · web')
+  assert.equal(webBlocked.slice?.key, 's-web')
+
+  const unknownOwnerBlocked = pickPrimarySituation({
+    ...webFailedSnapshot,
+    tasks: [{ id: 't-orphan', title: '无归属失败任务', summary: '', state: 'failed', members: [], dependsOn: [], at: now, completedAt: now }]
+  }, now)
+  assert.equal(unknownOwnerBlocked.kind, 'blocked')
+  assert.equal(unknownOwnerBlocked.slice, null)
+  assert.ok(!unknownOwnerBlocked.title.includes('api'))
+
+  const active = pickPrimarySituation({
+    ...base,
+    roster: [{ key: 'm1', slice: 's1', label: 'issue-4b', role: 'implementer', engine: 'antigravity', model: null, state: 'working', since: now, retired: false, jump: null }]
+  }, now)
+  assert.equal(active.kind, 'active')
+  assert.equal(active.tone, 'active')
+  assert.ok(active.title.includes('1 人工作中'))
+
+  const idleAllReported = pickPrimarySituation({
+    ...base,
+    tasks: [{ id: 't1', title: '任务 1', summary: '', state: 'done', members: [], dependsOn: [], at: now, completedAt: now }]
+  }, now)
+  assert.equal(idleAllReported.kind, 'idle')
+  assert.equal(idleAllReported.tone, 'neutral')
+  assert.equal(idleAllReported.title, '全部已回报')
+
+  const retired = pickPrimarySituation({
+    ...base,
+    runs: [{ id: 'r1', label: '旧运行', at: now - 60_000, retired: true }],
+    selectedRun: 'r1'
+  }, now)
+  assert.equal(retired.kind, 'retired')
+  assert.equal(retired.tone, 'neutral')
+})
+
+test('pickKeyHandoffs deterministically selects the 4 key sets in reverse chronological order capped at limit', () => {
+  const base = Date.UTC(2026, 11, 14, 8, 0, 0)
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 100_000,
+    slices: [mkSlice({ key: 's-1', label: 'wt-1', failures: 3, crossReview: 'fail', verify: 'pass' })],
+    tasks: [
+      { id: 't-ok', title: '正常任务', summary: '', state: 'done', members: [], dependsOn: [], at: base, completedAt: base + 30_000 },
+      { id: 't-fail', title: '受阻任务', summary: '', state: 'failed', members: [], dependsOn: [], at: base + 10_000, completedAt: base + 50_000 }
+    ],
+    board: [
+      { ...postFields, id: 'p-chatter', sequence: 1, at: base + 5_000, type: 'message', subject: '闲聊', body: '无关同步', from: '@main', to: '@all', member: null, recipient: null, taskId: null, dispatchId: null, outcome: null },
+      { ...postFields, id: 'p-ok-dispatch', sequence: 2, at: base + 10_000, type: 'dispatch', subject: '派发正常任务', body: '开始', from: '@main', to: '@implementer', member: null, recipient: null, taskId: 't-ok', dispatchId: 'd-ok', outcome: null },
+      { ...postFields, id: 'p-ok-done-old', sequence: 3, at: base + 20_000, type: 'worker_done', subject: '旧回报', body: '第一版', from: '@implementer', to: '@main', member: null, recipient: null, taskId: 't-ok', dispatchId: 'd-ok', outcome: 'succeeded' },
+      { ...postFields, id: 'p-ok-done-new', sequence: 4, at: base + 30_000, type: 'worker_done', subject: '最新回报', body: '最终版', from: '@implementer', to: '@main', member: null, recipient: null, taskId: 't-ok', dispatchId: 'd-ok', outcome: 'succeeded' },
+      { ...postFields, id: 'p-fail-dispatch', sequence: 5, at: base + 35_000, type: 'dispatch', subject: '派发受阻任务', body: '原始派工', from: '@main', to: '@implementer', member: null, recipient: null, taskId: 't-fail', dispatchId: 'd-fail', outcome: null },
+      { ...postFields, id: 'p-fail-esc', sequence: 6, at: base + 50_000, type: 'escalation', subject: '受阻上报', body: '缺依赖', from: '@implementer', to: '@main', member: null, recipient: null, taskId: 't-fail', dispatchId: 'd-fail', outcome: 'blocked' },
+      { ...postFields, id: 'p-rev-r1', kind: 'review', sequence: null, round: 1, sliceKey: 's-1', at: base + 60_000, type: 'REJECTED', subject: '终审 R1', body: 'fail', from: '@reviewer', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL' },
+      { ...postFields, id: 'p-rev-r3', kind: 'review', sequence: null, round: 3, sliceKey: 's-1', at: base + 70_000, type: 'REJECTED', subject: '终审 R3 熔断', body: 'fail', from: '@reviewer', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL' },
+      { ...postFields, id: 'p-rev-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-1', at: base + 80_000, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: '拆范围', from: '@main', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: null }
+    ]
+  }
+
+  const picked = pickKeyHandoffs(snapshot, 8)
+  assert.deepEqual(
+    picked.map((p) => p.id),
+    ['p-rev-unlock', 'p-rev-r3', 'p-fail-esc', 'p-fail-dispatch', 'p-ok-done-new']
+  )
+  assert.equal(pickKeyHandoffs(snapshot, 2).length, 2)
 })
 
 test('graph scene handles mentions, hive tasks, broadcast expansion, hideInactive, and pacing', () => {
@@ -195,8 +514,8 @@ test('graph scene handles mentions, hive tasks, broadcast expansion, hideInactiv
 
   assert.equal(computeStepDelayMs(snapshot.graph.posts, 1, 'even', 2), 450)
   assert.equal(computeStepDelayMs(snapshot.graph.posts, 1, 'realtime', 1), 2400)
-  assert.equal(formatDuration(54_000), '54s')
-  assert.equal(formatDuration(125_000), '2m 5s')
+  assert.equal(formatDuration(54_000), '54 秒')
+  assert.equal(formatDuration(125_000), '2 分 5 秒')
 })
 
 test('hive mode preserves >10 tasks with dependencies and clears selection on mode switch', () => {
@@ -241,7 +560,7 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
     at: base,
     selectedRun: null,
     runs: [{ id: 'r-old', label: 'Old Run', at: base, retired: true }],
-    slices: [{ ...sliceFields, key: 's-1', label: 'main', main: true, head: '12345678', tier: 'L3', stage: 1, implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown', decisions: 0, report: null, unlockable: false }],
+    slices: [mkSlice({ key: 's-1', label: 'main', main: true, head: '12345678', tier: 'L3', stage: 1 })],
     members: [{ key: 'live-term', slice: 's-1', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'working', since: base, jump: 'terminal' }],
     roster: [{ key: 'old-worker', slice: 's-old', label: 'old-tree', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'done', since: base, retired: true, jump: null }]
   }
@@ -261,31 +580,45 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
   assert.equal(merged.find((m) => m.key === 'synthetic:coordinator')?.state, 'unknown')
 })
 
-test('sliceStatus never reports Done 6/6 before Gate 2 release', () => {
-  const mk = (overrides: Partial<Slice>): Slice => ({
-    ...sliceFields, key: 's', label: 'slice', main: false, head: 'abcdef01', tier: 'L3', stage: 3,
-    implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pass',
-    decisions: 0, report: null, unlockable: false, ...overrides
-  })
-  const stage3Pass = sliceStatus(mk({ stage: 3, verify: 'pass', crossReview: 'pass' }))
-  assert.equal(stage3Pass.label, 'Active')
+test('sliceStatus and headerStatus emit Chinese semantic states without premature 6/6 Done', () => {
+  const stage2Commit = sliceStatus(mkSlice({ stage: 2, verify: 'unknown', crossReview: 'unknown' }))
+  assert.equal(stage2Commit.label, '待验证')
+  assert.equal(stage2Commit.tone, 'active')
+  assert.equal(stage2Commit.done, 2)
+
+  const stage3VerifiedOnly = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'unknown' }))
+  assert.equal(stage3VerifiedOnly.label, '待终审')
+  assert.equal(stage3VerifiedOnly.tone, 'active')
+  assert.equal(stage3VerifiedOnly.done, 3)
+
+  const stage3ReviewPending = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' }))
+  assert.equal(stage3ReviewPending.label, '终审中')
+  assert.equal(stage3ReviewPending.tone, 'active')
+  assert.equal(stage3ReviewPending.done, 3)
+
+  const stage3Pass = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pass' }))
+  assert.equal(stage3Pass.label, '终审已通过')
+  assert.equal(stage3Pass.tone, 'pass')
   assert.equal(stage3Pass.done, 4)
 
-  const awaitingGate2 = sliceStatus(mk({ stage: 5, verify: 'pass', crossReview: 'pass' }))
-  assert.equal(awaitingGate2.label, 'Gate 2')
+  const awaitingGate2 = sliceStatus(mkSlice({ stage: 5, verify: 'pass', crossReview: 'pass' }))
+  assert.equal(awaitingGate2.label, '待 Gate 2')
+  assert.equal(awaitingGate2.tone, 'warn')
   assert.equal(awaitingGate2.done, 5)
 
-  const blocked = sliceStatus(mk({ stage: 3, crossReview: 'fail', failures: 3 }))
-  assert.equal(blocked.label, 'Blocked')
+  const blocked = sliceStatus(mkSlice({ stage: 3, crossReview: 'fail', failures: 3 }))
+  assert.equal(blocked.label, '已熔断')
+  assert.equal(blocked.tone, 'blocked')
   assert.equal(blocked.done, 3)
 
-  const idle = { ...emptySnapshot(), availability: 'ready' as const, slices: [mk({ main: true, stage: null })] }
-  assert.equal(headerStatus(idle).text, 'Idle')
-  assert.equal(headerStatus({ ...idle, alerts: [{ slice: 's', kind: 'gate1' }] }).text, 'Live')
-  assert.equal(headerStatus({ ...idle, availability: 'non-pstack' }).text, 'Idle')
-  assert.equal(postReference({ sequence: 8, round: null }), '#8')
-  assert.equal(postReference({ sequence: null, round: 2 }), '终审 R2')
-  assert.equal(postReference({ sequence: null, round: null }), null)
+  const idle = { ...emptySnapshot(), availability: 'ready' as const, slices: [mkSlice({ main: true, stage: null })] }
+  assert.deepEqual(headerStatus(idle), { text: '空闲', tone: 'neutral' })
+  assert.deepEqual(headerStatus({ ...idle, alerts: [{ slice: 's-1', kind: 'gate1' }] }), { text: '待确认', tone: 'warn' })
+  assert.deepEqual(headerStatus({ ...idle, availability: 'non-pstack' }), { text: '非工作流项目', tone: 'neutral' })
+  assert.equal(postReference({ kind: 'inbox', sequence: 8, round: null }), '#8')
+  assert.equal(postReference({ kind: 'review', sequence: null, round: 2 }), '终审 R2')
+  assert.equal(postReference({ kind: 'unlock', sequence: null, round: null }), '熔断解锁')
+  assert.equal(postReference({ kind: 'inbox', sequence: null, round: null }), null)
 })
 
 test('same-worktree sibling sessions filter strictly by opaque member key, not display name', () => {
@@ -294,7 +627,7 @@ test('same-worktree sibling sessions filter strictly by opaque member key, not d
     { ...postFields, id: 'p-0', sequence: 1, at: base, type: 'message', subject: 'Progress 0', body: 'Progress 0', from: '@implementer', to: '@main', member: 'roster-a', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null },
     { ...postFields, id: 'p-1', sequence: 2, at: base + 1000, type: 'message', subject: 'Progress 1', body: 'Progress 1', from: '@implementer', to: '@main', member: 'roster-b', recipient: 'main-key', taskId: null, dispatchId: null, outcome: null }
   ]
-  const onlyA = posts.filter((p) => postMatchesMemberFilter(p, { key: 'roster-a', label: '@issue-1b', isMain: false }))
+  const onlyA = posts.filter((p) => postMatchesMemberFilter(p, { key: 'roster-a', label: 'issue-1b', isMain: false }))
   assert.deepEqual(onlyA.map((p) => p.id), ['p-0'])
 })
 
@@ -339,7 +672,7 @@ test('normalizedRoster preserves verified reviewer role and terminal jump when m
     availability: 'ready',
     at: base,
     selectedRun: null,
-    slices: [{ ...sliceFields, key: 's-1', label: 'issue-1b', main: false, head: '12345678', tier: 'L3', stage: 3, implementation: 1, review: 1, failures: 0, verify: 'pass', crossReview: 'pending', decisions: 0, report: null, unlockable: false }],
+    slices: [mkSlice({ key: 's-1', label: 'issue-1b', head: '12345678', tier: 'L3', stage: 3, verify: 'pass', crossReview: 'pending' })],
     members: [{ key: 'same-key', slice: 's-1', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: base, jump: 'terminal' }],
     roster: [{ key: 'same-key', slice: 's-1', label: 'issue-1b', role: 'member', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: null, retired: false, jump: 'workspace' }]
   }
@@ -359,8 +692,468 @@ test('memberStatusBadge surfaces working -> blocked -> waiting -> done and retir
     { label: '工作中', tone: 'working' },
     { label: '阻塞', tone: 'blocked' },
     { label: '等待中', tone: 'waiting' },
-    { label: '已完成', tone: 'done' }
+    { label: '已回报', tone: 'done' }
   ])
   assert.deepEqual(memberStatusBadge({ state: 'unknown', retired: false }), { label: '未知', tone: 'unknown' })
   assert.deepEqual(memberStatusBadge({ state: 'done', retired: true }), { label: '已退出', tone: 'retired' })
+})
+
+class StubDomNode {
+  tagName: string
+  className = ''
+  type = ''
+  value = ''
+  disabled = false
+  dataset: Record<string, string> = {}
+  attributes: Record<string, string> = {}
+  childNodes: StubDomNode[] = []
+  private ownText = ''
+
+  constructor(tagName: string, text = '') {
+    this.tagName = tagName
+    this.ownText = text
+  }
+
+  set textContent(value: string) {
+    this.ownText = value
+    this.childNodes = []
+  }
+
+  get textContent(): string {
+    return this.ownText + this.childNodes.map((child) => child.textContent).join('')
+  }
+
+  append(...children: StubDomNode[]) {
+    this.childNodes.push(...children)
+  }
+
+  appendChild(child: StubDomNode) {
+    this.childNodes.push(child)
+    return child
+  }
+
+  replaceChildren(...children: StubDomNode[]) {
+    this.childNodes = [...children]
+  }
+
+  addEventListener() {}
+
+  setAttribute(name: string, value: string) {
+    this.attributes[name] = value
+  }
+
+  get lastElementChild(): StubDomNode | undefined {
+    return this.childNodes.at(-1)
+  }
+}
+
+function withStubDocument<T>(run: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const stubDoc = {
+    createElement: (tag: string) => new StubDomNode(tag),
+    createTextNode: (text: string) => new StubDomNode('#text', text)
+  }
+  Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
+  try {
+    return run()
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor)
+    else Reflect.deleteProperty(globalThis, 'document')
+  }
+}
+
+function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
+  return withStubDocument(() => {
+    const mkCtx = (tab: TabId, sidebarEvidenceSlice: string | null, sidebarHandoffMode: 'key' | 'all' = 'all'): SwarmViewContext => {
+      const content = new StubDomNode('div')
+      return {
+        surface: 'panel',
+        snapshot,
+        ui: { ...initialUiState(snapshot.board.length), tab },
+        contentEl: content as unknown as HTMLElement,
+        unlock: {
+          offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
+        } as unknown as SwarmViewContext['unlock'],
+        tasksExpanded: false,
+        retiredExpanded: false,
+        boardFiltersOpen: false,
+        boardQuery: '',
+        memberQuery: '',
+        boardMemberFilter: null,
+        boardTaskFilter: null,
+        boardKindFilter: 'all',
+        sidebarEvidenceSlice,
+        sidebarTasksExpanded: false,
+        sidebarHandoffMode,
+        expandedSlices: new Set(),
+        expandedPosts: new Set(),
+        graphMount: null,
+        boardMount: null,
+        membersMount: null,
+        setStatus() {},
+        dispatch() {},
+        renderActiveTab() {},
+        syncSourceNotice() {},
+        async openCanvas() {}
+      }
+    }
+
+    const homeCtx = mkCtx('overview', null)
+    renderSidebarContent(homeCtx)
+    const evidenceCtx = mkCtx('overview', evidenceSliceKey)
+    renderSidebarContent(evidenceCtx)
+    const handoffCtx = mkCtx('board', null, 'all')
+    renderSidebarContent(handoffCtx)
+
+    return {
+      homeText: homeCtx.contentEl.textContent ?? '',
+      evidenceText: evidenceCtx.contentEl.textContent ?? '',
+      handoffText: handoffCtx.contentEl.textContent ?? ''
+    }
+  })
+}
+
+async function withAuditFixture(run: (root: string) => Promise<void>) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'swarm-ui-lifecycle-')))
+  try {
+    await mkdir(join(root, '.audit'))
+    await run(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('three-step review lifecycle keeps primary card, sidebar home, evidence view, and handoff history consistent', () => withAuditFixture(async (root) => {
+  const head = 'e5fbf75b51af18d978107b34adaed977437ddcc1'
+  const short12 = head.slice(0, 12)
+  const short8 = head.slice(0, 8)
+  const reviewId = 'c90b9bb5d18c'
+  const audit = join(root, '.audit')
+  const createdAt = Date.now() - 120_000
+  const settledAt = createdAt + 60_000
+  const prePath = join(audit, `cross-review-pre-${short12}-${reviewId}.json`)
+  const reportPath = join(audit, `cross-review-report-${short12}-${reviewId}.md`)
+  const verifyReceipt = JSON.stringify({
+    product_head: head,
+    generator: 'orca-kit verify',
+    verified_at: createdAt - 5_000,
+    status: 'PASS',
+    checks: [{ exit_code: 0, status: 'PASS' }]
+  })
+
+  await writeFile(join(audit, 'verify-receipt.json'), verifyReceipt)
+  await writeFile(prePath, JSON.stringify({
+    repo: root,
+    head,
+    tier: 'L2',
+    created_at: new Date(createdAt).toISOString(),
+    review_id: reviewId,
+    author_agent: 'antigravity',
+    reviewer_agent: 'codex',
+    report_path: reportPath
+  }))
+
+  const startedMetric = {
+    repo: root,
+    head,
+    tier: 'L2',
+    review_id: reviewId,
+    verified_at: createdAt,
+    status: 'STARTED',
+    verdict: 'PENDING'
+  }
+  const startedPost: BoardPost = {
+    ...postFields,
+    id: 'post-started',
+    kind: 'review',
+    sequence: null,
+    round: 1,
+    sliceKey: 'child',
+    head: short8,
+    at: createdAt,
+    type: 'STARTED',
+    subject: '终审发起',
+    body: 'codex · gpt-6.3-astra',
+    from: '@reviewer',
+    to: '@project',
+    member: null,
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'PENDING'
+  }
+
+  const buildStageSnapshot = async (metricRows: Record<string, unknown>[], board: BoardPost[], now: number) => {
+    const ev = await readEvidence(
+      root,
+      'child',
+      head,
+      parseMetrics({ text: metricRows.map((row) => JSON.stringify(row)).join('\n'), partial: false })
+    )
+    const slice: Slice = {
+      ...ev,
+      key: 'child',
+      label: 'issue-4b',
+      head: short8,
+      stage: ev.crossReview === 'fail' ? 1 : 3,
+      implementation: 1,
+      decisions: ev.decisions.length,
+      main: false,
+      runScope: 'project',
+      unlockLimit: 2,
+      unlockable: false
+    }
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      metrics: 'available',
+      orchestration: 'available',
+      at: now,
+      slices: [slice],
+      board
+    }
+    return { ev, slice, snapshot }
+  }
+
+  const step1 = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 1_000)
+  assert.equal(step1.ev.crossReview, 'pending')
+  assert.equal(step1.ev.lastRound?.status, 'STARTED')
+  assert.equal(step1.ev.failures, 0)
+  assert.equal(resolveSliceReviewJudgment(step1.slice).kind, 'in-progress')
+  const card1 = pickPrimarySituation(step1.snapshot, createdAt + 1_000)
+  assert.equal(card1.kind, 'active')
+  const views1 = renderSidebarViews(step1.snapshot, 'child')
+  assert.match(views1.evidenceText, /独立终审终审中/)
+  assert.match(views1.evidenceText, /等待终审结论/)
+  assert.match(views1.handoffText, /终审已派发/)
+
+  await writeFile(
+    reportPath,
+    '# L2 Cross Review\n\nINDEPENDENT_VERIFICATION: EXECUTED (node --test)\n\nCROSS_REVIEW_VERDICT: FAIL\n'
+  )
+  const step2 = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 30_000)
+  assert.equal(step2.ev.crossReview, 'fail')
+  assert.equal(step2.ev.report?.verdict, 'fail')
+  assert.equal(step2.ev.lastRound?.status, 'STARTED')
+  assert.equal(step2.ev.failures, 0)
+  assert.equal(resolveSliceReviewJudgment(step2.slice).kind, 'unsettled-fail')
+
+  const card2 = pickPrimarySituation(step2.snapshot, createdAt + 30_000)
+  assert.equal(card2.kind, 'review-fail')
+  assert.equal(card2.title, '终审未通过 · issue-4b')
+  assert.match(card2.body, /报告判定未通过，待核验入账/)
+  assert.match(card2.body, /已对账连续 0 \/ 3 轮/)
+  assert.doesNotMatch(card2.body, /等待终审结论|终审进行中/)
+
+  const views2 = renderSidebarViews(step2.snapshot, 'child')
+  assert.match(views2.evidenceText, /独立终审未通过/)
+  assert.match(views2.evidenceText, /报告判定未通过，待核验入账/)
+  assert.match(views2.evidenceText, /连续失败 0 \/ 3 轮/)
+  assert.match(nextStepSuggestion(step2.slice), /先核验入账或根据终审意见修复代码/)
+  assert.doesNotMatch(views2.homeText, /等待终审结论|终审进行中/)
+  assert.doesNotMatch(views2.evidenceText, /等待终审结论|终审进行中/)
+  assert.doesNotMatch(views2.handoffText, /等待终审结论|终审进行中/)
+  assert.match(views2.handoffText, /终审已派发/)
+
+  const rejectedMetric = { ...startedMetric, verified_at: settledAt, status: 'REJECTED', verdict: 'FAIL' }
+  const rejectedPost: BoardPost = {
+    ...startedPost,
+    id: 'post-rejected',
+    at: settledAt,
+    type: 'REJECTED',
+    subject: '终审未通过',
+    outcome: 'FAIL',
+    reasonCode: 'FAIL'
+  }
+  const step3 = await buildStageSnapshot([startedMetric, rejectedMetric], [startedPost, rejectedPost], settledAt)
+  assert.equal(step3.ev.crossReview, 'fail')
+  assert.equal(step3.ev.lastRound?.status, 'REJECTED')
+  assert.equal(step3.ev.failures, 1)
+  assert.equal(resolveSliceReviewJudgment(step3.slice).kind, 'settled-fail')
+
+  const card3 = pickPrimarySituation(step3.snapshot, settledAt)
+  assert.equal(card3.kind, 'review-fail')
+  assert.equal(card3.title, '终审未通过 · issue-4b')
+  assert.match(card3.body, /独立终审判定未通过，计入连续失败次数（连续 1 \/ 3 轮）/)
+  assert.doesNotMatch(card3.body, /等待终审结论|终审进行中|待核验入账/)
+
+  const views3 = renderSidebarViews(step3.snapshot, 'child')
+  assert.match(views3.evidenceText, /独立终审未通过/)
+  assert.match(views3.evidenceText, /独立终审判定未通过，计入连续失败次数/)
+  assert.match(views3.evidenceText, /连续失败 1 \/ 3 轮/)
+  assert.equal(nextStepSuggestion(step3.slice), '根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。')
+  assert.doesNotMatch(views3.evidenceText, /等待终审结论|终审进行中|待核验入账/)
+  assert.match(views3.handoffText, /终审已派发/)
+  assert.match(views3.handoffText, /终审未通过/)
+}))
+
+test('re-signing verify receipt on same HEAD invalidates prior PASS receipt without misleading user to edit code', () => withAuditFixture(async (root) => {
+  const head = 'a'.repeat(40)
+  const short12 = head.slice(0, 12)
+  const short8 = head.slice(0, 8)
+  const reviewId = '0123456789ab'
+  const audit = join(root, '.audit')
+  const now = Date.now() - 10_000
+  const initialVerify = JSON.stringify({
+    product_head: head,
+    generator: 'orca-kit verify',
+    status: 'PASS',
+    verified_at: now - 5_000,
+    checks: [{ exit_code: 0, status: 'PASS' }]
+  })
+  const reportPath = join(audit, `cross-review-report-${short12}-${reviewId}.md`)
+  const pre = {
+    repo: root,
+    head,
+    review_id: reviewId,
+    tier: 'L2',
+    author_agent: 'antigravity',
+    reviewer_agent: 'codex',
+    created_at: now - 4_000,
+    report_path: reportPath,
+    tree_sha256: 'c'.repeat(64),
+    verify_receipt_sha256: createHash('sha256').update(initialVerify).digest('hex')
+  }
+  const receipt = { ...pre, verdict: 'PASS', tree_unchanged: true, verified_at: now - 3_000 }
+  const metrics = parseMetrics({ text: JSON.stringify({ ...receipt, status: 'VERIFIED' }), partial: false })
+
+  await writeFile(join(audit, `cross-review-pre-${short12}-${reviewId}.json`), JSON.stringify(pre))
+  await writeFile(reportPath, 'INDEPENDENT_VERIFICATION: EXECUTED (node --test)\nCROSS_REVIEW_VERDICT: PASS\n')
+  await writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify(receipt))
+  await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+    product_head: head,
+    generator: 'orca-kit verify',
+    status: 'PASS',
+    verified_at: now - 1_000,
+    checks: [{ exit_code: 0, status: 'PASS' }]
+  }))
+
+  const ev = await readEvidence(root, 'child', head, metrics)
+  assert.equal(ev.verify, 'pass')
+  assert.equal(ev.crossReview, 'invalid')
+  assert.equal(ev.report?.verdict, 'pass')
+
+  const slice: Slice = {
+    ...ev,
+    key: 'child',
+    label: 'issue-4b',
+    head: short8,
+    stage: 3,
+    implementation: 1,
+    decisions: 0,
+    main: false,
+    runScope: 'project',
+    unlockLimit: 2,
+    unlockable: false
+  }
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    metrics: 'available',
+    orchestration: 'available',
+    at: now,
+    slices: [slice]
+  }
+
+  const judgment = resolveSliceReviewJudgment(slice)
+  assert.equal(judgment.kind, 'invalid-receipt')
+  const card = pickPrimarySituation(snapshot, now)
+  assert.equal(card.title, '终审证据不一致 · issue-4b')
+  assert.doesNotMatch(card.body, /当前 HEAD 已通过/)
+
+  const suggestion = nextStepSuggestion(slice)
+  assert.equal(suggestion, '当前终审回执已失效，请核对验单与报告并基于当前 HEAD 重新发起独立终审。')
+  assert.doesNotMatch(suggestion, /修复代码|提交新 HEAD/)
+
+  const views = renderSidebarViews(snapshot, 'child')
+  assert.match(views.evidenceText, /独立终审证据不一致/)
+  assert.match(views.evidenceText, /终审回执已失效/)
+  assert.match(views.evidenceText, /重新发起独立终审/)
+  assert.doesNotMatch(views.evidenceText, /当前 HEAD 已通过|修复代码|提交新 HEAD/)
+}))
+
+test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, stale rounds, and foreign-HEAD history', () => {
+  const now = Date.now() - 10_000
+  const baseSnap: Snapshot = { ...emptySnapshot(), availability: 'ready', metrics: 'available', orchestration: 'available', at: now }
+
+  const passReportArrived = mkSlice({
+    head: '11112222',
+    stage: 3,
+    verify: 'pass',
+    crossReview: 'pending',
+    report: { verdict: 'pass', independent: true, decisions: false, gaps: false },
+    lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now }
+  })
+  assert.equal(resolveSliceReviewJudgment(passReportArrived).kind, 'unverified-pass')
+  assert.equal(sliceStatus(passReportArrived).label, '待核验')
+  const passArrivedCard = pickPrimarySituation({ ...baseSnap, slices: [passReportArrived] }, now)
+  assert.equal(passArrivedCard.kind, 'stale-head')
+  assert.match(passArrivedCard.title, /通过待核验/)
+  assert.doesNotMatch(passArrivedCard.body, /等待终审结论|终审进行中/)
+  assert.equal(nextStepSuggestion(passReportArrived), '运行终审核验命令签发当前 HEAD 的独立终审回执。')
+
+  const invalidReportArrived = mkSlice({
+    head: '11112222',
+    stage: 3,
+    verify: 'pass',
+    crossReview: 'invalid',
+    receiptHead: null,
+    report: { verdict: 'invalid', independent: false, decisions: false, gaps: false },
+    lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now }
+  })
+  assert.equal(resolveSliceReviewJudgment(invalidReportArrived).kind, 'invalid-report')
+  assert.doesNotMatch(nextStepSuggestion(invalidReportArrived), /修复代码|提交新 HEAD/)
+
+  const tamperedPending = mkSlice({
+    head: '11112222',
+    stage: 3,
+    verify: 'pass',
+    crossReview: 'pending',
+    lastRound: { round: 1, head: '11112222', status: 'TAMPERED', verdict: null, reasonCode: 'TAMPERED', at: now }
+  })
+  assert.equal(resolveSliceReviewJudgment(tamperedPending).kind, 'settled-void')
+  assert.equal(sliceStatus(tamperedPending).label, '本轮作废')
+  const tamperedViews = renderSidebarViews({ ...baseSnap, slices: [tamperedPending] }, 's-1')
+  assert.doesNotMatch(tamperedViews.evidenceText, /等待终审结论|终审进行中/)
+
+  const missingReportRejected = mkSlice({
+    head: '11112222',
+    stage: 3,
+    verify: 'pass',
+    crossReview: 'pending',
+    failures: 1,
+    lastRound: { round: 1, head: '11112222', status: 'REJECTED', verdict: 'MISSING_REPORT', reasonCode: 'MISSING_REPORT', at: now }
+  })
+  assert.equal(resolveSliceReviewJudgment(missingReportRejected).kind, 'settled-fail')
+  assert.equal(sliceStatus(missingReportRejected).label, '受阻')
+  assert.equal(pickPrimarySituation({ ...baseSnap, slices: [missingReportRejected] }, now).kind, 'review-fail')
+
+  const staleOverStarted = mkSlice({
+    head: '22223333',
+    stage: 3,
+    verify: 'pass',
+    crossReview: 'stale',
+    receiptHead: null,
+    lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now - 10_000 }
+  })
+  assert.equal(resolveSliceReviewJudgment(staleOverStarted).kind, 'stale')
+  const staleViews = renderSidebarViews({ ...baseSnap, slices: [staleOverStarted] }, 's-1')
+  assert.match(staleViews.evidenceText, /旧 HEAD/)
+  assert.match(staleViews.evidenceText, /11112222/)
+  assert.doesNotMatch(staleViews.evidenceText, /等待终审结论|终审进行中/)
+
+  const passWithForeignHistory = mkSlice({
+    head: '90a43bc1',
+    stage: 5,
+    review: 1,
+    verify: 'pass',
+    crossReview: 'pass',
+    lastRound: { round: 3, head: '1e2f3a4b', status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: now - 20_000 }
+  })
+  const passJudgment = resolveSliceReviewJudgment(passWithForeignHistory)
+  assert.equal(passJudgment.kind, 'pass')
+  assert.equal(passJudgment.round, 1)
+  const passViews = renderSidebarViews({ ...baseSnap, slices: [passWithForeignHistory] }, 's-1')
+  assert.match(passViews.evidenceText, /当前 HEAD 已通过/)
+  assert.doesNotMatch(passViews.evidenceText, /终审未通过/)
 })

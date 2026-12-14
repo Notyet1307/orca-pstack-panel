@@ -28,13 +28,13 @@ const snapshot = {
     {
       key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), tier:'L3', stage:3,
       implementation:2, review:3, failures:3, verify:'pass', crossReview:'fail', decisions:2,
-      runScope:'current', failuresLowerBound:null, lastRound:null, receiptHead:null, verifyHead:null, unlocksUsed:0, unlockLimit:2,
+      runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'fail', independent:true, decisions:true, gaps:true }, unlockable:true
     },
     {
       key:'slice-a', label:'issue-1a', main:false, head:'90a43bc1', tier:'L3', stage:5,
       implementation:1, review:1, failures:0, verify:'pass', crossReview:'pass', decisions:3,
-      runScope:'current', failuresLowerBound:null, lastRound:null, receiptHead:null, verifyHead:null, unlocksUsed:0, unlockLimit:2,
+      runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'pass', independent:true, decisions:true, gaps:true }, unlockable:false
     }
   ],
@@ -54,7 +54,7 @@ const snapshot = {
   ],
   board:[
     {...postDefaults,id:'p-1',sequence:1,at:base,type:'dispatch',subject:'派发 Slice B 前端任务',body:'请基于 src/protocol.ts 交付 Overview / Board / Members / Graph 四个视图，并保持 src/unlock.ts 确认式解锁不变。',from:'@main',to:'@implementer',member:'m-main',recipient:'m-ui',taskId:'task-1',dispatchId:'d-1',outcome:null},
-    {...postDefaults,id:'p-2',sequence:2,at:base+14_000,type:'worker_done',subject:'UI 组件完成',body:'[done] 已完成 src/bees.ts 与 src/swarm-ui.ts：\n- 纯 inline SVG 像素小蜜蜂，支持 sleeping Zzz 与多色粉彩区分\n- 全程 DOM 节点构造，无任何 innerHTML 注入面',from:'@implementer',to:'@main',member:'m-ui',recipient:'m-main',taskId:'task-1',dispatchId:'d-1',outcome:'succeeded'},
+    {...postDefaults,id:'p-2',sequence:2,at:base+14_000,type:'worker_done',truncated:true,subject:'UI 组件完成',body:'[done] 已完成 src/bees.ts 与 src/swarm-ui.ts：\n- 纯 inline SVG 像素小蜜蜂，支持多色粉彩区分\n- 全程 DOM 节点构造，无任何 innerHTML 注入面',from:'@implementer',to:'@main',member:'m-ui',recipient:'m-main',taskId:'task-1',dispatchId:'d-1',outcome:'succeeded'},
     {...postDefaults,id:'p-3',sequence:3,at:base+28_000,type:'message',subject:'全员同步规范',body:'提醒全部成员：禁止写入绝对路径，确保 scripts/stage-plugin.sh 同步包含全部新增源码。',from:'@main',to:'@all',member:'m-main',recipient:null,taskId:null,dispatchId:null,outcome:null},
     {...postDefaults,id:'p-4',sequence:4,at:base+42_000,type:'worker_done',subject:'交付消息',body:'[done] 载荷安全自检：<img src=x onerror="window.__xss=1"> 以及 <script>window.__xss=2</script> 应按纯文本渲染，路径 src/safe-text.ts 高亮为代码胶囊。',from:'@implementer',to:'@main',member:'member',recipient:'m-main',taskId:'task-3',dispatchId:'d-3',outcome:'succeeded'},
     {...postDefaults,id:'p-5',kind:'review',sequence:null,round:3,reasonCode:'FAIL',sliceKey:'slice',at:base+54_000,type:'REJECTED',subject:'终审未通过',body:'演示工作树连续第 3 轮跨家族终审未通过，触发熔断保护；请审阅证据后决定是否确认式解锁。',from:'@reviewer',to:'@main',member:'m-rev',recipient:'m-main',taskId:null,dispatchId:'d-4',outcome:'FAIL'}
