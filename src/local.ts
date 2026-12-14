@@ -121,8 +121,10 @@ export async function readIgnoredProjects(home: string): Promise<Set<string> | n
       return asRecord(error).code === 'ENOENT' ? new Set() : null
     }
   }
-  const paths = file.text.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
-  const canonical = await Promise.all(paths.map((entry) => canonicalDirectory(entry)))
+  const paths = file.text.split('\n').map((line) => line.split('#', 1)[0].trim()).filter(Boolean)
+  const canonical = await Promise.all(paths.map((entry) =>
+    canonicalDirectory(entry === '~' || entry.startsWith('~/') ? `${home}${entry.slice(1)}` : entry)
+  ))
   return new Set(canonical.filter((entry) => entry !== null))
 }
 

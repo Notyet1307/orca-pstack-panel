@@ -332,7 +332,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           memberCache.source : await readOrchestration(sources.cli, project.id, signal)
         if (!current() || !await checkAdmission()) return
         if (!memberCache || orchestration !== memberCache.source) memberCache = { at: Date.now(), source: orchestration }
-        next.orchestration = list.partial ? 'partial' : orchestration.state
+        next.orchestration = list.partial && orchestration.state === 'available' ? 'partial' : orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
         next.metricsReason = metrics.reason

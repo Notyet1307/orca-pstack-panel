@@ -429,7 +429,7 @@ test('non-pstack and canonically ignored projects never reach CLI, audit reads, 
     await mkdir(join(home, '.config/orca-pstack-kit'), { recursive: true })
     const alias = join(home, 'ignored-alias')
     await symlink(bravo, alias)
-    await writeFile(ignore, `# Local exclusions\n\n  ${alias}  \n`)
+    await writeFile(ignore, '# Local exclusions\n\n  ~/ignored-alias  \n')
     const repos = [project('alpha', alpha, '甲'), project('bravo', bravo, '乙'), project('learning', learning, '丙')]
     const spaces = repos.map((repo) => workspace(`identity:${repo.id}`, repo))
     let focused = spaces[2].id
@@ -488,7 +488,7 @@ test('non-pstack and canonically ignored projects never reach CLI, audit reads, 
       assert.deepEqual(reads, [alpha])
       assert.ok(queries.some((query) => query.kind === 'trees' && query.projectPath === alpha))
       const before = queries.length
-      await writeFile(ignore, `${alias}\n${alpha}\n`)
+      await writeFile(ignore, `~/ignored-alias\n${alpha} # Exclude the pinned project\n`)
       onChange()
       for (let tryCount = 0; tryCount < 80 && !worker.posts.some(({ payload }) =>
         (payload as Snapshot).availability === 'unavailable'); tryCount++) await delay(20)
@@ -540,6 +540,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
     const observations = [[0, 0], [1, 0], [1, 1], [2, 1], [2, 2], [3, 2], [4, 2], [5, 2]] as const
     const queriedInboxes: string[] = []
     let allDone = false
+    let orchestrationAvailable = true
     const host = mockHost({ capabilities, results: {
       'project.list': { projects: [repo], truncated: false },
       'workspace.list': { workspaces: spaces, truncated: false },
@@ -550,6 +551,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
     const worker = await mountWorker({
       default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
         if (query.kind === 'trees') return { ...reply(trees), truncated: true }
+        if (!orchestrationAvailable) throw new Error('Orca orchestration unavailable')
         if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: observations.length },
           workers: observations.map(([runIndex, treeIndex], index) => ({
             runId: ids[runIndex], dispatchId: `dispatch_${index}`, taskId: `task_${index}`,
@@ -604,6 +606,12 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       assert.equal(all.alerts.length, 4)
       assert.deepEqual(all.externalAlerts, [])
       assert.equal((await worker.request('swarm.refresh', undefined, caller)).selectedRun, null)
+      orchestrationAvailable = false
+      const withoutRuns = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(withoutRuns.availability, 'ready')
+      assert.equal(withoutRuns.slices.length, trees.length)
+      assert.equal(withoutRuns.inventoryTruncated, true)
+      assert.equal(withoutRuns.orchestration, 'unknown')
     } finally {
       await worker.deactivate()
     }

@@ -257,7 +257,12 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
 
 test('task summaries use the latest scoped progress or completion and strip dispatch preambles', async () => {
   const id = 'run_summaries'
-  const workers = ['active', 'finished', 'fallback', 'undispatched'].map((name) => worker(id, main, name))
+  const report = {
+    provenance: 'worker_report', outcome: 'succeeded', messageId: 'msg_a1b2c3d4e5f6',
+    reportedBy: 'structworker_abc', completedBy: 'structworker_abc', completedAt: at,
+    subject: '审查结果', body: '修复已通过 msg_a1b2c3d4e5f6。后续进入终审。',
+    filesModified: ['/Users/fixture/project/src/evidence.ts'], reportPath: '/Users/fixture/project/.audit/private.md'
+  }
   const tasks = [
     { id: 'task_active', task_title: '[Task] Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.',
       spec: '先阅读仓库 AGENTS.md。\n实现运行隔离。', status: 'running' },
@@ -265,8 +270,15 @@ test('task summaries use the latest scoped progress or completion and strip disp
       status: 'succeeded', completed_at: at + 4, result: 'Use worker outcome first.' },
     { id: 'task_fallback', title: '补齐状态', status: 'completed', result: '全部状态已覆盖。还有一个补充说明。' },
     { id: 'task_undispatched', title: '[Task]', status: 'pending',
-      spec: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.\n[Task]\n## 任务目标\n补齐归属测试。' }
+      spec: 'Read ~/.agents/skills/pstack-poteto-mode/worker.md before anything else.\n[Task]\n## 任务目标\n补齐归属测试。' },
+    { id: 'task_encoded', title: '解析结果', status: 'completed', result: JSON.stringify(report) },
+    { id: 'task_structured', title: '读取主题', status: 'completed', result: { ...report, body: 42, subject: '复核 task_1234abcdefed。' } },
+    { id: 'task_metadata', title: '保留任务动作', spec: '验证回执完整性。', status: 'completed',
+      result: JSON.stringify({ ...report, body: ' ', subject: null }) },
+    { id: 'task_malformed', title: '损坏结果', status: 'completed', result: '{"messageId":"msg_a1b2c3d4e5f6",' },
+    { id: 'task_array', title: '数组结果', status: 'completed', result: JSON.stringify([report]) }
   ]
+  const workers = tasks.map((task) => worker(id, main, task.id.slice('task_'.length)))
   const data = await readOrchestration(async (query) => {
     if (query.kind === 'workers') return { workers, scope: { source: 'all' }, page: { total: workers.length } }
     if (query.kind === 'runs') return { runs: [{ id }] }
@@ -291,6 +303,12 @@ test('task summaries use the latest scoped progress or completion and strip disp
     ['实现运行隔离。', '已完成归属判定。'],
     ['修复熔断统计', '修复计数并验证。'],
     ['补齐状态', '全部状态已覆盖。'],
-    ['补齐归属测试。', '补齐归属测试。']
+    ['补齐归属测试。', '补齐归属测试。'],
+    ['解析结果', '修复已通过 [已脱敏]。'],
+    ['读取主题', '复核 [已脱敏]。'],
+    ['保留任务动作', '验证回执完整性。'],
+    ['损坏结果', '损坏结果'],
+    ['数组结果', '数组结果']
   ])
+  assert.doesNotMatch(JSON.stringify(view), /msg_a1b2c3d4e5f6|task_1234abcdefed|structworker_abc|worker_report|private\.md|filesModified/)
 })

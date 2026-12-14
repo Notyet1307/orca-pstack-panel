@@ -195,6 +195,19 @@ function firstSentence(value: unknown) {
   return line.match(/^.*?(?:[。！？]|[.!?](?=\s|$))/)?.[0] ?? line
 }
 
+function taskResultSummary(value: unknown): string {
+  if (typeof value === 'string') {
+    const text = value.trim()
+    try {
+      value = JSON.parse(text)
+    } catch {
+      return text.startsWith('{') ? '' : firstSentence(text)
+    }
+  }
+  const result = asRecord(value)
+  return firstSentence(result.body) || firstSentence(result.subject)
+}
+
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean
@@ -264,7 +277,7 @@ export function swarmView(
       const complete = taskOutcome({ state, completedAt }) !== 'active'
       const message = runPosts.find((post) => post.taskId === id && (complete ? post.type === 'worker_done'
         : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
-      const summary = firstSentence(message?.body) || (complete ? firstSentence(task.result) : '') ||
+      const summary = firstSentence(message?.body) || (complete ? taskResultSummary(task.result) : '') ||
         firstSentence(message?.subject) || action || title
       tasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
