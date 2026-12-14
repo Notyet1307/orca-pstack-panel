@@ -27,14 +27,16 @@ export type RunObservation = {
   foreignHandles: Set<string>
   tasks: Record<string, unknown>[]
   members: MemberObservation[]
+  taskWorkspaces: Set<string>
+  waitingGate1: Set<string>
   exclusive: boolean
 }
 
 export type Orchestration = {
   state: 'available' | 'partial' | 'unknown'
   members: MemberObservation[]
-  waitingGate1: Set<string>
   runs: RunObservation[]
+  runCount: number
 }
 
 export function agentState(value: unknown): AgentState {
@@ -62,6 +64,7 @@ export function projectWorkspace(projectId: string, ...values: unknown[]): strin
 }
 
 const MAX_RUNS = 16
+const newestFirst = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1)
 type WorkerPages = { rows: Record<string, unknown>[]; state: Orchestration['state']; bound?: true }
 
 async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Promise<WorkerPages> {
@@ -133,8 +136,11 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
       if (member) discovered.add(member.run)
     }
   }
-  const scopeIds = globalPage.bound ? [...listed.keys()] :
-    [...new Set([...listed.keys(), ...discovered])].filter((id) => discovered.has(id))
+  const ordered = (ids: string[]) => ids.sort((a, b) => newestFirst(
+    timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
+  ))
+  const scopeIds = ordered(globalPage.bound ? [...listed.keys()] :
+    [...new Set([...listed.keys(), ...discovered])].filter((id) => discovered.has(id)))
   const scoped = await Promise.all(scopeIds.slice(0, MAX_RUNS).map(async (id) => ({ id, ...await workerPages(cli, signal, id) })))
   const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
   let state = globalPage.state
@@ -160,8 +166,8 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     members.push(member)
     grouped.set(member.run, members)
   }
-  const result: Orchestration = { state, members: [...grouped.values()].flat(), waitingGate1: new Set(), runs: [] }
-  const ids = [...new Set([...listed.keys(), ...grouped.keys()])].filter((id): id is string => runId(id) && grouped.has(id))
+  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys()])].filter((id) => grouped.has(id)))
+  const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
   let incomplete = ids.length > MAX_RUNS
   result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
     const members = grouped.get(id) ?? []
@@ -180,6 +186,7 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     const workspacesOf = (task: Record<string, unknown>) =>
       [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
         .filter((value) => value != null)
+    const taskWorkspaces = new Set<string>()
     const tasks = taskRows.filter((task) => {
       if (typeof task.id !== 'string' || foreignTasks.has(task.id) || (task.run_id != null && task.run_id !== id)) return false
       const workspaces = workspacesOf(task)
@@ -191,26 +198,32 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
     const titles = new Map(tasks.map((task) => [task.id, taskTitle(task)]))
+    for (const task of tasks) {
+      const workspace = projectWorkspace(projectId, ...workspacesOf(task))
+      if (workspace) taskWorkspaces.add(workspace)
+    }
     for (const member of members) {
       if (member.role === 'member') member.role = taskRole(titles.get(member.task))
     }
     if (!metadata || gates?.runId !== id || !Array.isArray(gates.gates) ||
         taskPage?.runId !== id || !Array.isArray(taskPage.tasks)) incomplete = true
+    const waitingGate1 = new Set<string>()
     for (const gate of gates?.runId === id ? recordList(gates.gates) : []) {
       const question = typeof gate.question === 'string' ? gate.question.trim() : ''
       if (!['pending', 'open'].includes(String(gate.status)) || !titles.has(gate.task_id) ||
           !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
       const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
       for (const workspace of workspaces.size === 1 ? workspaces : []) {
-        result.waitingGate1.add(`${workspace}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
+        waitingGate1.add(`${workspace}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
       }
     }
     return {
-      id, members, exclusive, tasks, at: timestamp(metadata?.created_at),
+      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
     }
   }))
+  result.runs.sort((a, b) => newestFirst(a.at, b.at))
   if (incomplete && result.state === 'available') result.state = 'partial'
   return result
 }

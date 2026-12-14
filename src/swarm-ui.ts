@@ -147,6 +147,7 @@ function formatDateTime(at: number | null): string {
 }
 
 function classifyPostKind(post: BoardPost): BoardKindFilter {
+  if (post.kind === 'review' || post.kind === 'unlock') return 'review'
   const type = post.type.toLowerCase()
   const subj = post.subject.toLowerCase()
   const outcome = (post.outcome ?? '').toLowerCase()
@@ -179,24 +180,33 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'done' | 'acti
   return { label: 'Idle', tone: 'idle', done: 0, total }
 }
 
-function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is-done' | 'is-warn' } {
+function visibleSlices(snapshot: Snapshot) {
+  return snapshot.selectedRun ? snapshot.slices.filter((slice) => slice.runScope === 'current') : snapshot.slices
+}
+
+export function headerStatus(snapshot: Snapshot): { text: string; tone: 'is-live' | 'is-done' | 'is-warn' } {
   if (snapshot.availability === 'loading') return { text: 'Loading', tone: 'is-done' }
   if (snapshot.availability === 'unavailable') return { text: 'Unavailable', tone: 'is-warn' }
-  if (snapshot.availability === 'no-project') return { text: 'Idle', tone: 'is-done' }
+  if (snapshot.availability === 'no-project' || snapshot.availability === 'non-pstack') return { text: 'Idle', tone: 'is-done' }
   if (snapshot.selectedRun) {
     const selected = snapshot.runs.find((r) => r.id === snapshot.selectedRun)
     if (selected?.retired) return { text: 'Done', tone: 'is-done' }
   }
   const roster = normalizedRoster(snapshot)
-  const hasActiveWork = roster.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting')) ||
+  const hasActiveWork = roster.some((m) => !m.retired && ['working', 'waiting', 'blocked'].includes(m.state)) ||
     snapshot.tasks.some((t) => taskOutcome(t) === 'active') ||
     snapshot.alerts.length > 0
   if (snapshot.runs.length && snapshot.runs.every((r) => r.retired) && !hasActiveWork) {
     return { text: 'Done', tone: 'is-done' }
   }
-  return hasActiveWork || snapshot.slices.length > 0
+  return hasActiveWork || visibleSlices(snapshot).some((slice) => !slice.main && slice.stage !== null)
     ? { text: 'Live', tone: 'is-live' }
-    : { text: 'Done', tone: 'is-done' }
+    : { text: snapshot.runs.length ? 'Done' : 'Idle', tone: 'is-done' }
+}
+
+export function postReference(post: Pick<BoardPost, 'sequence' | 'round'>) {
+  if (post.sequence !== null) return `#${post.sequence}`
+  return post.round === null ? null : `终审 R${post.round}`
 }
 
 export function postMatchesMemberFilter(post: BoardPost, filter: BoardMemberFilter): boolean {
@@ -354,8 +364,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     titleEl.textContent = activeRun?.label || activeProject?.label || 'Pstack Swarm'
     if (projectBadge) {
       const parts = [
-        activeProject?.label ?? '未聚焦本机 Git 项目',
-        snapshot.configuredReviewer ? `L3 终审 ${snapshot.configuredReviewer}` : null
+        activeProject?.label ?? (snapshot.availability === 'non-pstack' ? '非 pstack 工作流项目' : '未聚焦本机 Git 项目'),
+        activeProject && snapshot.configuredReviewer ? `L3 终审 ${snapshot.configuredReviewer}` : null
       ].filter(Boolean)
       projectBadge.textContent = parts.join(' · ')
     }
@@ -413,15 +423,23 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
   function renderSourceNotice(): HTMLElement | null {
     const incomplete = snapshot.availability === 'unavailable' ||
       snapshot.orchestration !== 'available' ||
-      snapshot.metrics !== 'available'
+      snapshot.metrics !== 'available' ||
+      snapshot.inboxScope.truncated
     if (!incomplete) return null
     const notice = element('div', undefined, `data-notice${snapshot.availability === 'unavailable' ? ' is-error' : ''}`)
     notice.setAttribute('role', 'status')
     const lead = snapshot.availability === 'unavailable'
-      ? '项目来源不可用或工作树清单不完整'
+      ? '项目来源不可用'
       : '部分数据源仅部分可见或未知'
-    const detail = `编排 ${SOURCE_LABELS[snapshot.orchestration]} · 指标 ${SOURCE_LABELS[snapshot.metrics]} · 本机健康 ${HEALTH_LABELS[snapshot.health]}`
-    notice.append(element('strong', lead), element('span', detail, 'muted'))
+    const details = [
+      snapshot.inventoryTruncated ? '工作树清单不完整' : null,
+      `编排 ${SOURCE_LABELS[snapshot.orchestration]}`,
+      snapshot.metricsReason === 'size-limit' ? '指标超过读取上限' :
+        snapshot.metricsReason === 'malformed' ? '指标包含无法读取的记录' : `指标 ${SOURCE_LABELS[snapshot.metrics]}`,
+      snapshot.inboxScope.truncated ? `已载入 ${snapshot.inboxScope.loadedRuns}/${snapshot.inboxScope.totalRuns} 个运行的消息` : null,
+      `本机健康 ${HEALTH_LABELS[snapshot.health]}`
+    ].filter(Boolean)
+    notice.append(element('strong', lead), element('span', details.join(' · '), 'muted'))
     return notice
   }
 
@@ -435,8 +453,9 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
 
     const passedTasks = snapshot.tasks.filter((t) => taskOutcome(t) === 'passed').length
     const failedTasks = snapshot.tasks.filter((t) => taskOutcome(t) === 'failed').length
-    const reviewPass = snapshot.slices.filter((s) => s.crossReview === 'pass').length
-    const reviewFail = snapshot.slices.filter((s) => s.crossReview === 'fail').length
+    const slices = visibleSlices(snapshot)
+    const reviewPass = slices.filter((s) => s.crossReview === 'pass').length
+    const reviewFail = slices.filter((s) => s.crossReview === 'fail').length
     const activeCount = roster.filter((m) => !m.retired).length
     const taskPart = snapshot.availability === 'unavailable'
       ? '工作树清单不可用'
@@ -444,7 +463,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
         ? failedTasks
           ? `${passedTasks}/${snapshot.tasks.length} 项任务通过 · ${failedTasks} 项失败`
           : `${passedTasks}/${snapshot.tasks.length} 项任务已完成`
-        : `${snapshot.slices.length} 棵活跃工作树`
+        : `${slices.length} 棵工作树`
     const summaryParts = [
       taskPart,
       reviewFail ? `${reviewFail} 棵终审待修复` : reviewPass ? `${reviewPass} 棵跨家族终审通过` : snapshot.configuredReviewer ? `终审模型 ${snapshot.configuredReviewer}` : '跨家族终审待触发',
@@ -568,7 +587,8 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
 
     const body = element('div', undefined, 'thread-detail')
     const metaLine = `实现 ${slice.implementation === null ? '?' : `R${slice.implementation}`} · 终审 ${slice.review === null ? '?' : `R${slice.review}`}/3 · ${
-      slice.failures === null ? '连续 FAIL 状态未知' : `连续 FAIL ${slice.failures}（距熔断 ${Math.max(0, CIRCUIT_LIMIT - slice.failures)} 轮）`
+      slice.failures !== null ? `连续 FAIL ${slice.failures}（距熔断 ${Math.max(0, CIRCUIT_LIMIT - slice.failures)} 轮）`
+        : slice.failuresLowerBound !== null ? `连续 FAIL ≥${slice.failuresLowerBound}` : '连续 FAIL 状态未知'
     }`
     body.append(element('p', metaLine, 'detail-meta'))
 
@@ -635,8 +655,9 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
 
     const threadsSection = element('section', undefined, 'overview-group')
     threadsSection.append(element('h2', 'Threads', 'group-heading'))
-    if (snapshot.slices.length) {
-      for (const slice of snapshot.slices) threadsSection.append(renderSliceThreadCard(slice))
+    const slices = visibleSlices(snapshot)
+    if (slices.length) {
+      for (const slice of slices) threadsSection.append(renderSliceThreadCard(slice))
     } else if (snapshot.threads.length) {
       for (const thread of snapshot.threads) {
         const card = element('div', undefined, 'surface-card thread-fallback')
@@ -852,7 +873,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       return
     }
 
-    filtered.forEach((post, idx) => {
+    filtered.forEach((post) => {
       const article = element('article', undefined, 'board-post')
       const fromLabel = formatHandleLabel(post.from, post.member, roster)
       const toLabel = formatHandleLabel(post.to, post.recipient, roster)
@@ -864,7 +885,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       const route = element('div', undefined, 'post-route')
       route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
       if (post.outcome) route.append(element('span', post.outcome, 'outcome-pill'))
-      const seqLabel = `#${post.sequence ?? idx + 1} · ${formatClock(post.at)}`
+      const seqLabel = [postReference(post), formatClock(post.at)].filter(Boolean).join(' · ')
       head.append(route, element('span', seqLabel, 'post-time mono muted'))
       right.append(head)
 
@@ -963,7 +984,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
 
       const memberPosts = posts.filter((p) => p.member === member.key || (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator')))
       const lastPost = memberPosts.at(-1)
-      const seq = lastPost ? `#${lastPost.sequence ?? posts.indexOf(lastPost) + 1}` : null
+      const seq = lastPost ? postReference(lastPost) : null
       const modelMeta = [member.engine, member.model].filter(Boolean).join('/') || (member.role === 'main' ? 'coordinator' : 'local')
       top.append(titleGroup, element('span', [modelMeta, seq].filter(Boolean).join(' · '), 'member-meta mono muted'))
       info.append(top)
@@ -1275,6 +1296,11 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
       contentEl.replaceChildren(element('p', '正在读取项目进度…', 'empty-state'))
       return
     }
+    if (snapshot.availability === 'non-pstack') {
+      resetMounts()
+      contentEl.replaceChildren(element('p', '当前项目未启用 pstack 工作流。可从上方切换 pstack 项目。', 'empty-state'))
+      return
+    }
     if (snapshot.availability === 'no-project') {
       resetMounts()
       contentEl.replaceChildren(element('p', surface === 'panel' ? '未聚焦本机 Git 项目。可从上方选择项目。' : '请从右侧栏选择本机 Git 项目。', 'empty-state'))
@@ -1282,7 +1308,7 @@ export function mountSwarmSurface(surface: 'panel' | 'canvas') {
     }
     if (snapshot.availability === 'unavailable' && !snapshot.project) {
       resetMounts()
-      contentEl.replaceChildren(element('p', '项目来源不可用或清单不完整。', 'empty-state'))
+      contentEl.replaceChildren(element('p', '项目来源不可用。', 'empty-state'))
       return
     }
     if (ui.tab === 'graph') {

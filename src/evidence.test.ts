@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { circuitFailures, healthStatus, parseMetrics, readEvidence } from './evidence.ts'
-import { attachWatchers, cliArguments, cliEnvironment, gitCheckout, readFile, readHead } from './local.ts'
+import { circuitFailures, healthStatus, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import { attachWatchers, cliArguments, cliEnvironment, gitCheckout, ignoreReposPath, isPstackProject, readFile, readHead, readIgnoredProjects } from './local.ts'
 
 const head = 'a'.repeat(40)
 const previous = 'b'.repeat(40)
@@ -131,6 +131,8 @@ test('a receipt binds the exact project, HEAD, round, tree fingerprint and verif
   const stale = await readEvidence(root, 'tree', previous, metrics)
   assert.equal(stale.crossReview, 'stale')
   assert.equal(stale.verify, 'stale')
+  assert.equal(stale.receiptHead, head.slice(0, 8))
+  assert.equal(stale.verifyHead, head.slice(0, 8))
   await writeFile(receiptPath, JSON.stringify({ ...receipt, tree_unchanged: false }))
   assert.equal((await readEvidence(root, 'tree', head, metrics)).crossReview, 'invalid')
   await writeFile(receiptPath, JSON.stringify(receipt))
@@ -164,3 +166,100 @@ test('the circuit unique failure streak survives new HEADs and resets after veri
   assert.equal(healthStatus({}, Date.now()), 'unknown')
   assert.equal(healthStatus({ status: 'PASS', orca_ready_ok: true, checked_at: verifiedAt }, Date.now() + 90_000_000), 'stale')
 })
+
+test('pstack admission checks bounded file contents and refuses linked markers and config files', () => fixture(async (home) => {
+  const project = join(home, 'project')
+  const elsewhere = join(home, 'elsewhere')
+  const ignore = ignoreReposPath(home)
+  await mkdir(project)
+  await mkdir(join(elsewhere, 'workflows'), { recursive: true })
+  await mkdir(join(home, '.config/orca-pstack-kit'), { recursive: true })
+  await writeFile(join(elsewhere, 'AGENTS.md'), 'Orca + pstack')
+  await writeFile(join(elsewhere, 'workflows/pr-delivery-guardrail.yml'), '')
+  await symlink(join(elsewhere, 'AGENTS.md'), join(project, 'AGENTS.md'))
+  await symlink(elsewhere, join(project, '.pstack'))
+  await symlink(elsewhere, join(project, '.github'))
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), false)
+  await rm(join(project, 'AGENTS.md'))
+  await writeFile(join(project, 'AGENTS.md'), 'orca-kit'.padEnd(16 * 1024 + 1))
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), false)
+  await rm(join(project, '.github'))
+  await mkdir(join(project, '.github/workflows'), { recursive: true })
+  await writeFile(join(project, '.github/workflows/pr-delivery-guardrail.yml'), '')
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), true)
+  await rm(join(project, '.github'), { recursive: true })
+  await rm(join(project, '.pstack'))
+  await mkdir(join(project, '.pstack'))
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), true)
+  await writeFile(ignore, ' # ignore comment\n ~  # current home\n ~/project # path under current home\n')
+  assert.deepEqual(await readIgnoredProjects(home), new Set([home, project]))
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), false)
+  await rm(ignore)
+  await symlink(join(elsewhere, 'AGENTS.md'), ignore)
+  assert.equal(await readIgnoredProjects(home), null)
+  assert.equal(await isPstackProject(project, await readIgnoredProjects(home)), false)
+}))
+
+test('every review outcome matches kit streak resets, discarded rounds and unlock counts', () => fixture(async (root) => {
+  const cases = [
+    ['STARTED', 'PENDING', 'start', null],
+    ['REJECTED', 'FAIL', 'fail', 'FAIL'],
+    ['REJECTED', 'MISSING_REPORT', 'fail', 'MISSING_REPORT'],
+    ['INCOMPLETE', 'MISSING_REPORT', 'void', 'MISSING_REPORT'],
+    ['FORMAT_ERROR', 'MISSING_VERDICT', 'void', 'MISSING_VERDICT'],
+    ['FORMAT_ERROR', 'MISSING_L3_AUDIT_LINES', 'void', 'MISSING_L3_AUDIT_LINES'],
+    ['TAMPERED', 'NONE', 'void', 'TAMPERED'],
+    ['HEAD_MISMATCH', 'NONE', 'void', 'HEAD_MISMATCH'],
+    ['SAME_FAMILY', 'NONE', 'void', 'SAME_FAMILY'],
+    ['UNVERIFIED_PASS', 'PASS', 'void', 'UNVERIFIED_PASS'],
+    ['VERIFIED', 'PASS', 'pass', null],
+    ['CIRCUIT_UNLOCK', 'RESET', 'reset', null],
+    ['CIRCUIT_ACK', 'RESET', 'reset', null]
+  ] as const
+  const row = (index: number, status: string, verdict: string, extra = {}) => ({
+    repo: root, head, status, verdict, tree_unchanged: true,
+    verified_at: Date.parse(verifiedAt) + index,
+    review_id: String(index).padStart(12, '0'), ...extra
+  })
+  const fail = row(1, 'REJECTED', 'FAIL')
+  const baseline = [row(0, 'CIRCUIT_ACK', 'RESET'), fail, fail]
+  const read = (...rows: unknown[]) => parseMetrics({ text: rows.map((item) => JSON.stringify(item)).join('\n'), partial: false })
+  for (const [status, verdict, effect, reasonCode] of cases) {
+    const next = row(2, status, verdict, {
+      tamper_kind: 'untracked_only', reason: 'Bearer private-token /Users/fixture/evidence', action: 'handoff sk-private-secret',
+      unlock_number: 2, force_human: true
+    })
+    const metrics = read(...baseline, next)
+    const event = reviewEvents(metrics, root).at(-1)
+    assert.deepEqual([event?.details.status, event?.details.verdict, event?.effect, event?.details.reasonCode],
+      [status, verdict, effect, reasonCode])
+    assert.equal(circuitFailures(metrics, root), effect === 'fail' ? 2 : effect === 'pass' || effect === 'reset' ? 0 : 1)
+    const slice = await readEvidence(root, 'fixture', head, metrics)
+    assert.equal(slice.unlocksUsed, effect === 'pass' ? 0 : effect === 'reset' ? 2 : 1)
+    assert.equal(slice.lastRound?.status, effect === 'reset' ? 'REJECTED' : status)
+    if (status === 'TAMPERED') assert.equal(event?.tamperKind, 'untracked_only')
+    if (effect === 'reset') {
+      assert.equal(event?.details.round, null)
+      assert.deepEqual(event?.unlock, { reason: '[已脱敏] ~/evidence', action: 'handoff [已脱敏]', unlockNumber: 2, forceHuman: true })
+    }
+  }
+  assert.equal(reviewEvents(read(row(1, 'VERIFIED', 'PASS', { tree_unchanged: false })), root).length, 0)
+  const unlock = row(2, 'CIRCUIT_UNLOCK', 'RESET', { reason: '超'.repeat(200) })
+  assert.equal(reviewEvents(read(unlock), root)[0].truncated, true)
+  const changedHead = row(3, 'REJECTED', 'FAIL', { head: previous })
+  assert.equal(circuitFailures(read(fail, changedHead), root), 2)
+  assert.equal(reviewEvents(read(fail, unlock, changedHead), root).at(-1)?.details.round, 2)
+  assert.equal(reviewEvents(read(fail, row(2, 'VERIFIED', 'PASS'), changedHead), root).at(-1)?.details.round, 1)
+
+  const failed = JSON.stringify(fail)
+  const tail = JSON.stringify(changedHead)
+  for (const [input, partial, reason] of [[`clipped\n${tail}`, true, 'size-limit'], [`${failed}\n{corrupt\n${tail}`, false, 'malformed']] as const) {
+    const metrics = parseMetrics({ text: input, partial })
+    const slice = await readEvidence(root, 'fixture', head, metrics)
+    assert.equal(metrics.state, 'partial')
+    assert.equal(metrics.reason, reason)
+    assert.equal(slice.failures, null)
+    assert.equal(slice.failuresLowerBound, 1)
+    assert.equal(slice.unlocksUsed, null)
+  }
+}))

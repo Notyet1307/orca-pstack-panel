@@ -7,6 +7,7 @@ export function isSwarmSurface(surface: string, contributionId: string): boolean
     (surface === 'editor' && contributionId === CANVAS)
 }
 export const CIRCUIT_LIMIT = 3
+export const CIRCUIT_UNLOCK_LIMIT = 2
 export const MIN_UNLOCK_REASON = 8
 export const MAX_UNLOCK_REASON = 512
 export const STAGES = ['Gate 1 / 规划', '实现 / 修复', 'Commit & Verify', '跨家族终审', 'PR & Watch-PR', 'Gate 2 / 放行'] as const
@@ -18,6 +19,12 @@ export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'unknown'
 export type Role = 'main' | 'implementer' | 'reviewer' | 'watch-pr' | 'member'
 export type EventKind = 'commit' | 'verify-pass' | 'verify-fail' | 'review-start' | 'review-pass' | 'review-fail' | 'pr' | 'ci-ready'
 export type AlertKind = 'gate1' | 'circuit' | 'gate2'
+export type RunScope = 'current' | 'shared' | 'other' | 'project'
+export type ReviewRound = {
+  round: number | null; head: string | null; status: string; verdict: string | null
+  reasonCode: string | null; at: number | null
+}
+export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
 
 export type Slice = {
   key: string
@@ -29,6 +36,13 @@ export type Slice = {
   implementation: number | null
   review: number | null
   failures: number | null
+  failuresLowerBound: number | null
+  lastRound: ReviewRound | null
+  receiptHead: string | null
+  verifyHead: string | null
+  unlocksUsed: number | null
+  unlockLimit: number
+  runScope: RunScope
   verify: Assessment
   crossReview: Assessment
   decisions: number
@@ -48,16 +62,32 @@ export type Member = {
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
 export type Decision = { slice: string; at: number; phase: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
+export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' }
 export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
 }
+export type TaskOutcome = 'failed' | 'passed' | 'active'
+
+export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskOutcome {
+  const state = task.state.trim()
+  if (/^(fail|failed|rejected|blocked|error|abandoned|cancelled|canceled|timed_out|timeout)$/i.test(state)) return 'failed'
+  if (/^(done|complete|completed|succeeded|verified|pass|passed)$/i.test(state)) return 'passed'
+  if (/^(running|working|started|pending|queued|in_progress|open|waiting|circuit_unlock|circuit_ack)$/i.test(state)) {
+    return 'active'
+  }
+  return task.completedAt !== null ? 'passed' : 'active'
+}
+
 export type SwarmThread = { id: string; subject: string; posts: string[] }
 export type BoardPost = {
   id: string; sequence: number | null; at: number; type: string; subject: string; body: string
   from: string; to: string; member: string | null; recipient: string | null
   taskId: string | null; dispatchId: string | null; outcome: string | null
+  kind: 'inbox' | 'review' | 'unlock'; truncated: boolean; reasonCode: string | null
+  round: number | null; sliceKey: string | null; head: string | null
+  tamperKind: string | null; unlock: CircuitReset | null
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -69,6 +99,7 @@ export type SwarmGraph = {
 export type SwarmView = {
   runs: SwarmRunSummary[]
   selectedRun: string | null
+  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean }
   goal: string | null
   tasks: SwarmTask[]
   threads: SwarmThread[]
@@ -82,17 +113,20 @@ export type Snapshot = SwarmView & {
   project: string | null
   pinned: string | null
   projects: { key: string; label: string }[]
-  availability: 'loading' | 'ready' | 'no-project' | 'unavailable'
+  availability: 'loading' | 'ready' | 'no-project' | 'non-pstack' | 'unavailable'
   at: number | null
   configuredReviewer: string | null
   health: Health
   metrics: 'available' | 'partial' | 'unknown'
+  metricsReason: 'size-limit' | 'malformed' | null
   orchestration: 'available' | 'partial' | 'unknown'
+  inventoryTruncated: boolean
   slices: Slice[]
   members: Member[]
   timeline: TimelineEvent[]
   decisions: Decision[]
   alerts: Alert[]
+  externalAlerts: ExternalAlert[]
 }
 
 export type FocusInput = { revision: number; key: string }
@@ -141,7 +175,8 @@ export function timestamp(value: unknown): number | null {
 
 export function emptySwarm(): SwarmView {
   return {
-    runs: [], selectedRun: null, goal: null, tasks: [], threads: [], board: [], roster: [],
+    runs: [], selectedRun: null, inboxScope: { loadedRuns: 0, totalRuns: 0, truncated: false },
+    goal: null, tasks: [], threads: [], board: [], roster: [],
     graph: { nodes: [], edges: [], posts: [], spanMs: 0 }
   }
 }
@@ -150,7 +185,7 @@ export function emptySnapshot(): Snapshot {
   return {
     ...emptySwarm(),
     stream: '', revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null, configuredReviewer: null,
-    health: 'unknown', metrics: 'unknown', orchestration: 'unknown',
-    slices: [], members: [], timeline: [], decisions: [], alerts: []
+    health: 'unknown', metrics: 'unknown', metricsReason: null, orchestration: 'unknown', inventoryTruncated: false,
+    slices: [], members: [], timeline: [], decisions: [], alerts: [], externalAlerts: []
   }
 }

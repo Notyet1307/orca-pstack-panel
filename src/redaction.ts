@@ -1,20 +1,26 @@
 const HOST_HANDLE = /\b(?:structworker_[\w-]+|(?:wt2:|orca_session_id:|structured:|dispatch:|run:)[\w:%+./@-]+)\b/gi
+const ORCHESTRATION_ID = /\b(?:ctx|item|msg|run|task|thread)_[a-f\d]{12,}\b/gi
 const CREDENTIALS = /(?:\b(?:gh[pousr]_|github_pat_|sk[-_]|ap1-|xox[baprs]-|glpat[-_]|eyJ)[\w.+/=-]+|\bBearer[ \t]+[^\s"'<>;,)]+|orca:\/\/pair\?[^\s"'<>]+)/gi
 const SESSION_SECRET = /(["']?\b(?:ORCA_AGENT_SESSION_TOOL_TOKEN|ORCA_STRUCTURED_SESSION)\b["']?)[ \t]*(?:[:=][ \t]*|[ \t]+)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;})\]]+)/gi
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi
 const HOME_PATH = /(?:\/(?:Users|home)\/[^/\r\n"'<>]+\/|[A-Z]:\\Users\\[^\\\r\n"'<>]+\\)/gi
 
-export function redact(value: unknown, maxBytes: number, roleFor = (_handle: string) => '@member'): string {
-  if (typeof value !== 'string') return ''
+export function redactText(value: unknown, maxBytes: number, roleFor = (_handle: string) => '@member') {
+  if (typeof value !== 'string') return { text: '', truncated: false }
   const clean = value.replace(PRIVATE_KEY, '[已脱敏]')
     .replace(SESSION_SECRET, '[已脱敏]')
     .replace(CREDENTIALS, '[已脱敏]')
     .replace(HOME_PATH, '~/')
     .replace(HOST_HANDLE, roleFor)
     .replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(ORCHESTRATION_ID, '[已脱敏]')
     .trim()
-  if (Buffer.byteLength(clean) <= maxBytes) return clean
-  return Buffer.from(clean).subarray(0, maxBytes - 3).toString().replace(/\uFFFD$/, '') + '…'
+  if (Buffer.byteLength(clean) <= maxBytes) return { text: clean, truncated: false }
+  return { text: Buffer.from(clean).subarray(0, maxBytes - 3).toString().replace(/\uFFFD$/, '') + '…', truncated: true }
+}
+
+export function redact(value: unknown, maxBytes: number, roleFor?: (handle: string) => string): string {
+  return redactText(value, maxBytes, roleFor).text
 }
 
 export function publicLabel(value: unknown, fallback: string): string {

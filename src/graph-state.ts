@@ -1,6 +1,9 @@
 import { beePaletteFor } from './bees.ts'
 import type { BeePaletteName } from './bees.ts'
+import { taskOutcome } from './protocol.ts'
 import type { AgentState, BoardPost, Role, RosterMember, Snapshot, SwarmTask } from './protocol.ts'
+export { taskOutcome } from './protocol.ts'
+export type { TaskOutcome } from './protocol.ts'
 
 export type TabId = 'overview' | 'board' | 'members' | 'graph'
 export type PlaybackStatus = 'live' | 'paused' | 'playing'
@@ -184,22 +187,6 @@ export function formatDuration(ms: number): string {
   return remMin ? `${hours}h ${remMin}m` : `${hours}h`
 }
 
-export type TaskOutcome = 'failed' | 'passed' | 'active'
-
-export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskOutcome {
-  const state = task.state.trim()
-  if (/^(fail|failed|rejected|blocked|error|abandoned|cancelled|canceled|timed_out|timeout)$/i.test(state)) {
-    return 'failed'
-  }
-  if (/^(done|completed|succeeded|verified|pass|passed|circuit_unlock)$/i.test(state)) {
-    return 'passed'
-  }
-  if (/^(running|working|started|pending|queued|in_progress|open|waiting)$/i.test(state)) {
-    return 'active'
-  }
-  return task.completedAt !== null ? 'passed' : 'active'
-}
-
 export function chronologicalBoard(snapshot: Snapshot): BoardPost[] {
   return [...snapshot.board].sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
 }
@@ -222,7 +209,7 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
         label: 'main',
         engine: null,
         model: null,
-        state: retiredRun ? 'done' : 'waiting',
+        state: 'unknown',
         since: selectedRunObj?.at ?? snapshot.at,
         retired: retiredRun,
         jump: null
@@ -268,7 +255,6 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
   const mentionsMain = snapshot.board.some((p) => p.from === '@main' || p.to === '@main' || p.from === '@coordinator' || p.to === '@coordinator')
   if (!hasMain && (mainSlice || mentionsMain)) {
     const allRetired = byKey.size > 0 && [...byKey.values()].every((m) => m.retired) && !mainSlice
-    const hasLiveWork = [...byKey.values()].some((m) => !m.retired && m.state === 'working')
     byKey.set('synthetic:coordinator', {
       key: 'synthetic:coordinator',
       slice: mainSlice?.key ?? '',
@@ -276,7 +262,7 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
       label: mainSlice?.label ?? 'main',
       engine: null,
       model: null,
-      state: allRetired ? 'done' : hasLiveWork ? 'working' : 'waiting',
+      state: 'unknown',
       since: snapshot.at,
       retired: allRetired,
       jump: null

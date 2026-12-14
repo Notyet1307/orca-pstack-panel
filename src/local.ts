@@ -10,6 +10,9 @@ const MAX_FILE = 1024 * 1024
 export const HOME = homedir()
 export const CACHE = join(HOME, '.cache/orca-pstack-kit')
 export const MODELS = join(HOME, '.agents/pstack-models.md')
+export const ignoreReposPath = (home: string) => join(home, '.config/orca-pstack-kit/ignore-repos.list')
+const CONTRACT_LIMIT = 16 * 1024
+const PSTACK_CONTRACT = /orca-kit|pstack-models\.md|orca-delivery\.md|Orca\s*\+\s*pstack/i
 
 export function cliEnvironment(home = HOME) {
   return { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }
@@ -104,6 +107,39 @@ export async function readFile(root: string, path: string, limit = MAX_FILE, tai
     }
   } catch {
     return null
+  }
+}
+
+export async function readIgnoredProjects(home: string): Promise<Set<string> | null> {
+  const path = ignoreReposPath(home)
+  const file = await readFile(home, path, CONTRACT_LIMIT)
+  if (!file) {
+    try {
+      await lstat(path)
+      return null
+    } catch (error) {
+      return asRecord(error).code === 'ENOENT' ? new Set() : null
+    }
+  }
+  const paths = file.text.split('\n').map((line) => line.split('#', 1)[0].trim()).filter(Boolean)
+  const canonical = await Promise.all(paths.map((entry) =>
+    canonicalDirectory(entry === '~' || entry.startsWith('~/') ? `${home}${entry.slice(1)}` : entry)
+  ))
+  return new Set(canonical.filter((entry) => entry !== null))
+}
+
+export async function isPstackProject(root: string, ignored: ReadonlySet<string> | null): Promise<boolean> {
+  if (!ignored || ignored.has(root) || await canonicalDirectory(root) !== root) return false
+  const agents = await readFile(root, join(root, 'AGENTS.md'), CONTRACT_LIMIT)
+  if (agents && PSTACK_CONTRACT.test(agents.text)) return true
+  try {
+    if ((await lstat(join(root, '.pstack')).catch(() => null))?.isDirectory()) return true
+    const github = join(root, '.github')
+    const workflows = join(github, 'workflows')
+    return (await lstat(github)).isDirectory() && (await lstat(workflows)).isDirectory() &&
+      (await lstat(join(workflows, 'pr-delivery-guardrail.yml'))).isFile()
+  } catch {
+    return false
   }
 }
 
