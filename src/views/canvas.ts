@@ -1,6 +1,638 @@
+import { element } from '../frame.ts'
+import { normalizedRoster } from '../graph-state.ts'
+import { CIRCUIT_LIMIT } from '../protocol.ts'
+import type { RosterMember, Slice, SwarmTask } from '../protocol.ts'
+import type { SwarmViewContext } from './context.ts'
+import {
+  ALERT_LABELS,
+  ASSESSMENT_LABELS,
+  assessmentTone,
+  formatClock,
+  formatDateTime,
+  formatEngineModel,
+  formatSliceStageSummary,
+  headerStatus,
+  nextStepSuggestion,
+  pickPrimarySituation,
+  reconcileKeyedChildren,
+  resolveSliceReviewJudgment,
+  sliceName,
+  sliceReviewHistory,
+  sliceStatus,
+  taskStateBadge,
+  visibleSlices
+} from './format.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
-  noProjectMessage: '请从右侧栏选择本机 Git 项目。'
+  defaultTab: 'board',
+  noProjectMessage: '请从上方或右侧栏选择本机 Git 项目。'
+}
+
+type TaskRowEntry = {
+  el: HTMLButtonElement
+  titleEl: HTMLElement
+  subEl: HTMLElement
+  badgeEl: HTMLElement
+  taskId: string
+  taskTitle: string
+}
+
+type InspectorState = {
+  mode: 'default' | 'evidence' | null
+  taskListEl: HTMLElement | null
+  taskCountEl: HTMLElement | null
+  taskEmptyEl: HTMLElement | null
+  taskRows: Map<string, TaskRowEntry>
+  focusSectionEl: HTMLElement | null
+  evidenceSig: string
+}
+
+const inspectorStates = new WeakMap<HTMLElement, InspectorState>()
+
+function getInspectorState(el: HTMLElement): InspectorState {
+  let state = inspectorStates.get(el)
+  if (!state) {
+    state = {
+      mode: null,
+      taskListEl: null,
+      taskCountEl: null,
+      taskEmptyEl: null,
+      taskRows: new Map(),
+      focusSectionEl: null,
+      evidenceSig: ''
+    }
+    inspectorStates.set(el, state)
+  }
+  return state
+}
+
+function resolveFocusedSlice(ctx: SwarmViewContext): Slice | null {
+  const slices = visibleSlices(ctx.snapshot)
+  if (!slices.length) return null
+  if (ctx.inspectorSliceKey) {
+    const picked = slices.find((s) => s.key === ctx.inspectorSliceKey)
+    if (picked) return picked
+  }
+  const situation = pickPrimarySituation(ctx.snapshot)
+  if (situation.slice && slices.some((s) => s.key === situation.slice!.key)) {
+    return situation.slice
+  }
+  return slices[0]
+}
+
+function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
+  const first = task.members[0] ? rosterByKey.get(task.members[0]) : undefined
+  if (!first) return '引擎未知'
+  const tree = first.label || sliceName(ctx.snapshot, first.slice)
+  const engine = formatEngineModel(first)
+  return `${tree} · ${engine}`
+}
+
+function makeDrawerCloseBtn(ctx: SwarmViewContext): HTMLButtonElement {
+  const btn = element('button', '×', 'drawer-close-btn')
+  btn.type = 'button'
+  btn.setAttribute('aria-label', '关闭检查栏')
+  btn.addEventListener('click', () => ctx.closeInspectorDrawer(true))
+  return btn
+}
+
+function renderDetailRow(dl: HTMLDListElement, label: string, build: (dd: HTMLElement) => void) {
+  dl.append(element('dt', label))
+  const dd = element('dd')
+  build(dd)
+  dl.append(dd)
+}
+
+function renderExternalAlertsBox(ctx: SwarmViewContext): HTMLElement | null {
+  const alerts = ctx.snapshot.externalAlerts
+  if (!alerts.length) return null
+  const details = element('details', undefined, 'inspector-external')
+  details.open = ctx.externalAlertsExpanded
+  details.addEventListener('toggle', () => {
+    ctx.externalAlertsExpanded = details.open
+  })
+  const summary = element('summary', `其他工作树 ${alerts.length} 项提醒（不属于本运行 / 归属不唯一）`, 'inspector-external-summary')
+  const list = element('ul', undefined, 'inspector-external-list')
+  for (const item of alerts) {
+    const li = element('li')
+    const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
+    li.append(
+      element('strong', item.label),
+      document.createTextNode(` · ${ALERT_LABELS[item.kind]}（${reason}）`)
+    )
+    list.append(li)
+  }
+  details.append(summary, list)
+  return details
+}
+
+function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLElement {
+  const slices = visibleSlices(ctx.snapshot)
+  const pickerSlices = slices.some((s) => s.key === activeSlice.key) ? slices : [activeSlice, ...slices]
+  if (pickerSlices.length <= 1) {
+    return element('span', activeSlice.label, 'inspector-slice-name')
+  }
+  const select = element('select', undefined, 'inspector-slice-select')
+  select.setAttribute('aria-label', '选择工作树')
+  for (const item of pickerSlices) {
+    const opt = element('option', item.label)
+    opt.value = item.key
+    select.append(opt)
+  }
+  select.value = activeSlice.key
+  select.addEventListener('change', () => {
+    ctx.inspectorSliceKey = select.value
+    ctx.renderInspector()
+  })
+  return select
+}
+
+function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
+  host.replaceChildren()
+  const situation = pickPrimarySituation(ctx.snapshot)
+  const slice = resolveFocusedSlice(ctx)
+
+  const head = element('div', undefined, 'inspector-section-head')
+  head.append(element('h2', '焦点工作树', 'inspector-heading'))
+  if (slice) head.append(renderSliceSwitcher(ctx, slice))
+  host.append(head)
+
+  if (!slice) {
+    host.append(element('p', '当前运行暂无可核对工作树。', 'inspector-empty'))
+  } else {
+    const card = element('div', undefined, 'inspector-card')
+    const info = sliceStatus(slice)
+    const judgment = resolveSliceReviewJudgment(slice)
+
+    const titleRow = element('div', undefined, 'inspector-slice-title-row')
+    titleRow.append(
+      element('span', undefined, `thread-dot is-${info.tone}`),
+      element('strong', slice.label, 'inspector-slice-title')
+    )
+    if (slice.tier) {
+      titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
+    }
+    const stagePill = element('span', formatSliceStageSummary(slice), `sb-badge is-${info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone}`)
+    titleRow.append(stagePill)
+    card.append(titleRow)
+
+    const dl = element('dl', undefined, 'inspector-dl')
+    renderDetailRow(dl, '当前提交', (dd) => {
+      dd.append(element('span', slice.head ?? '未知', 'mono'))
+    })
+
+    renderDetailRow(dl, '本地验证', (dd) => {
+      const vTone = assessmentTone(slice.verify)
+      const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
+      pill.dataset.tone = vTone
+      dd.append(pill)
+      if (slice.verify === 'stale' && slice.verifyHead) {
+        dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
+      }
+    })
+
+    renderDetailRow(dl, '独立终审', (dd) => {
+      const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+      pill.dataset.tone = judgment.tone
+      dd.append(pill)
+      if (judgment.kind === 'stale' && slice.receiptHead) {
+        dd.append(
+          document.createTextNode(' · 回执 '),
+          element('span', slice.receiptHead, 'mono')
+        )
+      }
+      if (judgment.note) {
+        dd.append(element('p', judgment.note, 'inspector-note'))
+      }
+    })
+
+    renderDetailRow(dl, '下一步', (dd) => {
+      dd.textContent = nextStepSuggestion(slice)
+    })
+
+    card.append(dl)
+
+    const actions = element('div', undefined, 'inspector-actions')
+    const inspectBtn = element('button', '核对证据 →', 'primary-btn inspector-primary-btn')
+    inspectBtn.type = 'button'
+    inspectBtn.dataset.action = 'inspector-open-evidence'
+    inspectBtn.addEventListener('click', () => {
+      ctx.inspectorSliceKey = slice.key
+      ctx.inspectorMode = 'evidence'
+      ctx.renderInspector()
+    })
+    actions.append(inspectBtn)
+    card.append(actions)
+
+    if (situation.otherCount > 0 && situation.nextPendingSliceKey && situation.nextPendingSliceKey !== slice.key) {
+      const nextKey = situation.nextPendingSliceKey
+      const nextLabel = sliceName(ctx.snapshot, nextKey)
+      const moreBtn = element('button', `切换到待处理：${nextLabel}（另有 ${situation.otherCount} 项）`, 'sb-inline-link')
+      moreBtn.type = 'button'
+      moreBtn.addEventListener('click', () => {
+        ctx.inspectorSliceKey = nextKey
+        ctx.renderInspector()
+      })
+      card.append(moreBtn)
+    }
+
+    host.append(card)
+  }
+
+  const ext = renderExternalAlertsBox(ctx)
+  if (ext) host.append(ext)
+}
+
+function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
+  inspectorEl.replaceChildren()
+  state.taskRows.clear()
+  state.mode = 'default'
+  state.evidenceSig = ''
+
+  const drawerBar = element('div', undefined, 'inspector-drawer-bar')
+  drawerBar.append(element('span', '工作台检查栏', 'inspector-drawer-title'), makeDrawerCloseBtn(ctx))
+  inspectorEl.append(drawerBar)
+
+  const tasksSection = element('section', undefined, 'inspector-section inspector-tasks')
+  const tasksHead = element('div', undefined, 'inspector-section-head')
+  const taskCountEl = element('span', '', 'inspector-count')
+  tasksHead.append(element('h2', '本次派工', 'inspector-heading'), taskCountEl)
+  const taskListEl = element('div', undefined, 'inspector-task-list')
+  const taskEmptyEl = element('p', '当前运行暂无派工记录。', 'inspector-empty')
+  tasksSection.append(tasksHead, taskListEl, taskEmptyEl)
+
+  const focusSectionEl = element('section', undefined, 'inspector-section inspector-focus')
+
+  inspectorEl.append(tasksSection, focusSectionEl)
+  state.taskListEl = taskListEl
+  state.taskCountEl = taskCountEl
+  state.taskEmptyEl = taskEmptyEl
+  state.focusSectionEl = focusSectionEl
+}
+
+function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
+  if (state.mode !== 'default' || !state.taskListEl || !state.taskCountEl || !state.taskEmptyEl || !state.focusSectionEl) {
+    mountDefaultInspector(ctx, inspectorEl, state)
+  }
+
+  const tasks = ctx.snapshot.tasks
+  const roster = normalizedRoster(ctx.snapshot)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const reportedCount = tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
+  state.taskCountEl!.textContent = tasks.length ? `${reportedCount} / ${tasks.length} 已回报` : '暂无派工'
+
+  if (!tasks.length) {
+    state.taskListEl!.hidden = true
+    state.taskEmptyEl!.hidden = false
+    state.taskRows.clear()
+    state.taskListEl!.replaceChildren()
+  } else {
+    state.taskListEl!.hidden = false
+    state.taskEmptyEl!.hidden = true
+    const desiredEls: HTMLElement[] = []
+    const activeIds = new Set<string>()
+    for (const task of tasks) {
+      activeIds.add(task.id)
+      const badge = taskStateBadge(task)
+      const selected = ctx.boardTaskFilter?.id === task.id
+      const subText = taskMetaText(ctx, task, rosterByKey)
+      let entry = state.taskRows.get(task.id)
+      if (!entry) {
+        const el = element('button', undefined, 'inspector-task-row')
+        el.type = 'button'
+        el.dataset.taskId = task.id
+        const main = element('span', undefined, 'inspector-task-main')
+        const titleEl = element('span', task.title, 'inspector-task-title')
+        const subEl = element('span', subText, 'inspector-task-sub')
+        main.append(titleEl, subEl)
+        const badgeEl = element('span', badge.label, `sb-badge is-${badge.tone}`)
+        el.append(main, badgeEl)
+        entry = { el, titleEl, subEl, badgeEl, taskId: task.id, taskTitle: task.title }
+        const ref = entry
+        el.addEventListener('click', () => {
+          const isSame = ctx.boardTaskFilter?.id === ref.taskId
+          ctx.boardTaskFilter = isSame ? null : { id: ref.taskId, label: ref.taskTitle }
+          if (!isSame) {
+            ctx.boardMemberFilter = null
+            ctx.boardHandoffMode = 'all'
+          }
+          if (ctx.inspectorDrawerOpen) ctx.closeInspectorDrawer(false)
+          if (ctx.ui.tab !== 'board') {
+            ctx.dispatch({ type: 'switchTab', tab: 'board' })
+          } else {
+            ctx.renderActiveTab()
+          }
+          ctx.renderInspector()
+        })
+        state.taskRows.set(task.id, entry)
+      }
+      entry.taskTitle = task.title
+      if (entry.titleEl.textContent !== task.title) entry.titleEl.textContent = task.title
+      if (entry.subEl.textContent !== subText) entry.subEl.textContent = subText
+      if (entry.badgeEl.textContent !== badge.label) entry.badgeEl.textContent = badge.label
+      const nextBadgeClass = `sb-badge is-${badge.tone}`
+      if (entry.badgeEl.className !== nextBadgeClass) entry.badgeEl.className = nextBadgeClass
+      entry.badgeEl.dataset.taskState = badge.kind
+      entry.badgeEl.dataset.tone = badge.tone
+      const nextRowClass = `inspector-task-row${selected ? ' is-selected' : ''}`
+      if (entry.el.className !== nextRowClass) entry.el.className = nextRowClass
+      entry.el.setAttribute('aria-pressed', String(selected))
+      desiredEls.push(entry.el)
+    }
+    for (const id of [...state.taskRows.keys()]) {
+      if (!activeIds.has(id)) state.taskRows.delete(id)
+    }
+    reconcileKeyedChildren(state.taskListEl!, desiredEls)
+  }
+
+  renderFocusSliceSection(ctx, state.focusSectionEl!)
+}
+
+function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
+  const slice = resolveFocusedSlice(ctx)
+  if (!slice) {
+    ctx.inspectorSliceKey = null
+    ctx.inspectorMode = 'default'
+    updateDefaultInspector(ctx, inspectorEl, state)
+    return
+  }
+
+  const history = sliceReviewHistory(ctx.snapshot, slice)
+  const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
+  const slices = visibleSlices(ctx.snapshot)
+  const nextSig = JSON.stringify({
+    key: slice.key,
+    head: slice.head,
+    tier: slice.tier,
+    stage: slice.stage,
+    verify: slice.verify,
+    verifyHead: slice.verifyHead,
+    crossReview: slice.crossReview,
+    receiptHead: slice.receiptHead,
+    failures: slice.failures,
+    failuresLowerBound: slice.failuresLowerBound,
+    unlocksUsed: slice.unlocksUsed,
+    unlockLimit: slice.unlockLimit,
+    unlockable: slice.unlockable,
+    report: slice.report,
+    lastRound: slice.lastRound,
+    history: history.map((h) => [h.id, h.desc.code, h.desc.label, h.at]),
+    decisions: decisionRows.map((d) => [d.at, d.phase, d.result]),
+    decisionTotal: slice.decisions,
+    sliceKeys: slices.map((s) => [s.key, s.label])
+  })
+  if (state.mode === 'evidence' && state.evidenceSig === nextSig && inspectorEl.childNodes.length > 0) {
+    return
+  }
+
+  state.mode = 'evidence'
+  state.evidenceSig = nextSig
+  state.taskRows.clear()
+  state.taskListEl = null
+  state.focusSectionEl = null
+
+  inspectorEl.replaceChildren()
+
+  const topbar = element('div', undefined, 'inspector-evidence-topbar')
+  const backBtn = element('button', '← 返回派工列表', 'back-btn')
+  backBtn.type = 'button'
+  backBtn.dataset.action = 'inspector-back'
+  backBtn.addEventListener('click', () => {
+    ctx.inspectorMode = 'default'
+    ctx.renderInspector()
+  })
+  const topRight = element('div', undefined, 'inspector-topbar-right')
+  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx))
+  topbar.append(backBtn, topRight)
+  inspectorEl.append(topbar)
+
+  const card = element('section', undefined, 'inspector-card inspector-evidence-card')
+  const info = sliceStatus(slice)
+  const judgment = resolveSliceReviewJudgment(slice)
+
+  const titleRow = element('div', undefined, 'inspector-slice-title-row')
+  titleRow.append(
+    element('span', undefined, `thread-dot is-${info.tone}`),
+    element('strong', slice.label, 'inspector-slice-title')
+  )
+  if (slice.tier) {
+    titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
+  }
+  titleRow.append(element('span', formatSliceStageSummary(slice), `sb-badge is-${info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone}`))
+  card.append(titleRow)
+
+  const dl = element('dl', undefined, 'inspector-dl')
+  renderDetailRow(dl, '当前提交', (dd) => {
+    dd.append(element('span', slice.head ?? '未知', 'mono'))
+  })
+
+  renderDetailRow(dl, '本地验证', (dd) => {
+    const vTone = assessmentTone(slice.verify)
+    const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
+    pill.dataset.tone = vTone
+    dd.append(pill)
+    if (slice.verify === 'stale' && slice.verifyHead) {
+      dd.append(
+        element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧验单 ${slice.verifyHead}`, 'inspector-note')
+      )
+    }
+  })
+
+  renderDetailRow(dl, '独立终审', (dd) => {
+    const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+    pill.dataset.tone = judgment.tone
+    dd.append(pill)
+    if (judgment.note) {
+      dd.append(element('p', judgment.note, 'inspector-note'))
+    }
+    if (slice.crossReview === 'stale' && slice.receiptHead && slice.receiptHead !== slice.head) {
+      dd.append(
+        element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧回执 ${slice.receiptHead}`, 'inspector-note')
+      )
+    }
+    if (slice.report) {
+      const r = slice.report
+      const reportLine = slice.tier === 'L3'
+        ? `报告：独立验收${r.independent ? '已记录' : '待补'} · 隐含决策${r.decisions ? '已记录' : '待补'} · 未覆盖项${r.gaps ? '已记录' : '待补'}`
+        : `报告：独立验收${r.independent ? '已记录' : '待补'}`
+      dd.append(element('p', reportLine, 'inspector-note'))
+    }
+  })
+
+  renderDetailRow(dl, '熔断与额度', (dd) => {
+    const failPart = slice.failures !== null
+      ? `连续失败 ${slice.failures} / ${CIRCUIT_LIMIT} 轮`
+      : slice.failuresLowerBound !== null
+        ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
+        : '失败计数未知'
+    const quotaPart = slice.unlocksUsed !== null
+      ? `已用解锁 ${slice.unlocksUsed} / ${slice.unlockLimit} 次`
+      : `解锁上限 ${slice.unlockLimit} 次`
+    dd.textContent = `${failPart} · ${quotaPart}`
+  })
+
+  renderDetailRow(dl, '下一步', (dd) => {
+    dd.textContent = nextStepSuggestion(slice)
+  })
+
+  card.append(dl)
+
+  const roundsSection = element('div', undefined, 'inspector-subblock')
+  roundsSection.append(element('h3', `终审与解锁轮次（${history.length}）`, 'inspector-subheading'))
+  if (!history.length) {
+    roundsSection.append(element('p', '当前工作树暂无终审轮次记录。', 'inspector-empty'))
+  } else {
+    const list = element('ul', undefined, 'inspector-round-list')
+    for (const item of history.slice(0, 6)) {
+      const li = element('li', undefined, 'inspector-round-item')
+      const head = element('div', undefined, 'inspector-round-head')
+      const tag = item.kind === 'unlock' ? '熔断解锁' : item.round !== null ? `终审 R${item.round}` : '终审记录'
+      const left = element('span', undefined, 'inspector-round-left')
+      left.append(
+        element('span', tag, item.round !== null ? 'mono' : undefined),
+        element('span', item.desc.label, `sb-badge is-${item.desc.tone}`)
+      )
+      if (item.desc.isVoid) {
+        left.append(element('span', '不计入熔断', 'void-tag'))
+      }
+      const right = element('span', undefined, 'inspector-round-meta muted')
+      const metaParts = [item.head, item.at !== null ? formatClock(item.at) : null].filter(Boolean)
+      metaParts.forEach((p, idx) => {
+        if (idx > 0) right.append(document.createTextNode(' · '))
+        right.append(element('span', p!, 'mono'))
+      })
+      head.append(left, right)
+      li.append(head, element('p', item.desc.detail, 'inspector-round-detail'))
+      list.append(li)
+    }
+    roundsSection.append(list)
+  }
+  card.append(roundsSection)
+
+  const decisionTotal = Math.max(slice.decisions, decisionRows.length)
+  const decisionsSection = element('div', undefined, 'inspector-subblock')
+  decisionsSection.append(element('h3', `决策记录（${decisionTotal} 条）`, 'inspector-subheading'))
+  if (decisionRows.length > 0) {
+    const list = element('ul', undefined, 'tsv-list')
+    const latest = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
+    for (const row of latest) {
+      list.append(element('li', `${formatDateTime(row.at)} · ${row.phase} · ${row.result}`))
+    }
+    decisionsSection.append(list)
+  } else if (decisionTotal > 0) {
+    decisionsSection.append(element('p', `已记录 ${decisionTotal} 条决策，详细内容待载入。`, 'inspector-empty'))
+  } else {
+    decisionsSection.append(element('p', '当前工作树暂无决策记录。', 'inspector-empty'))
+  }
+  card.append(decisionsSection)
+
+  if (slice.unlockable) {
+    const actions = element('div', undefined, 'inspector-actions inspector-evidence-actions')
+    actions.append(ctx.unlock.offer(slice.key, slice.label))
+    card.append(actions)
+  }
+
+  inspectorEl.append(card)
+}
+
+export function renderCanvasInspector(
+  ctx: SwarmViewContext,
+  inspectorEl: HTMLElement | null,
+  workbenchEl: HTMLElement | null,
+  backdropEl: HTMLElement | null
+) {
+  if (!inspectorEl) return
+  if (ctx.snapshot.availability !== 'ready') {
+    inspectorEl.hidden = true
+    ctx.inspectorDrawerOpen = false
+    workbenchEl?.classList.remove('is-drawer-open')
+    if (backdropEl) backdropEl.hidden = true
+    return
+  }
+
+  inspectorEl.hidden = false
+  workbenchEl?.classList.toggle('is-drawer-open', ctx.inspectorDrawerOpen)
+  if (backdropEl) backdropEl.hidden = !ctx.inspectorDrawerOpen
+
+  const state = getInspectorState(inspectorEl)
+  if (ctx.inspectorMode === 'evidence') {
+    renderEvidenceInspector(ctx, inspectorEl, state)
+  } else {
+    updateDefaultInspector(ctx, inspectorEl, state)
+  }
+}
+
+type StripState = {
+  sig: string
+  btn: HTMLButtonElement
+  sliceKey: string | null
+  badgeEl: HTMLElement
+  treeEl: HTMLElement
+  factEl: HTMLElement
+}
+
+const stripStates = new WeakMap<HTMLElement, StripState>()
+
+export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement | null) {
+  if (!stripEl) return
+  if (ctx.snapshot.availability !== 'ready') {
+    stripEl.hidden = true
+    return
+  }
+  stripEl.hidden = false
+  const situation = pickPrimarySituation(ctx.snapshot)
+  const pill = headerStatus(ctx.snapshot)
+  const slices = visibleSlices(ctx.snapshot)
+  const slice = (situation.slice && slices.some((s) => s.key === situation.slice!.key) ? situation.slice : null) ??
+    slices[0] ??
+    null
+  const sliceKey = slice?.key ?? null
+  const worktreeLabel = slice?.label ??
+    (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??
+    '当前运行'
+
+  const actionLabel = sliceKey !== null
+    ? '核对证据'
+    : ctx.snapshot.tasks.length > 0
+      ? '查看派工'
+      : '打开检查栏'
+
+  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, worktreeLabel, situation.body, sliceKey, actionLabel])
+  let state = stripStates.get(stripEl)
+  if (!state || !stripEl.contains(state.btn)) {
+    const left = element('div', undefined, 'strip-main')
+    const badgeEl = element('span', pill.text, `sb-badge is-${pill.tone}`)
+    const treeEl = element('strong', worktreeLabel, 'strip-worktree')
+    const sep = element('span', '·', 'strip-sep muted')
+    const factEl = element('span', situation.body, 'strip-fact')
+    left.append(badgeEl, treeEl, sep, factEl)
+
+    const btn = element('button', actionLabel, 'toolbar-btn strip-btn')
+    btn.type = 'button'
+    btn.dataset.action = 'strip-inspect-evidence'
+    state = { sig: '', btn, sliceKey, badgeEl, treeEl, factEl }
+    const ref = state
+    btn.addEventListener('click', () => {
+      if (ref.sliceKey) ctx.inspectSliceEvidence(ref.sliceKey, btn)
+      else ctx.openInspectorDefault(btn)
+    })
+    stripEl.replaceChildren(left, btn)
+    stripStates.set(stripEl, state)
+  }
+
+  state.sliceKey = sliceKey
+  if (state.sig === nextSig) return
+  state.sig = nextSig
+
+  stripEl.className = `situation-strip is-${situation.tone}`
+  stripEl.dataset.tone = situation.tone
+  state.badgeEl.textContent = pill.text
+  state.badgeEl.className = `sb-badge is-${pill.tone}`
+  state.badgeEl.dataset.tone = pill.tone
+  state.treeEl.textContent = worktreeLabel
+  state.factEl.textContent = situation.body
+  state.btn.textContent = actionLabel
+  state.btn.disabled = false
 }

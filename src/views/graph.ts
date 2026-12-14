@@ -3,7 +3,7 @@ import { buildGraphScene, formatDuration, reduceUiState } from '../graph-state.t
 import type { GraphPacing, GraphSpeed } from '../graph-state.ts'
 import { renderGraphSvg, serializeGraphSvg } from '../graph-svg.ts'
 import type { SwarmViewContext } from './context.ts'
-import { filledIconSvg, iconSvg, isDarkModeActive, renderSourceNotice } from './format.ts'
+import { filledIconSvg, iconSvg, isDarkModeActive } from './format.ts'
 
 export type GraphMount = {
   root: HTMLElement
@@ -15,6 +15,8 @@ export type GraphMount = {
   liveState: HTMLElement
   stat: HTMLElement
   segButtons: Map<'hive' | 'mentions', HTMLButtonElement>
+  moreWrap: HTMLElement
+  moreBtn: HTMLButtonElement
   hideInput: HTMLInputElement
   expandInput: HTMLInputElement
   pacingSelect: HTMLSelectElement
@@ -53,7 +55,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   const slider = element('input', undefined, 'graph-scrubber')
   slider.type = 'range'
   slider.min = '0'
-  slider.setAttribute('aria-label', '消息时间轴进度')
+  slider.setAttribute('aria-label', '交接时间轴进度')
   slider.addEventListener('input', () => ctx.dispatch({ type: 'scrub', cursor: Number(slider.value) }))
 
   const liveState = element('span', undefined, 'graph-live')
@@ -88,7 +90,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   }
 
   const hideSw = makeSwitch(`sw-hide-${ctx.surface}`, '隐藏非活跃', (value) => ctx.dispatch({ type: 'setHideInactive', value }))
-  const expandSw = makeSwitch(`sw-expand-${ctx.surface}`, '展开全员广播', (value) => ctx.dispatch({ type: 'setExpandAll', value }))
+  const expandSw = makeSwitch(`sw-expand-${ctx.surface}`, '展开广播', (value) => ctx.dispatch({ type: 'setExpandAll', value }))
 
   const pacingSelect = element('select', undefined, 'compact-select')
   pacingSelect.setAttribute('aria-label', '回放节奏')
@@ -108,6 +110,48 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   }
   speedSelect.addEventListener('change', () => ctx.dispatch({ type: 'setSpeed', speed: Number(speedSelect.value) as GraphSpeed }))
 
+  const moreWrap = element('div', undefined, 'graph-more-wrap')
+  const moreBtn = element('button', '⋯ 选项', 'toolbar-btn graph-more-btn')
+  moreBtn.type = 'button'
+  moreBtn.setAttribute('aria-haspopup', 'true')
+  moreBtn.setAttribute('aria-expanded', 'false')
+
+  const optionsGroup = element('div', undefined, 'graph-options-group')
+  optionsGroup.append(hideSw.label, expandSw.label, pacingSelect, speedSelect)
+
+  const setMoreOpen = (open: boolean) => {
+    moreWrap.classList.toggle('is-open', open)
+    moreBtn.setAttribute('aria-expanded', String(open))
+  }
+  moreBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    setMoreOpen(!moreWrap.classList.contains('is-open'))
+  })
+  const onDocClick = (event: MouseEvent) => {
+    if (!wrap.isConnected) {
+      document.removeEventListener('click', onDocClick)
+      return
+    }
+    if (moreWrap.classList.contains('is-open') && !moreWrap.contains(event.target as Node)) {
+      setMoreOpen(false)
+    }
+  }
+  const onDocKey = (event: KeyboardEvent) => {
+    if (!wrap.isConnected) {
+      document.removeEventListener('keydown', onDocKey)
+      return
+    }
+    if (event.key === 'Escape' && moreWrap.classList.contains('is-open')) {
+      event.stopPropagation()
+      setMoreOpen(false)
+      moreBtn.focus()
+    }
+  }
+  document.addEventListener('click', onDocClick)
+  document.addEventListener('keydown', onDocKey)
+
+  moreWrap.append(moreBtn, optionsGroup)
+
   const mount: GraphMount = {
     root: wrap,
     btnStart,
@@ -118,6 +162,8 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
     liveState,
     stat,
     segButtons,
+    moreWrap,
+    moreBtn,
     hideInput: hideSw.input,
     expandInput: expandSw.input,
     pacingSelect,
@@ -145,7 +191,7 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
     ctx.setStatus('已导出本地 SVG 拓扑图。')
   })
 
-  controls.append(stat, seg, hideSw.label, expandSw.label, pacingSelect, speedSelect, exportBtn)
+  controls.append(stat, seg, moreWrap, exportBtn)
   wrap.append(controls)
 
   wrap.append(mount.stage, mount.selectionHost)
@@ -156,10 +202,8 @@ export function createGraphMount(ctx: SwarmViewContext): GraphMount {
   const item2 = element('span', undefined, 'legend-item')
   item2.append(element('span', undefined, 'legend-dashed-arrow'), document.createTextNode('全员广播连线'))
   const item3 = element('span', undefined, 'legend-item')
-  item3.append(element('span', undefined, 'legend-dashed-pill'), document.createTextNode('无定向对象的发言'))
-  const item4 = element('span', undefined, 'legend-item')
-  item4.append(element('span', '广播 2', 'legend-all-pill'), document.createTextNode('全员广播数，开启展开全员广播后绘制连线'))
-  legend.append(item1, item2, item3, item4)
+  item3.append(element('span', '广播 2', 'legend-all-pill'), document.createTextNode('全员广播数，开启展开广播后绘制连线'))
+  legend.append(item1, item2, item3)
   wrap.append(legend)
 
   return mount
@@ -192,7 +236,7 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
   )
 
   mount.stat.replaceChildren(
-    element('strong', `${scene.visiblePostCount} 条消息`),
+    element('strong', `${scene.visiblePostCount} 条交接`),
     element('span', ` · 跨度 ${formatDuration(scene.spanMs)}`, 'muted')
   )
 
@@ -208,7 +252,7 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
 
   mount.stage.replaceChildren()
   if (!scene.nodes.length) {
-    mount.stage.append(element('p', '当前运行暂无可绘制的节点。', 'empty-inline'))
+    mount.stage.append(element('p', '当前运行暂无可绘制的成员或交接节点。', 'empty-inline'))
     mount.lastSvg = null
   } else {
     mount.lastSvg = renderGraphSvg(scene, ctx.ui.selectedNodeId, (nodeId) => ctx.dispatch({ type: 'selectNode', nodeId }), isDarkModeActive())
@@ -221,7 +265,7 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
     if (selectedNode) {
       const bar = element('div', undefined, 'selection-bar')
       bar.append(element('span', `已选中 ${selectedNode.label}`))
-      const jumpBtn = element('button', '在消息板中筛选', 'ghost-btn')
+      const jumpBtn = element('button', '在交接记录中筛选', 'ghost-btn')
       jumpBtn.type = 'button'
       jumpBtn.addEventListener('click', () => {
         if (selectedNode.kind === 'member') {
@@ -233,6 +277,7 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
           ctx.boardMemberFilter = null
           ctx.boardQuery = ''
         }
+        ctx.boardHandoffMode = 'all'
         ctx.boardFiltersOpen = true
         ctx.dispatch({ type: 'switchTab', tab: 'board' })
       })
@@ -247,13 +292,10 @@ export function updateGraphMount(ctx: SwarmViewContext, mount: GraphMount) {
 
 export function renderGraph(ctx: SwarmViewContext) {
   if (ctx.graphMount && ctx.contentEl.contains(ctx.graphMount.root)) {
-    ctx.syncSourceNotice()
     updateGraphMount(ctx, ctx.graphMount)
     return
   }
   ctx.contentEl.replaceChildren()
-  const notice = renderSourceNotice(ctx.snapshot)
-  if (notice) ctx.contentEl.append(notice)
   ctx.graphMount = createGraphMount(ctx)
   ctx.contentEl.append(ctx.graphMount.root)
   updateGraphMount(ctx, ctx.graphMount)

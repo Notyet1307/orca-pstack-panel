@@ -100,6 +100,61 @@ window.pushStatusOnlySnapshot = () => {
   const next = structuredClone(snapshot)
   listeners.get('swarm.snapshot')?.(next)
 }
+window.seedBulkPosts = (extraCount = 12) => {
+  snapshot.revision += 1
+  const next = structuredClone(snapshot)
+  for (let i = 0; i < extraCount; i += 1) {
+    next.board.push({
+      ...postDefaults,
+      id: 'p-bulk-' + (i + 1),
+      sequence: 10 + i,
+      at: base - (i + 1) * 10_000,
+      type: 'message',
+      subject: '历史交接记录 #' + (i + 1),
+      body: '历史阶段同步记录 #' + (i + 1) + '：已核对 src/views/board.ts 的增量渲染与滚动位置保护逻辑，保持焦点与 DOM 节点稳定。',
+      from: '@implementer',
+      to: '@main',
+      member: 'member',
+      recipient: 'm-main',
+      taskId: 'task-3',
+      dispatchId: 'd-3',
+      outcome: null
+    })
+  }
+  snapshot.board = next.board
+  listeners.get('swarm.snapshot')?.(next)
+}
+window.pushNewPosts = (count = 2) => {
+  snapshot.revision += 1
+  const next = structuredClone(snapshot)
+  for (let i = 0; i < count; i += 1) {
+    const seq = 100 + snapshot.revision * 10 + i
+    next.board.push({
+      ...postDefaults,
+      id: 'p-live-' + seq,
+      sequence: seq,
+      at: base + 60_000 + snapshot.revision * 1000 + i * 500,
+      type: 'message',
+      subject: '实时增量交接 #' + seq,
+      body: '增量快照到达：第 ' + (i + 1) + ' 条新消息已送达，校验滚动位置与键盘焦点不被打断。',
+      from: '@implementer',
+      to: '@main',
+      member: 'member',
+      recipient: 'm-main',
+      taskId: 'task-3',
+      dispatchId: 'd-3',
+      outcome: null
+    })
+  }
+  snapshot.board = next.board
+  listeners.get('swarm.snapshot')?.(next)
+}
+window.resetSnapshot = () => {
+  snapshot.revision += 1
+  snapshot.board = snapshot.board.filter((p) => !p.id.startsWith('p-bulk-') && !p.id.startsWith('p-live-'))
+  const next = structuredClone(snapshot)
+  listeners.get('swarm.snapshot')?.(next)
+}
 window.orca = { plugin: {
   on(name, fn) { listeners.set(name, fn) },
   async request(name, data) {

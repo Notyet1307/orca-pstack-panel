@@ -11,6 +11,8 @@ import {
   chronologicalBoard,
   computeStepDelayMs,
   formatDuration,
+  graphHandoffPosts,
+  graphTimelinePosts,
   initialUiState,
   normalizedRoster,
   reduceUiState,
@@ -22,10 +24,14 @@ import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
   describeReviewState,
+  disambiguateMemberLabels,
   formatClock,
+  formatEngineModel,
   formatHandleLabel,
   formatOutcome,
+  formatSliceStageSummary,
   headerStatus,
+  memberSortRank,
   memberStatusBadge,
   nextStepSuggestion,
   pickKeyHandoffs,
@@ -34,10 +40,14 @@ import {
   postMatchesMemberFilter,
   postReference,
   resolveSliceReviewJudgment,
+  sliceReviewHistory,
   sliceStatus,
   taskStateBadge
 } from './swarm-ui.ts'
+import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
+import { renderSourceNotice } from './views/format.ts'
+import { renderMemberLists } from './views/members.ts'
 import { renderSidebarContent } from './views/sidebar.ts'
 
 const postFields = {
@@ -160,13 +170,15 @@ test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral 
 
 test('HTML shell templates contain no unwhitelisted English labels', async () => {
   const dir = new URL('.', import.meta.url).pathname
-  const allowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack'])
-  for (const file of ['panel.html', 'swarm-canvas.html']) {
+  const baseAllowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack'])
+  const canvasAllowed = new Set([...baseAllowed, 'Pstack', 'Swarm'])
+  for (const file of ['panel.html', 'swarm-canvas.html'] as const) {
     const html = await readFile(join(dir, file), 'utf8')
     const stripped = html
       .replace(/<head[\s\S]*?<\/head>/i, '')
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<[^>]+>/g, ' ')
+    const allowed = file === 'swarm-canvas.html' ? canvasAllowed : baseAllowed
     const englishWords = [...stripped.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allowed.has(w))
     assert.deepEqual(englishWords, [], `Unexpected English shell words in ${file}: ${englishWords.join(', ')}`)
   }
@@ -704,6 +716,8 @@ class StubDomNode {
   type = ''
   value = ''
   disabled = false
+  hidden = false
+  open = false
   dataset: Record<string, string> = {}
   attributes: Record<string, string> = {}
   childNodes: StubDomNode[] = []
@@ -738,6 +752,11 @@ class StubDomNode {
 
   addEventListener() {}
 
+  contains(other: StubDomNode): boolean {
+    if (other === this) return true
+    return this.childNodes.some((child) => child.contains(other))
+  }
+
   setAttribute(name: string, value: string) {
     this.attributes[name] = value
   }
@@ -751,6 +770,7 @@ function withStubDocument<T>(run: () => T): T {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const stubDoc = {
     createElement: (tag: string) => new StubDomNode(tag),
+    createElementNS: (_ns: string, tag: string) => new StubDomNode(tag),
     createTextNode: (text: string) => new StubDomNode('#text', text)
   }
   Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
@@ -774,9 +794,10 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         unlock: {
           offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
         } as unknown as SwarmViewContext['unlock'],
-        tasksExpanded: false,
         retiredExpanded: false,
+        externalAlertsExpanded: false,
         boardFiltersOpen: false,
+        boardHandoffMode: 'key',
         boardQuery: '',
         memberQuery: '',
         boardMemberFilter: null,
@@ -785,6 +806,10 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         sidebarEvidenceSlice,
         sidebarTasksExpanded: false,
         sidebarHandoffMode,
+        inspectorMode: 'default',
+        inspectorSliceKey: null,
+        inspectorDrawerOpen: false,
+        drawerReturnFocus: null,
         expandedSlices: new Set(),
         expandedPosts: new Set(),
         graphMount: null,
@@ -793,6 +818,10 @@ function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
         setStatus() {},
         dispatch() {},
         renderActiveTab() {},
+        renderInspector() {},
+        inspectSliceEvidence() {},
+        openInspectorDefault() {},
+        closeInspectorDrawer() {},
         syncSourceNotice() {},
         async openCanvas() {}
       }
@@ -1156,4 +1185,266 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
   const passViews = renderSidebarViews({ ...baseSnap, slices: [passWithForeignHistory] }, 's-1')
   assert.match(passViews.evidenceText, /当前 HEAD 已通过/)
   assert.doesNotMatch(passViews.evidenceText, /终审未通过/)
+})
+
+test('graphHandoffPosts filters machine review/unlock events and unconfirmed endpoints out of graph counts', () => {
+  const base = Date.UTC(2026, 11, 14, 9, 0, 0)
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 60_000,
+    roster: [
+      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: base, retired: false, jump: null },
+      { key: 'm-impl', slice: 's-1', label: 'issue-4c', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: base, retired: false, jump: 'terminal' },
+      { key: 'm-rev', slice: 's-1', label: 'codex-rev', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base + 10_000, retired: true, jump: null }
+    ],
+    board: [
+      { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+      { ...postFields, id: 'p-2', sequence: 2, at: base + 20_000, type: 'message', subject: 'Sync', body: 'All', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+      { ...postFields, id: 'p-ghost', sequence: 3, at: base + 25_000, type: 'message', subject: 'Ghost', body: 'No recipient', from: '@main', to: '@ghost', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+      { ...postFields, id: 'p-rev', kind: 'review', sequence: null, round: 1, sliceKey: 's-1', at: base + 40_000, type: 'REJECTED', subject: '终审未通过', body: 'fail', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL' },
+      { ...postFields, id: 'p-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-1', at: base + 60_000, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: 'reason', from: '@main', to: '@project', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null }
+    ]
+  }
+  const filtered = graphHandoffPosts(snapshot)
+  assert.deepEqual(filtered.map((p) => p.id), ['p-1', 'p-2'])
+  assert.deepEqual(graphTimelinePosts(snapshot), [{ id: 'p-1', offsetMs: 0 }, { id: 'p-2', offsetMs: 20_000 }])
+
+  const scene = buildGraphScene(snapshot, { ...initialUiState(filtered.length, 'graph'), mode: 'mentions' })
+  assert.equal(scene.totalPostCount, 2)
+  assert.equal(scene.visiblePostCount, 2)
+  assert.equal(scene.spanMs, 20_000)
+  assert.equal(scene.edges.filter((e) => e.kind === 'mention').length, 1)
+  assert.equal(scene.nodes.find((n) => n.id === 'm-main')?.broadcastCount, 1)
+})
+
+test('canvas format helpers hide Gate 1/2 for L1/L2, fallback unknown engines, sort members, and disambiguate duplicate dispatches', () => {
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 0 })), '准备开始')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass' })), '待合并收口')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass' })), '验审已通过')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L3', stage: 0 })), 'Gate 1 / 规划')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L3', stage: 5, verify: 'pass', crossReview: 'pass' })), '待 Gate 2 放行')
+
+  assert.equal(formatEngineModel({ engine: null, model: null }), '引擎未知')
+  assert.equal(formatEngineModel({ engine: 'local', model: null }), '引擎未知')
+  assert.equal(formatEngineModel({ engine: 'codex', model: 'gpt-6.3-astra' }), 'codex / gpt-6.3-astra')
+
+  const ranks = [
+    memberSortRank({ state: 'working', retired: false }),
+    memberSortRank({ state: 'blocked', retired: false }),
+    memberSortRank({ state: 'waiting', retired: false }),
+    memberSortRank({ state: 'done', retired: false }),
+    memberSortRank({ state: 'unknown', retired: false }),
+    memberSortRank({ state: 'working', retired: true })
+  ]
+  assert.deepEqual(ranks, [0, 1, 2, 3, 4, 5])
+
+  const labels = disambiguateMemberLabels([
+    { key: 'k-2', slice: 's-1', label: 'issue-1b', role: 'implementer', engine: 'codex', model: null, state: 'working', since: 200, retired: false, jump: null },
+    { key: 'k-1', slice: 's-1', label: 'issue-1b', role: 'implementer', engine: 'codex', model: null, state: 'done', since: 100, retired: true, jump: null },
+    { key: 'k-3', slice: 's-2', label: 'issue-1b', role: 'implementer', engine: 'codex', model: null, state: 'working', since: 300, retired: false, jump: null }
+  ])
+  assert.equal(labels.get('k-1'), 'issue-1b #1')
+  assert.equal(labels.get('k-2'), 'issue-1b #2')
+  assert.equal(labels.get('k-3'), 'issue-1b')
+
+  const slice = mkSlice({
+    key: 's-hist',
+    head: '2222bbbb',
+    crossReview: 'fail',
+    lastRound: { round: 2, head: '2222bbbb', status: 'TAMPERED', verdict: null, reasonCode: 'TAMPERED', at: 1000 }
+  })
+  const fallbackHistory = sliceReviewHistory({ ...emptySnapshot(), slices: [slice] }, slice)
+  assert.equal(fallbackHistory.length, 1)
+  assert.equal(fallbackHistory[0].desc.isVoid, true)
+  assert.ok(fallbackHistory[0].desc.detail.includes('不计入熔断'))
+
+  const passWithForeignLastRound = mkSlice({
+    key: 's-pass',
+    head: '90a43bc1',
+    review: 1,
+    verify: 'pass',
+    crossReview: 'pass',
+    lastRound: { round: 3, head: '1e2f3a4b', status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: 1000 }
+  })
+  const passHistory = sliceReviewHistory({ ...emptySnapshot(), slices: [passWithForeignLastRound] }, passWithForeignLastRound)
+  assert.equal(passHistory.length, 1)
+  assert.equal(passHistory[0].desc.tone, 'pass')
+  assert.equal(passHistory[0].head, '90a43bc1')
+})
+
+test('swarm-canvas.html and panel.css enforce 3-tab workbench, 1440px shell, and 4-tier @container breakpoints', async () => {
+  const dir = new URL('.', import.meta.url).pathname
+  const html = await readFile(join(dir, 'swarm-canvas.html'), 'utf8')
+  const css = await readFile(join(dir, 'panel.css'), 'utf8')
+
+  const tabs = [...html.matchAll(/role="tab"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
+  assert.deepEqual(tabs, ['board', 'members', 'graph'])
+  assert.ok(html.includes('id="tab-board" data-tab="board" aria-selected="true"'))
+  assert.ok(!html.includes('id="tab-overview"'))
+  assert.ok(html.includes('id="brand-bee"') && html.includes('id="source-notice"') && html.includes('id="situation-strip"') && html.includes('id="inspector"'))
+
+  assert.ok(!css.includes('max-width: 980px'), '980px cap must be removed from canvas shell')
+  assert.ok(css.includes('max-width: 1440px'))
+  assert.ok(css.includes('container-type: inline-size'))
+  assert.ok(css.includes('minmax(640px, 1fr) 360px'))
+  assert.ok(css.includes('@container canvas-shell (max-width: 1179px)'))
+  assert.ok(css.includes('@container canvas-shell (max-width: 959px)'))
+  assert.ok(css.includes('@container canvas-shell (max-width: 719px)'))
+})
+
+test('renderSourceNotice suppresses incomplete-source warning on non-pstack, loading, and no-project states', () => {
+  withStubDocument(() => {
+    for (const availability of ['non-pstack', 'loading', 'no-project'] as const) {
+      const snap: Snapshot = {
+        ...emptySnapshot(),
+        availability,
+        orchestration: 'unknown',
+        metrics: 'unknown'
+      }
+      assert.equal(renderSourceNotice(snap, true), null, `expected no notice for ${availability}`)
+      assert.equal(renderSourceNotice(snap, false), null, `expected no full notice for ${availability}`)
+    }
+    const partialReady: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      orchestration: 'partial',
+      metrics: 'unknown'
+    }
+    const notice = renderSourceNotice(partialReady, true)
+    assert.ok(notice && notice.textContent?.includes('数据不完整'))
+  })
+})
+
+test('canvas inspector restricts focus and evidence strictly to visibleSlices of the selected run', () => {
+  withStubDocument(() => {
+    const inspector = new StubDomNode('aside')
+    const foreignSlice = mkSlice({
+      key: 's-other',
+      label: 'foreign-wt',
+      runScope: 'other',
+      failures: 3,
+      crossReview: 'fail',
+      unlockable: true
+    })
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      selectedRun: 'run-retired',
+      runs: [{ id: 'run-retired', label: '历史运行', at: 1000, retired: true }],
+      slices: [foreignSlice],
+      externalAlerts: [{ slice: 's-other', kind: 'circuit', label: 'foreign-wt', reason: 'other-run' }]
+    }
+    const ctx: SwarmViewContext = {
+      surface: 'canvas',
+      snapshot,
+      ui: initialUiState(0, 'board'),
+      contentEl: new StubDomNode('main') as unknown as HTMLElement,
+      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
+      retiredExpanded: false,
+      externalAlertsExpanded: false,
+      boardFiltersOpen: false,
+      boardHandoffMode: 'key',
+      boardQuery: '',
+      memberQuery: '',
+      boardMemberFilter: null,
+      boardTaskFilter: null,
+      boardKindFilter: 'all',
+      sidebarEvidenceSlice: null,
+      sidebarTasksExpanded: false,
+      sidebarHandoffMode: 'key',
+      inspectorMode: 'evidence',
+      inspectorSliceKey: 's-other',
+      inspectorDrawerOpen: false,
+      drawerReturnFocus: null,
+      expandedSlices: new Set(),
+      expandedPosts: new Set(),
+      graphMount: null,
+      boardMount: null,
+      membersMount: null,
+      setStatus() {},
+      dispatch() {},
+      renderActiveTab() {},
+      renderInspector() {},
+      inspectSliceEvidence() {},
+      closeInspectorDrawer() {},
+      syncSourceNotice() {},
+      async openCanvas() {}
+    }
+
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.equal(ctx.inspectorMode, 'default')
+    assert.equal(ctx.inspectorSliceKey, null)
+    assert.match(inspector.textContent, /当前运行暂无可核对工作树/)
+    assert.doesNotMatch(inspector.textContent, /申请解锁|先核对未通过原因/)
+
+    const strip = new StubDomNode('div')
+    const stripWithTasks: Snapshot = {
+      ...snapshot,
+      tasks: [{ id: 't-1', title: '历史派工', summary: '', state: 'done', members: [], dependsOn: [], at: 1000, completedAt: 2000 }]
+    }
+    ctx.snapshot = stripWithTasks
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    const stripBtn = strip.childNodes.at(-1)
+    assert.equal(stripBtn?.textContent, '查看派工')
+    assert.equal(stripBtn?.disabled, false)
+  })
+})
+
+test('worktree folded commit summary shows newest commit hash when timeline is descending', () => {
+  withStubDocument(() => {
+    const host = new StubDomNode('div')
+    const slice = mkSlice({ key: 's-1', label: 'issue-4c', runScope: 'current' })
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      availability: 'ready',
+      selectedRun: 'run-1',
+      slices: [slice],
+      timeline: [
+        { slice: 's-1', at: 2000, kind: 'commit', head: '2222bbbb', round: null },
+        { slice: 's-1', at: 1000, kind: 'commit', head: '1111aaaa', round: null }
+      ]
+    }
+    const ctx: SwarmViewContext = {
+      surface: 'canvas',
+      snapshot,
+      ui: initialUiState(0, 'members'),
+      contentEl: host as unknown as HTMLElement,
+      unlock: { offer: () => new StubDomNode('button', '申请解锁') } as unknown as SwarmViewContext['unlock'],
+      retiredExpanded: false,
+      externalAlertsExpanded: false,
+      boardFiltersOpen: false,
+      boardHandoffMode: 'key',
+      boardQuery: '',
+      memberQuery: '',
+      boardMemberFilter: null,
+      boardTaskFilter: null,
+      boardKindFilter: 'all',
+      sidebarEvidenceSlice: null,
+      sidebarTasksExpanded: false,
+      sidebarHandoffMode: 'key',
+      inspectorMode: 'default',
+      inspectorSliceKey: null,
+      inspectorDrawerOpen: false,
+      drawerReturnFocus: null,
+      expandedSlices: new Set(['s-1']),
+      expandedPosts: new Set(),
+      graphMount: null,
+      boardMount: null,
+      membersMount: null,
+      setStatus() {},
+      dispatch() {},
+      renderActiveTab() {},
+      renderInspector() {},
+      inspectSliceEvidence() {},
+      closeInspectorDrawer() {},
+      syncSourceNotice() {},
+      async openCanvas() {}
+    }
+
+    renderMemberLists(ctx, host as unknown as HTMLElement, [], [])
+    assert.match(host.textContent, /2 次提交（已折叠）/)
+    assert.match(host.textContent, /最新 2222bbbb/)
+    assert.doesNotMatch(host.textContent, /1111aaaa/)
+  })
 })

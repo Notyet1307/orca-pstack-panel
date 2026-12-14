@@ -1,34 +1,56 @@
+import { createBeeSvg } from '../bees.ts'
 import { element, renderRuns, snapshotOrder } from '../frame.ts'
-import { computeStepDelayMs, initialUiState, normalizedRoster, reduceUiState } from '../graph-state.ts'
+import {
+  computeStepDelayMs,
+  graphHandoffPosts,
+  graphTimelinePosts,
+  initialUiState,
+  normalizedRoster,
+  reduceUiState
+} from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
 import { emptySnapshot } from '../protocol.ts'
 import type { Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
+import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
 import type { SwarmViewContext } from './context.ts'
-import { ALERT_LABELS, formatClock, headerStatus, playbackTimerSignature, renderSourceNotice } from './format.ts'
+import {
+  formatClock,
+  headerStatus,
+  playbackTimerSignature,
+  renderSourceNotice
+} from './format.ts'
 import { renderGraph } from './graph.ts'
 import { renderMembers } from './members.ts'
-import { renderOverview } from './overview.ts'
 import { renderSidebarContent } from './sidebar.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export function mountSwarmView(config: SwarmSurfaceConfig) {
   const isSidebar = config.id === 'panel'
+  const shellEl = document.querySelector<HTMLElement>('.swarm-shell')
+  const brandBeeEl = document.querySelector<HTMLElement>('#brand-bee')
   const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
   const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
   const projectSelect = document.querySelector<HTMLSelectElement>('#project')
-  const projectBadge = document.querySelector<HTMLElement>('#canvas-project')
   const runSelect = document.querySelector<HTMLSelectElement>('#run')!
   const refreshBtn = document.querySelector<HTMLButtonElement>('#refresh')!
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
+  const sourceNoticeEl = document.querySelector<HTMLElement>('#source-notice')
   const feedbackEl = document.querySelector<HTMLElement>('#feedback')!
-  const alertsEl = document.querySelector<HTMLElement>('#alerts')
+  const stripEl = document.querySelector<HTMLElement>('#situation-strip')
+  const workbenchEl = document.querySelector<HTMLElement>('#canvas-workbench')
+  const inspectorEl = document.querySelector<HTMLElement>('#inspector')
+  const backdropEl = document.querySelector<HTMLElement>('#inspector-backdrop')
   const contentEl = document.querySelector<HTMLElement>('#content')!
   const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
   const boardCountEl = document.querySelector<HTMLElement>('#count-board')
   const membersCountEl = document.querySelector<HTMLElement>('#count-members')
+
+  if (brandBeeEl) {
+    brandBeeEl.replaceChildren(createBeeSvg('coordinator', { size: 18 }))
+  }
 
   const accept = snapshotOrder()
   let pending = false
@@ -53,11 +75,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       clearPlayTimer()
       return
     }
-    const sig = playbackTimerSignature(ctx.ui, ctx.snapshot.graph.posts)
+    const timeline = graphTimelinePosts(ctx.snapshot)
+    const sig = playbackTimerSignature(ctx.ui, timeline)
     if (playTimer !== undefined && playTimerSig === sig) return
     clearPlayTimer()
     playTimerSig = sig
-    const delay = computeStepDelayMs(ctx.snapshot.graph.posts, ctx.ui.cursor, ctx.ui.pacing, ctx.ui.speed)
+    const delay = computeStepDelayMs(timeline, ctx.ui.cursor, ctx.ui.pacing, ctx.ui.speed)
     playTimer = setTimeout(() => {
       playTimer = undefined
       playTimerSig = ''
@@ -85,6 +108,19 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function syncSourceNotice() {
+    if (sourceNoticeEl) {
+      const compact = renderSourceNotice(ctx.snapshot, true)
+      if (!compact) {
+        sourceNoticeEl.hidden = true
+        sourceNoticeEl.textContent = ''
+        sourceNoticeEl.classList.remove('is-error')
+      } else {
+        sourceNoticeEl.textContent = compact.textContent
+        sourceNoticeEl.classList.toggle('is-error', ctx.snapshot.availability === 'unavailable')
+        sourceNoticeEl.hidden = false
+      }
+      return
+    }
     const existingNotice = contentEl.querySelector('.data-notice')
     const nextNotice = renderSourceNotice(ctx.snapshot)
     if (existingNotice && !nextNotice) existingNotice.remove()
@@ -93,73 +129,150 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function resetMounts() {
+    ctx.boardMount?.cleanup()
     ctx.graphMount = null
     ctx.boardMount = null
     ctx.membersMount = null
   }
 
+  function renderInspector() {
+    if (isSidebar) return
+    renderSituationStrip(ctx, stripEl)
+    renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl)
+  }
+
+  function isDrawerBreakpoint(): boolean {
+    if (!shellEl) return false
+    return shellEl.clientWidth > 0 && shellEl.clientWidth < 960
+  }
+
+  function captureDrawerFocus(triggerEl?: HTMLElement | null) {
+    const el = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    const ownerSliceKey = el && typeof el.closest === 'function'
+      ? el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null
+      : null
+    ctx.drawerReturnFocus = {
+      el,
+      action: el?.dataset.action ?? null,
+      sliceKey: ownerSliceKey
+    }
+  }
+
+  function openInspectorDefault(triggerEl?: HTMLElement | null) {
+    ctx.inspectorMode = 'default'
+    ctx.inspectorSliceKey = null
+    const openDrawer = isDrawerBreakpoint()
+    if (openDrawer) {
+      captureDrawerFocus(triggerEl)
+      ctx.inspectorDrawerOpen = true
+    }
+    renderInspector()
+    if (openDrawer && inspectorEl) {
+      const target = inspectorEl.querySelector<HTMLElement>('.drawer-close-btn, .inspector-task-row')
+      target?.focus()
+    }
+  }
+
+  function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
+    if (sliceKey) ctx.inspectorSliceKey = sliceKey
+    ctx.inspectorMode = 'evidence'
+    const openDrawer = isDrawerBreakpoint()
+    if (openDrawer) {
+      captureDrawerFocus(triggerEl)
+      ctx.inspectorDrawerOpen = true
+    }
+    renderInspector()
+    if (openDrawer && inspectorEl) {
+      const target = inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
+      target?.focus()
+    }
+  }
+
+  function resolveDrawerReturnFocus(target: SwarmViewContext['drawerReturnFocus']): HTMLElement | null {
+    if (!target) return null
+    if (target.el && target.el.isConnected) return target.el
+    if (target.sliceKey && target.action) {
+      const cards = document.querySelectorAll<HTMLElement>('[data-slice-key]')
+      for (const card of cards) {
+        if (card.dataset.sliceKey !== target.sliceKey) continue
+        const btn = card.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
+        if (btn) return btn
+      }
+    }
+    if (target.action) {
+      return document.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
+    }
+    return null
+  }
+
+  function closeInspectorDrawer(restoreFocus = true) {
+    if (!ctx.inspectorDrawerOpen) return
+    ctx.inspectorDrawerOpen = false
+    workbenchEl?.classList.remove('is-drawer-open')
+    if (backdropEl) backdropEl.hidden = true
+    const saved = ctx.drawerReturnFocus
+    ctx.drawerReturnFocus = null
+    if (restoreFocus) {
+      resolveDrawerReturnFocus(saved)?.focus()
+    }
+  }
+
   function renderActiveTab() {
-    if (alertsEl) alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
-    if (ctx.snapshot.availability === 'loading') {
+    syncSourceNotice()
+    const unavailableBody = ctx.snapshot.availability === 'loading'
+      ? '正在读取项目进度…'
+      : ctx.snapshot.availability === 'non-pstack'
+        ? '当前项目未启用 pstack 工作流，可从上方切换 pstack 项目。'
+        : ctx.snapshot.availability === 'no-project'
+          ? config.noProjectMessage
+          : ctx.snapshot.availability === 'unavailable' && !ctx.snapshot.project
+            ? '项目来源不可用。'
+            : null
+
+    if (unavailableBody) {
       resetMounts()
-      contentEl.replaceChildren(element('p', '正在读取项目进度…', 'empty-state'))
+      workbenchEl?.classList.add('is-empty')
+      contentEl.replaceChildren(element('p', unavailableBody, 'empty-state'))
+      renderInspector()
       return
     }
-    if (ctx.snapshot.availability === 'non-pstack') {
-      resetMounts()
-      contentEl.replaceChildren(element('p', '当前项目未启用 pstack 工作流，可从上方切换 pstack 项目。', 'empty-state'))
-      return
-    }
-    if (ctx.snapshot.availability === 'no-project') {
-      resetMounts()
-      contentEl.replaceChildren(element('p', config.noProjectMessage, 'empty-state'))
-      return
-    }
-    if (ctx.snapshot.availability === 'unavailable' && !ctx.snapshot.project) {
-      resetMounts()
-      contentEl.replaceChildren(element('p', '项目来源不可用。', 'empty-state'))
-      return
-    }
+    workbenchEl?.classList.remove('is-empty')
+
     if (isSidebar) {
       resetMounts()
       renderSidebarContent(ctx)
       return
     }
+
     if (ctx.ui.tab === 'graph') {
+      ctx.boardMount?.cleanup()
       ctx.boardMount = null
       ctx.membersMount = null
       renderGraph(ctx)
-      return
-    }
-    if (ctx.ui.tab === 'board') {
-      ctx.graphMount = null
-      ctx.membersMount = null
-      renderBoard(ctx)
-      return
-    }
-    if (ctx.ui.tab === 'members') {
+    } else if (ctx.ui.tab === 'members') {
+      ctx.boardMount?.cleanup()
       ctx.graphMount = null
       ctx.boardMount = null
       renderMembers(ctx)
-      return
+    } else {
+      ctx.graphMount = null
+      ctx.membersMount = null
+      renderBoard(ctx)
     }
-    resetMounts()
-    contentEl.replaceChildren()
-    renderOverview(ctx)
+    renderInspector()
   }
 
   function renderHeader() {
     const activeProject = ctx.snapshot.projects.find((p) => p.key === ctx.snapshot.project)
     const activeRun = ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun) : null
     if (titleEl) {
-      titleEl.textContent = activeRun?.label || activeProject?.label || '协作画布'
-    }
-    if (projectBadge) {
-      const parts = [
-        activeProject?.label ?? (ctx.snapshot.availability === 'non-pstack' ? '非 pstack 工作流项目' : '未聚焦本机 Git 项目'),
-        activeProject && ctx.snapshot.configuredReviewer ? `L3 终审 ${ctx.snapshot.configuredReviewer}` : null
-      ].filter(Boolean)
-      projectBadge.textContent = parts.join(' · ')
+      if (ctx.snapshot.availability === 'non-pstack') {
+        titleEl.textContent = '非 pstack 工作流项目'
+      } else if (ctx.snapshot.availability === 'no-project') {
+        titleEl.textContent = '协作画布'
+      } else {
+        titleEl.textContent = ctx.snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : '协作画布')
+      }
     }
 
     const pill = headerStatus(ctx.snapshot)
@@ -206,26 +319,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const activeMembers = roster.filter((m) => !m.retired).length
     if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
     if (membersCountEl) membersCountEl.textContent = String(activeMembers)
-
-    if (alertsEl) {
-      alertsEl.replaceChildren(...ctx.snapshot.alerts.map((alert) => {
-        const tree = ctx.snapshot.slices.find((s) => s.key === alert.slice)
-        const label = tree?.label ?? '工作树'
-        const box = element('div', undefined, `alert-banner ${alert.kind}`)
-        const copy = element('div', undefined, 'alert-copy')
-        copy.append(
-          element('span', '待处理', 'alert-tag'),
-          element('strong', label),
-          element('span', ALERT_LABELS[alert.kind], 'alert-text')
-        )
-        box.append(copy)
-        if (alert.kind === 'circuit' && tree?.unlockable) {
-          box.append(ctx.unlock.offer(alert.slice, label))
-        }
-        return box
-      }))
-      alertsEl.hidden = !ctx.snapshot.alerts.length || ctx.ui.tab !== 'overview'
-    }
   }
 
   function redraw(next: Snapshot) {
@@ -238,16 +331,29 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardTaskFilter = null
       ctx.boardQuery = ''
       ctx.memberQuery = ''
+      ctx.boardHandoffMode = 'key'
       ctx.sidebarEvidenceSlice = null
       ctx.sidebarTasksExpanded = false
+      ctx.inspectorMode = 'default'
+      ctx.inspectorSliceKey = null
+      closeInspectorDrawer(false)
+      ctx.boardMount?.cleanup()
+      ctx.boardMount = null
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
+      ctx.boardHandoffMode = 'key'
       ctx.sidebarEvidenceSlice = null
       ctx.sidebarTasksExpanded = false
+      ctx.inspectorMode = 'default'
+      ctx.inspectorSliceKey = null
+      closeInspectorDrawer(false)
+      ctx.boardMount?.cleanup()
+      ctx.boardMount = null
     }
     ctx.snapshot = next
-    ctx.ui = reduceUiState(ctx.ui, { type: 'snapshot', postCount: next.board.length })
+    const graphPostCount = graphHandoffPosts(next).length
+    ctx.ui = reduceUiState(ctx.ui, { type: 'snapshot', postCount: graphPostCount })
     syncPlayTimer()
     renderHeader()
     renderActiveTab()
@@ -285,12 +391,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const ctx: SwarmViewContext = {
     surface: config.id,
     snapshot: emptySnapshot(),
-    ui: initialUiState(0),
+    ui: initialUiState(0, config.defaultTab),
     contentEl,
     unlock,
-    tasksExpanded: true,
-    retiredExpanded: true,
+    retiredExpanded: false,
+    externalAlertsExpanded: false,
     boardFiltersOpen: false,
+    boardHandoffMode: 'key',
     boardQuery: '',
     memberQuery: '',
     boardMemberFilter: null,
@@ -299,6 +406,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     sidebarEvidenceSlice: null,
     sidebarTasksExpanded: false,
     sidebarHandoffMode: 'key',
+    inspectorMode: 'default',
+    inspectorSliceKey: null,
+    inspectorDrawerOpen: false,
+    drawerReturnFocus: null,
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
     graphMount: null,
@@ -307,6 +418,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     setStatus,
     dispatch,
     renderActiveTab,
+    renderInspector,
+    inspectSliceEvidence,
+    openInspectorDefault,
+    closeInspectorDrawer,
     syncSourceNotice,
     openCanvas
   }
@@ -322,6 +437,17 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       selectTab(target.dataset.tab as TabId)
       target.focus()
     })
+  })
+
+  if (backdropEl) {
+    backdropEl.addEventListener('click', () => closeInspectorDrawer(true))
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && ctx.inspectorDrawerOpen && ctx.ui.unlockDialog === 'closed') {
+      event.preventDefault()
+      closeInspectorDrawer(true)
+    }
   })
 
   async function request(load: () => Promise<Snapshot>) {

@@ -6,11 +6,16 @@ import type { SwarmSurfaceId } from './views/surface.ts'
 export {
   assessmentTone,
   describeReviewState,
+  disambiguateMemberLabels,
   formatClock,
+  formatEngineModel,
   formatHandleLabel,
   formatOutcome,
+  formatSliceStageSummary,
   headerStatus,
+  memberSortRank,
   memberStatusBadge,
+  newestBoard,
   nextStepSuggestion,
   pickKeyHandoffs,
   pickPrimarySituation,
@@ -18,6 +23,7 @@ export {
   postMatchesMemberFilter,
   postReference,
   resolveSliceReviewJudgment,
+  sliceReviewHistory,
   sliceStatus,
   taskStateBadge
 } from './views/format.ts'
@@ -28,6 +34,7 @@ export type {
   ReviewStateInput,
   SemanticTone,
   SituationKind,
+  SliceReviewEntry,
   SliceReviewJudgment,
   SliceReviewJudgmentKind,
   TaskStateBadge,

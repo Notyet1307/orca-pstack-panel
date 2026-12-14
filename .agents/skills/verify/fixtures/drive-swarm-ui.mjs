@@ -38,9 +38,11 @@ async function assertCleanLayout(label) {
       if (Number.isFinite(fs) && fs > 0) sizes.add(fs)
     }
     const fontList = [...sizes].sort((a, b) => a - b)
+    const inner = document.querySelector('.canvas-inner')
+    const innerOverflowX = inner ? inner.scrollWidth > inner.clientWidth + 1 : false
     return {
-      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-      scrollWidth: document.documentElement.scrollWidth,
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth || innerOverflowX,
+      scrollWidth: Math.max(document.documentElement.scrollWidth, inner ? inner.scrollWidth : 0),
       clientWidth: document.documentElement.clientWidth,
       scrollHeight: document.documentElement.scrollHeight,
       clientHeight: document.documentElement.clientHeight,
@@ -69,42 +71,309 @@ function assertNotGreenRgb(colorStr, label) {
 
 for (const theme of ['light', 'dark']) {
   await page.goto(`${URL}canvas?theme=${theme}`)
-  const wideScale = await setViewport(1100, 860)
-  await page.waitForSelector('.goal-card')
-  await assertCleanLayout(`canvas-overview-${theme}`)
+  const scale1440 = await setViewport(1440, 860)
+  await page.waitForSelector('.canvas-situation-card')
+  await page.waitForSelector('.inspector-task-row')
 
-  const doneTaskColors = await page.evaluate(() =>
-    [...document.querySelectorAll('.task-icon.is-done')].map((el) => ({
+  const wideAudit = await page.evaluate(() => {
+    const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
+      tab: b.getAttribute('data-tab'),
+      selected: b.getAttribute('aria-selected')
+    }))
+    const mainRect = document.querySelector('#content')?.getBoundingClientRect()
+    const inspEl = document.querySelector('#inspector')
+    const inspRect = inspEl?.getBoundingClientRect()
+    const inspDisplay = inspEl ? getComputedStyle(inspEl).display : 'none'
+    const stripEl = document.querySelector('#situation-strip')
+    const stripDisplay = stripEl ? getComputedStyle(stripEl).display : 'none'
+    const reportedBadges = [...document.querySelectorAll('.inspector-task-row [data-task-state="reported"]')].map((el) => ({
+      text: el.textContent?.trim() ?? '',
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color
     }))
+    const shellText = [
+      document.querySelector('.brand-name')?.textContent ?? '',
+      document.querySelector('.breadcrumb-actions')?.textContent ?? '',
+      document.querySelector('#live-pill')?.textContent ?? '',
+      document.querySelector('.swarm-tabs')?.textContent ?? '',
+      ...[...document.querySelectorAll('.inspector-heading, .inspector-count, .inspector-dl dt, .inspector-primary-btn, .board-mode-seg, .canvas-situation-actions')].map((el) => el.textContent ?? '')
+    ].join(' ')
+    const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'Pstack', 'Swarm'])
+    const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
+    return {
+      tabs,
+      mainWidth: Math.round(mainRect?.width ?? 0),
+      inspectorWidth: Math.round(inspRect?.width ?? 0),
+      inspDisplay,
+      stripDisplay,
+      keyPostCount: document.querySelectorAll('.board-post').length,
+      reportedBadges,
+      badEnglish
+    }
+  })
+  assert(
+    JSON.stringify(wideAudit.tabs) === JSON.stringify([
+      { tab: 'board', selected: 'true' },
+      { tab: 'members', selected: 'false' },
+      { tab: 'graph', selected: 'false' }
+    ]),
+    `canvas 3-tab structure mismatch (${theme}): ${JSON.stringify(wideAudit.tabs)}`
   )
-  assert(doneTaskColors.length >= 2, `expected done task icons on canvas (${theme})`)
-  for (const c of doneTaskColors) {
-    assertNotGreenRgb(c.bg, `canvas task-icon.is-done bg (${theme})`)
-    assertNotGreenRgb(c.fg, `canvas task-icon.is-done fg (${theme})`)
+  assert(wideAudit.inspDisplay !== 'none' && Math.abs(wideAudit.inspectorWidth - 360) <= 2,
+    `1440px inspector must be 360px visible, got ${wideAudit.inspectorWidth}px (${wideAudit.inspDisplay})`)
+  assert(wideAudit.mainWidth >= 640, `1440px main column must be >= 640px, got ${wideAudit.mainWidth}px`)
+  assert(wideAudit.stripDisplay === 'none', `1440px situation strip must be hidden`)
+  assert(wideAudit.keyPostCount >= 2 && wideAudit.keyPostCount < 5,
+    `expected key handoffs subset on default board, got ${wideAudit.keyPostCount}`)
+  assert(wideAudit.badEnglish.length === 0, `canvas shell English leak (${theme}): ${wideAudit.badEnglish.join(', ')}`)
+  assert(wideAudit.reportedBadges.length === 2, `expected 2 reported task badges in inspector (${theme})`)
+  for (const badge of wideAudit.reportedBadges) {
+    assert(badge.text === '已回报', `expected 已回报, got ${badge.text}`)
+    assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
+    assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
   }
-  await capture(`canvas-overview-${theme}`, 1100, 860, wideScale)
+  await assertCleanLayout(`canvas-board-1440-${theme}`)
+  await capture(`canvas-board-1440-${theme}`, 1440, 860, scale1440)
 
-  await page.click('#tab-board', { label: 'open Board tab' })
-  await page.waitForSelector('.board-post')
-  const boardChecks = await page.evaluate(() => ({
+  await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch to all handoffs' })
+  const allBoardChecks = await page.evaluate(() => {
+    const posts = [...document.querySelectorAll('.board-post')]
+    return {
+      count: posts.length,
+      firstId: posts[0]?.getAttribute('data-post-id'),
+      lastId: posts.at(-1)?.getAttribute('data-post-id'),
+      codePills: document.querySelectorAll('.inline-code').length,
+      hasRawXssText: document.querySelector('#content')?.textContent?.includes('<img src=x onerror="window.__xss=1">') ?? false,
+      hasTruncatedTag: Boolean(document.querySelector('.truncated-tag'))
+    }
+  })
+  assert(
+    allBoardChecks.count === 5 && allBoardChecks.firstId === 'p-5' && allBoardChecks.lastId === 'p-1' &&
+      allBoardChecks.codePills >= 3 && allBoardChecks.hasRawXssText && allBoardChecks.hasTruncatedTag,
+    `all-board newest-first checks failed (${theme}): ${JSON.stringify(allBoardChecks)}`
+  )
+
+  await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'filter board by inspector task' })
+  const taskFilterCheck = await page.evaluate(() => ({
     posts: document.querySelectorAll('.board-post').length,
-    codePills: document.querySelectorAll('.inline-code').length,
-    hasRawXssText: document.querySelector('#content')?.textContent?.includes('<img src=x onerror="window.__xss=1">') ?? false
+    selected: document.querySelector('.inspector-task-row[data-task-id="task-1"]')?.classList.contains('is-selected') ?? false,
+    hasBackToBlocker: document.querySelector('[data-action="clear-task-filter"]')?.textContent?.includes('回到当前阻塞') ?? false
   }))
-  assert(boardChecks.posts === 5 && boardChecks.codePills >= 3 && boardChecks.hasRawXssText, `board rendering failed (${theme})`)
-  await assertCleanLayout(`canvas-board-${theme}`)
-  await capture(`canvas-board-${theme}`, 1100, 860, wideScale)
+  assert(taskFilterCheck.posts === 2 && taskFilterCheck.selected && taskFilterCheck.hasBackToBlocker,
+    `inspector task filter check failed (${theme}): ${JSON.stringify(taskFilterCheck)}`)
+  if (theme === 'light') {
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'filter board by running task' })
+    const summaryUpdated = await page.evaluate(() => {
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      const target = next.tasks.find((t) => t.id === 'task-3')
+      target.summary = '最新运行进度：已完成 840px 抽屉焦点回归'
+      snapshot.revision = next.revision
+      listeners.get('swarm.snapshot')(next)
+      const bodyText = document.querySelector('.canvas-situation-card .canvas-situation-body')?.textContent ?? ''
+      const restore = structuredClone(snapshot)
+      restore.revision += 1
+      snapshot.revision = restore.revision
+      listeners.get('swarm.snapshot')(restore)
+      return bodyText
+    })
+    assert(summaryUpdated.includes('最新运行进度：已完成 840px 抽屉焦点回归'),
+      `filtered running task summary did not refresh: ${summaryUpdated}`)
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'clear running task filter' })
+  } else {
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear inspector task filter' })
+  }
+  assert((await page.evaluate(() => document.querySelectorAll('.board-post').length)) === 5,
+    `re-clicking task should clear filter (${theme})`)
 
-  await page.click('#tab-members', { label: 'open Members tab' })
-  await page.waitForSelector('.member-row')
+  await page.click('[data-action="inspector-open-evidence"]', { label: 'switch inspector to evidence mode' })
+  await page.waitForSelector('.inspector-evidence-card')
+  const evidenceCheck = await page.evaluate(() => ({
+    hasBack: Boolean(document.querySelector('[data-action="inspector-back"]')),
+    hasUnlock: Boolean(document.querySelector('.inspector-evidence-actions .unlock-offer')),
+    rounds: document.querySelectorAll('.inspector-round-item').length,
+    decisions: document.querySelectorAll('.inspector-evidence-card .tsv-list li').length
+  }))
+  assert(evidenceCheck.hasBack && evidenceCheck.hasUnlock && evidenceCheck.rounds >= 1 && evidenceCheck.decisions >= 5,
+    `inspector evidence checks failed (${theme}): ${JSON.stringify(evidenceCheck)}`)
+  await assertCleanLayout(`canvas-evidence-1440-${theme}`)
+  await capture(`canvas-evidence-1440-${theme}`, 1440, 860, scale1440)
+  await page.click('[data-action="inspector-back"]', { label: 'return inspector to task list' })
+  await page.waitForSelector('.inspector-task-row')
+
+  if (theme === 'light') {
+    await page.evaluate(() => {
+      window.seedBulkPosts(12)
+      const scroller = document.querySelector('.canvas-inner')
+      scroller.scrollTop = 260
+      const input = document.querySelector('.search-input')
+      input.focus()
+      window.__scrollBefore = scroller.scrollTop
+      window.__focusBefore = document.activeElement
+      window.__firstVisibleRef = document.querySelector('.board-post[data-post-id="p-4"]')
+      window.__anchorTopBefore = Math.round(window.__firstVisibleRef.getBoundingClientRect().top)
+      window.pushNewPosts(2)
+      window.pushStatusOnlySnapshot()
+    })
+    const scrollPreserve = await page.evaluate(() => {
+      const scroller = document.querySelector('.canvas-inner')
+      const banner = document.querySelector('.new-posts-banner')
+      const anchor = document.querySelector('.board-post[data-post-id="p-4"]')
+      return {
+        before: window.__scrollBefore,
+        after: scroller.scrollTop,
+        anchorBefore: window.__anchorTopBefore,
+        anchorAfter: Math.round(anchor?.getBoundingClientRect().top ?? -1),
+        focusKept: document.activeElement === window.__focusBefore,
+        domReused: anchor === window.__firstVisibleRef,
+        bannerVisible: Boolean(banner && !banner.hidden),
+        bannerText: banner?.textContent ?? ''
+      }
+    })
+    assert(
+      scrollPreserve.before > 100 && Math.abs(scrollPreserve.after - scrollPreserve.before) <= 1 &&
+        Math.abs(scrollPreserve.anchorAfter - scrollPreserve.anchorBefore) <= 1 &&
+        scrollPreserve.focusKept && scrollPreserve.domReused &&
+        scrollPreserve.bannerVisible && scrollPreserve.bannerText.includes('2 条新消息'),
+      `incremental scroll preservation failed: ${JSON.stringify(scrollPreserve)}`
+    )
+    await page.click('.new-posts-banner', { label: 'flush new posts and scroll to top' })
+    await page.waitForFunction(() => {
+      const banner = document.querySelector('.new-posts-banner')
+      const scroller = document.querySelector('.canvas-inner')
+      return Boolean(banner?.hidden) && (scroller?.scrollTop ?? 999) <= 40
+    })
+    const afterFlushFirst = await page.evaluate(() => document.querySelector('.board-post')?.getAttribute('data-post-id') ?? '')
+    assert(afterFlushFirst.startsWith('p-live-'), `new post should appear at top after banner click, got ${afterFlushFirst}`)
+    await page.evaluate(() => window.resetSnapshot())
+
+    await page.evaluate(() => window.seedBulkPosts(12))
+    await page.click('.inspector-task-row[data-task-id="task-3"]', { label: 'select task-3 with 13 posts' })
+    await page.evaluate(() => {
+      document.querySelector('.canvas-inner').scrollTop = 230
+    })
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'switch to task-1 while scrolled away' })
+    const switchTaskWhileScrolled = await page.evaluate(() => {
+      const ids = [...document.querySelectorAll('.board-post')].map((el) => el.getAttribute('data-post-id'))
+      const banner = document.querySelector('.new-posts-banner')
+      return { ids, bannerHidden: Boolean(banner?.hidden) }
+    })
+    assert(
+      JSON.stringify(switchTaskWhileScrolled.ids) === JSON.stringify(['p-2', 'p-1']) && switchTaskWhileScrolled.bannerHidden,
+      `switching task while scrolled away showed stale posts: ${JSON.stringify(switchTaskWhileScrolled)}`
+    )
+    await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear task-1 filter' })
+    await page.evaluate(() => window.resetSnapshot())
+
+    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode 8-item scroll freeze and expand' })
+    const keyFreeze = await page.evaluate(() => {
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      for (let i = 1; i <= 8; i += 1) {
+        const longLines = i === 1
+          ? ['第 1 行：关键回报正文', '第 2 行：检查 8 条截断边界', '第 3 行：展开按钮只更新当前条目', '第 4 行：不得清空待展示集合', '第 5 行：不得挤掉末条记录', '第 6 行：保持阅读位置稳定', '第 7 行：验证结束'].join('\n')
+          : '关键回报正文 #' + i + '：验证 8 条关键交接在离顶阅读时不被新回报挤出导致跳位。'
+        next.board.push({
+          ...postDefaults,
+          id: 'p-key-' + i,
+          sequence: 200 + i,
+          at: base + 70_000 + i * 1000,
+          type: 'worker_done',
+          subject: '关键回报 #' + i,
+          body: longLines,
+          from: '@implementer',
+          to: '@main',
+          member: 'member',
+          recipient: 'm-main',
+          taskId: 'task-k-' + i,
+          dispatchId: 'd-k-' + i,
+          outcome: 'succeeded'
+        })
+      }
+      snapshot.revision = next.revision
+      snapshot.board = next.board
+      listeners.get('swarm.snapshot')(next)
+      const scroller = document.querySelector('.canvas-inner')
+      scroller.scrollTop = 260
+      const beforePosts = [...document.querySelectorAll('.board-post')]
+      const eighth = beforePosts.at(-1)
+      const eighthId = eighth?.getAttribute('data-post-id')
+      const eighthTopBefore = Math.round(eighth?.getBoundingClientRect().top ?? -1)
+      const arrival = structuredClone(snapshot)
+      arrival.revision += 1
+      arrival.board.push({
+        ...postDefaults,
+        id: 'p-key-9',
+        sequence: 209,
+        at: base + 90_000,
+        type: 'worker_done',
+        subject: '第 9 条关键回报',
+        body: '新到达的第 9 条独立派工回报。',
+        from: '@implementer',
+        to: '@main',
+        member: 'member',
+        recipient: 'm-main',
+        taskId: 'task-k-9',
+        dispatchId: 'd-k-9',
+        outcome: 'succeeded'
+      })
+      snapshot.revision = arrival.revision
+      snapshot.board = arrival.board
+      listeners.get('swarm.snapshot')(arrival)
+      window.pushStatusOnlySnapshot()
+      const afterPosts = [...document.querySelectorAll('.board-post')]
+      const eighthAfter = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
+      const banner = document.querySelector('.new-posts-banner')
+      const expandBtn = eighthAfter?.querySelector('.link-btn')
+      expandBtn?.click()
+      const afterExpandPosts = [...document.querySelectorAll('.board-post')]
+      const eighthAfterExpand = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
+      const res = {
+        beforeCount: beforePosts.length,
+        afterCount: afterPosts.length,
+        eighthPreserved: Boolean(eighthAfter),
+        eighthTopBefore,
+        eighthTopAfter: Math.round(eighthAfter?.getBoundingClientRect().top ?? -1),
+        bannerVisible: Boolean(banner && !banner.hidden),
+        bannerText: banner?.textContent ?? '',
+        afterExpandCount: afterExpandPosts.length,
+        eighthStillPresentAfterExpand: Boolean(eighthAfterExpand),
+        eighthToggleTextAfterExpand: eighthAfterExpand?.querySelector('.link-btn')?.textContent ?? '',
+        bannerStillVisibleAfterExpand: Boolean(banner && !banner.hidden)
+      }
+      const clean = structuredClone(snapshot)
+      clean.revision += 1
+      clean.board = clean.board.filter((p) => !p.id.startsWith('p-key-'))
+      snapshot.revision = clean.revision
+      snapshot.board = clean.board
+      listeners.get('swarm.snapshot')(clean)
+      scroller.scrollTop = 0
+      return res
+    })
+    assert(
+      keyFreeze.beforeCount === 8 && keyFreeze.afterCount === 8 && keyFreeze.eighthPreserved &&
+        Math.abs(keyFreeze.eighthTopAfter - keyFreeze.eighthTopBefore) <= 1 &&
+        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息') &&
+        keyFreeze.afterExpandCount === 8 && keyFreeze.eighthStillPresentAfterExpand &&
+        keyFreeze.eighthToggleTextAfterExpand === '收起' && keyFreeze.bannerStillVisibleAfterExpand,
+      `key-mode 8-item scroll freeze or expand failed: ${JSON.stringify(keyFreeze)}`
+    )
+    await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'restore all mode' })
+  }
+
+  await page.click('#tab-members', { label: 'open Members & Worktrees tab' })
+  await page.waitForSelector('.worktree-card')
+  await page.click('[data-action="toggle-retired"]', { label: 'expand retired members' })
   const memberChecks = await page.evaluate(() => ({
+    cards: document.querySelectorAll('.worktree-card').length,
     totalRows: document.querySelectorAll('.member-row').length,
     retiredRows: document.querySelectorAll('.member-row.is-retired').length,
     stateBadges: document.querySelectorAll('.member-row .member-state').length
   }))
-  assert(memberChecks.totalRows === 5 && memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5, `members rendering failed (${theme})`)
+  assert(
+    memberChecks.cards === 2 && memberChecks.totalRows === 5 && memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5,
+    `members worktree cards check failed (${theme}): ${JSON.stringify(memberChecks)}`
+  )
   const canvasTransitions = await page.evaluate(() => {
     const initial = structuredClone(snapshot)
     const states = ['working', 'blocked', 'waiting', 'done']
@@ -134,21 +403,35 @@ for (const theme of ['light', 'dark']) {
       canvasTransitions.every((x) => x.hasPostBody && x.hasFocusBtn),
     `canvas member state transitions failed (${theme}): ${JSON.stringify(canvasTransitions)}`
   )
-  await assertCleanLayout(`canvas-members-${theme}`)
-  await capture(`canvas-members-${theme}`, 1100, 860, wideScale)
+  await page.click('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]', { label: 'link worktree card to inspector' })
+  const linkedSlice = await page.evaluate(() => document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent ?? '')
+  assert(linkedSlice === 'issue-1a', `worktree card should switch inspector to issue-1a, got ${linkedSlice}`)
+  await assertCleanLayout(`canvas-members-1440-${theme}`)
+  await capture(`canvas-members-1440-${theme}`, 1440, 860, scale1440)
+  await page.click('[data-action="inspector-back"]', { label: 'reset inspector back to default' })
 
   await page.click('#tab-graph', { label: 'open Graph tab' })
   await page.waitForSelector('.graph-svg')
   const graphChecks = await page.evaluate(() => {
     const svg = document.querySelector('.graph-svg')
+    const controls = document.querySelector('.graph-controls')
+    const rect = controls?.getBoundingClientRect()
     return {
       nodes: svg?.querySelectorAll('.graph-node').length ?? 0,
-      edges: svg?.querySelectorAll('.graph-edges path').length ?? 0
+      edges: svg?.querySelectorAll('.graph-edges path').length ?? 0,
+      statText: document.querySelector('.graph-stat')?.textContent ?? '',
+      scrubberMax: Number(document.querySelector('.graph-scrubber')?.max ?? '0'),
+      controlsHeight: Math.round(rect?.height ?? 0)
     }
   })
-  assert(graphChecks.nodes >= 4 && graphChecks.edges >= 3, `graph mentions failed (${theme})`)
-  await assertCleanLayout(`canvas-graph-${theme}`)
-  await capture(`canvas-graph-${theme}`, 1100, 860, wideScale)
+  assert(
+    graphChecks.nodes >= 4 && graphChecks.edges >= 3 &&
+      graphChecks.statText.includes('4 条交接') && graphChecks.scrubberMax === 4 &&
+      graphChecks.controlsHeight <= 44,
+    `graph machine-filter & 1-row toolbar failed (${theme}): ${JSON.stringify(graphChecks)}`
+  )
+  await assertCleanLayout(`canvas-graph-1440-${theme}`)
+  await capture(`canvas-graph-1440-${theme}`, 1440, 860, scale1440)
 
   if (theme === 'light') {
     await page.evaluate(() => {
@@ -171,18 +454,18 @@ for (const theme of ['light', 'dark']) {
         label: document.querySelector('.graph-live')?.textContent ?? ''
       }
     })
-    assert(scrubCheck.sameNode && scrubCheck.focused && scrubCheck.value === 2 && scrubCheck.label.includes('2 / 5'),
+    assert(scrubCheck.sameNode && scrubCheck.focused && scrubCheck.value === 2 && scrubCheck.label.includes('2 / 4'),
       `scrubber lost DOM identity or focus: ${JSON.stringify(scrubCheck)}`)
 
     await page.evaluate(() => {
       const s = document.querySelector('.graph-scrubber')
-      s.value = '5'
+      s.value = '4'
       s.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
-    await page.click('.seg-btn:first-child', { label: 'switch Graph to Hive mode' })
+    await page.click('.graph-controls .seg-btn:first-child', { label: 'switch Graph to Hive mode' })
     await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
-    await capture('canvas-graph-hive-light', 1100, 860, wideScale)
+    await capture('canvas-graph-hive-1440-light', 1440, 860, scale1440)
 
     await page.evaluate(() => {
       const nodes = Array.from(document.querySelectorAll('.graph-node'))
@@ -190,14 +473,14 @@ for (const theme of ['light', 'dark']) {
       taskNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     await page.waitForSelector('.selection-bar')
-    await page.click('.seg-btn:last-child', { label: 'switch back to Mentions mode' })
+    await page.click('.graph-controls .seg-btn:last-child', { label: 'switch back to Mentions mode' })
     const afterSwitch = await page.evaluate(() => ({
       selectionBar: Boolean(document.querySelector('.selection-bar')),
       dimmedNodes: Array.from(document.querySelectorAll('.graph-node')).filter((n) => Number(n.getAttribute('opacity') ?? '1') < 0.5).length
     }))
     assert(!afterSwitch.selectionBar && afterSwitch.dimmedNodes === 0, `stale selection dimmed graph: ${JSON.stringify(afterSwitch)}`)
 
-    await page.click('.seg-btn:first-child', { label: 're-open Hive mode for task filter jump' })
+    await page.click('.graph-controls .seg-btn:first-child', { label: 're-open Hive mode for task filter jump' })
     await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
     await page.evaluate(() => {
       const nodes = Array.from(document.querySelectorAll('.graph-node'))
@@ -230,6 +513,147 @@ for (const theme of ['light', 'dark']) {
     const advanced = await page.evaluate(() => Number(document.querySelector('.graph-scrubber')?.value ?? '0'))
     assert(advanced >= 1, `Graph replay starved under status-only pushes (cursor=${advanced})`)
   }
+
+  await setViewport(1024, 860)
+  const midAudit = await page.evaluate(() => {
+    const inspRect = document.querySelector('#inspector')?.getBoundingClientRect()
+    const moreBtn = document.querySelector('.graph-more-btn')
+    const moreVisible = moreBtn ? getComputedStyle(moreBtn).display !== 'none' : false
+    const controlsHeight = Math.round(document.querySelector('.graph-controls')?.getBoundingClientRect().height ?? 0)
+    return {
+      inspectorWidth: Math.round(inspRect?.width ?? 0),
+      moreVisible,
+      controlsHeight
+    }
+  })
+  assert(
+    Math.abs(midAudit.inspectorWidth - 320) <= 2 && midAudit.moreVisible && midAudit.controlsHeight <= 44,
+    `1024px tier check failed (${theme}): ${JSON.stringify(midAudit)}`
+  )
+  await assertCleanLayout(`canvas-1024-${theme}`)
+
+  await page.click('#tab-board', { label: 'return to board for 840px strip + drawer check' })
+  const scale840 = await setViewport(840, 860)
+  const stripAudit = await page.evaluate(() => {
+    const strip = document.querySelector('#situation-strip')
+    const stripRect = strip?.getBoundingClientRect()
+    const inspDisplay = getComputedStyle(document.querySelector('#inspector')).display
+    return {
+      stripDisplay: strip ? getComputedStyle(strip).display : 'none',
+      stripHeight: Math.round(stripRect?.height ?? 0),
+      inspDisplay
+    }
+  })
+  assert(
+    stripAudit.stripDisplay !== 'none' && stripAudit.stripHeight >= 44 && stripAudit.stripHeight <= 60 && stripAudit.inspDisplay === 'none',
+    `840px situation strip check failed (${theme}): ${JSON.stringify(stripAudit)}`
+  )
+  await assertCleanLayout(`canvas-strip-840-${theme}`)
+  await capture(`canvas-strip-840-${theme}`, 840, 860, scale840)
+
+  await page.click('[data-action="strip-inspect-evidence"]', { label: 'open 840px inspector drawer' })
+  const drawerOpenAudit = await page.evaluate(() => {
+    const insp = document.querySelector('#inspector')
+    return {
+      openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+      inspDisplay: insp ? getComputedStyle(insp).display : 'none',
+      inspWidth: Math.round(insp?.getBoundingClientRect().width ?? 0)
+    }
+  })
+  assert(
+    drawerOpenAudit.openClass && drawerOpenAudit.inspDisplay !== 'none' && Math.abs(drawerOpenAudit.inspWidth - 360) <= 2,
+    `840px slide-over drawer check failed (${theme}): ${JSON.stringify(drawerOpenAudit)}`
+  )
+  await capture(`canvas-drawer-840-${theme}`, 840, 860, scale840)
+
+  await page.press('body', 'Escape')
+  const drawerClosedAudit = await page.evaluate(() => ({
+    openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+    focusRestored: document.activeElement === document.querySelector('[data-action="strip-inspect-evidence"]')
+  }))
+  assert(
+    !drawerClosedAudit.openClass && drawerClosedAudit.focusRestored,
+    `840px Esc close & focus restoration failed (${theme}): ${JSON.stringify(drawerClosedAudit)}`
+  )
+
+  if (theme === 'light') {
+    await page.click('#tab-members', { label: 'test 840px members drawer Esc focus restore after status snapshot' })
+    await page.waitForSelector('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]')
+    await page.click('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]', { label: 'open drawer from worktree card' })
+    await page.evaluate(() => window.pushStatusOnlySnapshot())
+    await page.press('body', 'Escape')
+    const memberFocusAfterPush = await page.evaluate(() => {
+      const expected = document.querySelector('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]')
+      return {
+        openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
+        focusRestored: document.activeElement === expected,
+        activeTag: document.activeElement?.tagName ?? ''
+      }
+    })
+    assert(
+      !memberFocusAfterPush.openClass && memberFocusAfterPush.focusRestored,
+      `840px members drawer focus lost after status snapshot: ${JSON.stringify(memberFocusAfterPush)}`
+    )
+
+    const nonPstackCanvasNotice = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const nonPstack = structuredClone(snapshot)
+      nonPstack.revision += 1
+      nonPstack.availability = 'non-pstack'
+      nonPstack.orchestration = 'unknown'
+      nonPstack.metrics = 'unknown'
+      nonPstack.runs = []
+      nonPstack.selectedRun = null
+      nonPstack.slices = []
+      snapshot.revision = nonPstack.revision
+      listeners.get('swarm.snapshot')(nonPstack)
+      const notice = document.querySelector('#source-notice')
+      const res = { hidden: Boolean(notice?.hidden), text: notice?.textContent ?? '' }
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return res
+    })
+    assert(nonPstackCanvasNotice.hidden && !nonPstackCanvasNotice.text,
+      `canvas non-pstack must not show source warning: ${JSON.stringify(nonPstackCanvasNotice)}`)
+
+    const retiredNoSliceDrawer = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const retiredNoSlice = structuredClone(snapshot)
+      retiredNoSlice.revision += 1
+      retiredNoSlice.selectedRun = 'retired'
+      retiredNoSlice.slices = retiredNoSlice.slices.map((s) => ({ ...s, runScope: 'other' }))
+      retiredNoSlice.alerts = []
+      retiredNoSlice.externalAlerts = [{ slice: 'slice', kind: 'circuit', label: '演示工作树', reason: 'other-run' }]
+      snapshot.revision = retiredNoSlice.revision
+      listeners.get('swarm.snapshot')(retiredNoSlice)
+      const btn = document.querySelector('[data-action="strip-inspect-evidence"]')
+      const btnText = btn?.textContent ?? ''
+      const btnDisabled = Boolean(btn?.disabled)
+      btn?.click()
+      const open = document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false
+      const taskCount = document.querySelectorAll('#inspector .inspector-task-row').length
+      const hasEmptyFocus = document.querySelector('#inspector')?.textContent?.includes('当前运行暂无可核对工作树') ?? false
+      const hasForeignUnlock = Boolean(document.querySelector('#inspector .unlock-offer'))
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      const closed = !(document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false)
+      const restored = document.activeElement === btn
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return { btnText, btnDisabled, open, taskCount, hasEmptyFocus, hasForeignUnlock, closed, restored }
+    })
+    assert(
+      retiredNoSliceDrawer.btnText === '查看派工' && !retiredNoSliceDrawer.btnDisabled &&
+        retiredNoSliceDrawer.open && retiredNoSliceDrawer.taskCount === 3 &&
+        retiredNoSliceDrawer.hasEmptyFocus && !retiredNoSliceDrawer.hasForeignUnlock &&
+        retiredNoSliceDrawer.closed && retiredNoSliceDrawer.restored,
+      `840px retired run without current slice drawer check failed: ${JSON.stringify(retiredNoSliceDrawer)}`
+    )
+  }
+
+  await setViewport(700, 860)
+  await assertCleanLayout(`canvas-700-${theme}`)
 
   await page.goto(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)

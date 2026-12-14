@@ -798,7 +798,7 @@ function isCircuitSlice(slice: Slice, alertSlices: Set<string>): boolean {
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
 }
 
-function newestBoard(snapshot: Snapshot): BoardPost[] {
+export function newestBoard(snapshot: Snapshot): BoardPost[] {
   return [...snapshot.board].sort((a, b) =>
     b.at - a.at || (b.sequence ?? -1) - (a.sequence ?? -1) || a.id.localeCompare(b.id)
   )
@@ -1364,6 +1364,13 @@ export function formatHandleLabel(raw: string, memberKey: string | null, roster:
 }
 
 export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLElement | null {
+  if (
+    snapshot.availability === 'loading' ||
+    snapshot.availability === 'non-pstack' ||
+    snapshot.availability === 'no-project'
+  ) {
+    return null
+  }
   const incomplete = snapshot.availability === 'unavailable' ||
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||
@@ -1400,4 +1407,180 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
   const fullDetails = [...details, `本机健康 ${HEALTH_LABELS[snapshot.health]}`]
   notice.append(element('strong', lead), element('span', fullDetails.join(' · '), 'muted'))
   return notice
+}
+
+export function formatSliceStageSummary(slice: Slice): string {
+  const judgment = resolveSliceReviewJudgment(slice)
+  const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
+  if (slice.verify === 'pass' && judgment.kind === 'pass') {
+    if (slice.stage === 5) return isLightweight ? '待合并收口' : '待 Gate 2 放行'
+    if (slice.stage === 4) return 'PR 与 CI 监听'
+    return '验审已通过'
+  }
+  if (slice.stage === null) return '阶段未知'
+  if (isLightweight) {
+    if (slice.stage === 0) return '准备开始'
+    if (slice.stage === 5) return '待合并收口'
+  }
+  return STAGE_LABELS[slice.stage] ?? '阶段未知'
+}
+
+export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'>): string {
+  const rawEngine = member.engine?.trim() ?? ''
+  const engine = rawEngine && rawEngine.toLowerCase() !== 'local' ? rawEngine : ''
+  const model = member.model?.trim() ?? ''
+  if (engine && model) return `${engine} / ${model}`
+  if (engine) return engine
+  if (model) return model
+  return '引擎未知'
+}
+
+export function memberSortRank(member: Pick<RosterMember, 'state' | 'retired'>): number {
+  if (member.retired) return 5
+  switch (member.state) {
+    case 'working': return 0
+    case 'blocked': return 1
+    case 'waiting': return 2
+    case 'done': return 3
+    case 'unknown': return 4
+  }
+}
+
+export function disambiguateMemberLabels(roster: readonly RosterMember[]): Map<string, string> {
+  const groups = new Map<string, RosterMember[]>()
+  for (const member of roster) {
+    const base = displayHandle(member)
+    const groupKey = `${member.slice}::${base}`
+    const list = groups.get(groupKey)
+    if (list) list.push(member)
+    else groups.set(groupKey, [member])
+  }
+  const labels = new Map<string, string>()
+  for (const list of groups.values()) {
+    if (list.length === 1) {
+      labels.set(list[0].key, displayHandle(list[0]))
+      continue
+    }
+    const ordered = [...list].sort((a, b) =>
+      (a.since ?? Number.MAX_SAFE_INTEGER) - (b.since ?? Number.MAX_SAFE_INTEGER) || a.key.localeCompare(b.key)
+    )
+    ordered.forEach((member, idx) => {
+      labels.set(member.key, `${displayHandle(member)} #${idx + 1}`)
+    })
+  }
+  return labels
+}
+
+export type SliceReviewEntry = {
+  id: string
+  kind: 'review' | 'unlock'
+  round: number | null
+  head: string | null
+  at: number | null
+  desc: ReviewStateDescription
+}
+
+export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceReviewEntry[] {
+  const posts = newestBoard(snapshot).filter(
+    (p) => (p.kind === 'review' || p.kind === 'unlock') && p.sliceKey === slice.key
+  )
+  if (posts.length > 0) {
+    return posts.map((post) => ({
+      id: post.id,
+      kind: post.kind === 'unlock' ? 'unlock' : 'review',
+      round: post.round,
+      head: post.head,
+      at: post.at,
+      desc: describeReviewState({
+        status: post.type,
+        verdict: post.outcome,
+        reasonCode: post.reasonCode,
+        round: post.round,
+        head: post.head,
+        currentHead: slice.head,
+        currentAssessment: slice.crossReview,
+        tamperKind: post.tamperKind,
+        unlock: post.unlock,
+        unlockLimit: slice.unlockLimit
+      })
+    }))
+  }
+  const lastMatchesHead = slice.lastRound !== null &&
+    (!slice.head || !slice.lastRound.head || slice.lastRound.head === slice.head)
+  if (slice.crossReview === 'pass' && !lastMatchesHead) {
+    return [{
+      id: `verified-pass:${slice.key}:${slice.head ?? 'unknown'}`,
+      kind: 'review',
+      round: slice.review,
+      head: slice.head ?? slice.receiptHead,
+      at: null,
+      desc: describeReviewState({
+        status: 'VERIFIED',
+        verdict: 'PASS',
+        round: slice.review,
+        head: slice.head ?? slice.receiptHead,
+        currentHead: slice.head,
+        currentAssessment: slice.crossReview,
+        unlockLimit: slice.unlockLimit
+      })
+    }]
+  }
+  if (slice.lastRound) {
+    return [{
+      id: `last-round:${slice.key}:${slice.lastRound.round ?? 'x'}:${slice.lastRound.status}`,
+      kind: slice.lastRound.status.toUpperCase().startsWith('CIRCUIT_') ? 'unlock' : 'review',
+      round: slice.lastRound.round,
+      head: slice.lastRound.head,
+      at: slice.lastRound.at,
+      desc: describeReviewState({
+        status: slice.lastRound.status,
+        verdict: slice.lastRound.verdict,
+        reasonCode: slice.lastRound.reasonCode,
+        round: slice.lastRound.round,
+        head: slice.lastRound.head,
+        currentHead: slice.head,
+        currentAssessment: slice.crossReview,
+        unlockLimit: slice.unlockLimit
+      })
+    }]
+  }
+  return []
+}
+
+export function appendSourceTokens(container: HTMLElement, line: string) {
+  const parts = line.split(' · ')
+  parts.forEach((part, idx) => {
+    if (idx > 0) container.append(document.createTextNode(' · '))
+    if (/^(?:[a-f0-9]{7,40}|#\d+|\d{2}:\d{2}|R\d+)$/i.test(part)) {
+      container.append(element('span', part, 'mono'))
+    } else if (/^终审\s+(R\d+)$/.test(part)) {
+      const match = part.match(/^终审\s+(R\d+)$/)!
+      container.append(document.createTextNode('终审 '), element('span', match[1], 'mono'))
+    } else if (/^(\d+月\d+日)\s+(\d{2}:\d{2})$/.test(part)) {
+      const match = part.match(/^(\d+月\d+日)\s+(\d{2}:\d{2})$/)!
+      container.append(document.createTextNode(`${match[1]} `), element('span', match[2], 'mono'))
+    } else if (/^(?:快照|运行时间)\s+(.+)$/.test(part)) {
+      const match = part.match(/^(快照|运行时间)\s+(.+)$/)!
+      container.append(document.createTextNode(`${match[1]} `), element('span', match[2], 'mono'))
+    } else {
+      container.append(document.createTextNode(part))
+    }
+  })
+}
+
+export function reconcileKeyedChildren(parent: HTMLElement, desired: readonly HTMLElement[]) {
+  const desiredSet = new Set<ChildNode>(desired)
+  for (let child = parent.firstChild; child;) {
+    const next = child.nextSibling
+    if (!desiredSet.has(child)) child.remove()
+    child = next
+  }
+  let cursor = parent.firstChild
+  for (const node of desired) {
+    if (node === cursor) {
+      cursor = cursor.nextSibling
+    } else {
+      parent.insertBefore(node, cursor)
+    }
+  }
 }
