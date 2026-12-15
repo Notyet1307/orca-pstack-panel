@@ -1,5 +1,5 @@
 const task = SPACE === null ? await taskSpace('Pstack narrow synthetic unlock proof') : await taskSpace(SPACE)
-const page = task.page('p1')
+const page = (await task.pages())[0] ?? await task.newPage()
 const { writeFile } = await import('node:fs/promises')
 const assert = (value, message) => { if (!value) throw new Error(message) }
 const evidence = []

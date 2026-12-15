@@ -7,7 +7,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
 import { activateWorker } from './worker.ts'
 import { readEvidence } from './evidence.ts'
-import { buildGraphScene, initialUiState, normalizedRoster } from './graph-state.ts'
+import { normalizedRoster } from './graph-state.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
 import { ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
@@ -288,7 +288,8 @@ test('the canvas command and sidebar can open only the fresh local gitignored po
     assert.deepEqual(await worker.request('swarm.openCanvas', {}, caller), { opened: true })
     assert.equal(await readFile(join(alpha, '.orca/pstack-swarm.json'), 'utf8'), '{"version":1}\n')
     const current = await worker.request('swarm.get', undefined, caller)
-    const intent = { sliceKey: current.slices[0].key, taskId: current.tasks[0].id, tab: 'board', detail: false } as const
+    const intent = { sliceKey: current.slices[0].key, taskId: current.tasks[0].id, tab: 'progress', detail: false } as const
+    await assert.rejects(worker.request('swarm.openCanvas', { tab: 'graph' } as never, caller))
     const consume = () => worker.request('swarm.consumeIntent', undefined, { panel: CANVAS })
     const openIntent = async () => assert.deepEqual(await worker.request('swarm.openCanvas', intent, caller), { opened: true })
     assert.deepEqual(await worker.request('swarm.openCanvas', { ...intent, taskId: '0'.repeat(24) }, caller), { opened: false })
@@ -460,8 +461,6 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
         assert.equal(started?.taskId, null)
         assert.ok(snap.board.length >= 2)
         assert.ok(snap.board.every((p) => p.member === reviewerKey && p.from === '@reviewer'))
-        const hive = buildGraphScene(snap, { ...initialUiState(snap.board.length), tab: 'graph', mode: 'hive' })
-        assert.deepEqual(hive.nodes.filter((n) => n.kind === 'member' && n.role === 'reviewer').map((n) => n.id), [reviewerKey])
       }
       const focusKey = normalizedRoster(all).find((m) => m.role === 'reviewer')!.key
       assert.equal((await worker.request('swarm.focus', { revision: all.revision, key: focusKey }, caller)).result, 'terminal')
@@ -721,6 +720,119 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       assert.equal(withoutRuns.slices.length, trees.length)
       assert.equal(withoutRuns.inventoryTruncated, true)
       assert.equal(withoutRuns.orchestration, 'unknown')
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('main emits live agents.list coordinator across selected runs without leaking alerts/timeline/decisions or synthetic unknown', () =>
+  fixture(async (home, alpha) => {
+    const child = join(home, 'issue-12')
+    const gitdir = join(alpha, '.git/worktrees/issue-12')
+    await mkdir(join(child, '.audit'), { recursive: true })
+    await mkdir(gitdir, { recursive: true })
+    await writeFile(join(child, '.git'), `gitdir: ${gitdir}\n`)
+    await writeFile(join(gitdir, 'gitdir'), `${join(child, '.git')}\n`)
+    await writeFile(join(gitdir, 'HEAD'), head + '\n')
+    await writeFile(join(gitdir, 'commondir'), '../..\n')
+    const repo = project('p1', alpha, 'alpha')
+    const mainWs = workspace('identity:wt2:local:main', repo)
+    const childWs = { ...workspace('identity:wt2:local:child', repo), name: 'issue-12', path: child, branch: 'issue-12' }
+    const runId = 'run_child_only'
+    const now = Date.now()
+    let mainAgents: { agent: string; state: string; sessionId: string; terminalId: string; title: null; stateStartedAt: number }[] = [
+      { agent: 'antigravity', state: 'working', sessionId: 'main-live-session', terminalId: 'tty-main-live', title: null, stateStartedAt: now }
+    ]
+    const host = mockHost({
+      capabilities,
+      results: {
+        'project.list': { projects: [repo], truncated: false },
+        'workspace.list': { workspaces: [mainWs, childWs], truncated: false },
+        'workspace.readContext': context(mainWs.id),
+        'agents.list': (input: { workspaceId?: string }) => {
+          const id = asRecord(input).workspaceId
+          if (!id || id === mainWs.id) return { agents: mainAgents }
+          if (id === childWs.id) {
+            return {
+              agents: [{ agent: 'codex', state: 'working', sessionId: 'child-session', terminalId: 'tty-child', title: null, stateStartedAt: now }]
+            }
+          }
+          return { agents: [] }
+        },
+        'terminal.list': { terminals: [{ id: 'tty-main-live' }, { id: 'tty-child' }], truncated: false },
+        'terminal.focus': { focused: true },
+        'statusBar.update': { ok: true }
+      }
+    })
+    let stopWorker: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => {
+        stopWorker = activateWorker(api, {
+          home,
+          watch: async () => {},
+          cli: async (query) => {
+            if (query.kind === 'trees') {
+              return reply([
+                { ...cliWorktree(mainWs), isMainWorktree: true, linkedPR: 99, comment: '[ready] alpha#99' },
+                { ...cliWorktree(childWs), isMainWorktree: false, displayName: 'issue-12' }
+              ])
+            }
+            if (query.kind === 'runs') return { runs: [{ id: runId, objective: 'Child Run', createdAt: Date.now() }] }
+            if (query.kind === 'run') return { run: { id: runId, objective: 'Child Run' } }
+            if (query.kind === 'tasks') return { runId, tasks: [{ id: 'task_child', title: 'Child Task', status: 'running' }] }
+            if (query.kind === 'gates') return { runId, gates: [] }
+            if (query.kind === 'inbox') return { messages: [] }
+            return {
+              scope: { source: 'all' },
+              workers: [{
+                runId,
+                dispatchId: 'ctx_child',
+                taskId: 'task_child',
+                dispatchStatus: 'dispatched',
+                agentTerminalHandle: 'tty-child',
+                resource: { worktreeId: cliWorktree(childWs).id, endpointIncarnation: 'structured:child-session' },
+                projection: {
+                  role: 'worker',
+                  host: { id: local },
+                  workspace: { id: cliWorktree(childWs).id },
+                  stage: { activity: 'working' },
+                  provider: { id: 'codex', model: 'gpt-6.3-astra' }
+                }
+              }],
+              page: { total: 1 }
+            }
+          }
+        })
+      },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const snap = await worker.request('swarm.refresh', undefined, caller)
+      assert.ok(snap.selectedRun !== null)
+      const mainSlice = snap.slices.find((s) => s.main)!
+      assert.equal(mainSlice.runScope, 'project')
+      const liveMain = snap.members.find((m) => m.role === 'main')
+      assert.ok(liveMain, 'live main coordinator must be emitted even when main.runScope !== current')
+      assert.equal(liveMain.engine, 'antigravity')
+      assert.equal(liveMain.state, 'working')
+      assert.equal(liveMain.jump, 'terminal')
+      const merged = normalizedRoster(snap)
+      const mergedMain = merged.find((m) => m.role === 'main')
+      assert.equal(mergedMain?.key, liveMain.key)
+      assert.equal(mergedMain?.engine, 'antigravity')
+      assert.equal(mergedMain?.jump, 'terminal')
+      assert.equal(
+        (await worker.request('swarm.focus', { revision: snap.revision, key: liveMain.key }, caller)).result,
+        'terminal'
+      )
+      assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'tty-main-live' }])
+      assert.equal(snap.alerts.some((a) => a.slice === mainSlice.key), false)
+      assert.equal(snap.timeline.some((e) => e.slice === mainSlice.key), false)
+      assert.equal(snap.decisions.some((d) => d.slice === mainSlice.key), false)
+
+      mainAgents = []
+      const unattached = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(unattached.members.some((m) => m.role === 'main'), false)
     } finally {
       await worker.deactivate()
     }

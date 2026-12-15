@@ -4,15 +4,9 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { beePaletteFor, beePixels } from './bees.ts'
 import { parseMetrics, readEvidence } from './evidence.ts'
 import {
-  buildGraphScene,
   chronologicalBoard,
-  computeStepDelayMs,
-  formatDuration,
-  graphHandoffPosts,
-  graphTimelinePosts,
   initialUiState,
   normalizedRoster,
   reduceUiState,
@@ -23,6 +17,8 @@ import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { BoardPost, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
+  buildCausalChain,
+  buildProgressLedger,
   describeReviewState,
   disambiguateMemberLabels,
   formatClock,
@@ -31,14 +27,16 @@ import {
   formatOutcome,
   formatSliceStageSummary,
   headerStatus,
+  isReadOnlyMainSlice,
+  isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
   nextStepSuggestion,
   pickKeyHandoffs,
   pickPrimarySituation,
-  playbackTimerSignature,
   postMatchesMemberFilter,
   postReference,
+  preferNonMainSlice,
   resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
   sliceReviewHistory,
@@ -50,6 +48,7 @@ import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
 import { renderSourceNotice } from './views/format.ts'
 import { renderMemberLists } from './views/members.ts'
+import { renderProgress } from './views/progress.ts'
 
 const postFields = {
   kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
@@ -65,54 +64,28 @@ const mkSlice = (overrides: Partial<Slice> = {}): Slice => ({
   decisions: 0, report: null, unlockable: false, ...overrides
 })
 
-test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invariants', () => {
-  const MAX_POSTS = 2
-  const tabs: TabId[] = ['overview', 'board', 'members', 'graph']
-  const start = initialUiState(MAX_POSTS)
+test('exhaustive BFS proves tab switching and unlock dialog lock invariants', () => {
+  const tabs: TabId[] = ['progress', 'board', 'members']
+  const start = initialUiState('progress')
   const queue: UiState[] = [start]
   const seen = new Set<string>([JSON.stringify(start)])
 
-  const actions = (): UiAction[] => [
+  const allActions: UiAction[] = [
     ...tabs.map((tab): UiAction => ({ type: 'switchTab', tab })),
-    { type: 'play' },
-    { type: 'pause' },
-    { type: 'tick' },
-    { type: 'stepBack' },
-    { type: 'stepForward' },
-    { type: 'jumpStart' },
-    { type: 'scrub', cursor: 0 },
-    { type: 'scrub', cursor: 1 },
-    { type: 'scrub', cursor: 2 },
-    { type: 'snapshot', postCount: 0 },
-    { type: 'snapshot', postCount: 1 },
-    { type: 'snapshot', postCount: 2 },
-    { type: 'selectNode', nodeId: 'member-a' },
-    { type: 'selectNode', nodeId: null },
-    { type: 'setMode', mode: 'hive' },
-    { type: 'setMode', mode: 'mentions' },
-    { type: 'reconcileSelection', visibleNodeIds: ['other'] },
     { type: 'unlockOpen' },
     { type: 'unlockCancel' },
     { type: 'unlockSubmit' },
     { type: 'unlockSettled' }
   ]
 
-  const allActions = actions()
   while (queue.length) {
     const state = queue.shift()!
-    assert.ok(state.cursor >= 0 && state.cursor <= state.postCount, 'CursorInBounds')
-    if (state.playback === 'playing') {
-      assert.ok(state.postCount > 0 && state.cursor < state.postCount, 'PlayingRequiresPostsAndNotPastEnd')
-      assert.equal(state.tab, 'graph', 'PlayingOnlyOnGraphTab')
-      assert.equal(state.unlockDialog, 'closed', 'DialogBlocksGraphPlayback')
-    }
-    if (state.playback === 'live') {
-      assert.equal(state.cursor, state.postCount, 'LiveRequiresAtEnd')
-    }
-    if (state.postCount === 0) {
-      assert.equal(state.selectedNodeId, null, 'SelectionClearedWhenEmpty')
-    }
+    assert.ok(tabs.includes(state.tab), 'ValidTab')
     for (const action of allActions) {
+      if (state.unlockDialog !== 'closed' && action.type === 'switchTab') {
+        const locked = reduceUiState(state, action)
+        assert.equal(locked.tab, state.tab, 'UnlockDialogBlocksTabSwitch')
+      }
       if (state.unlockDialog === 'submitting' && action.type === 'unlockCancel') {
         const unchanged = reduceUiState(state, action)
         assert.equal(unchanged.unlockDialog, 'submitting', 'SubmittingCannotCancel')
@@ -126,7 +99,7 @@ test('exhaustive BFS proves Graph playback, tab, and unlock dialog state invaria
       }
     }
   }
-  assert.ok(seen.size > 40, `Expected broad state space exploration, got ${seen.size}`)
+  assert.equal(seen.size, 9, `Expected all 3 tabs x 3 dialog states reachable, got ${seen.size}`)
 })
 
 test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks or external URLs', async () => {
@@ -188,7 +161,7 @@ test('safe-text keeps hostile HTML/script payloads inert while highlighting code
   const hostile = [
     '<img src=x onerror=alert(1)>',
     'Check `src/panel.ts` and src/swarm-ui.ts with <script>window.__xss=1</script>',
-    '- <svg onload=alert(2)> updated src/bees.ts --strict'
+    '- <svg onload=alert(2)> updated src/views/progress.ts --strict'
   ].join('\n')
   const blocks = tokenizeMessage(hostile)
   assert.equal(blocks.length, 3)
@@ -197,21 +170,9 @@ test('safe-text keeps hostile HTML/script payloads inert while highlighting code
   assert.equal(blocks[1].spans.some((s) => s.kind === 'code' && s.value === 'src/panel.ts'), true)
   assert.equal(blocks[1].spans.some((s) => s.kind === 'code' && s.value === 'src/swarm-ui.ts'), true)
   assert.equal(blocks[2].kind, 'bullet')
-  assert.equal(blocks[2].spans.some((s) => s.kind === 'code' && s.value === 'src/bees.ts'), true)
+  assert.equal(blocks[2].spans.some((s) => s.kind === 'code' && s.value === 'src/views/progress.ts'), true)
   assert.equal(blocks[2].spans.some((s) => s.kind === 'code' && s.value === '--strict'), true)
   assert.deepEqual(tokenizeInline('plain text only'), [{ kind: 'text', value: 'plain text only' }])
-})
-
-test('bee sprites differentiate coordinator, sleeping state, and worker palettes deterministically', () => {
-  assert.equal(beePaletteFor('main', 'a'), 'coordinator')
-  assert.equal(beePaletteFor('reviewer', 'r1'), 'amber')
-  assert.equal(beePaletteFor('watch-pr', 'w1'), 'lavender')
-  const workerA = beePaletteFor('implementer', 'issue-1b')
-  const workerB = beePaletteFor('implementer', 'issue-1b')
-  assert.equal(workerA, workerB)
-  const awake = beePixels('coordinator', { sleeping: false })
-  const asleep = beePixels('coordinator', { sleeping: true })
-  assert.ok(asleep.length > awake.length, 'Sleeping coordinator renders Zzz pixels')
 })
 
 test('formatClock uses 24-hour HH:mm on same day and M月D日 HH:mm across days', () => {
@@ -467,101 +428,20 @@ test('pickKeyHandoffs deterministically selects the 4 key sets in reverse chrono
   assert.equal(pickKeyHandoffs(snapshot, 2).length, 2)
 })
 
-test('graph scene handles mentions, hive tasks, broadcast expansion, hideInactive, and pacing', () => {
+test('chronologicalBoard sorts posts by timestamp and sequence', () => {
   const base = Date.UTC(2026, 11, 13, 8, 0, 0)
   const snapshot: Snapshot = {
     ...emptySnapshot(),
     availability: 'ready',
     at: base + 54_000,
-    roster: [
-      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: base, retired: false, jump: null },
-      { key: 'm-impl', slice: 's-1', label: 'issue-1b', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: base, retired: false, jump: 'terminal' },
-      { key: 'm-rev', slice: 's-1', label: 'issue-1b', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base, retired: true, jump: null }
-    ],
-    tasks: [
-      { id: 't-1', title: 'Build Swarm UI', summary: 'Implement 4 tabs', state: 'running', members: ['m-impl'], dependsOn: [], at: base, completedAt: null }
-    ],
     board: [
       { ...postFields, id: 'p-3', sequence: 3, at: base + 54_000, type: 'message', subject: 'Broadcast', body: 'Status update', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
       { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start issue-1b', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null },
       { ...postFields, id: 'p-2', sequence: 2, at: base + 20_000, type: 'worker_done', subject: 'Done', body: 'Ready for review', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: null, outcome: 'succeeded' }
-    ],
-    graph: {
-      nodes: [],
-      edges: [],
-      posts: [{ id: 'p-1', offsetMs: 0 }, { id: 'p-2', offsetMs: 20_000 }, { id: 'p-3', offsetMs: 54_000 }],
-      spanMs: 54_000
-    }
+    ]
   }
-
   const ordered = chronologicalBoard(snapshot)
   assert.deepEqual(ordered.map((p) => p.sequence), [1, 2, 3])
-
-  const mentionsState = { ...initialUiState(3), tab: 'graph' as const, mode: 'mentions' as const }
-  const mentionsScene = buildGraphScene(snapshot, mentionsState)
-  assert.equal(mentionsScene.nodes.length, 3)
-  assert.equal(mentionsScene.edges.filter((e) => e.kind === 'mention').length, 2)
-  assert.equal(mentionsScene.edges.filter((e) => e.kind === 'broadcast').length, 0)
-  assert.equal(mentionsScene.nodes.find((n) => n.id === 'm-main')?.broadcastCount, 1)
-
-  const expandedScene = buildGraphScene(snapshot, { ...mentionsState, expandAll: true })
-  assert.equal(expandedScene.edges.filter((e) => e.kind === 'broadcast').length, 2)
-  assert.equal(expandedScene.nodes.find((n) => n.id === 'm-main')?.broadcastCount, 0)
-
-  const hiddenScene = buildGraphScene(snapshot, { ...mentionsState, hideInactive: true })
-  assert.equal(hiddenScene.nodes.some((n) => n.id === 'm-rev'), false)
-
-  const hiveScene = buildGraphScene(snapshot, { ...mentionsState, mode: 'hive' })
-  assert.equal(hiveScene.nodes.some((n) => n.kind === 'task' && n.id === 't-1'), true)
-  assert.equal(hiveScene.edges.some((e) => e.kind === 'assignment' && e.from === 'm-impl' && e.to === 't-1'), true)
-  for (let i = 0; i < hiveScene.nodes.length; i += 1) {
-    for (let j = i + 1; j < hiveScene.nodes.length; j += 1) {
-      const a = hiveScene.nodes[i]
-      const b = hiveScene.nodes[j]
-      const overlapX = Math.abs(a.x - b.x) < (a.width + b.width) / 2
-      const overlapY = Math.abs(a.y - b.y) < (a.height + b.height) / 2
-      assert.ok(!(overlapX && overlapY), `Graph nodes ${a.id} and ${b.id} overlap`)
-    }
-  }
-
-  assert.equal(computeStepDelayMs(snapshot.graph.posts, 1, 'even', 2), 450)
-  assert.equal(computeStepDelayMs(snapshot.graph.posts, 1, 'realtime', 1), 2400)
-  assert.equal(formatDuration(54_000), '54 秒')
-  assert.equal(formatDuration(125_000), '2 分 5 秒')
-})
-
-test('hive mode preserves >10 tasks with dependencies and clears selection on mode switch', () => {
-  const base = Date.UTC(2026, 11, 13, 8, 0, 0)
-  const tasks = Array.from({ length: 12 }, (_, idx) => ({
-    id: `t-${idx + 1}`,
-    title: `Task ${idx + 1}`,
-    summary: `Summary ${idx + 1}`,
-    state: 'running',
-    members: ['m-impl'],
-    dependsOn: idx === 11 ? ['t-1'] : [],
-    at: base + idx * 1000,
-    completedAt: null
-  }))
-  const snapshot: Snapshot = {
-    ...emptySnapshot(),
-    availability: 'ready',
-    at: base + 20_000,
-    roster: [
-      { key: 'm-impl', slice: 's-1', label: 'issue-1b', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: base, retired: false, jump: 'terminal' }
-    ],
-    tasks,
-    board: [
-      { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: null, recipient: 'm-impl', taskId: 't-1', dispatchId: null, outcome: null }
-    ],
-    graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
-  }
-  const hiveState = reduceUiState({ ...initialUiState(1), tab: 'graph', mode: 'hive' }, { type: 'selectNode', nodeId: 't-12' })
-  assert.equal(hiveState.selectedNodeId, 't-12')
-  const hiveScene = buildGraphScene(snapshot, hiveState)
-  assert.equal(hiveScene.nodes.filter((n) => n.kind === 'task').length, 12)
-  assert.equal(hiveScene.edges.some((e) => e.kind === 'dependency' && e.from === 't-1' && e.to === 't-12'), true)
-  const backToMentions = reduceUiState(hiveState, { type: 'setMode', mode: 'mentions' })
-  assert.equal(backToMentions.selectedNodeId, null)
 })
 
 test('normalizedRoster preserves live terminal focus in project view and avoids active coordinator on retired runs', () => {
@@ -653,28 +533,7 @@ test('a rejected dispatch remains blocked and system events do not count as pass
   for (const state of ['CIRCUIT_UNLOCK', 'CIRCUIT_ACK']) {
     assert.notEqual(taskOutcome({ state, completedAt: base }), 'passed')
   }
-  const snapshot: Snapshot = {
-    ...emptySnapshot(),
-    availability: 'ready',
-    at: base + 5000,
-    roster: [{ key: 'm-rev', slice: 's-1', label: 'issue-1b', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base, retired: false, jump: null }],
-    tasks: [task],
-    board: [{ ...postFields, id: 'p-1', sequence: null, at: base + 5000, type: 'REJECTED', subject: '终审未通过', body: 'codex', from: '@reviewer', to: '@project', member: 'm-rev', recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', kind: 'review', round: 3 }],
-    graph: { nodes: [], edges: [], posts: [{ id: 'p-1', offsetMs: 0 }], spanMs: 0 }
-  }
-  const hive = buildGraphScene(snapshot, { ...initialUiState(1), tab: 'graph', mode: 'hive' })
-  assert.equal(hive.nodes.find((n) => n.id === 'dispatch-1')?.status, 'blocked')
-})
-
-test('playbackTimerSignature stays unchanged across status-only snapshot pushes', () => {
-  const playing = reduceUiState({ ...initialUiState(2), tab: 'graph' }, { type: 'play' })
-  const posts = [{ id: 'p-1', offsetMs: 0 }, { id: 'p-2', offsetMs: 1000 }]
-  const sig1 = playbackTimerSignature(playing, posts)
-  const afterStatusPush = reduceUiState(playing, { type: 'snapshot', postCount: 2 })
-  const sig2 = playbackTimerSignature(afterStatusPush, posts)
-  assert.equal(sig1, sig2)
-  const afterTick = reduceUiState(afterStatusPush, { type: 'tick' })
-  assert.notEqual(playbackTimerSignature(afterTick, posts), sig1)
+  assert.equal(taskStateBadge(task).kind, 'blocked')
 })
 
 test('normalizedRoster preserves verified reviewer role and terminal jump when merging with generic roster rows', () => {
@@ -861,13 +720,14 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     surface: 'panel',
     canOpenCanvas: true,
     snapshot,
-    ui: initialUiState(snapshot.board.length, 'board'),
+    ui: initialUiState('progress'),
     contentEl: content as unknown as HTMLElement,
     unlock: {
       offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
     } as unknown as SwarmViewContext['unlock'],
     retiredExpanded: false,
     externalAlertsExpanded: false,
+    archivedProgressExpanded: false,
     boardFiltersOpen: false,
     boardHandoffMode: 'all',
     boardQuery: '',
@@ -881,7 +741,9 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     drawerReturnFocus: null,
     expandedSlices: new Set(),
     expandedPosts: new Set(),
-    graphMount: null,
+    expandedProgressChains: new Set(),
+    expandedPassedSlices: new Set(),
+    progressMount: null,
     boardMount: null,
     membersMount: null,
     setStatus() {},
@@ -1301,37 +1163,6 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
   assert.doesNotMatch(passViews.evidenceText, /终审未通过/)
 })
 
-test('graphHandoffPosts filters machine review/unlock events and unconfirmed endpoints out of graph counts', () => {
-  const base = Date.UTC(2026, 11, 14, 9, 0, 0)
-  const snapshot: Snapshot = {
-    ...emptySnapshot(),
-    availability: 'ready',
-    at: base + 60_000,
-    roster: [
-      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: base, retired: false, jump: null },
-      { key: 'm-impl', slice: 's-1', label: 'issue-4c', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: base, retired: false, jump: 'terminal' },
-      { key: 'm-rev', slice: 's-1', label: 'codex-rev', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: base + 10_000, retired: true, jump: null }
-    ],
-    board: [
-      { ...postFields, id: 'p-1', sequence: 1, at: base, type: 'dispatch', subject: 'Kickoff', body: 'Start', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
-      { ...postFields, id: 'p-2', sequence: 2, at: base + 20_000, type: 'message', subject: 'Sync', body: 'All', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
-      { ...postFields, id: 'p-ghost', sequence: 3, at: base + 25_000, type: 'message', subject: 'Ghost', body: 'No recipient', from: '@main', to: '@ghost', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
-      { ...postFields, id: 'p-rev', kind: 'review', sequence: null, round: 1, sliceKey: 's-1', at: base + 40_000, type: 'REJECTED', subject: '终审未通过', body: 'fail', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL' },
-      { ...postFields, id: 'p-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-1', at: base + 60_000, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: 'reason', from: '@main', to: '@project', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null }
-    ]
-  }
-  const filtered = graphHandoffPosts(snapshot)
-  assert.deepEqual(filtered.map((p) => p.id), ['p-1', 'p-2'])
-  assert.deepEqual(graphTimelinePosts(snapshot), [{ id: 'p-1', offsetMs: 0 }, { id: 'p-2', offsetMs: 20_000 }])
-
-  const scene = buildGraphScene(snapshot, { ...initialUiState(filtered.length, 'graph'), mode: 'mentions' })
-  assert.equal(scene.totalPostCount, 2)
-  assert.equal(scene.visiblePostCount, 2)
-  assert.equal(scene.spanMs, 20_000)
-  assert.equal(scene.edges.filter((e) => e.kind === 'mention').length, 1)
-  assert.equal(scene.nodes.find((n) => n.id === 'm-main')?.broadcastCount, 1)
-})
-
 test('canvas format helpers hide Gate 1/2 for L1/L2, fallback unknown engines, sort members, and disambiguate duplicate dispatches', () => {
   assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 0 })), '准备开始')
   assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass' })), '待合并收口')
@@ -1395,11 +1226,13 @@ test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workben
 
   for (const [name, html] of [['panel.html', panelHtml], ['swarm-canvas.html', canvasHtml]] as const) {
     const tabs = [...html.matchAll(/role="tab"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
-    assert.deepEqual(tabs, ['board', 'members', 'graph'], `${name} must declare 3 unified tabs`)
-    assert.ok(html.includes('id="tab-board" data-tab="board" aria-selected="true"'), `${name} default tab must be board`)
-    assert.ok(!html.includes('id="tab-overview"'), `${name} must not declare removed overview tab`)
+    assert.deepEqual(tabs, ['progress', 'board', 'members'], `${name} must declare 3 unified tabs`)
+    assert.ok(html.includes('id="tab-progress" data-tab="progress" aria-selected="true"'), `${name} default tab must be progress`)
+    assert.ok(html.includes('id="count-progress"'), `${name} must declare #count-progress`)
+    assert.ok(!html.includes('id="tab-overview"') && !html.includes('id="tab-graph"'), `${name} must not declare removed overview/graph tabs`)
+    assert.ok(!html.includes('id="brand-bee"'), `${name} must not declare removed pixel bee brand`)
     assert.ok(
-      html.includes('id="brand-bee"') && html.includes('id="source-notice"') &&
+      html.includes('class="brand-mark"') && html.includes('id="source-notice"') &&
         html.includes('id="situation-strip"') && html.includes('id="inspector"'),
       `${name} missing unified workbench anchors`
     )
@@ -1407,6 +1240,7 @@ test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workben
   assert.ok(panelHtml.includes('id="open-canvas"'), 'panel.html must retain compact #open-canvas button')
   assert.ok(!canvasHtml.includes('id="open-canvas"'), 'swarm-canvas.html must not duplicate #open-canvas button')
 
+  assert.ok(!css.includes('.bee-avatar') && !css.includes('.graph-svg'), 'removed bee and graph-svg styles must not remain in panel.css')
   assert.ok(!css.includes('max-width: 980px'), '980px cap must be removed from canvas shell')
   assert.ok(css.includes('max-width: 1440px'))
   assert.ok(css.includes('container-type: inline-size'))
@@ -1681,5 +1515,176 @@ test('situation strip never attributes an unowned failed task to another visible
     stripBtn.click()
     assert.equal(defaultOpened, 1)
     assert.deepEqual(inspectedSlices, ['s-web'])
+  })
+})
+
+test('read-only main coordinator eliminates false unknown labels and merges live main across selected runs', () => {
+  const now = Date.UTC(2026, 11, 15, 9, 0, 0)
+  const mainSlice = mkSlice({
+    key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+  const childSlice = mkSlice({
+    key: 's-child', label: 'issue-12', main: false, head: '1234abcd', tier: 'L2', stage: 2,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'current'
+  })
+
+  assert.equal(isReadOnlyMainSlice(mainSlice), true)
+  assert.equal(isReadOnlyMainSlice(childSlice), false)
+  assert.equal(formatSliceStageSummary(mainSlice), '只读协调')
+  assert.equal(sliceStatus(mainSlice).label, '只读协调')
+  assert.match(nextStepSuggestion(mainSlice), /只读协调/)
+  assert.doesNotMatch(nextStepSuggestion(mainSlice), /提交后依次完成本地验证/)
+  assert.equal(preferNonMainSlice([mainSlice, childSlice])?.key, 's-child')
+
+  assert.equal(formatEngineModel({ role: 'main', engine: null, model: null }), '主控会话未附着')
+  assert.deepEqual(
+    memberStatusBadge({ key: 'synthetic:coordinator', role: 'main', engine: null, model: null, state: 'unknown', retired: false, jump: null }),
+    { label: '主控会话未附着', tone: 'unknown' }
+  )
+  assert.equal(
+    isUnattachedMainMember({ key: 'synthetic:coordinator', role: 'main', engine: null, model: null, state: 'unknown', retired: false, jump: null }),
+    true
+  )
+
+  const snapWithLiveMain: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-1', label: 'Issue 12', at: now, retired: false }],
+    selectedRun: 'r-1',
+    slices: [mainSlice, childSlice],
+    members: [
+      { key: 'live-main', slice: 's-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, jump: 'terminal' }
+    ],
+    roster: [
+      { key: 'm-child', slice: 's-child', label: 'issue-12', role: 'implementer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: now, retired: false, jump: 'terminal' }
+    ],
+    board: [
+      { ...postFields, id: 'p-1', sequence: 1, at: now, type: 'dispatch', subject: 'Start', body: 'Go', from: '@main', to: '@implementer', member: null, recipient: 'm-child', taskId: null, dispatchId: null, outcome: null }
+    ]
+  }
+
+  const merged = normalizedRoster(snapWithLiveMain)
+  const mainMember = merged.find((m) => m.role === 'main')
+  assert.ok(mainMember)
+  assert.equal(mainMember.key, 'live-main')
+  assert.equal(mainMember.engine, 'antigravity')
+  assert.equal(mainMember.state, 'working')
+  assert.equal(mainMember.jump, 'terminal')
+  assert.equal(merged.some((m) => m.key === 'synthetic:coordinator'), false)
+
+  withStubDocument(() => {
+    const host = new StubDomNode('div')
+    const ctx = makeStubCtx(snapWithLiveMain)
+    renderMemberLists(ctx, host as unknown as HTMLElement, merged, snapWithLiveMain.board)
+    const treeNode = host.childNodes[0]!
+    const mainRootNode = treeNode.childNodes[0]!
+    assert.match(mainRootNode.textContent, /main 主控/)
+    assert.match(mainRootNode.textContent, /只读协调/)
+    assert.match(mainRootNode.textContent, /antigravity/)
+    assert.doesNotMatch(mainRootNode.textContent, /验证 未知|终审 未知|阶段未知|引擎未知/)
+    assert.equal(treeNode.childNodes[1]?.className, 'tree-children')
+
+    const unattachedSnap: Snapshot = { ...snapWithLiveMain, members: [] }
+    const unattachedRoster = normalizedRoster(unattachedSnap)
+    const unattachedHost = new StubDomNode('div')
+    renderMemberLists(makeStubCtx(unattachedSnap), unattachedHost as unknown as HTMLElement, unattachedRoster, unattachedSnap.board)
+    const unattachedMainRoot = unattachedHost.childNodes[0]!.childNodes[0]!
+    assert.match(unattachedMainRoot.textContent, /主控会话未附着/)
+    assert.doesNotMatch(unattachedMainRoot.textContent, /阶段未知|引擎未知|验证 未知/)
+  })
+})
+
+test('Progress Ledger groups active/passed/archived tiers, enforces strict green verified proof, and folds adjacent commits in causal chain', () => {
+  const now = Date.UTC(2026, 11, 15, 9, 30, 0)
+  const mainSlice = mkSlice({
+    key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+  const blockedSlice = mkSlice({
+    key: 's-blocked', label: 'issue-12-fail', head: 'aaaa1111', tier: 'L3', stage: 3,
+    verify: 'pass', crossReview: 'fail', failures: 3, unlockable: true, runScope: 'current',
+    verifySummary: { name: 'verify.sh', exitCode: 0, durationMs: 42, head: 'aaaa1111' },
+    blockingFindings: ['缺少工作树归属边界校验。'],
+    reportRef: { reviewId: 'rev-1', head: 'aaaa1111'.repeat(5) }
+  })
+  const verifiedPassSlice = mkSlice({
+    key: 's-pass', label: 'issue-12-pass', head: 'bbbb2222', tier: 'L2', stage: 5,
+    verify: 'pass', crossReview: 'pass', failures: 0, runScope: 'current'
+  })
+  const reportedOnlySlice = mkSlice({
+    key: 's-reported', label: 'issue-12-reported', head: 'cccc3333', tier: 'L2', stage: 2,
+    verify: 'unknown', crossReview: 'unknown', failures: 0, runScope: 'current'
+  })
+  const archivedSlice = mkSlice({
+    key: 's-arch', label: 'issue-12-old', head: 'dddd4444', tier: 'L1', stage: null,
+    verify: 'unknown', crossReview: 'unknown', failures: 0, runScope: 'current'
+  })
+
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-1', label: 'Progress Run', at: now - 60_000, retired: false }],
+    selectedRun: 'r-1',
+    slices: [mainSlice, blockedSlice, verifiedPassSlice, reportedOnlySlice, archivedSlice],
+    alerts: [{ slice: 's-blocked', kind: 'circuit' }],
+    roster: [
+      { key: 'm-fail', slice: 's-blocked', label: 'issue-12-fail', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now - 50_000, retired: false, jump: 'terminal' },
+      { key: 'm-rep', slice: 's-reported', label: 'issue-12-reported', role: 'implementer', engine: 'codex', model: 'gpt-6.3-astra', state: 'done', since: now - 40_000, retired: false, jump: null },
+      { key: 'm-old', slice: 's-arch', label: 'issue-12-old', role: 'implementer', engine: 'codex', model: null, state: 'done', since: now - 90_000, retired: true, jump: null }
+    ],
+    tasks: [
+      { id: 't-rep', title: 'Reported task', summary: 'Reported summary', state: 'done', members: ['m-rep'], dependsOn: [], at: now - 40_000, completedAt: now - 10_000 }
+    ],
+    board: [
+      { ...postFields, id: 'p-rev', kind: 'review', round: 3, sliceKey: 's-blocked', head: 'aaaa1111', at: now - 2_000, type: 'REJECTED', subject: '终审未通过', body: 'FAIL', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' }
+    ],
+    timeline: [
+      { slice: 's-blocked', at: now - 30_000, kind: 'commit', head: '11110001', round: null },
+      { slice: 's-blocked', at: now - 25_000, kind: 'commit', head: '11110002', round: null },
+      { slice: 's-blocked', at: now - 20_000, kind: 'commit', head: 'aaaa1111', round: null },
+      { slice: 's-blocked', at: now - 15_000, kind: 'verify-pass', head: 'aaaa1111', round: null }
+    ],
+    decisions: [
+      { slice: 's-blocked', at: now - 35_000, phase: 'architecture', decision: '保留确认式解锁', why: '防误触', result: '通过' }
+    ]
+  }
+
+  const ledger = buildProgressLedger(snapshot)
+  assert.deepEqual(ledger.active.map((i) => i.slice.key), ['s-blocked'])
+  assert.deepEqual(ledger.passed.map((i) => i.slice.key), ['s-pass', 's-reported'])
+  assert.deepEqual(ledger.archived.map((i) => i.slice.key), ['s-arch'])
+
+  const passItem = ledger.passed.find((i) => i.slice.key === 's-pass')!
+  assert.equal(passItem.verifiedPass, true)
+  assert.equal(passItem.tone, 'pass')
+  const repItem = ledger.passed.find((i) => i.slice.key === 's-reported')!
+  assert.equal(repItem.verifiedPass, false)
+  assert.equal(repItem.reportedOnly, true)
+  assert.equal(repItem.tone, 'neutral')
+
+  const chain = buildCausalChain(snapshot, blockedSlice, normalizedRoster(snapshot))
+  const foldedCommit = chain.find((c) => c.kind === 'commit')
+  assert.ok(foldedCommit && foldedCommit.commitCount === 3, 'adjacent raw commits must be folded into one node')
+  assert.match(foldedCommit.title, /3 次提交/)
+  const failReview = chain.find((c) => c.kind === 'review')
+  assert.ok(failReview?.blockingExcerpt?.includes('缺少工作树归属边界校验'))
+
+  withStubDocument(() => {
+    const ctx = makeStubCtx(snapshot)
+    ctx.expandedProgressChains.add('s-blocked')
+    renderProgress(ctx)
+    const text = ctx.contentEl.textContent ?? ''
+    assert.match(text, /需介入 \/ 进行中/)
+    assert.match(text, /已通过 \/ 已回报/)
+    assert.match(text, /已归档 \/ 历史/)
+    assert.match(text, /✓issue-12-pass· 已验审 bbbb2222|issue-12-pass.*已验审 bbbb2222/)
+    assert.match(text, /issue-12-reported.*已回报/)
+    assert.match(text, /BLOCKING · 缺少工作树归属边界校验/)
+    assert.match(text, /3 次提交（已折叠）/)
+    assert.match(text, /打开报告/)
+    assert.doesNotMatch(text, /issue-12-old/, 'archived tier must stay collapsed by default')
   })
 })

@@ -478,7 +478,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             .then((data) => data.agents).catch(() => []) : []
           const usedSessions = new Set<string>()
           const usedTerminals = new Set<string>()
-          const members: { member: Member; jump: Jump | null; rosterKey?: string }[] = []
+          const members: { member: Member; jump: Jump | null; rosterKey?: string; live: boolean }[] = []
           const roleOf = (observation: MemberObservation | undefined, title?: string): Member['role'] => {
             if (observation && evidence?.reviewDispatches.has(observation.dispatch)) return 'reviewer'
             if (observation && observation.role !== 'member') return observation.role
@@ -509,7 +509,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 state: agentState(agent.state), since: timestamp(agent.stateStartedAt), jump: terminalId ? 'terminal' : 'workspace'
               },
               jump: { workspaceId: workspace, terminalId },
-              rosterKey: observation ? rosterKey(opaque, observation) : undefined
+              rosterKey: observation ? rosterKey(opaque, observation) : undefined,
+              live: true
             })
           }
           for (const member of observed.slice(0, 30)) {
@@ -526,14 +527,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 jump: workspace ? 'workspace' : null
               },
               jump: workspace ? { workspaceId: workspace } : null,
-              rosterKey: rosterKey(opaque, member)
+              rosterKey: rosterKey(opaque, member),
+              live: false
             })
           }
-          if (main && !members.length) members.push({
-            member: { key: opaque(`${tree.id}:main`), slice: key, role: 'main', engine: null, model: null,
-              state: 'unknown', since: null, jump: workspace ? 'workspace' : null },
-            jump: workspace ? { workspaceId: workspace } : null
-          })
           slice.implementation = implementations.size || null
           slice.stage = main && !tier && !gate1 && linked === null && !slice.implementation ?
             null : stageOf(slice, gate1, linked, ready, hasCommit)
@@ -592,8 +589,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             member.jump = jump.terminalId ? 'terminal' : 'workspace'
             nextJumps.set(key, jump)
           }
-          if (visibleRun && row.slice.runScope !== 'current') continue
-          for (const { member, jump, rosterKey: matchedKey } of row.members) {
+          const rowMembers = visibleRun && row.slice.runScope !== 'current'
+            ? (row.slice.main ? row.members.filter((entry) => entry.live && entry.member.role === 'main') : [])
+            : row.members
+          for (const { member, jump, rosterKey: matchedKey } of rowMembers) {
             if (next.members.length >= 120) break
             const aligned = matchedKey && liveRoster.has(matchedKey) ? matchedKey : member.key
             const alignedMember = aligned === member.key ? member : { ...member, key: aligned }
@@ -807,7 +806,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       assertCaller(context)
       const { sliceKey, taskId, tab, detail } = validInput(value, [], ['sliceKey', 'taskId', 'tab', 'detail'])
       if ((sliceKey != null && !opaqueKey(sliceKey)) || (taskId != null && !opaqueKey(taskId)) ||
-          (tab != null && tab !== 'board' && tab !== 'members' && tab !== 'graph') ||
+          (tab != null && tab !== 'progress' && tab !== 'board' && tab !== 'members') ||
           (detail !== undefined && typeof detail !== 'boolean')) throw invalid()
       const intent = sliceKey || taskId || tab || detail ? value : undefined
       return openCanvas(context.signal, intent)

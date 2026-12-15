@@ -5,7 +5,6 @@ import { appendFormattedText } from '../safe-text.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   appendSourceTokens,
-  beeAvatar,
   BOARD_KINDS,
   classifyPostKind,
   describeReviewState,
@@ -13,9 +12,9 @@ import {
   formatClock,
   formatHandleLabel,
   formatOutcome,
+  formatRoleEngineChip,
   iconSvg,
   newestBoard,
-  paletteForHandle,
   pickKeyHandoffs,
   pickPrimarySituation,
   postMatchesMemberFilter,
@@ -24,9 +23,11 @@ import {
   reconcileKeyedChildren,
   resolveEffectiveTaskState,
   resolveSituationTargetSlice,
+  ROLE_CHIP_LABELS,
+  statusGlyphForTone,
   visibleSlices
 } from './format.ts'
-import type { BoardMemberFilter } from './format.ts'
+import type { BoardMemberFilter, SemanticTone } from './format.ts'
 
 type CachedPost = {
   el: HTMLElement
@@ -241,6 +242,19 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   mount.situationHost.replaceChildren(card)
 }
 
+function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): string | null {
+  if (memberKey) {
+    const match = roster.find((m) => m.key === memberKey)
+    if (match) return formatRoleEngineChip(match)
+  }
+  const lower = from.replace(/^@+/, '').toLowerCase()
+  if (lower === 'main' || lower === 'coordinator') return ROLE_CHIP_LABELS.main
+  if (lower.includes('review')) return ROLE_CHIP_LABELS.reviewer
+  if (lower.includes('watch')) return ROLE_CHIP_LABELS['watch-pr']
+  if (lower === 'implementer') return ROLE_CHIP_LABELS.implementer
+  return null
+}
+
 function renderPostContent(
   ctx: SwarmViewContext,
   article: HTMLElement,
@@ -252,13 +266,6 @@ function renderPostContent(
   article.replaceChildren()
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
   const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
-  const palette = paletteForHandle(post.from, post.member, roster)
-  article.append(beeAvatar(palette, { size: 22 }))
-
-  const right = element('div', undefined, 'post-content')
-  const head = element('div', undefined, 'post-head')
-  const route = element('div', undefined, 'post-route')
-  route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
 
   const reviewDesc = (post.kind === 'review' || post.kind === 'unlock')
     ? describeReviewState({
@@ -271,18 +278,39 @@ function renderPostContent(
         unlock: post.unlock
       })
     : null
+  const out = reviewDesc ? null : formatOutcome(post.outcome, post)
+  const postTone: SemanticTone = reviewDesc
+    ? reviewDesc.tone
+    : out
+      ? out.tone
+      : post.type.toLowerCase() === 'escalation'
+        ? 'danger'
+        : /^(dispatch|assignment|worker_start)/i.test(post.type)
+          ? 'active'
+          : 'neutral'
+
+  const glyphEl = element('span', statusGlyphForTone(postTone), `post-status-glyph status-glyph is-${postTone}`)
+  glyphEl.setAttribute('aria-hidden', 'true')
+  article.append(glyphEl)
+
+  const right = element('div', undefined, 'post-content')
+  const head = element('div', undefined, 'post-head')
+  const route = element('div', undefined, 'post-route')
+  route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
+
+  const chipText = roleChipForPost(post.from, post.member, roster)
+  if (chipText) {
+    route.append(element('span', chipText, 'role-chip is-neutral'))
+  }
 
   if (reviewDesc) {
     const pill = element('span', reviewDesc.label, `outcome-pill is-${reviewDesc.tone}`)
     pill.dataset.tone = reviewDesc.tone
     route.append(pill)
-  } else {
-    const out = formatOutcome(post.outcome, post)
-    if (out) {
-      const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
-      pill.dataset.tone = out.tone
-      route.append(pill)
-    }
+  } else if (out) {
+    const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
+    pill.dataset.tone = out.tone
+    route.append(pill)
   }
 
   const timeWrap = element('span', undefined, 'post-time muted')

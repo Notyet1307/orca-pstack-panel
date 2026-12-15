@@ -7,14 +7,16 @@ import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
   assessmentTone,
-  beeAvatar,
+  clipPathLine,
   disambiguateMemberLabels,
   EVENT_LABELS,
   formatDateTime,
   formatEngineModel,
+  formatRoleEngineChip,
   formatSliceStageSummary,
   iconSvg,
-  memberPalette,
+  isReadOnlyMainSlice,
+  isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
   newestBoard,
@@ -23,8 +25,10 @@ import {
   ROLE_LABELS,
   sliceName,
   sliceStatus,
+  statusGlyphForTone,
   visibleSlices
 } from './format.ts'
+import type { SemanticTone } from './format.ts'
 
 export type MembersMount = {
   root: HTMLElement
@@ -63,6 +67,13 @@ export function renderMembers(ctx: SwarmViewContext) {
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
 }
 
+function memberSemanticTone(member: RosterMember): SemanticTone {
+  if (member.retired) return 'neutral'
+  if (member.state === 'working') return 'active'
+  if (member.state === 'blocked') return 'danger'
+  return 'neutral'
+}
+
 function makeMemberRow(
   ctx: SwarmViewContext,
   member: RosterMember,
@@ -71,16 +82,19 @@ function makeMemberRow(
 ): HTMLElement {
   const row = element('article', undefined, `member-row${member.retired ? ' is-retired' : ''}`)
   row.dataset.memberKey = member.key
-  const sleeping = member.role === 'main' && member.state !== 'working'
-  row.append(beeAvatar(memberPalette(member), { size: 28, sleeping, retired: member.retired }))
+
+  const tone = memberSemanticTone(member)
+  const glyphEl = element('span', statusGlyphForTone(tone), `member-status-glyph status-glyph is-${tone}`)
+  glyphEl.setAttribute('aria-hidden', 'true')
+  row.append(glyphEl)
 
   const info = element('div', undefined, 'member-info')
   const top = element('div', undefined, 'member-top')
   const titleGroup = element('div', undefined, 'member-title-group')
   const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
-  const roleSubtitle = member.role === 'main' ? ROLE_LABELS.main : (task?.title || ROLE_LABELS[member.role])
   const status = memberStatusBadge(member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
+  const unattached = isUnattachedMainMember(member)
 
   const filterBtn = element('button', label, 'member-handle-btn')
   filterBtn.type = 'button'
@@ -96,18 +110,16 @@ function makeMemberRow(
 
   const statusPill = element('span', status.label, `member-state is-${status.tone}`)
   statusPill.dataset.memberState = status.tone
-  titleGroup.append(
-    filterBtn,
-    statusPill,
-    element('span', roleSubtitle, 'member-role muted')
-  )
+
+  const roleChip = element('span', formatRoleEngineChip(member), `role-chip is-${tone}`)
+  titleGroup.append(filterBtn, statusPill, roleChip)
 
   const lastPost = newestPosts.find((p) =>
     p.member === member.key ||
     (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator'))
   )
   const seq = lastPost ? postReference(lastPost) : null
-  const modelMeta = formatEngineModel(member)
+  const modelMeta = unattached ? '主控会话未附着' : formatEngineModel(member)
   const metaEl = element('span', undefined, 'member-meta muted')
   metaEl.append(document.createTextNode(modelMeta))
   if (seq) {
@@ -116,8 +128,11 @@ function makeMemberRow(
   top.append(titleGroup, metaEl)
   info.append(top)
 
-  const summaryText = lastPost?.body || task?.summary || `${sliceName(ctx.snapshot, member.slice)} · ${status.label}`
-  info.append(element('p', summaryText, 'member-summary'))
+  const roleSubtitle = member.role === 'main'
+    ? (unattached ? '主工作树只读协调（当前无附着终端会话）' : ROLE_LABELS.main)
+    : (task?.title || ROLE_LABELS[member.role])
+  const rawSummary = lastPost?.body || task?.summary || `${sliceName(ctx.snapshot, member.slice)} · ${roleSubtitle}`
+  info.append(element('p', clipPathLine(rawSummary, 140), 'member-summary'))
 
   const actions = element('div', undefined, 'member-actions')
   const handoffLink = element('button', '查看交接', 'link-btn member-handoff-link')
@@ -203,6 +218,107 @@ function renderWorktreeEvents(ctx: SwarmViewContext, slice: Slice, events: Timel
   return details
 }
 
+function renderMainRootCard(
+  ctx: SwarmViewContext,
+  mainSlice: Slice | null,
+  mainMembers: RosterMember[],
+  memberLabels: Map<string, string>,
+  newestPosts: BoardPost[]
+): HTMLElement {
+  const readOnly = mainSlice ? isReadOnlyMainSlice(mainSlice) : true
+  const card = element('section', undefined, 'surface-card worktree-card tree-root-card')
+  if (mainSlice) card.dataset.sliceKey = mainSlice.key
+  card.dataset.treeRole = 'main-root'
+
+  const info = mainSlice ? sliceStatus(mainSlice) : { label: '只读协调', tone: 'idle' as const }
+  const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
+  const attachedMain = mainMembers.find((m) => !isUnattachedMainMember(m)) ?? null
+  const headTone: SemanticTone = attachedMain?.state === 'working'
+    ? 'active'
+    : attachedMain?.state === 'blocked'
+      ? 'danger'
+      : stageTone
+
+  const head = element('div', undefined, 'worktree-card-head')
+  const headInfo = element('div', undefined, 'tree-root-info')
+  const titleRow = element('div', undefined, 'worktree-title-row')
+  titleRow.append(
+    element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
+    element('strong', mainSlice ? `${mainSlice.label} 主控` : 'main 主控', 'worktree-title'),
+    element('span', mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', `sb-badge is-${stageTone}`)
+  )
+  if (mainSlice?.tier) {
+    titleRow.append(element('span', mainSlice.tier, `tier-pill tier-${mainSlice.tier.toLowerCase()}`))
+  }
+
+  const metaRow = element('div', undefined, 'worktree-meta-row')
+  if (mainSlice?.head) {
+    metaRow.append(element('span', `HEAD ${mainSlice.head}`, 'mono'))
+  }
+  if (readOnly) {
+    if (mainSlice?.head) metaRow.append(document.createTextNode(' · '))
+    if (attachedMain) {
+      const status = memberStatusBadge(attachedMain)
+      metaRow.append(
+        element('span', formatRoleEngineChip(attachedMain), `role-chip is-${memberSemanticTone(attachedMain)}`),
+        document.createTextNode(' · '),
+        element('span', status.label, `member-state is-${status.tone}`)
+      )
+    } else {
+      metaRow.append(element('span', '主控会话未附着', 'muted'))
+    }
+  } else if (mainSlice) {
+    const judgment = resolveSliceReviewJudgment(mainSlice)
+    if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
+    metaRow.append(
+      document.createTextNode('验证 '),
+      element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${assessmentTone(mainSlice.verify)}`),
+      document.createTextNode(' · 终审 '),
+      element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+    )
+  }
+
+  headInfo.append(titleRow, metaRow)
+  head.append(headInfo)
+
+  if (mainSlice && !readOnly) {
+    const inspectBtn = element('button', '核对证据', 'toolbar-btn worktree-inspect-btn')
+    inspectBtn.type = 'button'
+    inspectBtn.dataset.action = 'worktree-inspect-evidence'
+    inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(mainSlice.key, inspectBtn))
+    head.append(inspectBtn)
+  } else if (attachedMain?.jump && !attachedMain.retired && !mainMembers.length) {
+    const jumpBtn = element('button', attachedMain.jump === 'terminal' ? '定位终端' : '打开工作区', 'ghost-btn worktree-inspect-btn')
+    jumpBtn.type = 'button'
+    const revision = ctx.snapshot.revision
+    jumpBtn.addEventListener('click', async () => {
+      jumpBtn.disabled = true
+      try {
+        const res = await orca.plugin.request('swarm.focus', { revision, key: attachedMain.key })
+        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+      } catch {
+        ctx.setStatus('定位失败。终端或工作区不可用。')
+      } finally {
+        jumpBtn.disabled = false
+      }
+    })
+    head.append(jumpBtn)
+  }
+  card.append(head)
+
+  if (mainMembers.length) {
+    const memberList = element('div', undefined, 'worktree-member-list')
+    for (const member of mainMembers) {
+      memberList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
+    }
+    card.append(memberList)
+  } else {
+    card.append(element('p', '主控会话未附着 · 主工作树仅用于只读协调与派发。', 'worktree-empty-members'))
+  }
+
+  return card
+}
+
 function renderWorktreeCard(
   ctx: SwarmViewContext,
   slice: Slice,
@@ -210,16 +326,19 @@ function renderWorktreeCard(
   memberLabels: Map<string, string>,
   newestPosts: BoardPost[]
 ): HTMLElement {
-  const card = element('section', undefined, 'surface-card worktree-card')
+  const card = element('section', undefined, 'surface-card worktree-card tree-child-card')
   card.dataset.sliceKey = slice.key
 
   const info = sliceStatus(slice)
   const judgment = resolveSliceReviewJudgment(slice)
+  const readOnly = isReadOnlyMainSlice(slice)
   const sliceEvents = ctx.snapshot.timeline.filter((ev) => ev.slice === slice.key)
   const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
   const isCircuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const verifiedPass = slice.verify === 'pass' && judgment.kind === 'pass'
+  const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
 
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
@@ -229,32 +348,42 @@ function renderWorktreeCard(
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
-    element('span', undefined, `thread-dot is-${info.tone}`),
+    element('span', statusGlyphForTone(stageTone), `status-glyph is-${stageTone}`),
     element('strong', slice.label, 'worktree-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
   titleRow.append(element('span', formatSliceStageSummary(slice), `sb-badge is-${stageTone}`))
 
   const metaRow = element('div', undefined, 'worktree-meta-row')
-  metaRow.append(
-    element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : 'muted'),
-    document.createTextNode(' · 验证 '),
-    element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${assessmentTone(slice.verify)}`),
-    document.createTextNode(' · 终审 '),
-    element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
-  )
-  if (isCircuit) {
-    metaRow.append(document.createTextNode(' · '), element('span', '已熔断', 'sb-badge is-danger'))
-  } else if (slice.failures !== null && slice.failures > 0) {
-    metaRow.append(document.createTextNode(' · '), element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn'))
-  }
-  if (hasCiReady) {
-    metaRow.append(document.createTextNode(' · '), element('span', 'CI 就绪', 'sb-badge is-pass'))
-  } else if (hasPr) {
-    metaRow.append(document.createTextNode(' · '), element('span', '已关联 PR', 'sb-badge is-active'))
+  if (readOnly) {
+    metaRow.append(
+      element('span', slice.head ? `HEAD ${slice.head}` : 'HEAD 未知', slice.head ? 'mono' : 'muted'),
+      document.createTextNode(' · 只读协调')
+    )
+  } else {
+    if (verifiedPass) {
+      metaRow.append(element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass mono'))
+    } else {
+      metaRow.append(element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : 'muted'))
+    }
+    metaRow.append(
+      document.createTextNode(' · 验证 '),
+      element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${assessmentTone(slice.verify)}`),
+      document.createTextNode(' · 终审 '),
+      element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+    )
+    if (isCircuit) {
+      metaRow.append(document.createTextNode(' · '), element('span', '已熔断', 'sb-badge is-danger'))
+    } else if (slice.failures !== null && slice.failures > 0) {
+      metaRow.append(document.createTextNode(' · '), element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn'))
+    }
+    if (hasCiReady) {
+      metaRow.append(document.createTextNode(' · '), element('span', 'CI 就绪', `sb-badge is-${verifiedPass ? 'pass' : 'active'}`))
+    } else if (hasPr) {
+      metaRow.append(document.createTextNode(' · '), element('span', '已关联 PR', 'sb-badge is-active'))
+    }
   }
 
   headMain.append(titleRow, metaRow)
@@ -308,45 +437,70 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   )
 
   const slices = visibleSlices(ctx.snapshot)
+  const mainSlice = slices.find((s) => s.main) ?? ctx.snapshot.slices.find((s) => s.main) ?? null
+  const childSlices = slices.filter((s) => !s.main)
   const activeMembers = sortMembers(roster.filter((m) => !m.retired && matchesMember(m)))
   const retiredMembers = sortMembers(roster.filter((m) => m.retired && matchesMember(m)))
 
   const assignedKeys = new Set<string>()
-  const renderedCards: HTMLElement[] = []
+  const mainMembers = activeMembers.filter((m) =>
+    m.role === 'main' || (mainSlice !== null && m.slice === mainSlice.key)
+  )
+  const mainMatchesNeedle = !needle ||
+    `${mainSlice?.label ?? 'main'} 主控 只读协调 ${mainSlice?.head ?? ''}`.toLowerCase().includes(needle)
+  const showMainRoot = Boolean((mainSlice || mainMembers.length) && (mainMatchesNeedle || mainMembers.length > 0))
+  if (showMainRoot) {
+    for (const m of mainMembers) assignedKeys.add(m.key)
+  }
 
-  for (const slice of slices) {
-    const sliceMembers = activeMembers.filter((m) =>
-      m.slice === slice.key || (slice.main && m.role === 'main' && !m.slice)
-    )
+  const childCards: HTMLElement[] = []
+  for (const slice of childSlices) {
+    const sliceMembers = activeMembers.filter((m) => !assignedKeys.has(m.key) && m.slice === slice.key)
     const sliceMatchesNeedle = !needle || `${slice.label} ${slice.head ?? ''} ${slice.tier ?? ''}`.toLowerCase().includes(needle)
     if (!sliceMatchesNeedle && !sliceMembers.length) continue
     for (const m of sliceMembers) assignedKeys.add(m.key)
-    renderedCards.push(renderWorktreeCard(ctx, slice, sliceMembers, memberLabels, newestPosts))
+    childCards.push(renderWorktreeCard(ctx, slice, sliceMembers, memberLabels, newestPosts))
   }
 
   const unassignedActive = activeMembers.filter((m) => !assignedKeys.has(m.key))
-  if (unassignedActive.length) {
-    const card = element('section', undefined, 'surface-card worktree-card is-unassigned')
-    const head = element('div', undefined, 'worktree-card-head')
-    head.append(element('strong', '主管与未归属成员', 'worktree-title'))
-    card.append(head)
-    const memberList = element('div', undefined, 'worktree-member-list')
-    for (const member of unassignedActive) {
-      memberList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
-    }
-    card.append(memberList)
-    renderedCards.push(card)
-  }
+  const hasTreeContent = showMainRoot || childCards.length > 0 || unassignedActive.length > 0
 
-  if (!renderedCards.length && !retiredMembers.length && !ctx.snapshot.externalAlerts.length) {
+  if (!hasTreeContent && !retiredMembers.length && !ctx.snapshot.externalAlerts.length) {
     host.append(element('p', roster.length || slices.length ? '没有匹配的成员或工作树。' : '当前运行暂无工作树或活跃成员。', 'empty-inline'))
     return
   }
 
-  if (renderedCards.length) {
-    const grid = element('div', undefined, 'worktree-card-list')
-    for (const card of renderedCards) grid.append(card)
-    host.append(grid)
+  if (hasTreeContent) {
+    const tree = element('div', undefined, 'tree-hierarchy')
+    if (showMainRoot) {
+      tree.append(renderMainRootCard(ctx, mainSlice, mainMembers, memberLabels, newestPosts))
+    }
+    if (childCards.length) {
+      const childrenWrap = element('div', undefined, showMainRoot ? 'tree-children' : 'worktree-card-list')
+      for (const card of childCards) {
+        const branch = showMainRoot ? element('div', undefined, 'tree-branch') : null
+        if (branch) {
+          branch.append(card)
+          childrenWrap.append(branch)
+        } else {
+          childrenWrap.append(card)
+        }
+      }
+      tree.append(childrenWrap)
+    }
+    if (unassignedActive.length) {
+      const card = element('section', undefined, 'surface-card worktree-card is-unassigned')
+      const head = element('div', undefined, 'worktree-card-head')
+      head.append(element('strong', '未归属成员', 'worktree-title'))
+      card.append(head)
+      const memberList = element('div', undefined, 'worktree-member-list')
+      for (const member of unassignedActive) {
+        memberList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
+      }
+      card.append(memberList)
+      tree.append(card)
+    }
+    host.append(tree)
   }
 
   if (retiredMembers.length) {
