@@ -15,7 +15,7 @@ import {
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import type { BoardPost, Slice, Snapshot } from './protocol.ts'
+import type { BoardPost, PostDetail, Slice, Snapshot } from './protocol.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
   buildCausalChain,
@@ -48,11 +48,12 @@ import {
   taskStateBadge,
   verifyBadgeTone
 } from './swarm-ui.ts'
+import { createPostDetailOpener } from './views/app.ts'
 import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
 import { renderSourceNotice } from './views/format.ts'
-import { renderMemberLists } from './views/members.ts'
+import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
 
 const postFields = {
@@ -697,6 +698,14 @@ class StubDomNode {
     this.attributes[name] = value
   }
 
+  showModal() {
+    this.open = true
+  }
+
+  close() {
+    this.open = false
+  }
+
   get lastElementChild(): StubDomNode | undefined {
     return this.childNodes.at(-1)
   }
@@ -705,6 +714,7 @@ class StubDomNode {
 function withStubDocument<T>(run: () => T): T {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const stubDoc = {
+    body: new StubDomNode('body'),
     createElement: (tag: string) => new StubDomNode(tag),
     createElementNS: (_ns: string, tag: string) => new StubDomNode(tag),
     createTextNode: (text: string) => new StubDomNode('#text', text),
@@ -713,6 +723,25 @@ function withStubDocument<T>(run: () => T): T {
   Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
   try {
     return run()
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor)
+    else Reflect.deleteProperty(globalThis, 'document')
+  }
+}
+
+async function withStubDocumentAsync<T>(run: (body: StubDomNode) => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const body = new StubDomNode('body')
+  const stubDoc = {
+    body,
+    createElement: (tag: string) => new StubDomNode(tag),
+    createElementNS: (_ns: string, tag: string) => new StubDomNode(tag),
+    createTextNode: (text: string) => new StubDomNode('#text', text),
+    querySelector: () => null
+  }
+  Object.defineProperty(globalThis, 'document', { value: stubDoc, configurable: true, writable: true })
+  try {
+    return await run(body)
   } finally {
     if (descriptor) Object.defineProperty(globalThis, 'document', descriptor)
     else Reflect.deleteProperty(globalThis, 'document')
@@ -1892,5 +1921,282 @@ test('shared attachment and dual-pass truth: offline coordinator shows unattache
     )
     assert.ok(nodes.some((n) => n.className.includes('post-status-glyph') && n.className.includes('is-warn')))
     assert.match(ctx.contentEl.textContent ?? '', /旧 HEAD 曾通过/)
+  })
+})
+
+test('searching main coordinator keywords preserves online antigravity attachment truth and root jump entry without false unattached fallback', async () => {
+  const now = Date.UTC(2026, 11, 15, 10, 15, 0)
+  const mainSlice = mkSlice({
+    key: 'slice-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+  const childSlice = mkSlice({
+    key: 'slice-a', label: 'issue-1a', main: false, head: '90a43bc1', tier: 'L3', stage: 5,
+    verify: 'pass', crossReview: 'pass', runScope: 'current'
+  })
+  const onlineSnap: Snapshot = {
+    ...emptySnapshot(),
+    revision: 7,
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'active', label: 'Active Run', at: now, retired: false }],
+    selectedRun: 'active',
+    slices: [mainSlice, childSlice],
+    members: [
+      { key: 'm-main', slice: 'slice-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: now, jump: 'terminal' }
+    ],
+    roster: [
+      { key: 'm-child', slice: 'slice-a', label: 'issue-1a', role: 'implementer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: now, retired: false, jump: 'terminal' }
+    ]
+  }
+
+  const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+  const focusedCalls: Array<{ revision: number; key: string }> = []
+  const orcaDesc = Object.getOwnPropertyDescriptor(globalThis, 'orca')
+  Object.defineProperty(globalThis, 'orca', {
+    configurable: true,
+    writable: true,
+    value: {
+      plugin: {
+        async request(name: string, payload: { revision: number; key: string }) {
+          if (name === 'swarm.focus') {
+            focusedCalls.push(payload)
+            return { result: 'terminal' }
+          }
+          throw new Error(`Unexpected request ${name}`)
+        }
+      }
+    }
+  })
+
+  try {
+    await withStubDocumentAsync(async () => {
+      const ctx = makeStubCtx(onlineSnap, { ui: initialUiState('members') })
+      renderMembers(ctx)
+
+      for (const query of ['主控', '只读协调', 'ea9317a0']) {
+        ctx.memberQuery = query
+        renderMembers(ctx)
+        const nodes = walk(ctx.contentEl as unknown as StubDomNode)
+        const mainRoot = nodes.find((n) => n.dataset.treeRole === 'main-root')
+        assert.ok(mainRoot, `main root card must remain visible when searching "${query}"`)
+        assert.match(mainRoot.textContent, /主管 · antigravity/, `query "${query}" must keep antigravity role/engine chip`)
+        assert.match(mainRoot.textContent, /等待中/, `query "${query}" must keep waiting status`)
+        assert.doesNotMatch(mainRoot.textContent, /主控会话未附着/, `query "${query}" must NEVER render false unattached fallback`)
+
+        const rootNodes = walk(mainRoot)
+        const filteredRows = rootNodes.filter((n) => n.className.includes('member-row'))
+        assert.equal(filteredRows.length, 0, `member rows must be hidden when member fields do not match "${query}"`)
+
+        const jumpBtns = rootNodes.filter((n) => n.tagName === 'button' && n.textContent === '定位终端')
+        assert.equal(jumpBtns.length, 1, `query "${query}" must preserve a single live 定位终端 button on root card`)
+        jumpBtns[0]!.click()
+        await Promise.resolve()
+      }
+
+      assert.deepEqual(focusedCalls, [
+        { revision: 7, key: 'm-main' },
+        { revision: 7, key: 'm-main' },
+        { revision: 7, key: 'm-main' }
+      ])
+
+      ctx.memberQuery = ''
+      renderMembers(ctx)
+      const clearedNodes = walk(ctx.contentEl as unknown as StubDomNode)
+      const clearedRoot = clearedNodes.find((n) => n.dataset.treeRole === 'main-root')!
+      const clearedRootNodes = walk(clearedRoot)
+      const mainRows = clearedRootNodes.filter((n) => n.dataset.memberKey === 'm-main')
+      assert.equal(mainRows.length, 1, 'clearing search must restore the full coordinator member row')
+      const jumpBtnsAfterClear = clearedRootNodes.filter((n) => n.tagName === 'button' && n.textContent === '定位终端')
+      assert.equal(jumpBtnsAfterClear.length, 1, 'restored row must not duplicate root jump button')
+      assert.doesNotMatch(clearedRoot.textContent, /主控会话未附着/)
+
+      const unattachedSnap: Snapshot = { ...onlineSnap, members: [] }
+      for (const query of ['', '主控']) {
+        const unattachedCtx = makeStubCtx(unattachedSnap, { ui: initialUiState('members'), memberQuery: query })
+        renderMembers(unattachedCtx)
+        const unattachedRoot = walk(unattachedCtx.contentEl as unknown as StubDomNode)
+          .find((n) => n.dataset.treeRole === 'main-root')
+        assert.ok(unattachedRoot)
+        assert.match(unattachedRoot.textContent, /主控会话未附着/)
+        const unattachedJump = walk(unattachedRoot).filter((n) => n.tagName === 'button' && n.textContent === '定位终端')
+        assert.equal(unattachedJump.length, 0)
+      }
+    })
+  } finally {
+    if (orcaDesc) Object.defineProperty(globalThis, 'orca', orcaDesc)
+    else Reflect.deleteProperty(globalThis, 'orca')
+  }
+})
+
+test('incremental Board update re-renders .role-chip in place when a member engine changes without remounting', () => {
+  const now = Date.UTC(2026, 11, 15, 10, 20, 0)
+  const post: BoardPost = {
+    ...postFields,
+    id: 'p-engine-switch',
+    sequence: 4,
+    at: now,
+    type: 'worker_done',
+    subject: '交付完成',
+    body: '已完成第一阶段验证。',
+    from: '@implementer',
+    to: '@main',
+    member: 'm-impl',
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'succeeded'
+  }
+  const snapAntigravity: Snapshot = {
+    ...emptySnapshot(),
+    revision: 1,
+    availability: 'ready',
+    at: now,
+    roster: [
+      { key: 'm-impl', slice: 's-1', label: 'issue-12', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, retired: false, jump: 'terminal' }
+    ],
+    board: [post]
+  }
+  const snapCodex: Snapshot = {
+    ...snapAntigravity,
+    revision: 2,
+    roster: [
+      { ...snapAntigravity.roster[0]!, engine: 'codex', model: 'gpt-6.3-astra' }
+    ]
+  }
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(snapAntigravity, { boardHandoffMode: 'all' })
+    renderBoard(ctx)
+
+    const mountBefore = ctx.boardMount
+    assert.ok(mountBefore)
+    const articleBefore = walk(ctx.contentEl as unknown as StubDomNode)
+      .find((n) => n.dataset.postId === 'p-engine-switch')
+    assert.ok(articleBefore)
+    const chipBefore = walk(articleBefore).find((n) => n.className.includes('role-chip'))
+    assert.equal(chipBefore?.textContent, '执行 · antigravity')
+
+    ctx.snapshot = snapCodex
+    renderBoard(ctx)
+
+    assert.equal(ctx.boardMount, mountBefore, 'Board mount must be preserved across incremental snapshot update')
+    const articleAfter = walk(ctx.contentEl as unknown as StubDomNode)
+      .find((n) => n.dataset.postId === 'p-engine-switch')
+    assert.equal(articleAfter, articleBefore, 'Cached post <article> element must be updated in place without remounting')
+    const chipAfter = walk(articleAfter!).find((n) => n.className.includes('role-chip'))
+    assert.equal(chipAfter?.textContent, '执行 · codex')
+    assert.doesNotMatch(articleAfter!.textContent, /antigravity/)
+  })
+})
+
+test('opening post detail from Progress skips swarm.post.detail and fallback notice for non-truncated posts while fetching truncated posts', async () => {
+  const now = Date.UTC(2026, 11, 15, 10, 25, 0)
+  const slice = mkSlice({
+    key: 's-12', label: 'issue-12', head: 'e2df34bd', tier: 'L2', stage: 2,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'current'
+  })
+  const fullBody = '完整脱敏交接正文：主控附着真相已与搜索过滤解耦，非长文消息无需请求远端详情接口即可直接在模态框内展示全部内容，避免多余提示。'
+  const nonTruncatedPost: BoardPost = {
+    ...postFields,
+    id: 'p-full',
+    kind: 'inbox',
+    truncated: false,
+    sequence: 11,
+    sliceKey: 's-12',
+    at: now - 5_000,
+    type: 'worker_done',
+    subject: '完整交接',
+    body: fullBody,
+    from: '@implementer',
+    to: '@main',
+    member: 'm-12',
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'succeeded'
+  }
+  const truncatedPost: BoardPost = {
+    ...postFields,
+    id: 'p-trunc',
+    kind: 'inbox',
+    truncated: true,
+    sequence: 12,
+    sliceKey: 's-12',
+    at: now - 1_000,
+    type: 'worker_done',
+    subject: '截断交接',
+    body: '已截断的缓存片段…',
+    from: '@implementer',
+    to: '@main',
+    member: 'm-12',
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'succeeded'
+  }
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    revision: 9,
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-12', label: 'Issue 12', at: now - 20_000, retired: false }],
+    selectedRun: 'r-12',
+    slices: [slice],
+    roster: [
+      { key: 'm-12', slice: 's-12', label: 'issue-12', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now - 20_000, retired: false, jump: 'terminal' }
+    ],
+    board: [nonTruncatedPost, truncatedPost]
+  }
+
+  await withStubDocumentAsync(async (body) => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const detailCalls: Array<{ revision: number; postId: string }> = []
+    let detailResponse: PostDetail = { available: true, body: '远端拉取的完整八千字节正文', truncated: false }
+
+    let ctx!: SwarmViewContext
+    const opener = createPostDetailOpener({
+      getRevision: () => ctx.snapshot.revision,
+      requestDetail: async (revision, postId) => {
+        detailCalls.push({ revision, postId })
+        return detailResponse
+      }
+    })
+    ctx = makeStubCtx(snapshot, {
+      expandedProgressChains: new Set(['s-12']),
+      openPostDetail: opener.openPostDetail
+    })
+
+    renderProgress(ctx)
+    const detailBtns = walk(ctx.contentEl as unknown as StubDomNode)
+      .filter((n) => n.tagName === 'button' && n.textContent === '查看完整交接')
+    assert.equal(detailBtns.length, 2, 'expected detail buttons for both truncated and non-truncated inbox posts in causal chain')
+
+    detailBtns[1]!.click()
+    await Promise.resolve()
+
+    assert.equal(detailCalls.length, 0, 'non-truncated post must NOT request swarm.post.detail')
+    const dialog = body.childNodes.find((n) => n.className.includes('post-detail-dialog'))
+    assert.ok(dialog && dialog.open, 'post detail dialog must open for non-truncated post')
+    assert.match(dialog.textContent, /交接消息 #11/)
+    assert.ok(dialog.textContent.includes(fullBody), 'dialog must display complete redacted body directly')
+    assert.equal(walk(dialog).filter((n) => n.className.includes('evidence-note')).length, 0)
+    assert.doesNotMatch(dialog.textContent, /仅载入已缓存片段|消息超过 8 KB/, 'non-truncated post must never show cached-excerpt fallback notice')
+
+    detailBtns[0]!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.deepEqual(detailCalls, [{ revision: 9, postId: 'p-trunc' }], 'truncated post must fetch via swarm.post.detail')
+    assert.match(dialog.textContent, /交接消息 #12/)
+    assert.match(dialog.textContent, /远端拉取的完整八千字节正文/)
+    assert.doesNotMatch(dialog.textContent, /仅载入已缓存片段/)
+
+    detailResponse = { available: false, body: null, truncated: false }
+    await opener.openPostDetail(truncatedPost)
+    assert.equal(detailCalls.length, 2)
+    assert.match(dialog.textContent, /仅载入已缓存片段/)
+    assert.match(dialog.textContent, /已截断的缓存片段…/)
   })
 })

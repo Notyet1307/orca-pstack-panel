@@ -76,6 +76,27 @@ function memberSemanticTone(member: RosterMember): SemanticTone {
   return 'neutral'
 }
 
+function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
+  if (!member.jump || member.retired) return null
+  const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
+  const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', cls)
+  focusBtn.type = 'button'
+  const revision = ctx.snapshot.revision
+  focusBtn.addEventListener('click', async (event) => {
+    event?.stopPropagation()
+    focusBtn.disabled = true
+    try {
+      const res = await orca.plugin.request('swarm.focus', { revision, key: member.key })
+      ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+    } catch {
+      ctx.setStatus('定位失败。终端或工作区不可用。')
+    } finally {
+      focusBtn.disabled = false
+    }
+  })
+  return focusBtn
+}
+
 function makeMemberRow(
   ctx: SwarmViewContext,
   member: RosterMember,
@@ -142,24 +163,8 @@ function makeMemberRow(
   handoffLink.addEventListener('click', () => filterBtn.click())
   actions.append(handoffLink)
 
-  if (member.jump && !member.retired) {
-    const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', 'ghost-btn')
-    focusBtn.type = 'button'
-    const revision = ctx.snapshot.revision
-    focusBtn.addEventListener('click', async (event) => {
-      event.stopPropagation()
-      focusBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision, key: member.key })
-        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        ctx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        focusBtn.disabled = false
-      }
-    })
-    actions.append(focusBtn)
-  }
+  const focusBtn = makeJumpButton(ctx, member)
+  if (focusBtn) actions.append(focusBtn)
 
   info.append(actions)
   row.append(info)
@@ -224,6 +229,7 @@ function renderMainRootCard(
   ctx: SwarmViewContext,
   mainSlice: Slice | null,
   mainMembers: RosterMember[],
+  allAttachedMain: RosterMember[],
   memberLabels: Map<string, string>,
   newestPosts: BoardPost[]
 ): HTMLElement {
@@ -234,8 +240,7 @@ function renderMainRootCard(
 
   const info = mainSlice ? sliceStatus(mainSlice) : { label: '只读协调', tone: 'idle' as const }
   const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
-  const attachedKeys = new Set(attachedMainMembers(ctx.snapshot).map((m) => m.key))
-  const attachedMain = mainMembers.find((m) => attachedKeys.has(m.key)) ?? null
+  const attachedMain = allAttachedMain[0] ?? null
   const headTone: SemanticTone = attachedMain?.state === 'working'
     ? 'active'
     : attachedMain?.state === 'blocked'
@@ -284,12 +289,22 @@ function renderMainRootCard(
   headInfo.append(titleRow, metaRow)
   head.append(headInfo)
 
+  const mainRenderedInRows = attachedMain !== null && mainMembers.some((m) => m.key === attachedMain.key)
+  const rootJumpBtn = attachedMain && !mainRenderedInRows
+    ? makeJumpButton(ctx, attachedMain, 'worktree-jump-btn')
+    : null
+  let inspectBtn: HTMLButtonElement | null = null
   if (mainSlice && !readOnly) {
-    const inspectBtn = element('button', '核对证据', 'toolbar-btn worktree-inspect-btn')
+    inspectBtn = element('button', '核对证据', 'toolbar-btn worktree-inspect-btn')
     inspectBtn.type = 'button'
     inspectBtn.dataset.action = 'worktree-inspect-evidence'
     inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(mainSlice.key, inspectBtn))
-    head.append(inspectBtn)
+  }
+  if (rootJumpBtn || inspectBtn) {
+    const headActions = element('div', undefined, 'worktree-head-actions')
+    if (rootJumpBtn) headActions.append(rootJumpBtn)
+    if (inspectBtn) headActions.append(inspectBtn)
+    head.append(headActions)
   }
   card.append(head)
 
@@ -299,6 +314,8 @@ function renderMainRootCard(
       memberList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
     }
     card.append(memberList)
+  } else if (allAttachedMain.length > 0) {
+    card.append(element('p', '当前搜索未命中主控成员行，主控会话仍在线。', 'worktree-empty-members'))
   } else {
     card.append(element('p', '主控会话未附着 · 主工作树仅用于只读协调与派发。', 'worktree-empty-members'))
   }
@@ -430,13 +447,19 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   const retiredMembers = sortMembers(roster.filter((m) => m.retired && matchesMember(m)))
 
   const assignedKeys = new Set<string>()
-  const attachedMainKeys = new Set(attachedMainMembers(ctx.snapshot).map((m) => m.key))
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const allAttachedMain = sortMembers(
+    attachedMainMembers(ctx.snapshot)
+      .map((m) => rosterByKey.get(m.key) ?? m)
+      .filter((m) => !m.retired)
+  )
+  const attachedMainKeys = new Set(allAttachedMain.map((m) => m.key))
   const mainMembers = activeMembers.filter((m) =>
     attachedMainKeys.has(m.key) || (m.role !== 'main' && mainSlice !== null && m.slice === mainSlice.key)
   )
   const mainMatchesNeedle = !needle ||
     `${mainSlice?.label ?? 'main'} 主控 只读协调 ${mainSlice?.head ?? ''}`.toLowerCase().includes(needle)
-  const showMainRoot = Boolean((mainSlice || mainMembers.length) && (mainMatchesNeedle || mainMembers.length > 0))
+  const showMainRoot = Boolean((mainSlice || allAttachedMain.length || mainMembers.length) && (mainMatchesNeedle || mainMembers.length > 0))
   if (showMainRoot) {
     for (const m of mainMembers) assignedKeys.add(m.key)
     for (const m of activeMembers) {
@@ -464,7 +487,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   if (hasTreeContent) {
     const tree = element('div', undefined, 'tree-hierarchy')
     if (showMainRoot) {
-      tree.append(renderMainRootCard(ctx, mainSlice, mainMembers, memberLabels, newestPosts))
+      tree.append(renderMainRootCard(ctx, mainSlice, mainMembers, allAttachedMain, memberLabels, newestPosts))
     }
     if (childCards.length) {
       const childrenWrap = element('div', undefined, showMainRoot ? 'tree-children' : 'worktree-card-list')

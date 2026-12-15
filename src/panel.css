@@ -2771,6 +2771,19 @@ dialog dd {
   flex-shrink: 0;
 }
 
+.worktree-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.worktree-head-actions .ghost-btn {
+  margin-top: 0;
+  white-space: nowrap;
+}
+
 .worktree-events {
   border-bottom: 1px solid var(--sw-border);
   background: color-mix(in srgb, var(--sw-subtle) 55%, transparent);

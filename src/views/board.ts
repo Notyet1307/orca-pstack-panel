@@ -261,6 +261,7 @@ function renderPostContent(
   post: BoardPost,
   roster: RosterMember[],
   memberLabels: Map<string, string>,
+  chipText: string | null,
   onToggleExpand: () => void
 ) {
   article.replaceChildren()
@@ -288,7 +289,6 @@ function renderPostContent(
   const route = element('div', undefined, 'post-route')
   route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
 
-  const chipText = roleChipForPost(post.from, post.member, roster)
   if (chipText) {
     route.append(element('span', chipText, 'role-chip is-neutral'))
   }
@@ -356,6 +356,7 @@ function postRenderSignature(
   post: BoardPost,
   fromLabel: string,
   toLabel: string,
+  chipText: string | null,
   expanded: boolean
 ): string {
   const reviewDesc = describeBoardReviewPost(snapshot, post)
@@ -377,6 +378,7 @@ function postRenderSignature(
     reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
     fromLabel,
     toLabel,
+    chipText,
     expanded
   ])
 }
@@ -771,8 +773,9 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     visibleIds.add(post.id)
     const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
+    const chipText = roleChipForPost(post.from, post.member, roster)
     const expanded = ctx.expandedPosts.has(post.id)
-    const sig = postRenderSignature(ctx.snapshot, post, fromLabel, toLabel, expanded)
+    const sig = postRenderSignature(ctx.snapshot, post, fromLabel, toLabel, chipText, expanded)
     const cached = mount.postCache.get(post.id)
     if (cached && cached.sig === sig) {
       desiredEls.push(cached.el)
@@ -780,7 +783,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     }
     const article = cached?.el ?? element('article', undefined, 'board-post')
     article.dataset.postId = post.id
-    renderPostContent(ctx, article, post, roster, memberLabels, () => updateBoardMount(ctx, mount))
+    renderPostContent(ctx, article, post, roster, memberLabels, chipText, () => updateBoardMount(ctx, mount))
     mount.postCache.set(post.id, { el: article, sig })
     desiredEls.push(article)
   }

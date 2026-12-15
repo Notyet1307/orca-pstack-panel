@@ -290,7 +290,7 @@ window.orca = { plugin: {
       listeners.get('swarm.snapshot')(result)
       return result
     }
-    if (name === 'swarm.focus' && data.revision === snapshot.revision && data.key === 'member') {
+    if (name === 'swarm.focus' && data.revision === snapshot.revision && (data.key === 'member' || data.key === 'm-main')) {
       window.proof.focused += 1
       return { result:'terminal' }
     }

@@ -150,6 +150,29 @@ for (const theme of ['light', 'dark']) {
   }))
   assert(chainAudit.nodes >= 4 && chainAudit.latestDot === '●' && chainAudit.hasBlocking && chainAudit.hasFoldedCommits,
     `causal event chain audit failed (${theme}): ${JSON.stringify(chainAudit)}`)
+  if (theme === 'light') {
+    const nonTruncDetailCheck = await page.evaluate(async () => {
+      const beforeDetails = window.proof.details
+      const handoffNode = [...document.querySelectorAll('.causal-node[data-chain-kind="handoff"]')]
+        .find((el) => el.textContent?.includes('载荷安全自检'))
+      const btn = [...(handoffNode?.querySelectorAll('button') ?? [])].find((b) => b.textContent === '查看完整交接')
+      btn?.click()
+      await Promise.resolve()
+      const dialog = document.querySelector('.post-detail-dialog')
+      const text = dialog?.textContent ?? ''
+      const open = Boolean(dialog?.open)
+      const afterDetails = window.proof.details
+      dialog?.close()
+      return { open, beforeDetails, afterDetails, text }
+    })
+    assert(
+      nonTruncDetailCheck.open &&
+        nonTruncDetailCheck.afterDetails === nonTruncDetailCheck.beforeDetails &&
+        nonTruncDetailCheck.text.includes('载荷安全自检') &&
+        !nonTruncDetailCheck.text.includes('仅载入已缓存片段'),
+      `Progress non-truncated post detail check failed: ${JSON.stringify(nonTruncDetailCheck)}`
+    )
+  }
   await page.click('.progress-row-passed', { label: 'expand calm passed row' })
   const expandedPassedCheck = await page.evaluate(() => ({
     expanded: Boolean(document.querySelector('.progress-tier-passed .progress-card[data-slice-key="slice-a"]')),
@@ -461,9 +484,24 @@ for (const theme of ['light', 'dark']) {
       const input = document.querySelector('.search-input')
       input.focus()
       window.pushStatusOnlySnapshot()
-      return document.activeElement === input
+      const kept = document.activeElement === input
+      const postElBefore = document.querySelector('.board-post[data-post-id="p-4"]')
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      next.roster.find((m) => m.key === 'member').engine = 'codex'
+      snapshot.revision = next.revision
+      listeners.get('swarm.snapshot')(next)
+      const postElAfter = document.querySelector('.board-post[data-post-id="p-4"]')
+      const chipAfter = postElAfter?.querySelector('.role-chip')?.textContent ?? ''
+      const restore = structuredClone(snapshot)
+      restore.revision += 1
+      snapshot.revision = restore.revision
+      listeners.get('swarm.snapshot')(restore)
+      return { kept, reused: postElAfter === postElBefore, chipAfter }
     })
-    assert(searchFocusKept, 'Board search input lost focus on background snapshot push')
+    assert(searchFocusKept.kept, 'Board search input lost focus on background snapshot push')
+    assert(searchFocusKept.reused && searchFocusKept.chipAfter === '执行 · codex',
+      `Board incremental role-chip update failed: ${JSON.stringify(searchFocusKept)}`)
   }
 
   await page.click('#tab-progress', { label: 'return to progress for 1024px check' })
@@ -728,6 +766,41 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('#tab-members', { label: 'open 280px sidebar Members & Worktrees tab' })
   await page.waitForSelector('.tree-root-card')
+  if (theme === 'light') {
+    await setViewport(240, 760)
+    const mainSearchAudit = await page.evaluate(async () => {
+      const input = document.querySelector('.members-view .search-input')
+      const results = []
+      for (const q of ['主控', '只读协调', 'ea9317a0']) {
+        input.value = q
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        const root = document.querySelector('.tree-root-card')
+        const text = root?.textContent ?? ''
+        const jumpBtn = root?.querySelector('.worktree-jump-btn')
+        const beforeFocus = window.proof.focused
+        jumpBtn?.click()
+        await Promise.resolve()
+        const inner = document.querySelector('.canvas-inner')
+        const overflowX = document.documentElement.scrollWidth > document.documentElement.clientWidth ||
+          (inner ? inner.scrollWidth > inner.clientWidth + 1 : false)
+        results.push({
+          q,
+          hasAntigravity: text.includes('主管 · antigravity') && text.includes('等待中'),
+          noUnattached: !text.includes('主控会话未附着'),
+          jumpFocused: window.proof.focused === beforeFocus + 1,
+          overflowX
+        })
+      }
+      input.value = ''
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      return results
+    })
+    assert(
+      mainSearchAudit.every((r) => r.hasAntigravity && r.noUnattached && r.jumpFocused && !r.overflowX),
+      `240px sidebar main search coordinator attachment check failed: ${JSON.stringify(mainSearchAudit)}`
+    )
+    await setViewport(280, 760)
+  }
   await assertCleanLayout(`sidebar-members-280-${theme}`)
   await capture(`sidebar-members-280-${theme}`, 280, 760, narrowScale)
 

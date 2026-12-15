@@ -6,7 +6,7 @@ import {
 } from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
 import { emptySnapshot } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, Snapshot } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, PostDetail, Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
@@ -19,6 +19,49 @@ import {
 import { renderMembers } from './members.ts'
 import { buildProgressLedger, renderProgress } from './progress.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
+
+export function createPostDetailOpener(deps: {
+  getRevision: () => number
+  requestDetail: (revision: number, postId: string) => Promise<PostDetail>
+}) {
+  let detailRequest = 0
+  let detailDialog: HTMLDialogElement | null = null
+
+  async function openPostDetail(post: BoardPost) {
+    const token = ++detailRequest
+    let result: PostDetail | null = null
+    if (post.truncated) {
+      const revision = deps.getRevision()
+      result = await deps.requestDetail(revision, post.id).catch(() => null)
+      if (token !== detailRequest) return
+    }
+    if (!detailDialog || detailDialog.parentNode === null) {
+      detailDialog = element('dialog', undefined, 'post-detail-dialog')
+      detailDialog.setAttribute('aria-label', '交接消息详情')
+      document.body.append(detailDialog)
+    }
+    const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
+    const body = element('pre', (post.truncated ? result?.body : null) || post.body || post.subject, 'post-detail-body')
+    const actions = element('div', undefined, 'dialog-actions')
+    const close = element('button', '关闭')
+    close.type = 'button'
+    close.addEventListener('click', () => detailDialog?.close())
+    actions.append(close)
+    detailDialog.replaceChildren(title)
+    if (post.truncated && (!result?.available || result.truncated)) {
+      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
+    }
+    detailDialog.append(body, actions)
+    if (!detailDialog.open) detailDialog.showModal()
+  }
+
+  function invalidate() {
+    detailRequest += 1
+    if (detailDialog?.open) detailDialog.close()
+  }
+
+  return { openPostDetail, invalidate }
+}
 
 export function mountSwarmView(config: SwarmSurfaceConfig) {
   const isSidebar = config.id === 'panel'
@@ -44,8 +87,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   const accept = snapshotOrder()
   let pending = false
-  let detailRequest = 0
-  let detailDialog: HTMLDialogElement | null = null
+  const postDetail = createPostDetailOpener({
+    getRevision: () => ctx.snapshot.revision,
+    requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
+  })
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
@@ -282,8 +327,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (!accept(ctx.snapshot, next)) return
     ctx.unlock.update(next)
     if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
-      detailRequest += 1
-      if (detailDialog?.open) detailDialog.close()
+      postDetail.invalidate()
     }
     if (next.project !== ctx.snapshot.project && next.availability !== 'loading') {
       ctx.expandedSlices.clear()
@@ -381,31 +425,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     setStatus('终审报告暂时无法打开，请刷新后核对。')
   }
 
-  async function openPostDetail(post: BoardPost) {
-    const token = ++detailRequest
-    const revision = ctx.snapshot.revision
-    const result = await orca.plugin.request('swarm.post.detail', { revision, postId: post.id }).catch(() => null)
-    if (token !== detailRequest) return
-    if (!detailDialog) {
-      detailDialog = element('dialog', undefined, 'post-detail-dialog')
-      detailDialog.setAttribute('aria-label', '交接消息详情')
-      document.body.append(detailDialog)
-    }
-    const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
-    const body = element('pre', result?.body || post.body || post.subject, 'post-detail-body')
-    const actions = element('div', undefined, 'dialog-actions')
-    const close = element('button', '关闭')
-    close.type = 'button'
-    close.addEventListener('click', () => detailDialog?.close())
-    actions.append(close)
-    detailDialog.replaceChildren(title)
-    if (!result?.available || result.truncated) {
-      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
-    }
-    detailDialog.append(body, actions)
-    if (!detailDialog.open) detailDialog.showModal()
-  }
-
   const unlock = unlockConfirmation(
     () => ctx.snapshot,
     redraw,
@@ -456,7 +475,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     syncSourceNotice,
     openCanvas,
     openReport,
-    openPostDetail
+    openPostDetail: postDetail.openPostDetail
   }
 
   tabButtons.forEach((button, index) => {
