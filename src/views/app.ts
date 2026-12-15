@@ -1,16 +1,12 @@
-import { createBeeSvg } from '../bees.ts'
 import { element, renderRuns, snapshotOrder } from '../frame.ts'
 import {
-  computeStepDelayMs,
-  graphHandoffPosts,
-  graphTimelinePosts,
   initialUiState,
   normalizedRoster,
   reduceUiState
 } from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
 import { emptySnapshot } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, Snapshot } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, PostDetail, Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
@@ -18,17 +14,58 @@ import type { SwarmViewContext } from './context.ts'
 import {
   formatClock,
   headerStatus,
-  playbackTimerSignature,
   renderSourceNotice
 } from './format.ts'
-import { renderGraph } from './graph.ts'
 import { renderMembers } from './members.ts'
+import { buildProgressLedger, renderProgress } from './progress.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
+
+export function createPostDetailOpener(deps: {
+  getRevision: () => number
+  requestDetail: (revision: number, postId: string) => Promise<PostDetail>
+}) {
+  let detailRequest = 0
+  let detailDialog: HTMLDialogElement | null = null
+
+  async function openPostDetail(post: BoardPost) {
+    const token = ++detailRequest
+    let result: PostDetail | null = null
+    if (post.truncated) {
+      const revision = deps.getRevision()
+      result = await deps.requestDetail(revision, post.id).catch(() => null)
+      if (token !== detailRequest) return
+    }
+    if (!detailDialog || detailDialog.parentNode === null) {
+      detailDialog = element('dialog', undefined, 'post-detail-dialog')
+      detailDialog.setAttribute('aria-label', '交接消息详情')
+      document.body.append(detailDialog)
+    }
+    const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
+    const body = element('pre', (post.truncated ? result?.body : null) || post.body || post.subject, 'post-detail-body')
+    const actions = element('div', undefined, 'dialog-actions')
+    const close = element('button', '关闭')
+    close.type = 'button'
+    close.addEventListener('click', () => detailDialog?.close())
+    actions.append(close)
+    detailDialog.replaceChildren(title)
+    if (post.truncated && (!result?.available || result.truncated)) {
+      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
+    }
+    detailDialog.append(body, actions)
+    if (!detailDialog.open) detailDialog.showModal()
+  }
+
+  function invalidate() {
+    detailRequest += 1
+    if (detailDialog?.open) detailDialog.close()
+  }
+
+  return { openPostDetail, invalidate }
+}
 
 export function mountSwarmView(config: SwarmSurfaceConfig) {
   const isSidebar = config.id === 'panel'
   const shellEl = document.querySelector<HTMLElement>('.swarm-shell')
-  const brandBeeEl = document.querySelector<HTMLElement>('#brand-bee')
   const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
   const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
@@ -44,49 +81,20 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const backdropEl = document.querySelector<HTMLElement>('#inspector-backdrop')
   const contentEl = document.querySelector<HTMLElement>('#content')!
   const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+  const progressCountEl = document.querySelector<HTMLElement>('#count-progress')
   const boardCountEl = document.querySelector<HTMLElement>('#count-board')
   const membersCountEl = document.querySelector<HTMLElement>('#count-members')
 
-  if (brandBeeEl) {
-    brandBeeEl.replaceChildren(createBeeSvg('coordinator', { size: 18 }))
-  }
-
   const accept = snapshotOrder()
   let pending = false
-  let playTimer: ReturnType<typeof setTimeout> | undefined
-  let playTimerSig = ''
-  let detailRequest = 0
-  let detailDialog: HTMLDialogElement | null = null
+  const postDetail = createPostDetailOpener({
+    getRevision: () => ctx.snapshot.revision,
+    requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
+  })
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
     feedbackEl.hidden = !text
-  }
-
-  function clearPlayTimer() {
-    if (playTimer !== undefined) {
-      clearTimeout(playTimer)
-      playTimer = undefined
-    }
-    playTimerSig = ''
-  }
-
-  function syncPlayTimer() {
-    if (ctx.ui.playback !== 'playing' || ctx.ui.tab !== 'graph' || ctx.ui.unlockDialog !== 'closed') {
-      clearPlayTimer()
-      return
-    }
-    const timeline = graphTimelinePosts(ctx.snapshot)
-    const sig = playbackTimerSignature(ctx.ui, timeline)
-    if (playTimer !== undefined && playTimerSig === sig) return
-    clearPlayTimer()
-    playTimerSig = sig
-    const delay = computeStepDelayMs(timeline, ctx.ui.cursor, ctx.ui.pacing, ctx.ui.speed)
-    playTimer = setTimeout(() => {
-      playTimer = undefined
-      playTimerSig = ''
-      dispatch({ type: 'tick' })
-    }, delay)
   }
 
   function dispatch(action: UiAction, skipRender = false) {
@@ -94,7 +102,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (next === ctx.ui) return
     ctx.ui = next
     syncTabAttributes()
-    syncPlayTimer()
     if (!skipRender) ctx.renderActiveTab()
   }
 
@@ -130,7 +137,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   function resetMounts() {
     ctx.boardMount?.cleanup()
-    ctx.graphMount = null
+    ctx.progressMount = null
     ctx.boardMount = null
     ctx.membersMount = null
   }
@@ -237,18 +244,18 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
     workbenchEl?.classList.remove('is-empty')
 
-    if (ctx.ui.tab === 'graph') {
+    if (ctx.ui.tab === 'progress') {
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
       ctx.membersMount = null
-      renderGraph(ctx)
+      renderProgress(ctx)
     } else if (ctx.ui.tab === 'members') {
       ctx.boardMount?.cleanup()
-      ctx.graphMount = null
+      ctx.progressMount = null
       ctx.boardMount = null
       renderMembers(ctx)
     } else {
-      ctx.graphMount = null
+      ctx.progressMount = null
       ctx.membersMount = null
       renderBoard(ctx)
     }
@@ -310,6 +317,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
     const roster = normalizedRoster(ctx.snapshot)
     const activeMembers = roster.filter((m) => !m.retired).length
+    const ledger = buildProgressLedger(ctx.snapshot)
+    if (progressCountEl) progressCountEl.textContent = ledger.totalCount ? String(ledger.totalCount) : ''
     if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
     if (membersCountEl) membersCountEl.textContent = String(activeMembers)
   }
@@ -318,12 +327,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (!accept(ctx.snapshot, next)) return
     ctx.unlock.update(next)
     if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
-      detailRequest += 1
-      if (detailDialog?.open) detailDialog.close()
+      postDetail.invalidate()
     }
     if (next.project !== ctx.snapshot.project && next.availability !== 'loading') {
       ctx.expandedSlices.clear()
       ctx.expandedPosts.clear()
+      ctx.expandedProgressChains.clear()
+      ctx.expandedPassedSlices.clear()
+      ctx.archivedProgressExpanded = false
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
       ctx.boardQuery = ''
@@ -334,7 +345,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       closeInspectorDrawer(false)
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
+      ctx.progressMount = null
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
+      ctx.expandedProgressChains.clear()
+      ctx.expandedPassedSlices.clear()
+      ctx.archivedProgressExpanded = false
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
       ctx.boardHandoffMode = 'key'
@@ -343,11 +358,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       closeInspectorDrawer(false)
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
+      ctx.progressMount = null
     }
     ctx.snapshot = next
-    const graphPostCount = graphHandoffPosts(next).length
-    ctx.ui = reduceUiState(ctx.ui, { type: 'snapshot', postCount: graphPostCount })
-    syncPlayTimer()
     renderHeader()
     renderActiveTab()
   }
@@ -412,31 +425,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     setStatus('终审报告暂时无法打开，请刷新后核对。')
   }
 
-  async function openPostDetail(post: BoardPost) {
-    const token = ++detailRequest
-    const revision = ctx.snapshot.revision
-    const result = await orca.plugin.request('swarm.post.detail', { revision, postId: post.id }).catch(() => null)
-    if (token !== detailRequest) return
-    if (!detailDialog) {
-      detailDialog = element('dialog', undefined, 'post-detail-dialog')
-      detailDialog.setAttribute('aria-label', '交接消息详情')
-      document.body.append(detailDialog)
-    }
-    const title = element('h2', post.sequence === null ? '交接消息详情' : `交接消息 #${post.sequence}`)
-    const body = element('pre', result?.body || post.body || post.subject, 'post-detail-body')
-    const actions = element('div', undefined, 'dialog-actions')
-    const close = element('button', '关闭')
-    close.type = 'button'
-    close.addEventListener('click', () => detailDialog?.close())
-    actions.append(close)
-    detailDialog.replaceChildren(title)
-    if (!result?.available || result.truncated) {
-      detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
-    }
-    detailDialog.append(body, actions)
-    if (!detailDialog.open) detailDialog.showModal()
-  }
-
   const unlock = unlockConfirmation(
     () => ctx.snapshot,
     redraw,
@@ -453,11 +441,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     surface: config.id,
     canOpenCanvas: config.canOpenCanvas,
     snapshot: emptySnapshot(),
-    ui: initialUiState(0, config.defaultTab),
+    ui: initialUiState(config.defaultTab),
     contentEl,
     unlock,
     retiredExpanded: false,
     externalAlertsExpanded: false,
+    archivedProgressExpanded: false,
     boardFiltersOpen: false,
     boardHandoffMode: 'key',
     boardQuery: '',
@@ -471,7 +460,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     drawerReturnFocus: null,
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
-    graphMount: null,
+    expandedProgressChains: new Set<string>(),
+    expandedPassedSlices: new Set<string>(),
+    progressMount: null,
     boardMount: null,
     membersMount: null,
     setStatus,
@@ -484,7 +475,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     syncSourceNotice,
     openCanvas,
     openReport,
-    openPostDetail
+    openPostDetail: postDetail.openPostDetail
   }
 
   tabButtons.forEach((button, index) => {
@@ -547,12 +538,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
   if (openCanvasBtn) {
     openCanvasBtn.addEventListener('click', () => void openCanvas())
-  }
-
-  if (typeof window.matchMedia === 'function') {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-      if (ctx.ui.tab === 'graph') renderActiveTab()
-    })
   }
 
   orca.plugin.on('swarm.snapshot', redraw)

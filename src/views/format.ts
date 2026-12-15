@@ -1,12 +1,42 @@
-import { beePaletteFor, createBeeSvg, SVG_NS } from '../bees.ts'
-import type { BeePaletteName } from '../bees.ts'
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import type { UiState } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
 export type SemanticTone = 'pass' | 'danger' | 'warn' | 'active' | 'neutral'
+
+export function isReadOnlyMainSlice(slice: Pick<Slice, 'main' | 'stage' | 'tier' | 'verify' | 'crossReview'>): boolean {
+  return slice.main && slice.stage === null && !slice.tier && slice.verify === 'unknown' && slice.crossReview === 'unknown'
+}
+
+export function isUnattachedMainMember(
+  member: Pick<RosterMember, 'key' | 'role' | 'engine' | 'model' | 'state' | 'retired' | 'jump'>
+): boolean {
+  return member.role === 'main' && !member.retired && (
+    member.key === 'synthetic:coordinator' ||
+    (!member.engine && !member.model && member.state === 'unknown' && member.jump !== 'terminal')
+  )
+}
+
+export function preferNonMainSlice(slices: readonly Slice[]): Slice | null {
+  return slices.find((s) => !isReadOnlyMainSlice(s)) ?? slices[0] ?? null
+}
+
+export function statusGlyphForTone(tone: SemanticTone | 'blocked' | 'idle'): string {
+  if (tone === 'pass') return '✓'
+  if (tone === 'danger' || tone === 'blocked' || tone === 'warn') return '!'
+  if (tone === 'active') return '●'
+  return '○'
+}
+
+export function clipPathLine(raw: string, maxLen = 110): string {
+  const oneLine = raw.replace(/\s+/g, ' ').trim()
+  if (!oneLine) return ''
+  const clipped = oneLine.replace(/(?:[A-Za-z0-9_.-]+\/){3,}([A-Za-z0-9_.-]+\/[A-Za-z0-9_.*-]+(?:\.[A-Za-z0-9_-]+)*)/g, '…/$1')
+  return clipped.length > maxLen ? `${clipped.slice(0, maxLen - 1)}…` : clipped
+}
 
 export const STAGE_LABELS = [
   'Gate 1 / 规划',
@@ -136,6 +166,23 @@ export const ROLE_LABELS: Record<Role, string> = {
   member: '成员'
 }
 
+export const ROLE_CHIP_LABELS: Record<Role, string> = {
+  main: '主管',
+  implementer: '执行',
+  reviewer: '终审',
+  'watch-pr': 'PR 监听',
+  member: '成员'
+}
+
+export function formatRoleEngineChip(member: Pick<RosterMember, 'role' | 'engine' | 'model'>): string {
+  const roleLabel = ROLE_CHIP_LABELS[member.role]
+  const rawEngine = member.engine?.trim() ?? ''
+  const engine = rawEngine && rawEngine.toLowerCase() !== 'local' ? rawEngine : ''
+  const model = member.model?.trim() ?? ''
+  const provider = engine || model
+  return provider ? `${roleLabel} · ${provider}` : roleLabel
+}
+
 export const MEMBER_STATE_LABELS: Record<AgentState, string> = {
   working: '工作中',
   waiting: '等待中',
@@ -146,11 +193,20 @@ export const MEMBER_STATE_LABELS: Record<AgentState, string> = {
 
 export type MemberStatusTone = AgentState | 'retired'
 
-export function memberStatusBadge(member: Pick<RosterMember, 'state' | 'retired'>): {
+export function memberStatusBadge(
+  member: Pick<RosterMember, 'state' | 'retired'> & Partial<Pick<RosterMember, 'key' | 'role' | 'engine' | 'model' | 'jump'>>
+): {
   label: string
   tone: MemberStatusTone
 } {
   if (member.retired) return { label: '已退出', tone: 'retired' }
+  if (
+    member.role === 'main' &&
+    (member.key === 'synthetic:coordinator' ||
+      (!member.engine && !member.model && member.state === 'unknown' && member.jump !== 'terminal'))
+  ) {
+    return { label: '主控会话未附着', tone: 'unknown' }
+  }
   return { label: MEMBER_STATE_LABELS[member.state], tone: member.state }
 }
 
@@ -506,13 +562,6 @@ export function filledIconSvg(pathD: string, size = 14): SVGSVGElement {
   return svg
 }
 
-export function beeAvatar(palette: BeePaletteName, options: { size: number; sleeping?: boolean; retired?: boolean; large?: boolean }) {
-  const wrap = element('span', undefined, `bee-avatar bee-bg-${palette}${options.large ? ' bee-lg' : ''}${options.retired ? ' bee-retired' : ''}`)
-  wrap.setAttribute('aria-hidden', 'true')
-  wrap.append(createBeeSvg(palette, { size: options.size, sleeping: options.sleeping, retired: options.retired }))
-  return wrap
-}
-
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n)
 }
@@ -850,8 +899,45 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
   }
 }
 
+export function isSliceVerifiedPass(slice: Slice): boolean {
+  return slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+}
+
+export function verifyBadgeTone(slice: Slice): SemanticTone {
+  const raw = assessmentTone(slice.verify)
+  return raw === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : raw
+}
+
+export function reviewBadgeTone(slice: Slice): SemanticTone {
+  const judgment = resolveSliceReviewJudgment(slice)
+  return judgment.tone === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : judgment.tone
+}
+
+export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): ReviewStateDescription | null {
+  if (post.kind !== 'review' && post.kind !== 'unlock') return null
+  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  const desc = describeReviewState({
+    status: post.type,
+    verdict: post.outcome,
+    reasonCode: post.reasonCode,
+    round: post.round,
+    head: post.head,
+    currentHead: slice?.head ?? null,
+    currentAssessment: slice?.crossReview ?? null,
+    tamperKind: post.tamperKind,
+    unlock: post.unlock,
+    unlockLimit: slice?.unlockLimit ?? null
+  })
+  const bothPass = slice ? isSliceVerifiedPass(slice) : false
+  const tone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
+  return tone === desc.tone ? desc : { ...desc, tone }
+}
+
 export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
+  if (isReadOnlyMainSlice(slice)) {
+    return { label: '只读协调', tone: 'idle', done: 0, total }
+  }
   const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
   const judgment = resolveSliceReviewJudgment(slice)
@@ -979,7 +1065,7 @@ export function resolveSituationTargetSlice(snapshot: Snapshot, situation: Prima
     : null
   if (owned) return owned
   const strictOwnership = situation.kind !== 'idle' && situation.kind !== 'retired'
-  return strictOwnership ? null : (slices[0] ?? null)
+  return strictOwnership ? null : preferNonMainSlice(slices)
 }
 
 export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): PrimarySituation {
@@ -1155,7 +1241,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   const sliceByKey = new Map(currentSlices.map((s) => [s.key, s]))
   const resolveSliceForMember = (member: RosterMember | null | undefined): Slice | null => {
     if (!member?.slice) return null
-    return sliceByKey.get(member.slice) ?? snapshot.slices.find((s) => s.key === member.slice) ?? null
+    const inVisible = sliceByKey.get(member.slice)
+    if (inVisible) return inVisible
+    return snapshot.selectedRun ? null : (snapshot.slices.find((s) => s.key === member.slice) ?? null)
   }
   const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
     if (!task) return { member: null, slice: null }
@@ -1231,9 +1319,13 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
     const activeTask = activeTasks[0] ?? null
     const activeOwner = resolveOwnerForTask(activeTask)
+    const workingChildSlice = workingMembers
+      .map((m) => resolveSliceForMember(m))
+      .find((s): s is Slice => Boolean(s && !isReadOnlyMainSlice(s))) ?? null
+    const fallbackChildSlice = activeSlices[0] ?? currentSlices.find((s) => !isReadOnlyMainSlice(s)) ?? null
     const primarySlice = activeTask
       ? activeOwner.slice
-      : (resolveSliceForMember(workingMembers[0]) ?? activeSlices[0] ?? null)
+      : (workingChildSlice ?? fallbackChildSlice ?? resolveSliceForMember(workingMembers[0]) ?? null)
     const latestPost = posts[0] ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`
@@ -1242,9 +1334,11 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         : primarySlice?.label ?? '推进中'
     const body = activeTask
       ? `正在推进：${activeTask.title}`
-      : primarySlice
+      : primarySlice && !isReadOnlyMainSlice(primarySlice)
         ? `${primarySlice.label} 当前处于${primarySlice.stage !== null ? STAGE_LABELS[primarySlice.stage] : '活跃阶段'}。`
-        : '成员正在处理当前运行任务。'
+        : primarySlice && isReadOnlyMainSlice(primarySlice)
+          ? '主控会话正在协调推进，暂无子工作树在运行。'
+          : '成员正在处理当前运行任务。'
     const sourceLine = latestPost
       ? [postReference(latestPost), formatClock(latestPost.at, now)].filter(Boolean).join(' · ')
       : snapshot.at !== null
@@ -1265,7 +1359,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
 
   if (isRetiredRun) {
-    const primarySlice = visibleSlices(snapshot)[0] ?? null
+    const primarySlice = preferNonMainSlice(visibleSlices(snapshot))
     const latestPost = posts[0] ?? null
     return {
       kind: 'retired',
@@ -1289,7 +1383,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
   const reportedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
   const allReported = snapshot.tasks.length > 0 && reportedTasks === snapshot.tasks.length
-  const primarySlice = visibleSlices(snapshot)[0] ?? null
+  const primarySlice = preferNonMainSlice(visibleSlices(snapshot))
   return {
     kind: 'idle',
     tone: 'neutral',
@@ -1374,6 +1468,9 @@ export function pickKeyHandoffs(snapshot: Snapshot, limit = 8): BoardPost[] {
 }
 
 export function nextStepSuggestion(slice: Slice): string {
+  if (isReadOnlyMainSlice(slice)) {
+    return '主工作树 main 仅用于只读协调与派发，不在 main 上直接提交或验审。'
+  }
   const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
   if (circuit) {
@@ -1479,30 +1576,8 @@ export function postMatchesMemberFilter(post: BoardPost, filter: BoardMemberFilt
   return false
 }
 
-export function playbackTimerSignature(ui: UiState, posts: readonly { id: string; offsetMs: number }[]): string {
-  const prevOffset = ui.cursor > 0 && ui.cursor - 1 < posts.length ? posts[ui.cursor - 1].offsetMs : ''
-  const nextOffset = ui.cursor < posts.length ? posts[ui.cursor].offsetMs : ''
-  return `${ui.cursor}:${ui.pacing}:${ui.speed}:${posts.length}:${prevOffset}:${nextOffset}`
-}
-
 export function sliceName(snapshot: Snapshot, key: string): string {
   return snapshot.slices.find((s) => s.key === key)?.label ?? '工作树'
-}
-
-export function memberPalette(member: Pick<RosterMember, 'role' | 'label' | 'key'>): BeePaletteName {
-  return beePaletteFor(member.role, `${member.role}:${member.label}:${member.key}`)
-}
-
-export function paletteForHandle(from: string, memberKey: string | null, roster: RosterMember[]): BeePaletteName {
-  if (memberKey) {
-    const match = roster.find((m) => m.key === memberKey)
-    if (match) return memberPalette(match)
-  }
-  const lower = from.replace(/^@/, '').toLowerCase()
-  if (lower === 'main' || lower === 'coordinator') return 'coordinator'
-  if (lower.includes('review')) return 'amber'
-  if (lower.includes('watch')) return 'lavender'
-  return beePaletteFor('implementer', lower)
 }
 
 const RAW_HANDLE_LABELS: Record<string, string> = {
@@ -1575,6 +1650,7 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 }
 
 export function formatSliceStageSummary(slice: Slice): string {
+  if (isReadOnlyMainSlice(slice)) return '只读协调'
   const judgment = resolveSliceReviewJudgment(slice)
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (slice.verify === 'pass' && judgment.kind === 'pass') {
@@ -1590,13 +1666,14 @@ export function formatSliceStageSummary(slice: Slice): string {
   return STAGE_LABELS[slice.stage] ?? '阶段未知'
 }
 
-export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'>): string {
+export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'> & { role?: Role }): string {
   const rawEngine = member.engine?.trim() ?? ''
   const engine = rawEngine && rawEngine.toLowerCase() !== 'local' ? rawEngine : ''
   const model = member.model?.trim() ?? ''
   if (engine && model) return `${engine} / ${model}`
   if (engine) return engine
   if (model) return model
+  if (member.role === 'main') return '主控会话未附着'
   return '引擎未知'
 }
 

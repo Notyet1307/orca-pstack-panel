@@ -147,7 +147,7 @@ export type FocusResult = { result: 'terminal' | 'workspace' | 'unavailable' }
 export type PostDetail =
   | { available: true; body: string; truncated: boolean }
   | { available: false; body: null; truncated: false }
-export type CanvasIntent = { sliceKey?: string | null; taskId?: string | null; tab?: 'board' | 'members' | 'graph' | null; detail?: boolean }
+export type CanvasIntent = { sliceKey?: string | null; taskId?: string | null; tab?: 'progress' | 'board' | 'members' | null; detail?: boolean }
 export type CanvasNavigation = { intent: CanvasIntent; stream: string; project: string; revision: number; expiresAt: number }
 export const CANVAS_INTENT_TTL = 15_000
 export type UnlockResult = 'armed' | 'cancelled' | 'stale' | 'busy' | 'invalid' | 'refused' | 'uncertain' | 'done'

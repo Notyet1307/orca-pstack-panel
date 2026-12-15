@@ -31,6 +31,13 @@ const snapshot = {
   slices:[
     {
       ...evidenceDefaults,
+      key:'slice-main', label:'main', main:true, head:'ea9317a0', tier:null, stage:null,
+      implementation:null, review:null, failures:null, verify:'unknown', crossReview:'unknown', decisions:0,
+      runScope:'project', failuresLowerBound:null, lastRound:null, receiptHead:null, verifyHead:null, unlocksUsed:null, unlockLimit:2,
+      report:null, unlockable:false
+    },
+    {
+      ...evidenceDefaults,
       key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), tier:'L3', stage:3,
       implementation:2, review:3, failures:3, verify:'pass', crossReview:'fail', decisions:5,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
@@ -42,35 +49,34 @@ const snapshot = {
       ...evidenceDefaults,
       key:'slice-a', label:'issue-1a', main:false, head:'90a43bc1', tier:'L3', stage:5,
       implementation:1, review:1, failures:0, verify:'pass', crossReview:'pass', decisions:3,
-      runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
+      runScope:'current', failuresLowerBound:null, lastRound:{ round:1, head:'90a43bc1', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:base+46_000 }, receiptHead:'90a43bc1', verifyHead:'90a43bc1', unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'pass', independent:true, decisions:true, gaps:true }, unlockable:false,
       implicitDecisions:['沿用当前工作树归属。'], notCovered:['其他宿主机上的编辑器。'],
       independentVerification:{kind:'executed',summary:'独立跑了面板验证。'}, diffScope:{added:32,files:2}
     }
   ],
   runs:[
-    {id:'active',label:'Antigravity 风格 Pstack Swarm 面板交付',at:base,retired:false},
+    {id:'active',label:'Pstack Swarm 交付进展账本与层次树',at:base,retired:false},
     {id:'retired',label:'Slice A 底座协议与脱敏边界',at:base - 3_600_000,retired:true}
   ],
   selectedRun:'active', inboxScope:{loadedRuns:1,totalRuns:1,truncated:false},
-  goal:'交付 Antigravity 风格的四视图 Swarm 面板并保持 L3 解锁与脱敏边界',
+  goal:'交付 Loomr 风格进展账本与 main 主控层次树并保持 L3 解锁与脱敏边界',
   tasks:[
-    {id:'task-1',title:'像素小蜜蜂与四视图 UI 组件',summary:'构建 src/bees.ts、src/swarm-ui.ts 与亮暗双主题样式，无外部资源依赖',state:'done',members:['m-ui'],dependsOn:[],at:base,completedAt:base+18_000},
-    {id:'task-2',title:'Graph 时间轴回放与 SVG 导出',summary:'实现 src/graph-state.ts 与 src/graph-svg.ts 的 Hive/Mentions 拓扑回放与纯本地导出',state:'done',members:['m-graph'],dependsOn:['task-1'],at:base+12_000,completedAt:base+38_000},
-    {id:'task-3',title:'验证 Swarm <img src=x onerror="window.__xss=1">',summary:'在真实浏览器中完成四视图、窄侧栏与确认式熔断解锁验收',state:'running',members:['member'],dependsOn:['task-2'],at:base+30_000,completedAt:null}
+    {id:'task-1',title:'交付进展账本与因果事件链',summary:'构建 src/views/progress.ts、src/swarm-ui.ts 与亮暗双主题样式，无外部资源依赖',state:'done',members:['m-ui'],dependsOn:[],at:base,completedAt:base+18_000},
+    {id:'task-2',title:'main 主控状态对齐与工作树层次',summary:'完善 src/worker.ts、src/graph-state.ts 与 src/views/members.ts 的只读协调与层次展示',state:'done',members:['m-graph'],dependsOn:['task-1'],at:base+12_000,completedAt:base+38_000},
+    {id:'task-3',title:'验证 Swarm <img src=x onerror="window.__xss=1">',summary:'在真实浏览器中完成三标签、窄侧栏与确认式熔断解锁验收',state:'running',members:['member'],dependsOn:['task-2'],at:base+30_000,completedAt:null}
   ],
   threads:[
     {id:'thread',subject:'交付消息与终审流',posts:['p-1','p-2','p-3','p-4','p-5']}
   ],
   board:[
-    {...postDefaults,id:'p-1',sequence:1,at:base,type:'dispatch',subject:'派发 Slice B 前端任务',body:'请基于 src/protocol.ts 交付 Overview / Board / Members / Graph 四个视图，并保持 src/unlock.ts 确认式解锁不变。',from:'@main',to:'@implementer',member:'m-main',recipient:'m-ui',taskId:'task-1',dispatchId:'d-1',outcome:null},
-    {...postDefaults,id:'p-2',sequence:2,at:base+14_000,type:'worker_done',truncated:true,subject:'UI 组件完成',body:'[done] 已完成 src/bees.ts 与 src/swarm-ui.ts：\n- 纯 inline SVG 像素小蜜蜂，支持多色粉彩区分\n- 全程 DOM 节点构造，无任何 innerHTML 注入面',from:'@implementer',to:'@main',member:'m-ui',recipient:'m-main',taskId:'task-1',dispatchId:'d-1',outcome:'succeeded'},
+    {...postDefaults,id:'p-1',sequence:1,at:base,type:'dispatch',subject:'派发进展账本任务',body:'请基于 src/protocol.ts 交付交付进展 / 交接记录 / 成员与工作树三个视图，并保持 src/unlock.ts 确认式解锁不变。',from:'@main',to:'@implementer',member:'m-main',recipient:'m-ui',taskId:'task-1',dispatchId:'d-1',outcome:null},
+    {...postDefaults,id:'p-2',sequence:2,at:base+14_000,type:'worker_done',truncated:true,subject:'UI 组件完成',body:'[done] 已完成 src/views/progress.ts 与 src/swarm-ui.ts：\n- 3 层交付进展账本与因果事件链\n- 全程 DOM 节点构造，无任何 innerHTML 注入面',from:'@implementer',to:'@main',member:'m-ui',recipient:'m-main',taskId:'task-1',dispatchId:'d-1',outcome:'succeeded'},
     {...postDefaults,id:'p-3',sequence:3,at:base+28_000,type:'message',subject:'全员同步规范',body:'提醒全部成员：禁止写入绝对路径，确保 scripts/stage-plugin.sh 同步包含全部新增源码。',from:'@main',to:'@all',member:'m-main',recipient:null,taskId:null,dispatchId:null,outcome:null},
     {...postDefaults,id:'p-4',sequence:4,at:base+42_000,type:'worker_done',subject:'交付消息',body:'[done] 载荷安全自检：<img src=x onerror="window.__xss=1"> 以及 <script>window.__xss=2</script> 应按纯文本渲染，路径 src/safe-text.ts 高亮为代码胶囊。',from:'@implementer',to:'@main',member:'member',recipient:'m-main',taskId:'task-3',dispatchId:'d-3',outcome:'succeeded'},
     {...postDefaults,id:'p-5',kind:'review',sequence:null,round:3,reasonCode:'FAIL',sliceKey:'slice',at:base+54_000,type:'REJECTED',subject:'终审未通过',body:'演示工作树连续第 3 轮跨家族终审未通过，触发熔断保护；请审阅证据后决定是否确认式解锁。',from:'@reviewer',to:'@main',member:'m-rev',recipient:'m-main',taskId:null,dispatchId:'d-4',outcome:'FAIL'}
   ],
   roster:[
-    {key:'m-main',slice:'slice',label:'main',role:'main',engine:'antigravity',model:'gemini-4-neon',state:'waiting',since:base,retired:false,jump:null},
     {key:'member',slice:'slice',label:'issue-1b',role:'implementer',engine:'antigravity',model:'gemini-4-neon',state:'working',since:base+20_000,retired:false,jump:'terminal'},
     {key:'m-ui',slice:'slice-a',label:'ui-builder',role:'implementer',engine:'antigravity',model:'gemini-4-neon',state:'done',since:base,retired:true,jump:null},
     {key:'m-graph',slice:'slice-a',label:'graph-engine',role:'implementer',engine:'codex',model:'gpt-6.2-sol',state:'done',since:base+10_000,retired:true,jump:null},
@@ -84,8 +90,11 @@ const snapshot = {
     ],
     spanMs:54_000
   },
-  members:[],
+  members:[
+    {key:'m-main',slice:'slice-main',role:'main',engine:'antigravity',model:'gemini-4-neon',state:'waiting',since:base,jump:'terminal'}
+  ],
   timeline:[
+    {slice:'slice',at:base+6_000,kind:'commit',head:'0a0b0c0d',round:null},
     {slice:'slice',at:base+8_000,kind:'commit',head:head.slice(0,8),round:null},
     {slice:'slice',at:base+16_000,kind:'verify-pass',head:head.slice(0,8),round:null},
     {slice:'slice-a',at:base+48_000,kind:'pr',head:'90a43bc1',round:null},
@@ -101,7 +110,7 @@ const snapshot = {
   alerts:[{slice:'slice',kind:'circuit'}], externalAlerts:[]
 }
 const scenario = new URL(location).searchParams.get('scenario')
-const [failed, passed] = snapshot.slices
+const [mainSlice, failed, passed] = snapshot.slices
 const ordinary = { verify:'unknown', crossReview:'unknown', failures:0, lastRound:null, report:null, unlockable:false, ...evidenceDefaults }
 const noAlert = () => { snapshot.alerts = [] }
 function emptyRuns() {
@@ -121,7 +130,8 @@ switch (scenario) {
     break
   case 'tree-only':
     emptyRuns()
-    snapshot.slices = [{ ...failed, ...ordinary, main:true, tier:null, stage:null, runScope:'project' }]
+    snapshot.members = []
+    snapshot.slices = [{ ...mainSlice }]
     break
   case 'active': case 'gate1':
     noAlert()
@@ -175,7 +185,9 @@ window.proof = { prepared:0, cancelled:0, submitted:0, opened:0, focused:0, repo
 window.postDetailAvailable = true
 window.pushStatusOnlySnapshot = () => {
   snapshot.revision += 1
-  snapshot.roster[0].state = snapshot.roster[0].state === 'working' ? 'waiting' : 'working'
+  if (snapshot.members[0]) {
+    snapshot.members[0].state = snapshot.members[0].state === 'working' ? 'waiting' : 'working'
+  }
   const next = structuredClone(snapshot)
   listeners.get('swarm.snapshot')?.(next)
 }
@@ -278,7 +290,7 @@ window.orca = { plugin: {
       listeners.get('swarm.snapshot')(result)
       return result
     }
-    if (name === 'swarm.focus' && data.revision === snapshot.revision && data.key === 'member') {
+    if (name === 'swarm.focus' && data.revision === snapshot.revision && (data.key === 'member' || data.key === 'm-main')) {
       window.proof.focused += 1
       return { result:'terminal' }
     }

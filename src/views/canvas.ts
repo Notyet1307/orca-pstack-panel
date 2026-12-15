@@ -6,31 +6,34 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
-  assessmentTone,
   formatClock,
   formatDecision,
   formatEngineModel,
   formatSliceStageSummary,
   formatUnlockQuota,
   headerStatus,
+  isReadOnlyMainSlice,
   nextStepSuggestion,
   pickPrimarySituation,
+  preferNonMainSlice,
   reconcileKeyedChildren,
   renderReviewExcerpts,
   renderVerifySummary,
   resolveEffectiveTaskState,
   resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   sliceName,
   sliceReviewHistory,
   sliceStatus,
+  verifyBadgeTone,
   visibleSlices
 } from './format.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
-  defaultTab: 'board',
+  defaultTab: 'progress',
   canOpenCanvas: false,
   noProjectMessage: '请从上方或右侧栏选择本机 Git 项目。'
 }
@@ -80,11 +83,16 @@ function resolveFocusedSlice(ctx: SwarmViewContext): Slice | null {
     const picked = slices.find((s) => s.key === ctx.inspectorSliceKey)
     if (picked) return picked
   }
+  const hasChildSlice = slices.some((s) => !isReadOnlyMainSlice(s))
   const situation = pickPrimarySituation(ctx.snapshot)
-  if (situation.slice && slices.some((s) => s.key === situation.slice!.key)) {
+  if (
+    situation.slice &&
+    slices.some((s) => s.key === situation.slice!.key) &&
+    (!hasChildSlice || !isReadOnlyMainSlice(situation.slice))
+  ) {
     return situation.slice
   }
-  return slices[0]
+  return preferNonMainSlice(slices)
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
@@ -184,34 +192,38 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     card.append(titleRow)
 
     const dl = element('dl', undefined, 'inspector-dl')
+    const readOnly = isReadOnlyMainSlice(slice)
     renderDetailRow(dl, '当前提交', (dd) => {
       dd.append(element('span', slice.head ?? '未知', 'mono'))
     })
 
-    renderDetailRow(dl, '本地验证', (dd) => {
-      const vTone = assessmentTone(slice.verify)
-      const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
-      pill.dataset.tone = vTone
-      dd.append(pill)
-      if (slice.verify === 'stale' && slice.verifyHead) {
-        dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
-      }
-    })
+    if (!readOnly) {
+      renderDetailRow(dl, '本地验证', (dd) => {
+        const vTone = verifyBadgeTone(slice)
+        const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
+        pill.dataset.tone = vTone
+        dd.append(pill)
+        if (slice.verify === 'stale' && slice.verifyHead) {
+          dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
+        }
+      })
 
-    renderDetailRow(dl, '独立终审', (dd) => {
-      const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
-      pill.dataset.tone = judgment.tone
-      dd.append(pill)
-      if (judgment.kind === 'stale' && slice.receiptHead) {
-        dd.append(
-          document.createTextNode(' · 回执 '),
-          element('span', slice.receiptHead, 'mono')
-        )
-      }
-      if (judgment.note) {
-        dd.append(element('p', judgment.note, 'inspector-note'))
-      }
-    })
+      renderDetailRow(dl, '独立终审', (dd) => {
+        const rTone = reviewBadgeTone(slice)
+        const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+        pill.dataset.tone = rTone
+        dd.append(pill)
+        if (judgment.kind === 'stale' && slice.receiptHead) {
+          dd.append(
+            document.createTextNode(' · 回执 '),
+            element('span', slice.receiptHead, 'mono')
+          )
+        }
+        if (judgment.note) {
+          dd.append(element('p', judgment.note, 'inspector-note'))
+        }
+      })
+    }
 
     renderDetailRow(dl, '下一步', (dd) => {
       dd.textContent = nextStepSuggestion(slice)
@@ -440,41 +452,45 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   card.append(titleRow)
 
   const dl = element('dl', undefined, 'inspector-dl')
+  const readOnly = isReadOnlyMainSlice(slice)
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
   })
 
-  renderDetailRow(dl, '本地验证', (dd) => {
-    const vTone = assessmentTone(slice.verify)
-    const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
-    pill.dataset.tone = vTone
-    dd.append(pill)
-    renderVerifySummary(dd, slice)
-  })
+  if (!readOnly) {
+    renderDetailRow(dl, '本地验证', (dd) => {
+      const vTone = verifyBadgeTone(slice)
+      const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
+      pill.dataset.tone = vTone
+      dd.append(pill)
+      renderVerifySummary(dd, slice)
+    })
 
-  renderDetailRow(dl, '独立终审', (dd) => {
-    const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
-    pill.dataset.tone = judgment.tone
-    dd.append(pill)
-    if (judgment.note) {
-      dd.append(element('p', judgment.note, 'inspector-note'))
-    }
-    if (slice.crossReview === 'stale' && slice.receiptHead && slice.receiptHead !== slice.head) {
-      dd.append(
-        element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧回执 ${slice.receiptHead}`, 'inspector-note')
-      )
-    }
-    renderReviewExcerpts(dd, ctx.snapshot, slice)
-  })
+    renderDetailRow(dl, '独立终审', (dd) => {
+      const rTone = reviewBadgeTone(slice)
+      const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+      pill.dataset.tone = rTone
+      dd.append(pill)
+      if (judgment.note) {
+        dd.append(element('p', judgment.note, 'inspector-note'))
+      }
+      if (slice.crossReview === 'stale' && slice.receiptHead && slice.receiptHead !== slice.head) {
+        dd.append(
+          element('p', `当前 HEAD ${slice.head ?? '未知'} · 旧回执 ${slice.receiptHead}`, 'inspector-note')
+        )
+      }
+      renderReviewExcerpts(dd, ctx.snapshot, slice)
+    })
 
-  renderDetailRow(dl, '熔断与额度', (dd) => {
-    const failPart = slice.failures !== null
-      ? `连续失败 ${slice.failures} / ${CIRCUIT_LIMIT} 轮`
-      : slice.failuresLowerBound !== null
-        ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
-        : '失败计数未知'
-    dd.textContent = `${failPart} · ${formatUnlockQuota(slice)}`
-  })
+    renderDetailRow(dl, '熔断与额度', (dd) => {
+      const failPart = slice.failures !== null
+        ? `连续失败 ${slice.failures} / ${CIRCUIT_LIMIT} 轮`
+        : slice.failuresLowerBound !== null
+          ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
+          : '失败计数未知'
+      dd.textContent = `${failPart} · ${formatUnlockQuota(slice)}`
+    })
+  }
 
   renderDetailRow(dl, '下一步', (dd) => {
     dd.textContent = nextStepSuggestion(slice)
@@ -546,7 +562,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       fullBtn.type = 'button'
       fullBtn.dataset.action = 'inspector-open-canvas'
       fullBtn.disabled = ctx.snapshot.availability !== 'ready'
-      fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey: slice.key, tab: 'board', detail: true }))
+      fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey: slice.key, tab: 'progress', detail: true }))
       actions.append(fullBtn)
     }
     card.append(actions)

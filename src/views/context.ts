@@ -3,8 +3,8 @@ import type { BoardPost, CanvasIntent, Snapshot } from '../protocol.ts'
 import type { unlockConfirmation } from '../unlock-ui.ts'
 import type { BoardMount } from './board.ts'
 import type { BoardKindFilter, BoardMemberFilter } from './format.ts'
-import type { GraphMount } from './graph.ts'
 import type { MembersMount } from './members.ts'
+import type { ProgressMount } from './progress.ts'
 import type { SwarmSurfaceId } from './surface.ts'
 
 export type DrawerFocusTarget = {
@@ -22,6 +22,7 @@ export type SwarmViewContext = {
   readonly unlock: ReturnType<typeof unlockConfirmation>
   retiredExpanded: boolean
   externalAlertsExpanded: boolean
+  archivedProgressExpanded: boolean
   boardFiltersOpen: boolean
   boardHandoffMode: 'key' | 'all'
   boardQuery: string
@@ -35,7 +36,9 @@ export type SwarmViewContext = {
   drawerReturnFocus: DrawerFocusTarget | null
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
-  graphMount: GraphMount | null
+  readonly expandedProgressChains: Set<string>
+  readonly expandedPassedSlices: Set<string>
+  progressMount: ProgressMount | null
   boardMount: BoardMount | null
   membersMount: MembersMount | null
   setStatus(text: string): void

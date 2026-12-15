@@ -5,17 +5,16 @@ import { appendFormattedText } from '../safe-text.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   appendSourceTokens,
-  beeAvatar,
   BOARD_KINDS,
   classifyPostKind,
-  describeReviewState,
+  describeBoardReviewPost,
   disambiguateMemberLabels,
   formatClock,
   formatHandleLabel,
   formatOutcome,
+  formatRoleEngineChip,
   iconSvg,
   newestBoard,
-  paletteForHandle,
   pickKeyHandoffs,
   pickPrimarySituation,
   postMatchesMemberFilter,
@@ -24,9 +23,11 @@ import {
   reconcileKeyedChildren,
   resolveEffectiveTaskState,
   resolveSituationTargetSlice,
+  ROLE_CHIP_LABELS,
+  statusGlyphForTone,
   visibleSlices
 } from './format.ts'
-import type { BoardMemberFilter } from './format.ts'
+import type { BoardMemberFilter, SemanticTone } from './format.ts'
 
 type CachedPost = {
   el: HTMLElement
@@ -241,48 +242,65 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   mount.situationHost.replaceChildren(card)
 }
 
+function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): string | null {
+  if (memberKey) {
+    const match = roster.find((m) => m.key === memberKey)
+    if (match) return formatRoleEngineChip(match)
+  }
+  const lower = from.replace(/^@+/, '').toLowerCase()
+  if (lower === 'main' || lower === 'coordinator') return ROLE_CHIP_LABELS.main
+  if (lower.includes('review')) return ROLE_CHIP_LABELS.reviewer
+  if (lower.includes('watch')) return ROLE_CHIP_LABELS['watch-pr']
+  if (lower === 'implementer') return ROLE_CHIP_LABELS.implementer
+  return null
+}
+
 function renderPostContent(
   ctx: SwarmViewContext,
   article: HTMLElement,
   post: BoardPost,
   roster: RosterMember[],
   memberLabels: Map<string, string>,
+  chipText: string | null,
   onToggleExpand: () => void
 ) {
   article.replaceChildren()
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
   const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
-  const palette = paletteForHandle(post.from, post.member, roster)
-  article.append(beeAvatar(palette, { size: 22 }))
+
+  const reviewDesc = describeBoardReviewPost(ctx.snapshot, post)
+  const out = reviewDesc ? null : formatOutcome(post.outcome, post)
+  const postTone: SemanticTone = reviewDesc
+    ? reviewDesc.tone
+    : out
+      ? out.tone
+      : post.type.toLowerCase() === 'escalation'
+        ? 'danger'
+        : /^(dispatch|assignment|worker_start)/i.test(post.type)
+          ? 'active'
+          : 'neutral'
+
+  const glyphEl = element('span', statusGlyphForTone(postTone), `post-status-glyph status-glyph is-${postTone}`)
+  glyphEl.setAttribute('aria-hidden', 'true')
+  article.append(glyphEl)
 
   const right = element('div', undefined, 'post-content')
   const head = element('div', undefined, 'post-head')
   const route = element('div', undefined, 'post-route')
   route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
 
-  const reviewDesc = (post.kind === 'review' || post.kind === 'unlock')
-    ? describeReviewState({
-        status: post.type,
-        verdict: post.outcome,
-        reasonCode: post.reasonCode,
-        round: post.round,
-        head: post.head,
-        tamperKind: post.tamperKind,
-        unlock: post.unlock
-      })
-    : null
+  if (chipText) {
+    route.append(element('span', chipText, 'role-chip is-neutral'))
+  }
 
   if (reviewDesc) {
     const pill = element('span', reviewDesc.label, `outcome-pill is-${reviewDesc.tone}`)
     pill.dataset.tone = reviewDesc.tone
     route.append(pill)
-  } else {
-    const out = formatOutcome(post.outcome, post)
-    if (out) {
-      const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
-      pill.dataset.tone = out.tone
-      route.append(pill)
-    }
+  } else if (out) {
+    const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
+    pill.dataset.tone = out.tone
+    route.append(pill)
   }
 
   const timeWrap = element('span', undefined, 'post-time muted')
@@ -334,11 +352,14 @@ function renderPostContent(
 }
 
 function postRenderSignature(
+  snapshot: SwarmViewContext['snapshot'],
   post: BoardPost,
   fromLabel: string,
   toLabel: string,
+  chipText: string | null,
   expanded: boolean
 ): string {
+  const reviewDesc = describeBoardReviewPost(snapshot, post)
   return JSON.stringify([
     post.id,
     post.at,
@@ -354,8 +375,10 @@ function postRenderSignature(
     post.truncated,
     post.tamperKind,
     post.unlock,
+    reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
     fromLabel,
     toLabel,
+    chipText,
     expanded
   ])
 }
@@ -750,8 +773,9 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     visibleIds.add(post.id)
     const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
+    const chipText = roleChipForPost(post.from, post.member, roster)
     const expanded = ctx.expandedPosts.has(post.id)
-    const sig = postRenderSignature(post, fromLabel, toLabel, expanded)
+    const sig = postRenderSignature(ctx.snapshot, post, fromLabel, toLabel, chipText, expanded)
     const cached = mount.postCache.get(post.id)
     if (cached && cached.sig === sig) {
       desiredEls.push(cached.el)
@@ -759,7 +783,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     }
     const article = cached?.el ?? element('article', undefined, 'board-post')
     article.dataset.postId = post.id
-    renderPostContent(ctx, article, post, roster, memberLabels, () => updateBoardMount(ctx, mount))
+    renderPostContent(ctx, article, post, roster, memberLabels, chipText, () => updateBoardMount(ctx, mount))
     mount.postCache.set(post.id, { el: article, sig })
     desiredEls.push(article)
   }

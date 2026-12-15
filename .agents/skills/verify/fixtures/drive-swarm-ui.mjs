@@ -2,7 +2,7 @@ const existing = SPACE === null
   ? (await listTaskSpaces()).find((s) => s.name === 'Pstack Swarm visual QA')
   : (await listTaskSpaces()).find((s) => s.id === SPACE)
 const task = !existing ? await taskSpace('Pstack Swarm visual QA') : await taskSpace(existing.id)
-const page = (await task.pages())[0] ?? task.page('p1')
+const page = (await task.pages())[0] ?? await task.newPage()
 const { writeFile } = await import('node:fs/promises')
 const assert = (value, message) => { if (!value) throw new Error(message) }
 const report = { taskSpaceId: task.spaceId, checks: [] }
@@ -72,7 +72,7 @@ function assertNotGreenRgb(colorStr, label) {
 for (const theme of ['light', 'dark']) {
   await page.goto(`${URL}canvas?theme=${theme}`)
   const scale1440 = await setViewport(1440, 860)
-  await page.waitForSelector('.canvas-situation-card')
+  await page.waitForSelector('.progress-card')
   await page.waitForSelector('.inspector-task-row')
 
   const wideAudit = await page.evaluate(() => {
@@ -96,35 +96,43 @@ for (const theme of ['light', 'dark']) {
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
       document.querySelector('#live-pill')?.textContent ?? '',
       document.querySelector('.swarm-tabs')?.textContent ?? '',
-      ...[...document.querySelectorAll('.inspector-heading, .inspector-count, .inspector-dl dt, .inspector-primary-btn, .board-mode-seg, .canvas-situation-actions')].map((el) => el.textContent ?? '')
+      ...[...document.querySelectorAll('.inspector-heading, .inspector-count, .inspector-dl dt, .inspector-primary-btn, .progress-tier-title')].map((el) => el.textContent ?? '')
     ].join(' ')
     const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'Pstack', 'Swarm'])
     const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
     return {
       tabs,
+      countProgress: document.querySelector('#count-progress')?.textContent?.trim() ?? '',
+      hasBrandBee: Boolean(document.querySelector('#brand-bee, .bee-avatar, .graph-svg')),
+      activeCards: document.querySelectorAll('.progress-tier-active .progress-card').length,
+      passedRows: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
+      passedRowText: document.querySelector('.progress-row-passed')?.textContent ?? '',
+      proofBarText: document.querySelector('.progress-proof-bar')?.textContent ?? '',
       mainWidth: Math.round(mainRect?.width ?? 0),
       inspectorWidth: Math.round(inspRect?.width ?? 0),
       inspDisplay,
       stripDisplay,
-      keyPostCount: document.querySelectorAll('.board-post').length,
       reportedBadges,
       badEnglish
     }
   })
   assert(
     JSON.stringify(wideAudit.tabs) === JSON.stringify([
-      { tab: 'board', selected: 'true' },
-      { tab: 'members', selected: 'false' },
-      { tab: 'graph', selected: 'false' }
+      { tab: 'progress', selected: 'true' },
+      { tab: 'board', selected: 'false' },
+      { tab: 'members', selected: 'false' }
     ]),
     `canvas 3-tab structure mismatch (${theme}): ${JSON.stringify(wideAudit.tabs)}`
   )
+  assert(!wideAudit.hasBrandBee, `bees or graph-svg must not appear in DOM (${theme})`)
+  assert(wideAudit.countProgress === '2' && wideAudit.activeCards === 1 && wideAudit.passedRows === 1 &&
+    wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('已验审 90a43bc1') &&
+    wideAudit.proofBarText.includes('面板验证'),
+    `canvas Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`)
   assert(wideAudit.inspDisplay !== 'none' && Math.abs(wideAudit.inspectorWidth - 360) <= 2,
     `1440px inspector must be 360px visible, got ${wideAudit.inspectorWidth}px (${wideAudit.inspDisplay})`)
   assert(wideAudit.mainWidth >= 640, `1440px main column must be >= 640px, got ${wideAudit.mainWidth}px`)
   assert(wideAudit.stripDisplay === 'none', `1440px situation strip must be hidden`)
-  assert(wideAudit.keyPostCount >= 2 && wideAudit.keyPostCount < 5,
-    `expected key handoffs subset on default board, got ${wideAudit.keyPostCount}`)
   assert(wideAudit.badEnglish.length === 0, `canvas shell English leak (${theme}): ${wideAudit.badEnglish.join(', ')}`)
   assert(wideAudit.reportedBadges.length === 2, `expected 2 reported task badges in inspector (${theme})`)
   for (const badge of wideAudit.reportedBadges) {
@@ -132,6 +140,54 @@ for (const theme of ['light', 'dark']) {
     assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
     assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
   }
+  await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
+  await page.waitForSelector('.causal-chain')
+  const chainAudit = await page.evaluate(() => ({
+    nodes: document.querySelectorAll('.causal-node').length,
+    latestDot: document.querySelector('.causal-node.is-latest .causal-dot')?.textContent ?? '',
+    hasBlocking: Boolean(document.querySelector('.causal-blocking')?.textContent?.includes('先复核工作树归属')),
+    hasFoldedCommits: document.querySelector('.causal-chain')?.textContent?.includes('2 次提交（已折叠）') ?? false
+  }))
+  assert(chainAudit.nodes >= 4 && chainAudit.latestDot === '●' && chainAudit.hasBlocking && chainAudit.hasFoldedCommits,
+    `causal event chain audit failed (${theme}): ${JSON.stringify(chainAudit)}`)
+  if (theme === 'light') {
+    const nonTruncDetailCheck = await page.evaluate(async () => {
+      const beforeDetails = window.proof.details
+      const handoffNode = [...document.querySelectorAll('.causal-node[data-chain-kind="handoff"]')]
+        .find((el) => el.textContent?.includes('载荷安全自检'))
+      const btn = [...(handoffNode?.querySelectorAll('button') ?? [])].find((b) => b.textContent === '查看完整交接')
+      btn?.click()
+      await Promise.resolve()
+      const dialog = document.querySelector('.post-detail-dialog')
+      const text = dialog?.textContent ?? ''
+      const open = Boolean(dialog?.open)
+      const afterDetails = window.proof.details
+      dialog?.close()
+      return { open, beforeDetails, afterDetails, text }
+    })
+    assert(
+      nonTruncDetailCheck.open &&
+        nonTruncDetailCheck.afterDetails === nonTruncDetailCheck.beforeDetails &&
+        nonTruncDetailCheck.text.includes('载荷安全自检') &&
+        !nonTruncDetailCheck.text.includes('仅载入已缓存片段'),
+      `Progress non-truncated post detail check failed: ${JSON.stringify(nonTruncDetailCheck)}`
+    )
+  }
+  await page.click('.progress-row-passed', { label: 'expand calm passed row' })
+  const expandedPassedCheck = await page.evaluate(() => ({
+    expanded: Boolean(document.querySelector('.progress-tier-passed .progress-card[data-slice-key="slice-a"]')),
+    hasGreenChip: Boolean(document.querySelector('.progress-tier-passed .proof-chip.is-pass')?.textContent?.includes('已验审:90a43bc1'))
+  }))
+  assert(expandedPassedCheck.expanded && expandedPassedCheck.hasGreenChip,
+    `passed row expand check failed (${theme}): ${JSON.stringify(expandedPassedCheck)}`)
+  await assertCleanLayout(`canvas-progress-1440-${theme}`)
+  await capture(`canvas-progress-1440-${theme}`, 1440, 860, scale1440)
+  await page.click('.progress-tier-passed .progress-collapse-btn', { label: 'collapse passed row back to single line' })
+
+  await page.click('#tab-board', { label: 'open Board tab' })
+  await page.waitForSelector('.canvas-situation-card')
+  const keyPostCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
+  assert(keyPostCount >= 2 && keyPostCount < 5, `expected key handoffs subset on board, got ${keyPostCount}`)
   await assertCleanLayout(`canvas-board-1440-${theme}`)
   await capture(`canvas-board-1440-${theme}`, 1440, 860, scale1440)
 
@@ -363,17 +419,27 @@ for (const theme of ['light', 'dark']) {
   }
 
   await page.click('#tab-members', { label: 'open Members & Worktrees tab' })
-  await page.waitForSelector('.worktree-card')
+  await page.waitForSelector('.tree-root-card')
   await page.click('[data-action="toggle-retired"]', { label: 'expand retired members' })
-  const memberChecks = await page.evaluate(() => ({
-    cards: document.querySelectorAll('.worktree-card').length,
-    totalRows: document.querySelectorAll('.member-row').length,
-    retiredRows: document.querySelectorAll('.member-row.is-retired').length,
-    stateBadges: document.querySelectorAll('.member-row .member-state').length
-  }))
+  const memberChecks = await page.evaluate(() => {
+    const mainRoot = document.querySelector('.tree-root-card')
+    const mainText = mainRoot?.textContent ?? ''
+    return {
+      hasMainRoot: Boolean(mainRoot),
+      mainReadOnly: mainText.includes('main 主控') && mainText.includes('只读协调') && mainText.includes('antigravity'),
+      mainNoUnknownBadges: !mainText.includes('验证 未知') && !mainText.includes('终审 未知') && !mainText.includes('阶段未知'),
+      childBranches: document.querySelectorAll('.tree-children .tree-branch').length,
+      totalRows: document.querySelectorAll('.member-row').length,
+      retiredRows: document.querySelectorAll('.member-row.is-retired').length,
+      stateBadges: document.querySelectorAll('.member-row .member-state').length,
+      hasBees: document.querySelectorAll('.bee-avatar').length > 0
+    }
+  })
   assert(
-    memberChecks.cards === 2 && memberChecks.totalRows === 5 && memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5,
-    `members worktree cards check failed (${theme}): ${JSON.stringify(memberChecks)}`
+    memberChecks.hasMainRoot && memberChecks.mainReadOnly && memberChecks.mainNoUnknownBadges &&
+      memberChecks.childBranches === 2 && memberChecks.totalRows === 5 &&
+      memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5 && !memberChecks.hasBees,
+    `members hierarchy tree check failed (${theme}): ${JSON.stringify(memberChecks)}`
   )
   const canvasTransitions = await page.evaluate(() => {
     const initial = structuredClone(snapshot)
@@ -411,124 +477,43 @@ for (const theme of ['light', 'dark']) {
   await capture(`canvas-members-1440-${theme}`, 1440, 860, scale1440)
   await page.click('[data-action="inspector-back"]', { label: 'reset inspector back to default' })
 
-  await page.click('#tab-graph', { label: 'open Graph tab' })
-  await page.waitForSelector('.graph-svg')
-  const graphChecks = await page.evaluate(() => {
-    const svg = document.querySelector('.graph-svg')
-    const controls = document.querySelector('.graph-controls')
-    const rect = controls?.getBoundingClientRect()
-    return {
-      nodes: svg?.querySelectorAll('.graph-node').length ?? 0,
-      edges: svg?.querySelectorAll('.graph-edges path').length ?? 0,
-      statText: document.querySelector('.graph-stat')?.textContent ?? '',
-      scrubberMax: Number(document.querySelector('.graph-scrubber')?.max ?? '0'),
-      controlsHeight: Math.round(rect?.height ?? 0)
-    }
-  })
-  assert(
-    graphChecks.nodes >= 4 && graphChecks.edges >= 3 &&
-      graphChecks.statText.includes('4 条交接') && graphChecks.scrubberMax === 4 &&
-      graphChecks.controlsHeight <= 44,
-    `graph machine-filter & 1-row toolbar failed (${theme}): ${JSON.stringify(graphChecks)}`
-  )
-  await assertCleanLayout(`canvas-graph-1440-${theme}`)
-  await capture(`canvas-graph-1440-${theme}`, 1440, 860, scale1440)
-
   if (theme === 'light') {
-    await page.evaluate(() => {
-      const s = document.querySelector('.graph-scrubber')
-      window.__scrubberRef = s
-      s.focus()
-      s.value = '0'
-      s.dispatchEvent(new Event('input', { bubbles: true }))
-      s.value = '1'
-      s.dispatchEvent(new Event('input', { bubbles: true }))
-      s.value = '2'
-      s.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const scrubCheck = await page.evaluate(() => {
-      const s = document.querySelector('.graph-scrubber')
-      return {
-        sameNode: s === window.__scrubberRef,
-        focused: document.activeElement === s,
-        value: Number(s?.value ?? -1),
-        label: document.querySelector('.graph-live')?.textContent ?? ''
-      }
-    })
-    assert(scrubCheck.sameNode && scrubCheck.focused && scrubCheck.value === 2 && scrubCheck.label.includes('2 / 4'),
-      `scrubber lost DOM identity or focus: ${JSON.stringify(scrubCheck)}`)
-
-    await page.evaluate(() => {
-      const s = document.querySelector('.graph-scrubber')
-      s.value = '4'
-      s.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-
-    await page.click('.graph-controls .seg-btn:first-child', { label: 'switch Graph to Hive mode' })
-    await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
-    await capture('canvas-graph-hive-1440-light', 1440, 860, scale1440)
-
-    await page.evaluate(() => {
-      const nodes = Array.from(document.querySelectorAll('.graph-node'))
-      const taskNode = nodes.find((n) => n.textContent?.includes('像素小蜜蜂'))
-      taskNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await page.waitForSelector('.selection-bar')
-    await page.click('.graph-controls .seg-btn:last-child', { label: 'switch back to Mentions mode' })
-    const afterSwitch = await page.evaluate(() => ({
-      selectionBar: Boolean(document.querySelector('.selection-bar')),
-      dimmedNodes: Array.from(document.querySelectorAll('.graph-node')).filter((n) => Number(n.getAttribute('opacity') ?? '1') < 0.5).length
-    }))
-    assert(!afterSwitch.selectionBar && afterSwitch.dimmedNodes === 0, `stale selection dimmed graph: ${JSON.stringify(afterSwitch)}`)
-
-    await page.click('.graph-controls .seg-btn:first-child', { label: 're-open Hive mode for task filter jump' })
-    await page.waitForFunction(() => document.querySelectorAll('.graph-node').length >= 6)
-    await page.evaluate(() => {
-      const nodes = Array.from(document.querySelectorAll('.graph-node'))
-      const taskNode = nodes.find((n) => n.textContent?.includes('像素小蜜蜂'))
-      taskNode?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    await page.waitForSelector('.selection-bar .ghost-btn')
-    await page.click('.selection-bar .ghost-btn', { label: 'filter task posts in Board' })
-    await page.waitForSelector('.board-post')
-    const taskBoardCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
-    assert(taskBoardCount === 2, `expected 2 posts bound to task-1 via post.taskId, got ${taskBoardCount}`)
-
+    await page.click('#tab-board', { label: 'check search input focus retention under snapshot push' })
+    await page.waitForSelector('.search-input')
     const searchFocusKept = await page.evaluate(() => {
       const input = document.querySelector('.search-input')
       input.focus()
       window.pushStatusOnlySnapshot()
-      return document.activeElement === input
+      const kept = document.activeElement === input
+      const postElBefore = document.querySelector('.board-post[data-post-id="p-4"]')
+      const next = structuredClone(snapshot)
+      next.revision += 1
+      next.roster.find((m) => m.key === 'member').engine = 'codex'
+      snapshot.revision = next.revision
+      listeners.get('swarm.snapshot')(next)
+      const postElAfter = document.querySelector('.board-post[data-post-id="p-4"]')
+      const chipAfter = postElAfter?.querySelector('.role-chip')?.textContent ?? ''
+      const restore = structuredClone(snapshot)
+      restore.revision += 1
+      snapshot.revision = restore.revision
+      listeners.get('swarm.snapshot')(restore)
+      return { kept, reused: postElAfter === postElBefore, chipAfter }
     })
-    assert(searchFocusKept, 'Board search input lost focus on background snapshot push')
-
-    await page.click('#tab-graph', { label: 'test Graph playback under rapid status pushes' })
-    await page.waitForSelector('.ctrl-play')
-    await page.click('.ctrl-play', { label: 'start Graph replay' })
-    await page.evaluate(async () => {
-      for (let i = 0; i < 4; i += 1) {
-        await new Promise((r) => setTimeout(r, 300))
-        window.pushStatusOnlySnapshot()
-      }
-    })
-    const advanced = await page.evaluate(() => Number(document.querySelector('.graph-scrubber')?.value ?? '0'))
-    assert(advanced >= 1, `Graph replay starved under status-only pushes (cursor=${advanced})`)
+    assert(searchFocusKept.kept, 'Board search input lost focus on background snapshot push')
+    assert(searchFocusKept.reused && searchFocusKept.chipAfter === '执行 · codex',
+      `Board incremental role-chip update failed: ${JSON.stringify(searchFocusKept)}`)
   }
 
+  await page.click('#tab-progress', { label: 'return to progress for 1024px check' })
   await setViewport(1024, 860)
   const midAudit = await page.evaluate(() => {
     const inspRect = document.querySelector('#inspector')?.getBoundingClientRect()
-    const moreBtn = document.querySelector('.graph-more-btn')
-    const moreVisible = moreBtn ? getComputedStyle(moreBtn).display !== 'none' : false
-    const controlsHeight = Math.round(document.querySelector('.graph-controls')?.getBoundingClientRect().height ?? 0)
     return {
-      inspectorWidth: Math.round(inspRect?.width ?? 0),
-      moreVisible,
-      controlsHeight
+      inspectorWidth: Math.round(inspRect?.width ?? 0)
     }
   })
   assert(
-    Math.abs(midAudit.inspectorWidth - 320) <= 2 && midAudit.moreVisible && midAudit.controlsHeight <= 44,
+    Math.abs(midAudit.inspectorWidth - 320) <= 2,
     `1024px tier check failed (${theme}): ${JSON.stringify(midAudit)}`
   )
   await assertCleanLayout(`canvas-1024-${theme}`)
@@ -659,8 +644,8 @@ for (const theme of ['light', 'dark']) {
   await page.goto(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)
   await page.waitForSelector('.situation-strip')
-  await page.waitForSelector('.board-post')
-  await assertCleanLayout(`sidebar-board-280-${theme}`)
+  await page.waitForSelector('.progress-card')
+  await assertCleanLayout(`sidebar-progress-280-${theme}`)
 
   const sidebarAudit = await page.evaluate(() => {
     const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
@@ -680,33 +665,26 @@ for (const theme of ['light', 'dark']) {
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
       document.querySelector('#live-pill')?.textContent ?? '',
       document.querySelector('.swarm-tabs')?.textContent ?? '',
-      document.querySelector('.board-mode-seg')?.textContent ?? '',
       document.querySelector('.strip-btn')?.textContent ?? ''
     ].join(' ')
     const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'Pstack', 'Swarm'])
     const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
-    const neutralOutcomes = [...document.querySelectorAll('.board-post .outcome-pill.is-neutral')].map((el) => ({
-      bg: getComputedStyle(el).backgroundColor,
-      fg: getComputedStyle(el).color
-    }))
     return {
       tabs,
       stripDisplay,
       inspDisplay,
       hasOpenCanvas: Boolean(openCanvasBtn && !openCanvasBtn.disabled),
       unlockVisibleOnHome,
-      keyPostCount: document.querySelectorAll('.board-post').length,
-      hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
-        .some((button) => button.textContent === '已截断 · 查看完整内容'),
-      neutralOutcomes,
+      progressCards: document.querySelectorAll('.progress-card').length,
+      passedRows: document.querySelectorAll('.progress-row-passed').length,
       badEnglish
     }
   })
   assert(
     JSON.stringify(sidebarAudit.tabs) === JSON.stringify([
-      { tab: 'board', selected: 'true' },
-      { tab: 'members', selected: 'false' },
-      { tab: 'graph', selected: 'false' }
+      { tab: 'progress', selected: 'true' },
+      { tab: 'board', selected: 'false' },
+      { tab: 'members', selected: 'false' }
     ]),
     `sidebar 3-tab structure mismatch (${theme}): ${JSON.stringify(sidebarAudit.tabs)}`
   )
@@ -714,14 +692,13 @@ for (const theme of ['light', 'dark']) {
     `280px sidebar must show situation strip and collapse inspector into drawer (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.hasOpenCanvas, `sidebar must expose enabled #open-canvas button (${theme})`)
   assert(!sidebarAudit.unlockVisibleOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
-  assert(sidebarAudit.keyPostCount >= 2 && sidebarAudit.hasTruncatedTag,
-    `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarAudit)}`)
+  assert(sidebarAudit.progressCards >= 1 && sidebarAudit.passedRows >= 1,
+    `sidebar progress ledger check failed (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.badEnglish.length === 0, `sidebar shell English leak (${theme}): ${sidebarAudit.badEnglish.join(', ')}`)
-  for (const c of sidebarAudit.neutralOutcomes) {
-    assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
-    assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
-  }
-  await capture(`sidebar-board-280-${theme}`, 280, 760, narrowScale)
+  await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand 280px sidebar causal chain' })
+  await page.waitForSelector('.causal-chain')
+  await assertCleanLayout(`sidebar-progress-chain-280-${theme}`)
+  await capture(`sidebar-progress-280-${theme}`, 280, 760, narrowScale)
 
   for (const w of [240, 320, 400, 480]) {
     await setViewport(w, 760)
@@ -788,28 +765,64 @@ for (const theme of ['light', 'dark']) {
     `280px sidebar drawer Esc close & focus restore failed (${theme}): ${JSON.stringify(sidebarEscAudit)}`)
 
   await page.click('#tab-members', { label: 'open 280px sidebar Members & Worktrees tab' })
-  await page.waitForSelector('.worktree-card')
+  await page.waitForSelector('.tree-root-card')
+  if (theme === 'light') {
+    await setViewport(240, 760)
+    const mainSearchAudit = await page.evaluate(async () => {
+      const input = document.querySelector('.members-view .search-input')
+      const results = []
+      for (const q of ['主控', '只读协调', 'ea9317a0']) {
+        input.value = q
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        const root = document.querySelector('.tree-root-card')
+        const text = root?.textContent ?? ''
+        const jumpBtn = root?.querySelector('.worktree-jump-btn')
+        const beforeFocus = window.proof.focused
+        jumpBtn?.click()
+        await Promise.resolve()
+        const inner = document.querySelector('.canvas-inner')
+        const overflowX = document.documentElement.scrollWidth > document.documentElement.clientWidth ||
+          (inner ? inner.scrollWidth > inner.clientWidth + 1 : false)
+        results.push({
+          q,
+          hasAntigravity: text.includes('主管 · antigravity') && text.includes('等待中'),
+          noUnattached: !text.includes('主控会话未附着'),
+          jumpFocused: window.proof.focused === beforeFocus + 1,
+          overflowX
+        })
+      }
+      input.value = ''
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      return results
+    })
+    assert(
+      mainSearchAudit.every((r) => r.hasAntigravity && r.noUnattached && r.jumpFocused && !r.overflowX),
+      `240px sidebar main search coordinator attachment check failed: ${JSON.stringify(mainSearchAudit)}`
+    )
+    await setViewport(280, 760)
+  }
   await assertCleanLayout(`sidebar-members-280-${theme}`)
   await capture(`sidebar-members-280-${theme}`, 280, 760, narrowScale)
 
-  await page.click('#tab-graph', { label: 'open 280px sidebar Graph tab' })
-  await page.waitForSelector('.graph-svg')
-  const sidebarGraphAudit = await page.evaluate(() => ({
-    controlsHeight: Math.round(document.querySelector('.graph-controls')?.getBoundingClientRect().height ?? 0),
-    moreVisible: getComputedStyle(document.querySelector('.graph-more-btn')).display !== 'none',
-    openCanvasHint: getComputedStyle(document.querySelector('.graph-open-canvas-btn')).display !== 'none'
+  await page.click('#tab-board', { label: 'open 280px sidebar Board tab' })
+  await page.waitForSelector('.board-post')
+  const sidebarBoardCheck = await page.evaluate(() => ({
+    keyPostCount: document.querySelectorAll('.board-post').length,
+    hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
+      .some((button) => button.textContent === '已截断 · 查看完整内容'),
+    neutralOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-neutral')].map((el) => ({
+      bg: getComputedStyle(el).backgroundColor,
+      fg: getComputedStyle(el).color
+    }))
   }))
-  assert(
-    sidebarGraphAudit.controlsHeight <= 44 && sidebarGraphAudit.moreVisible && sidebarGraphAudit.openCanvasHint,
-    `280px sidebar Graph toolbar check failed (${theme}): ${JSON.stringify(sidebarGraphAudit)}`
-  )
-  await page.click('.graph-more-btn', { label: 'open 280px Graph options popover' })
-  await assertCleanLayout(`sidebar-graph-popover-280-${theme}`)
-  await page.press('body', 'Escape')
-  await assertCleanLayout(`sidebar-graph-280-${theme}`)
-  await capture(`sidebar-graph-280-${theme}`, 280, 760, narrowScale)
-
-  await page.click('#tab-board', { label: 'return to board tab for all handoffs check' })
+  assert(sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag,
+    `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`)
+  for (const c of sidebarBoardCheck.neutralOutcomes) {
+    assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
+    assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
+  }
+  await assertCleanLayout(`sidebar-board-280-${theme}`)
+  await capture(`sidebar-board-280-${theme}`, 280, 760, narrowScale)
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch sidebar board to all handoffs' })
   const allCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
   assert(allCount === 5, `expected 5 total handoffs in sidebar, got ${allCount}`)

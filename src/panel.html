@@ -13,7 +13,7 @@
       <header class="canvas-header">
         <div class="canvas-breadcrumb-bar">
           <div class="breadcrumb-trail">
-            <span id="brand-bee" class="brand-bee" aria-hidden="true"></span>
+            <span class="brand-mark" aria-hidden="true"></span>
             <span class="brand-name">Pstack Swarm</span>
             <span class="breadcrumb-sep" aria-hidden="true">›</span>
             <select id="project" aria-label="选择项目"></select>
@@ -38,14 +38,14 @@
       </header>
       <div id="source-notice" class="canvas-source-notice" role="status" hidden></div>
       <nav class="swarm-tabs" role="tablist" aria-label="视图切换">
-        <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="true" aria-controls="content">交接记录 <span id="count-board" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-progress" data-tab="progress" aria-selected="true" aria-controls="content">交付进展 <span id="count-progress" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">交接记录 <span id="count-board" class="tab-count"></span></button>
         <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">成员与工作树 <span id="count-members" class="tab-count"></span></button>
-        <button role="tab" type="button" id="tab-graph" data-tab="graph" aria-selected="false" aria-controls="content" tabindex="-1">关系图</button>
       </nav>
       <div id="feedback" role="status" class="muted" hidden></div>
       <div id="situation-strip" class="situation-strip" hidden></div>
       <div id="canvas-workbench" class="canvas-workbench">
-        <main id="content" class="canvas-main" role="tabpanel" aria-labelledby="tab-board" tabindex="0"></main>
+        <main id="content" class="canvas-main" role="tabpanel" aria-labelledby="tab-progress" tabindex="0"></main>
         <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
         <aside id="inspector" class="canvas-inspector" aria-label="检查栏"></aside>
       </div>

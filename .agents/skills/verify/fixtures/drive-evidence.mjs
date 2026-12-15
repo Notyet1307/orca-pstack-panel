@@ -1,5 +1,5 @@
 const task = SPACE === null ? await taskSpace('Pstack evidence proof') : await taskSpace(SPACE)
-const page = (await task.pages())[0] ?? task.page('p1')
+const page = (await task.pages())[0] ?? await task.newPage()
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
 const setViewport = async (width, height) => {
   const apply = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
@@ -48,7 +48,7 @@ await page.waitForSelector('[data-action="task-open-canvas"]')
 await page.click('[data-action="task-open-canvas"]')
 await load('long', true)
 await page.waitForSelector('[aria-label^="清除派工筛选"]')
-assert((await text('#content')).includes('像素小蜜蜂与四视图 UI 组件'), 'canvas consumed sidebar task intent')
+assert((await text('#content')).includes('交付进展账本与因果事件链'), 'canvas consumed sidebar task intent')
 await page.click('button:text-is("已截断 · 查看完整内容")')
 await page.waitForSelector('.post-detail-dialog[open]')
 const detail = await page.evaluate(() => {
