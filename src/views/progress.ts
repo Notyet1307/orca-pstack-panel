@@ -1,12 +1,12 @@
 import { element } from '../frame.ts'
-import { displayHandle, normalizedRoster } from '../graph-state.ts'
+import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ASSESSMENT_LABELS,
-  assessmentTone,
   clipPathLine,
+  describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
   EVENT_LABELS,
@@ -18,13 +18,16 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  isSliceVerifiedPass,
   newestBoard,
   nextStepSuggestion,
   postReference,
   resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   sliceStatus,
   statusGlyphForTone,
+  verifyBadgeTone,
   visibleSlices
 } from './format.ts'
 import type { SemanticTone } from './format.ts'
@@ -157,7 +160,7 @@ export function buildCausalChain(
   roster: readonly RosterMember[]
 ): CausalChainItem[] {
   const memberLabels = disambiguateMemberLabels(roster)
-  const bothPass = slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+  const bothPass = isSliceVerifiedPass(slice)
   const sliceMembers = roster.filter((m) =>
     m.slice === slice.key || (slice.main && m.role === 'main' && !m.slice)
   )
@@ -194,18 +197,7 @@ export function buildCausalChain(
   for (const post of posts) {
     if (post.kind === 'review' || post.kind === 'unlock') {
       if (post.sliceKey !== slice.key) continue
-      const desc = describeReviewState({
-        status: post.type,
-        verdict: post.outcome,
-        reasonCode: post.reasonCode,
-        round: post.round,
-        head: post.head,
-        currentHead: slice.head,
-        currentAssessment: slice.crossReview,
-        tamperKind: post.tamperKind,
-        unlock: post.unlock,
-        unlockLimit: slice.unlockLimit
-      })
+      const desc = describeBoardReviewPost(snapshot, post)!
       if (post.kind === 'review' && post.round !== null) {
         coveredReviews.add(`${post.round}:${desc.code}`)
         coveredReviews.add(`${post.round}`)
@@ -219,12 +211,11 @@ export function buildCausalChain(
         : post.round !== null
           ? `终审 R${post.round} · ${desc.label}`
           : desc.label
-      const reviewTone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
       raw.push({
         id: `post:${post.id}`,
         kind: post.kind === 'unlock' ? 'unlock' : 'review',
         at: post.at,
-        tone: reviewTone,
+        tone: desc.tone,
         title: tag,
         meta: post.head,
         detail: clipPathLine(desc.detail, 110),
@@ -451,7 +442,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
   for (const slice of nonReadOnlySlices) {
     const judgment = resolveSliceReviewJudgment(slice)
     const status = sliceStatus(slice)
-    const verifiedPass = slice.verify === 'pass' && judgment.kind === 'pass'
+    const verifiedPass = isSliceVerifiedPass(slice)
     const hasAlert = alertSlices.has(slice.key)
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
@@ -565,8 +556,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     bar.append(headChip)
   }
 
-  const rawVerifyTone = assessmentTone(slice.verify)
-  const vTone: SemanticTone = rawVerifyTone === 'pass' && !verifiedPass ? 'neutral' : rawVerifyTone
+  const vTone = verifyBadgeTone(slice)
   const verifyParts = slice.verifySummary
     ? [
         slice.verifySummary.name || '验证',
@@ -579,7 +569,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   bar.append(verifyChip)
 
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
-  const reviewTone: SemanticTone = judgment.tone === 'pass' && !verifiedPass ? 'neutral' : judgment.tone
+  const reviewTone = reviewBadgeTone(slice)
   const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewTone}`)
   reviewChip.dataset.tone = reviewTone
   bar.append(reviewChip)
@@ -843,9 +833,7 @@ function renderCalmPassedRow(
 }
 
 function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLElement {
-  const roster = normalizedRoster(ctx.snapshot)
-  const mainMember = roster.find((m) => m.role === 'main' && !m.retired) ?? roster.find((m) => m.role === 'main') ?? null
-  const isAttached = Boolean(mainMember && (mainMember.engine || mainMember.model || mainMember.state !== 'unknown' || mainMember.jump === 'terminal'))
+  const attachedMain = attachedMainMembers(ctx.snapshot)[0] ?? null
 
   const card = element('section', undefined, 'surface-card progress-card is-neutral progress-main-readonly')
   card.dataset.sliceKey = mainSlice.key
@@ -863,8 +851,8 @@ function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLEl
   }
   card.append(head)
 
-  const summaryText = isAttached && mainMember
-    ? `主控会话：${displayHandle(mainMember)}（${formatRoleEngineChip(mainMember)}），当前暂无活跃子工作树交付。`
+  const summaryText = attachedMain
+    ? `主控会话：${displayHandle(attachedMain)}（${formatRoleEngineChip(attachedMain)}），当前暂无活跃子工作树交付。`
     : '主控会话未附着；主工作树 main 仅用于只读协调与派发，当前暂无活跃子工作树。'
   card.append(element('p', summaryText, 'progress-summary'))
 

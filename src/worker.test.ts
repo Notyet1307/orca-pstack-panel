@@ -7,7 +7,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
 import { activateWorker } from './worker.ts'
 import { readEvidence } from './evidence.ts'
-import { normalizedRoster } from './graph-state.ts'
+import { attachedMainMembers, normalizedRoster } from './graph-state.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
 import { ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
@@ -830,9 +830,25 @@ test('main emits live agents.list coordinator across selected runs without leaki
       assert.equal(snap.timeline.some((e) => e.slice === mainSlice.key), false)
       assert.equal(snap.decisions.some((d) => d.slice === mainSlice.key), false)
 
+      mainAgents = [
+        { agent: 'antigravity', state: 'done', sessionId: 'main-live-session', terminalId: 'tty-main-live', title: null, stateStartedAt: now }
+      ]
+      const doneMainSnap = await worker.request('swarm.refresh', undefined, caller)
+      const doneAttached = attachedMainMembers(doneMainSnap)
+      assert.equal(doneAttached.length, 1, 'attached agents.list main in done state must remain attached')
+      assert.equal(doneAttached[0].state, 'done')
+      assert.equal(doneAttached[0].jump, 'terminal')
+      const doneRosterMain = normalizedRoster(doneMainSnap).find((m) => m.role === 'main' && !m.retired)
+      assert.equal(doneRosterMain?.key, doneAttached[0].key)
+      assert.equal(
+        (await worker.request('swarm.focus', { revision: doneMainSnap.revision, key: doneAttached[0].key }, caller)).result,
+        'terminal'
+      )
+
       mainAgents = []
       const unattached = await worker.request('swarm.refresh', undefined, caller)
       assert.equal(unattached.members.some((m) => m.role === 'main'), false)
+      assert.deepEqual(attachedMainMembers(unattached), [])
     } finally {
       await worker.deactivate()
     }
@@ -853,6 +869,9 @@ test('historical completed main dispatch in same run never overwrites live agent
     const childWs = { ...workspace('identity:wt2:local:child-2', repo), name: 'issue-12b', path: child, branch: 'issue-12b' }
     const runId = 'run_with_old_main'
     const now = Date.now()
+    let liveMainAgents: { agent: string; state: string; sessionId: string; terminalId: string; title: null; stateStartedAt: number }[] = [
+      { agent: 'antigravity', state: 'working', sessionId: 'main-live-2', terminalId: 'tty-main-live-2', title: null, stateStartedAt: now }
+    ]
     const host = mockHost({
       capabilities,
       results: {
@@ -861,11 +880,7 @@ test('historical completed main dispatch in same run never overwrites live agent
         'workspace.readContext': context(mainWs.id),
         'agents.list': (input: { workspaceId?: string }) => {
           const id = asRecord(input).workspaceId
-          if (!id || id === mainWs.id) {
-            return {
-              agents: [{ agent: 'antigravity', state: 'working', sessionId: 'main-live-2', terminalId: 'tty-main-live-2', title: null, stateStartedAt: now }]
-            }
-          }
+          if (!id || id === mainWs.id) return { agents: liveMainAgents }
           return { agents: [] }
         },
         'terminal.list': { terminals: [{ id: 'tty-main-live-2' }], truncated: false },
@@ -901,7 +916,7 @@ test('historical completed main dispatch in same run never overwrites live agent
                 agentTerminalHandle: 'tty-old-main',
                 resource: { worktreeId: cliWorktree(mainWs).id, endpointIncarnation: 'structured:old-main-session' },
                 projection: {
-                  role: 'main',
+                  role: 'coordinator',
                   host: { id: local },
                   workspace: { id: cliWorktree(mainWs).id },
                   stage: { activity: 'done' },
@@ -933,6 +948,16 @@ test('historical completed main dispatch in same run never overwrites live agent
       const all = await worker.request('swarm.selectRun', { runId: null }, caller)
       await checkLiveMain(all)
       assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'tty-main-live-2' }, { terminalId: 'tty-main-live-2' }])
+
+      liveMainAgents = []
+      const offline = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(offline.members.some((m) => m.role === 'main'), false)
+      assert.deepEqual(attachedMainMembers(offline), [])
+      const offlineRoster = normalizedRoster(offline)
+      const offlineCodex = offlineRoster.find((m) => m.engine === 'codex')
+      assert.ok(offlineCodex, 'historical codex coordinator dispatch remains in roster for history queries')
+      assert.equal(offlineCodex.retired, true, 'offline historical coordinator must be retired, not attached')
+      assert.equal(offlineRoster.some((m) => m.role === 'main' && !m.retired), false)
     } finally {
       await worker.deactivate()
     }

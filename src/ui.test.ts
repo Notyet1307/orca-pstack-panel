@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { parseMetrics, readEvidence } from './evidence.ts'
 import {
+  attachedMainMembers,
   chronologicalBoard,
   initialUiState,
   normalizedRoster,
@@ -19,6 +20,7 @@ import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
   buildCausalChain,
   buildProgressLedger,
+  describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
   formatClock,
@@ -28,6 +30,7 @@ import {
   formatSliceStageSummary,
   headerStatus,
   isReadOnlyMainSlice,
+  isSliceVerifiedPass,
   isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
@@ -39,9 +42,11 @@ import {
   preferNonMainSlice,
   resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   sliceReviewHistory,
   sliceStatus,
-  taskStateBadge
+  taskStateBadge,
+  verifyBadgeTone
 } from './swarm-ui.ts'
 import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
@@ -1796,5 +1801,96 @@ test('read-only main never steals focus, historical fail rounds omit bogus excer
     jumpBoardBtn.click()
     assert.equal(ctx.boardQuery, '')
     assert.equal(ctx.boardKindFilter, 'all')
+  })
+})
+
+test('shared attachment and dual-pass truth: offline coordinator shows unattached everywhere and board review posts invalidate stale HEAD green', () => {
+  const now = Date.UTC(2026, 11, 15, 10, 0, 0)
+  const mainSlice = mkSlice({
+    key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+
+  const offlineMainSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-1', label: 'Offline Main Run', at: now - 10_000, retired: false }],
+    selectedRun: 'r-1',
+    slices: [mainSlice],
+    members: [],
+    roster: [
+      { key: 'old-main-codex', slice: 's-main', label: 'main', role: 'main', engine: 'codex', model: 'gpt-6', state: 'done', since: now - 10_000, retired: false, jump: 'workspace' }
+    ]
+  }
+  assert.deepEqual(attachedMainMembers(offlineMainSnap), [])
+  const offlineRoster = normalizedRoster(offlineMainSnap)
+  assert.equal(offlineRoster.find((m) => m.key === 'old-main-codex')?.retired, true)
+
+  withStubDocument(() => {
+    const progressCtx = makeStubCtx(offlineMainSnap)
+    renderProgress(progressCtx)
+    assert.match(progressCtx.contentEl.textContent ?? '', /主控会话未附着/)
+    assert.doesNotMatch(progressCtx.contentEl.textContent ?? '', /主管 · codex/)
+
+    const membersHost = new StubDomNode('div')
+    renderMemberLists(makeStubCtx(offlineMainSnap), membersHost as unknown as HTMLElement, offlineRoster, [])
+    const mainRootText = membersHost.childNodes[0]!.childNodes[0]!.textContent
+    assert.match(mainRootText, /主控会话未附着/)
+    assert.doesNotMatch(mainRootText, /codex/)
+  })
+
+  const dualPassSlice = mkSlice({
+    key: 's-1', label: 'issue-12', head: '00000001', tier: 'L2', stage: 3,
+    verify: 'pass', crossReview: 'pass', receiptHead: '00000001', verifyHead: '00000001', runScope: 'current'
+  })
+  const staleSlice = mkSlice({
+    key: 's-1', label: 'issue-12', head: 'abcdef01', tier: 'L2', stage: 3,
+    verify: 'stale', crossReview: 'stale', receiptHead: '00000001', verifyHead: '00000001', runScope: 'current'
+  })
+  const reviewPost: BoardPost = {
+    ...postFields, id: 'p-pass', kind: 'review', round: 1, sliceKey: 's-1', head: '00000001',
+    at: now - 5_000, type: 'VERIFIED', subject: '终审已通过', body: 'codex · gpt-6',
+    from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'PASS'
+  }
+  const passSnap: Snapshot = {
+    ...emptySnapshot(), availability: 'ready', at: now, slices: [dualPassSlice], board: [reviewPost]
+  }
+  const staleSnap: Snapshot = {
+    ...emptySnapshot(), availability: 'ready', at: now + 5_000, slices: [staleSlice], board: [reviewPost]
+  }
+
+  assert.equal(isSliceVerifiedPass(dualPassSlice), true)
+  assert.equal(verifyBadgeTone(dualPassSlice), 'pass')
+  assert.equal(reviewBadgeTone(dualPassSlice), 'pass')
+  assert.equal(describeBoardReviewPost(passSnap, reviewPost)?.tone, 'pass')
+
+  assert.equal(isSliceVerifiedPass(staleSlice), false)
+  assert.equal(describeBoardReviewPost(staleSnap, reviewPost)?.tone, 'warn')
+  assert.equal(describeBoardReviewPost(staleSnap, reviewPost)?.label, '旧 HEAD 曾通过')
+
+  const singlePassSlice = mkSlice({
+    key: 's-2', label: 'issue-single', head: 'abcdef01', verify: 'pass', crossReview: 'fail', failures: 1
+  })
+  assert.equal(verifyBadgeTone(singlePassSlice), 'neutral')
+  assert.equal(reviewBadgeTone(singlePassSlice), 'danger')
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(passSnap, { boardHandoffMode: 'all' })
+    renderBoard(ctx)
+    let nodes = walk(ctx.contentEl as unknown as StubDomNode)
+    assert.ok(nodes.some((n) => n.className.includes('post-status-glyph') && n.className.includes('is-pass')))
+
+    ctx.snapshot = staleSnap
+    renderBoard(ctx)
+    nodes = walk(ctx.contentEl as unknown as StubDomNode)
+    assert.equal(
+      nodes.some((n) => n.className.includes('is-pass')),
+      false,
+      'stale HEAD review post on board must invalidate cached green glyph and pill'
+    )
+    assert.ok(nodes.some((n) => n.className.includes('post-status-glyph') && n.className.includes('is-warn')))
+    assert.match(ctx.contentEl.textContent ?? '', /旧 HEAD 曾通过/)
   })
 })

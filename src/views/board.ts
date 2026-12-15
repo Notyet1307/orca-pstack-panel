@@ -7,7 +7,7 @@ import {
   appendSourceTokens,
   BOARD_KINDS,
   classifyPostKind,
-  describeReviewState,
+  describeBoardReviewPost,
   disambiguateMemberLabels,
   formatClock,
   formatHandleLabel,
@@ -267,17 +267,7 @@ function renderPostContent(
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
   const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
 
-  const reviewDesc = (post.kind === 'review' || post.kind === 'unlock')
-    ? describeReviewState({
-        status: post.type,
-        verdict: post.outcome,
-        reasonCode: post.reasonCode,
-        round: post.round,
-        head: post.head,
-        tamperKind: post.tamperKind,
-        unlock: post.unlock
-      })
-    : null
+  const reviewDesc = describeBoardReviewPost(ctx.snapshot, post)
   const out = reviewDesc ? null : formatOutcome(post.outcome, post)
   const postTone: SemanticTone = reviewDesc
     ? reviewDesc.tone
@@ -362,11 +352,13 @@ function renderPostContent(
 }
 
 function postRenderSignature(
+  snapshot: SwarmViewContext['snapshot'],
   post: BoardPost,
   fromLabel: string,
   toLabel: string,
   expanded: boolean
 ): string {
+  const reviewDesc = describeBoardReviewPost(snapshot, post)
   return JSON.stringify([
     post.id,
     post.at,
@@ -382,6 +374,7 @@ function postRenderSignature(
     post.truncated,
     post.tamperKind,
     post.unlock,
+    reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
     fromLabel,
     toLabel,
     expanded
@@ -779,7 +772,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
     const expanded = ctx.expandedPosts.has(post.id)
-    const sig = postRenderSignature(post, fromLabel, toLabel, expanded)
+    const sig = postRenderSignature(ctx.snapshot, post, fromLabel, toLabel, expanded)
     const cached = mount.postCache.get(post.id)
     if (cached && cached.sig === sig) {
       desiredEls.push(cached.el)

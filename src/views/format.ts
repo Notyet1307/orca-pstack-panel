@@ -899,6 +899,40 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
   }
 }
 
+export function isSliceVerifiedPass(slice: Slice): boolean {
+  return slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+}
+
+export function verifyBadgeTone(slice: Slice): SemanticTone {
+  const raw = assessmentTone(slice.verify)
+  return raw === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : raw
+}
+
+export function reviewBadgeTone(slice: Slice): SemanticTone {
+  const judgment = resolveSliceReviewJudgment(slice)
+  return judgment.tone === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : judgment.tone
+}
+
+export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): ReviewStateDescription | null {
+  if (post.kind !== 'review' && post.kind !== 'unlock') return null
+  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  const desc = describeReviewState({
+    status: post.type,
+    verdict: post.outcome,
+    reasonCode: post.reasonCode,
+    round: post.round,
+    head: post.head,
+    currentHead: slice?.head ?? null,
+    currentAssessment: slice?.crossReview ?? null,
+    tamperKind: post.tamperKind,
+    unlock: post.unlock,
+    unlockLimit: slice?.unlockLimit ?? null
+  })
+  const bothPass = slice ? isSliceVerifiedPass(slice) : false
+  const tone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
+  return tone === desc.tone ? desc : { ...desc, tone }
+}
+
 export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
   if (isReadOnlyMainSlice(slice)) {

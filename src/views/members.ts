@@ -1,12 +1,11 @@
 import { element } from '../frame.ts'
-import { displayHandle, normalizedRoster } from '../graph-state.ts'
+import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
-  assessmentTone,
   clipPathLine,
   disambiguateMemberLabels,
   EVENT_LABELS,
@@ -16,16 +15,19 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  isSliceVerifiedPass,
   isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
   newestBoard,
   postReference,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   ROLE_LABELS,
   sliceName,
   sliceStatus,
   statusGlyphForTone,
+  verifyBadgeTone,
   visibleSlices
 } from './format.ts'
 import type { SemanticTone } from './format.ts'
@@ -232,7 +234,8 @@ function renderMainRootCard(
 
   const info = mainSlice ? sliceStatus(mainSlice) : { label: '只读协调', tone: 'idle' as const }
   const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
-  const attachedMain = mainMembers.find((m) => !isUnattachedMainMember(m)) ?? null
+  const attachedKeys = new Set(attachedMainMembers(ctx.snapshot).map((m) => m.key))
+  const attachedMain = mainMembers.find((m) => attachedKeys.has(m.key)) ?? null
   const headTone: SemanticTone = attachedMain?.state === 'working'
     ? 'active'
     : attachedMain?.state === 'blocked'
@@ -272,9 +275,9 @@ function renderMainRootCard(
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
     metaRow.append(
       document.createTextNode('验证 '),
-      element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${assessmentTone(mainSlice.verify)}`),
+      element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${verifyBadgeTone(mainSlice)}`),
       document.createTextNode(' · 终审 '),
-      element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+      element('span', judgment.badgeLabel, `sb-badge is-${reviewBadgeTone(mainSlice)}`)
     )
   }
 
@@ -321,7 +324,7 @@ function renderWorktreeCard(
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
   const isCircuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
     (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
-  const verifiedPass = slice.verify === 'pass' && judgment.kind === 'pass'
+  const verifiedPass = isSliceVerifiedPass(slice)
   const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
 
   const head = element('div', undefined, 'worktree-card-head')
@@ -354,9 +357,9 @@ function renderWorktreeCard(
     }
     metaRow.append(
       document.createTextNode(' · 验证 '),
-      element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${assessmentTone(slice.verify)}`),
+      element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${verifyBadgeTone(slice)}`),
       document.createTextNode(' · 终审 '),
-      element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
+      element('span', judgment.badgeLabel, `sb-badge is-${reviewBadgeTone(slice)}`)
     )
     if (isCircuit) {
       metaRow.append(document.createTextNode(' · '), element('span', '已熔断', 'sb-badge is-danger'))
@@ -427,14 +430,18 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   const retiredMembers = sortMembers(roster.filter((m) => m.retired && matchesMember(m)))
 
   const assignedKeys = new Set<string>()
+  const attachedMainKeys = new Set(attachedMainMembers(ctx.snapshot).map((m) => m.key))
   const mainMembers = activeMembers.filter((m) =>
-    m.role === 'main' || (mainSlice !== null && m.slice === mainSlice.key)
+    attachedMainKeys.has(m.key) || (m.role !== 'main' && mainSlice !== null && m.slice === mainSlice.key)
   )
   const mainMatchesNeedle = !needle ||
     `${mainSlice?.label ?? 'main'} 主控 只读协调 ${mainSlice?.head ?? ''}`.toLowerCase().includes(needle)
   const showMainRoot = Boolean((mainSlice || mainMembers.length) && (mainMatchesNeedle || mainMembers.length > 0))
   if (showMainRoot) {
     for (const m of mainMembers) assignedKeys.add(m.key)
+    for (const m of activeMembers) {
+      if (m.role === 'main' && !attachedMainKeys.has(m.key)) assignedKeys.add(m.key)
+    }
   }
 
   const childCards: HTMLElement[] = []

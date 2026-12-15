@@ -6,6 +6,7 @@ import type { SwarmSurfaceId } from './views/surface.ts'
 export {
   assessmentTone,
   clipPathLine,
+  describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
   formatClock,
@@ -16,6 +17,7 @@ export {
   formatSliceStageSummary,
   headerStatus,
   isReadOnlyMainSlice,
+  isSliceVerifiedPass,
   isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
@@ -29,9 +31,11 @@ export {
   resolveEffectiveTaskState,
   resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   sliceReviewHistory,
   sliceStatus,
-  taskStateBadge
+  taskStateBadge,
+  verifyBadgeTone
 } from './views/format.ts'
 export type {
   MemberStatusTone,

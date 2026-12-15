@@ -6,7 +6,6 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
-  assessmentTone,
   formatClock,
   formatDecision,
   formatEngineModel,
@@ -23,9 +22,11 @@ import {
   resolveEffectiveTaskState,
   resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
+  reviewBadgeTone,
   sliceName,
   sliceReviewHistory,
   sliceStatus,
+  verifyBadgeTone,
   visibleSlices
 } from './format.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
@@ -198,7 +199,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
 
     if (!readOnly) {
       renderDetailRow(dl, '本地验证', (dd) => {
-        const vTone = assessmentTone(slice.verify)
+        const vTone = verifyBadgeTone(slice)
         const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
         pill.dataset.tone = vTone
         dd.append(pill)
@@ -208,8 +209,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
       })
 
       renderDetailRow(dl, '独立终审', (dd) => {
-        const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
-        pill.dataset.tone = judgment.tone
+        const rTone = reviewBadgeTone(slice)
+        const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+        pill.dataset.tone = rTone
         dd.append(pill)
         if (judgment.kind === 'stale' && slice.receiptHead) {
           dd.append(
@@ -457,7 +459,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
 
   if (!readOnly) {
     renderDetailRow(dl, '本地验证', (dd) => {
-      const vTone = assessmentTone(slice.verify)
+      const vTone = verifyBadgeTone(slice)
       const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
       pill.dataset.tone = vTone
       dd.append(pill)
@@ -465,8 +467,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     })
 
     renderDetailRow(dl, '独立终审', (dd) => {
-      const pill = element('span', judgment.badgeLabel, `sb-badge is-${judgment.tone}`)
-      pill.dataset.tone = judgment.tone
+      const rTone = reviewBadgeTone(slice)
+      const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+      pill.dataset.tone = rTone
       dd.append(pill)
       if (judgment.note) {
         dd.append(element('p', judgment.note, 'inspector-note'))

@@ -589,12 +589,11 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             member.jump = jump.terminalId ? 'terminal' : 'workspace'
             nextJumps.set(key, jump)
           }
-          const hasLiveMain = row.slice.main && row.members.some((entry) => entry.live && entry.member.role === 'main')
           const rowMembers = visibleRun && row.slice.runScope !== 'current'
             ? (row.slice.main ? row.members.filter((entry) => entry.live && entry.member.role === 'main') : [])
-            : hasLiveMain
+            : row.slice.main
               ? row.members.filter((entry) => entry.live || entry.member.role !== 'main')
-              : row.members.filter((entry) => !(row.slice.main && !entry.live && entry.member.role === 'main' && entry.member.state === 'done'))
+              : row.members
           for (const { member, jump, rosterKey: matchedKey } of rowMembers) {
             if (next.members.length >= 120) break
             const aligned = matchedKey && liveRoster.has(matchedKey) ? matchedKey : member.key
