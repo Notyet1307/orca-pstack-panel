@@ -1207,7 +1207,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   const sliceByKey = new Map(currentSlices.map((s) => [s.key, s]))
   const resolveSliceForMember = (member: RosterMember | null | undefined): Slice | null => {
     if (!member?.slice) return null
-    return sliceByKey.get(member.slice) ?? snapshot.slices.find((s) => s.key === member.slice) ?? null
+    const inVisible = sliceByKey.get(member.slice)
+    if (inVisible) return inVisible
+    return snapshot.selectedRun ? null : (snapshot.slices.find((s) => s.key === member.slice) ?? null)
   }
   const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
     if (!task) return { member: null, slice: null }
@@ -1283,9 +1285,13 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (!isRetiredRun && (workingMembers.length > 0 || activeTasks.length > 0 || activeSlices.length > 0)) {
     const activeTask = activeTasks[0] ?? null
     const activeOwner = resolveOwnerForTask(activeTask)
+    const workingChildSlice = workingMembers
+      .map((m) => resolveSliceForMember(m))
+      .find((s): s is Slice => Boolean(s && !isReadOnlyMainSlice(s))) ?? null
+    const fallbackChildSlice = activeSlices[0] ?? currentSlices.find((s) => !isReadOnlyMainSlice(s)) ?? null
     const primarySlice = activeTask
       ? activeOwner.slice
-      : (resolveSliceForMember(workingMembers[0]) ?? activeSlices[0] ?? null)
+      : (workingChildSlice ?? fallbackChildSlice ?? resolveSliceForMember(workingMembers[0]) ?? null)
     const latestPost = posts[0] ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`
@@ -1294,9 +1300,11 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         : primarySlice?.label ?? '推进中'
     const body = activeTask
       ? `正在推进：${activeTask.title}`
-      : primarySlice
+      : primarySlice && !isReadOnlyMainSlice(primarySlice)
         ? `${primarySlice.label} 当前处于${primarySlice.stage !== null ? STAGE_LABELS[primarySlice.stage] : '活跃阶段'}。`
-        : '成员正在处理当前运行任务。'
+        : primarySlice && isReadOnlyMainSlice(primarySlice)
+          ? '主控会话正在协调推进，暂无子工作树在运行。'
+          : '成员正在处理当前运行任务。'
     const sourceLine = latestPost
       ? [postReference(latestPost), formatClock(latestPost.at, now)].filter(Boolean).join(' · ')
       : snapshot.at !== null

@@ -837,3 +837,103 @@ test('main emits live agents.list coordinator across selected runs without leaki
       await worker.deactivate()
     }
   }))
+
+test('historical completed main dispatch in same run never overwrites live agents.list coordinator or terminal jump', () =>
+  fixture(async (home, alpha) => {
+    const child = join(home, 'issue-12b')
+    const gitdir = join(alpha, '.git/worktrees/issue-12b')
+    await mkdir(join(child, '.audit'), { recursive: true })
+    await mkdir(gitdir, { recursive: true })
+    await writeFile(join(child, '.git'), `gitdir: ${gitdir}\n`)
+    await writeFile(join(gitdir, 'gitdir'), `${join(child, '.git')}\n`)
+    await writeFile(join(gitdir, 'HEAD'), head + '\n')
+    await writeFile(join(gitdir, 'commondir'), '../..\n')
+    const repo = project('p2', alpha, 'alpha')
+    const mainWs = workspace('identity:wt2:local:main-2', repo)
+    const childWs = { ...workspace('identity:wt2:local:child-2', repo), name: 'issue-12b', path: child, branch: 'issue-12b' }
+    const runId = 'run_with_old_main'
+    const now = Date.now()
+    const host = mockHost({
+      capabilities,
+      results: {
+        'project.list': { projects: [repo], truncated: false },
+        'workspace.list': { workspaces: [mainWs, childWs], truncated: false },
+        'workspace.readContext': context(mainWs.id),
+        'agents.list': (input: { workspaceId?: string }) => {
+          const id = asRecord(input).workspaceId
+          if (!id || id === mainWs.id) {
+            return {
+              agents: [{ agent: 'antigravity', state: 'working', sessionId: 'main-live-2', terminalId: 'tty-main-live-2', title: null, stateStartedAt: now }]
+            }
+          }
+          return { agents: [] }
+        },
+        'terminal.list': { terminals: [{ id: 'tty-main-live-2' }], truncated: false },
+        'terminal.focus': { focused: true },
+        'statusBar.update': { ok: true }
+      }
+    })
+    let stopWorker: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => {
+        stopWorker = activateWorker(api, {
+          home,
+          watch: async () => {},
+          cli: async (query) => {
+            if (query.kind === 'trees') {
+              return reply([
+                { ...cliWorktree(mainWs), isMainWorktree: true },
+                { ...cliWorktree(childWs), isMainWorktree: false, displayName: 'issue-12b' }
+              ])
+            }
+            if (query.kind === 'runs') return { runs: [{ id: runId, objective: 'Old Main Run', createdAt: now }] }
+            if (query.kind === 'run') return { run: { id: runId, objective: 'Old Main Run' } }
+            if (query.kind === 'tasks') return { runId, tasks: [{ id: 'task_old_main', title: 'Coordinator prep', status: 'done' }] }
+            if (query.kind === 'gates') return { runId, gates: [] }
+            if (query.kind === 'inbox') return { messages: [] }
+            return {
+              scope: { source: 'all' },
+              workers: [{
+                runId,
+                dispatchId: 'ctx_old_main',
+                taskId: 'task_old_main',
+                dispatchStatus: 'completed',
+                agentTerminalHandle: 'tty-old-main',
+                resource: { worktreeId: cliWorktree(mainWs).id, endpointIncarnation: 'structured:old-main-session' },
+                projection: {
+                  role: 'main',
+                  host: { id: local },
+                  workspace: { id: cliWorktree(mainWs).id },
+                  stage: { activity: 'done' },
+                  provider: { id: 'codex', model: 'gpt-6' }
+                }
+              }],
+              page: { total: 1 }
+            }
+          }
+        })
+      },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const selected = await worker.request('swarm.refresh', undefined, caller)
+      const checkLiveMain = async (snap: Snapshot) => {
+        const merged = normalizedRoster(snap)
+        const activeMain = merged.find((m) => m.role === 'main' && !m.retired)
+        assert.ok(activeMain, 'live antigravity main must stay active')
+        assert.equal(activeMain.engine, 'antigravity')
+        assert.equal(activeMain.state, 'working')
+        assert.equal(activeMain.jump, 'terminal')
+        assert.equal(
+          (await worker.request('swarm.focus', { revision: snap.revision, key: activeMain.key }, caller)).result,
+          'terminal'
+        )
+      }
+      await checkLiveMain(selected)
+      const all = await worker.request('swarm.selectRun', { runId: null }, caller)
+      await checkLiveMain(all)
+      assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'tty-main-live-2' }, { terminalId: 'tty-main-live-2' }])
+    } finally {
+      await worker.deactivate()
+    }
+  }))

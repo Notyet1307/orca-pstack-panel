@@ -1688,3 +1688,113 @@ test('Progress Ledger groups active/passed/archived tiers, enforces strict green
     assert.doesNotMatch(text, /issue-12-old/, 'archived tier must stay collapsed by default')
   })
 })
+
+test('read-only main never steals focus, historical fail rounds omit bogus excerpts, verify chip requires dual-pass for green, and archived slices avoid fake reported label', () => {
+  const now = Date.UTC(2026, 11, 15, 9, 45, 0)
+  const mainSlice = mkSlice({
+    key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+  const childSlice = mkSlice({
+    key: 's-child', label: 'issue-12-child', main: false, head: '2222bbbb', tier: 'L2', stage: 2,
+    verify: 'pass', crossReview: 'fail', failures: 2, runScope: 'current',
+    lastRound: { round: 2, head: '2222bbbb', status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: now - 1000 },
+    verifySummary: { name: 'verify.sh', exitCode: 0, durationMs: 30, head: '2222bbbb' },
+    blockingFindings: ['真实阻塞：缺少边界断言']
+  })
+  const emptyArchivedSlice = mkSlice({
+    key: 's-empty-arch', label: 'issue-old-empty', main: false, head: '3333cccc', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', failures: 0, runScope: 'current'
+  })
+
+  const activeMainSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    runs: [{ id: 'r-1', label: 'Active Main Run', at: now - 30_000, retired: false }],
+    selectedRun: 'r-1',
+    slices: [
+      mainSlice,
+      { ...childSlice, verify: 'unknown', crossReview: 'unknown', failures: 0, lastRound: null, blockingFindings: [] }
+    ],
+    members: [
+      { key: 'live-main', slice: 's-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now - 10_000, jump: 'terminal' }
+    ],
+    roster: [
+      { key: 'm-child', slice: 's-child', label: 'issue-12-child', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'done', since: now - 20_000, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-1', title: 'Child work', summary: 'Done', state: 'done', members: ['m-child'], dependsOn: [], at: now - 20_000, completedAt: now - 5_000 }
+    ]
+  }
+
+  for (const snap of [activeMainSnap, { ...activeMainSnap, selectedRun: null }]) {
+    const sit = pickPrimarySituation(snap, now)
+    assert.equal(sit.slice?.key, 's-child', 'child worktree must take focus over working read-only main')
+    assert.doesNotMatch(sit.body, /main 当前处于活跃阶段/)
+    withStubDocument(() => {
+      const insp = new StubDomNode('aside')
+      renderCanvasInspector(makeStubCtx(snap), insp as unknown as HTMLElement, null, null)
+      assert.match(insp.textContent, /issue-12-child/)
+      if (snap.selectedRun === null) {
+        const manualInsp = new StubDomNode('aside')
+        renderCanvasInspector(makeStubCtx(snap, { inspectorSliceKey: 's-main' }), manualInsp as unknown as HTMLElement, null, null)
+        assert.match(manualInsp.textContent, /只读协调/)
+      }
+    })
+  }
+
+  const reviewSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    slices: [mainSlice, childSlice, emptyArchivedSlice],
+    board: [
+      { ...postFields, id: 'p-r1', kind: 'review', round: 1, sliceKey: 's-child', head: '1111aaaa', at: now - 20_000, type: 'REJECTED', subject: '终审未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+      { ...postFields, id: 'p-r2', kind: 'review', round: 2, sliceKey: 's-child', head: '2222bbbb', at: now - 1_000, type: 'REJECTED', subject: '终审未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+      { ...postFields, id: 'p-inbox', kind: 'inbox', sequence: 1, sliceKey: 's-child', head: null, at: now - 10_000, type: 'worker_done', subject: 'Done', body: 'Finished', from: '@implementer', to: '@main', member: 'm-child', recipient: null, taskId: null, dispatchId: null, outcome: 'succeeded' }
+    ],
+    roster: [
+      { key: 'm-child', slice: 's-child', label: 'issue-12-child', role: 'implementer', engine: 'codex', model: 'gpt-6', state: 'working', since: now - 30_000, retired: false, jump: null }
+    ],
+    timeline: [
+      { slice: 's-child', at: now - 15_000, kind: 'verify-pass', head: '2222bbbb', round: null },
+      { slice: 's-child', at: now - 25_000, kind: 'review-fail', head: '00009999', round: 0 }
+    ]
+  }
+
+  const chain = buildCausalChain(reviewSnap, childSlice, normalizedRoster(reviewSnap))
+  const r2Node = chain.find((c) => c.id === 'post:p-r2')
+  const r1Node = chain.find((c) => c.id === 'post:p-r1')
+  const r0Node = chain.find((c) => c.kind === 'review' && c.head === '00009999')
+  const verifyNode = chain.find((c) => c.kind === 'verify')
+  assert.equal(r2Node?.blockingExcerpt, '真实阻塞：缺少边界断言')
+  assert.equal(r1Node?.blockingExcerpt, null, 'R1 review post must not treat engine/model body as BLOCKING excerpt')
+  assert.equal(r0Node?.blockingExcerpt, null, 'historical timeline review-fail must not reuse latest blockingFindings')
+  assert.equal(verifyNode?.tone, 'neutral', 'verify-pass causal dot must not be green while cross-review failed')
+
+  withStubDocument(() => {
+    const ctx = makeStubCtx(reviewSnap, {
+      archivedProgressExpanded: true,
+      boardQuery: 'stale-query',
+      boardKindFilter: 'verify'
+    })
+    ctx.expandedProgressChains.add('s-child')
+    renderProgress(ctx)
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const allNodes = walk(ctx.contentEl as unknown as StubDomNode)
+    const greenProofChips = allNodes.filter((n) => n.className.includes('proof-chip') && n.className.includes('is-pass'))
+    assert.equal(greenProofChips.length, 0, 'verify chip must not be green while cross-review failed')
+
+    const archivedRow = allNodes.find((n) => n.dataset.sliceKey === 's-empty-arch' && n.className.includes('progress-row-passed'))
+    assert.ok(archivedRow, 'expanded archived slice row must exist')
+    assert.match(archivedRow.textContent, /已归档/)
+    assert.doesNotMatch(archivedRow.textContent, /已回报/)
+
+    const jumpBoardBtn = allNodes.find((n) => n.tagName.toLowerCase() === 'button' && n.textContent === '转到交接记录')
+    assert.ok(jumpBoardBtn, 'jump to board button must exist')
+    jumpBoardBtn.click()
+    assert.equal(ctx.boardQuery, '')
+    assert.equal(ctx.boardKindFilter, 'all')
+  })
+})

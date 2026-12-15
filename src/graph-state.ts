@@ -56,55 +56,32 @@ export function chronologicalBoard(snapshot: Snapshot) {
 
 function isLiveMainMember(member: Member): boolean {
   if (member.role !== 'main') return false
+  if (member.state === 'done') return false
   return Boolean(member.engine || member.model || member.state !== 'unknown' || member.jump === 'terminal')
 }
 
-function mergeLiveMainIntoRoster(
-  byKey: Map<string, RosterMember>,
-  member: Member,
-  sliceNames: Map<string, string>
-) {
-  const label = sliceNames.get(member.slice) ?? 'main'
-  const existingByKey = byKey.get(member.key)
-  if (existingByKey) {
-    byKey.set(member.key, {
-      ...existingByKey,
-      slice: member.slice || existingByKey.slice,
-      label: existingByKey.label || label,
-      role: 'main',
-      engine: member.engine ?? existingByKey.engine,
-      model: member.model ?? existingByKey.model,
-      state: member.state !== 'unknown' ? member.state : existingByKey.state,
-      since: member.since ?? existingByKey.since,
-      retired: false,
-      jump: member.jump === 'terminal' ? 'terminal' : (member.jump ?? existingByKey.jump)
-    })
-    return
+function mergeRosterIntoLive(existing: RosterMember, row: RosterMember): RosterMember {
+  const role: Role = existing.role === 'reviewer' || row.role === 'reviewer'
+    ? 'reviewer'
+    : existing.role !== 'member' && row.role === 'member'
+      ? existing.role
+      : row.role
+  const jump = existing.jump === 'terminal' || row.jump === 'terminal'
+    ? 'terminal'
+    : existing.jump ?? row.jump
+  const existingIsLive = !existing.retired && existing.state !== 'done'
+  return {
+    ...row,
+    slice: existing.slice || row.slice,
+    label: row.label || existing.label,
+    role,
+    engine: existingIsLive ? (existing.engine ?? row.engine) : (row.engine ?? existing.engine),
+    model: existingIsLive ? (existing.model ?? row.model) : (row.model ?? existing.model),
+    state: existing.state !== 'unknown' ? existing.state : row.state,
+    since: existing.since ?? row.since,
+    retired: existing.retired && row.retired,
+    jump
   }
-
-  const existingMain = [...byKey.values()].find((m) => m.role === 'main')
-  if (existingMain) {
-    const isSyntheticOrUnattached = existingMain.key === 'synthetic:coordinator' ||
-      (!existingMain.engine && !existingMain.model && existingMain.state === 'unknown')
-    if (isSyntheticOrUnattached) {
-      byKey.delete(existingMain.key)
-      byKey.set(member.key, { ...member, label, retired: false })
-    } else {
-      byKey.set(existingMain.key, {
-        ...existingMain,
-        slice: existingMain.slice || member.slice,
-        engine: member.engine ?? existingMain.engine,
-        model: member.model ?? existingMain.model,
-        state: member.state !== 'unknown' ? member.state : existingMain.state,
-        since: member.since ?? existingMain.since,
-        retired: false,
-        jump: member.jump === 'terminal' ? 'terminal' : (existingMain.jump ?? member.jump)
-      })
-    }
-    return
-  }
-
-  byKey.set(member.key, { ...member, label, retired: false })
 }
 
 export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
@@ -114,10 +91,26 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
   const byKey = new Map<string, RosterMember>()
 
   if (snapshot.selectedRun) {
-    for (const row of snapshot.roster) byKey.set(row.key, row)
-    for (const member of snapshot.members) {
-      if (isLiveMainMember(member)) {
-        mergeLiveMainIntoRoster(byKey, member, sliceNames)
+    const liveMains = snapshot.members.filter(isLiveMainMember)
+    for (const member of liveMains) {
+      byKey.set(member.key, {
+        ...member,
+        label: sliceNames.get(member.slice) ?? 'main',
+        retired: false
+      })
+    }
+    const hasLiveMain = liveMains.length > 0
+    for (const row of snapshot.roster) {
+      const existing = byKey.get(row.key)
+      if (existing) {
+        byKey.set(row.key, mergeRosterIntoLive(existing, row))
+      } else if (hasLiveMain && row.role === 'main') {
+        const isSyntheticOrUnattached = row.key === 'synthetic:coordinator' ||
+          (!row.engine && !row.model && row.state === 'unknown')
+        if (isSyntheticOrUnattached) continue
+        byKey.set(row.key, row.state === 'done' || row.retired ? { ...row, retired: true } : row)
+      } else {
+        byKey.set(row.key, row)
       }
     }
     const hasMain = [...byKey.values()].some((m) => m.role === 'main')
@@ -147,27 +140,13 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
       retired: false
     })
   }
+  const hasLiveMain = [...byKey.values()].some((m) => isLiveMainMember(m))
   for (const row of snapshot.roster) {
     const existing = byKey.get(row.key)
     if (existing) {
-      const role: Role = existing.role === 'reviewer' || row.role === 'reviewer'
-        ? 'reviewer'
-        : existing.role !== 'member' && row.role === 'member'
-          ? existing.role
-          : row.role
-      const jump = existing.jump === 'terminal' || row.jump === 'terminal'
-        ? 'terminal'
-        : existing.jump ?? row.jump
-      byKey.set(row.key, {
-        ...row,
-        role,
-        engine: row.engine ?? existing.engine,
-        model: row.model ?? existing.model,
-        state: existing.state !== 'unknown' ? existing.state : row.state,
-        since: row.since ?? existing.since,
-        retired: existing.retired && row.retired,
-        jump
-      })
+      byKey.set(row.key, mergeRosterIntoLive(existing, row))
+    } else if (hasLiveMain && row.role === 'main' && (row.state === 'done' || row.retired)) {
+      byKey.set(row.key, { ...row, retired: true })
     } else {
       byKey.set(row.key, row)
     }

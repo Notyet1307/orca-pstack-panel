@@ -62,6 +62,7 @@ export type ProgressItem = {
   glyph: string
   verifiedPass: boolean
   reportedOnly: boolean
+  hasReportedEvidence: boolean
   summaryLine: string
   latestAt: number | null
   members: RosterMember[]
@@ -136,12 +137,27 @@ function foldAdjacentCommits(items: CausalChainItem[]): CausalChainItem[] {
   return out
 }
 
+function boundBlockingExcerpt(
+  slice: Slice,
+  round: number | null,
+  head: string | null,
+  isLatest: boolean
+): string | null {
+  if (!isLatest || !slice.blockingFindings.length) return null
+  if (slice.head && head && head !== slice.head) return null
+  if (slice.lastRound?.round !== null && slice.lastRound?.round !== undefined && round !== null && round !== slice.lastRound.round) {
+    return null
+  }
+  return clipPathLine(slice.blockingFindings[0], 120)
+}
+
 export function buildCausalChain(
   snapshot: Snapshot,
   slice: Slice,
   roster: readonly RosterMember[]
 ): CausalChainItem[] {
   const memberLabels = disambiguateMemberLabels(roster)
+  const bothPass = slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
   const sliceMembers = roster.filter((m) =>
     m.slice === slice.key || (slice.main && m.role === 'main' && !m.slice)
   )
@@ -196,25 +212,23 @@ export function buildCausalChain(
       }
       const isFail = desc.countsForBreaker || post.outcome?.toUpperCase() === 'FAIL'
       const blockingExcerpt = isFail
-        ? (
-          (post.id === latestReviewPostId && slice.blockingFindings[0]) ||
-          (post.body && !desc.detail.includes(post.body) ? clipPathLine(post.body, 120) : null)
-        )
+        ? boundBlockingExcerpt(slice, post.round, post.head, post.id === latestReviewPostId)
         : null
       const tag = post.kind === 'unlock'
         ? '熔断解锁'
         : post.round !== null
           ? `终审 R${post.round} · ${desc.label}`
           : desc.label
+      const reviewTone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
       raw.push({
         id: `post:${post.id}`,
         kind: post.kind === 'unlock' ? 'unlock' : 'review',
         at: post.at,
-        tone: desc.tone,
+        tone: reviewTone,
         title: tag,
         meta: post.head,
         detail: clipPathLine(desc.detail, 110),
-        blockingExcerpt: blockingExcerpt ? clipPathLine(blockingExcerpt, 120) : null,
+        blockingExcerpt,
         head: post.head,
         post,
         commitCount: 0
@@ -280,7 +294,7 @@ export function buildCausalChain(
             slice.verifySummary.durationMs !== null ? `${slice.verifySummary.durationMs}ms` : null
           ].filter(Boolean).join(' · ')
         : null
-      const isCurrentPass = ev.kind === 'verify-pass' && slice.verify === 'pass' && (!ev.head || ev.head === slice.head)
+      const isCurrentPass = ev.kind === 'verify-pass' && bothPass && (!ev.head || ev.head === slice.head)
       raw.push({
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
         kind: 'verify',
@@ -299,7 +313,9 @@ export function buildCausalChain(
     if (ev.kind === 'review-start' || ev.kind === 'review-pass' || ev.kind === 'review-fail') {
       if (ev.round !== null && coveredReviews.has(`${ev.round}`)) return
       const isFail = ev.kind === 'review-fail'
-      const isCurrentPass = ev.kind === 'review-pass' && slice.crossReview === 'pass' && slice.verify === 'pass'
+      const isCurrentPass = ev.kind === 'review-pass' && bothPass && (!ev.head || ev.head === slice.head)
+      const isLatestFail = isFail && !latestReviewPostId &&
+        (slice.lastRound?.round === null || slice.lastRound?.round === undefined || ev.round === slice.lastRound.round)
       raw.push({
         id: `ev:${ev.kind}:${ev.round ?? idx}:${ev.at ?? idx}`,
         kind: 'review',
@@ -308,7 +324,7 @@ export function buildCausalChain(
         title: ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
         meta: ev.head,
         detail: null,
-        blockingExcerpt: isFail && slice.blockingFindings[0] ? clipPathLine(slice.blockingFindings[0], 120) : null,
+        blockingExcerpt: isFail ? boundBlockingExcerpt(slice, ev.round, ev.head, isLatestFail) : null,
         head: ev.head,
         post: null,
         commitCount: 0
@@ -316,7 +332,6 @@ export function buildCausalChain(
       return
     }
     if (ev.kind === 'pr' || ev.kind === 'ci-ready') {
-      const bothPass = slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
       raw.push({
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
         kind: 'milestone',
@@ -345,15 +360,16 @@ export function buildCausalChain(
       unlockLimit: slice.unlockLimit
     })
     const isFail = desc.countsForBreaker || slice.lastRound.verdict?.toUpperCase() === 'FAIL'
+    const roundTone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
     raw.push({
       id: `round:${slice.key}:${slice.lastRound.round ?? 'x'}:${slice.lastRound.status}`,
       kind: slice.lastRound.status.toUpperCase().startsWith('CIRCUIT_') ? 'unlock' : 'review',
       at: slice.lastRound.at,
-      tone: desc.tone,
+      tone: roundTone,
       title: slice.lastRound.round !== null ? `终审 R${slice.lastRound.round} · ${desc.label}` : desc.label,
       meta: slice.lastRound.head,
       detail: clipPathLine(desc.detail, 110),
-      blockingExcerpt: isFail && slice.blockingFindings[0] ? clipPathLine(slice.blockingFindings[0], 120) : null,
+      blockingExcerpt: isFail ? boundBlockingExcerpt(slice, slice.lastRound.round, slice.lastRound.head, true) : null,
       head: slice.lastRound.head,
       post: null,
       commitCount: 0
@@ -443,8 +459,18 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'blocked'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'blocked')
+    const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
     const allMembersRetired = members.length > 0 && members.every((m) => m.retired)
+    const sliceTaskIds = new Set(tasks.map((t) => t.id))
+    const hasWorkerDonePost = snapshot.board.some((p) =>
+      p.kind === 'inbox' &&
+      p.type.toLowerCase() === 'worker_done' &&
+      (p.sliceKey === slice.key ||
+        (p.taskId !== null && sliceTaskIds.has(p.taskId)) ||
+        (p.member !== null && nonMainKeys.has(p.member)))
+    )
+    const hasReportedEvidence = hasReportedTask || hasWorkerDonePost
     const chain = buildCausalChain(snapshot, slice, roster)
     const sliceEvents = snapshot.timeline.filter((ev) => ev.slice === slice.key)
     const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
@@ -494,6 +520,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       glyph: statusGlyphForTone(itemTone),
       verifiedPass,
       reportedOnly,
+      hasReportedEvidence,
       summaryLine: buildProgressSummary(slice, chain, tasks),
       latestAt,
       members,
@@ -538,7 +565,8 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     bar.append(headChip)
   }
 
-  const vTone = assessmentTone(slice.verify)
+  const rawVerifyTone = assessmentTone(slice.verify)
+  const vTone: SemanticTone = rawVerifyTone === 'pass' && !verifiedPass ? 'neutral' : rawVerifyTone
   const verifyParts = slice.verifySummary
     ? [
         slice.verifySummary.name || '验证',
@@ -551,8 +579,9 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   bar.append(verifyChip)
 
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
-  const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${judgment.tone}`)
-  reviewChip.dataset.tone = judgment.tone
+  const reviewTone: SemanticTone = judgment.tone === 'pass' && !verifiedPass ? 'neutral' : judgment.tone
+  const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewTone}`)
+  reviewChip.dataset.tone = reviewTone
   bar.append(reviewChip)
 
   const isCircuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
@@ -624,6 +653,8 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
       boardBtn.type = 'button'
       boardBtn.addEventListener('click', () => {
         ctx.boardHandoffMode = 'all'
+        ctx.boardQuery = ''
+        ctx.boardKindFilter = 'all'
         ctx.boardTaskFilter = post.taskId
           ? { id: post.taskId, label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? item.slice.label }
           : null
@@ -785,7 +816,11 @@ function renderCalmPassedRow(
   const name = element('strong', slice.label, 'progress-row-label')
   const statusText = verifiedPass
     ? `· 已验审 ${slice.head ?? ''}`.trim()
-    : '· 已回报'
+    : item.hasReportedEvidence
+      ? '· 已回报'
+      : item.tier === 'archived'
+        ? `· 已归档${slice.head ? ` ${slice.head}` : ''}`
+        : `· ${formatSliceStageSummary(slice)}`
   const statusEl = element('span', statusText, verifiedPass ? 'progress-row-status is-pass mono' : 'progress-row-status muted')
   left.append(glyph, name, statusEl)
 

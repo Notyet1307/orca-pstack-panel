@@ -287,22 +287,6 @@ function renderMainRootCard(
     inspectBtn.dataset.action = 'worktree-inspect-evidence'
     inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(mainSlice.key, inspectBtn))
     head.append(inspectBtn)
-  } else if (attachedMain?.jump && !attachedMain.retired && !mainMembers.length) {
-    const jumpBtn = element('button', attachedMain.jump === 'terminal' ? '定位终端' : '打开工作区', 'ghost-btn worktree-inspect-btn')
-    jumpBtn.type = 'button'
-    const revision = ctx.snapshot.revision
-    jumpBtn.addEventListener('click', async () => {
-      jumpBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision, key: attachedMain.key })
-        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        ctx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        jumpBtn.disabled = false
-      }
-    })
-    head.append(jumpBtn)
   }
   card.append(head)
 

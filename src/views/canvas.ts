@@ -82,8 +82,13 @@ function resolveFocusedSlice(ctx: SwarmViewContext): Slice | null {
     const picked = slices.find((s) => s.key === ctx.inspectorSliceKey)
     if (picked) return picked
   }
+  const hasChildSlice = slices.some((s) => !isReadOnlyMainSlice(s))
   const situation = pickPrimarySituation(ctx.snapshot)
-  if (situation.slice && slices.some((s) => s.key === situation.slice!.key)) {
+  if (
+    situation.slice &&
+    slices.some((s) => s.key === situation.slice!.key) &&
+    (!hasChildSlice || !isReadOnlyMainSlice(situation.slice))
+  ) {
     return situation.slice
   }
   return preferNonMainSlice(slices)
