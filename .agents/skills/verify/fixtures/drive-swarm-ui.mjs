@@ -165,6 +165,105 @@ async function assertTabCountContrast(label) {
   assert(unselectedRatio >= 4.5, `${label}: unselected .tab-count contrast ${unselectedRatio.toFixed(2)} < 4.5 (${sample.unselectedFg} on ${sample.trackBg})`)
 }
 
+async function assertBlueAtLeastGreenRgb(colorStr, label) {
+  const [r, g, b] = await resolveColorRgba(colorStr, label)
+  assert(b >= g, `${label}: expected ocean-cyan B >= G, got ${colorStr} -> rgb(${r}, ${g}, ${b})`)
+}
+
+async function assertSevenPaletteAudit(label) {
+  const sample = await page.evaluate(() => {
+    const palettes = ['pass', 'reported', 'review', 'active', 'warn', 'danger', 'circuit']
+    const roleVariants = ['main', 'implementer', 'reviewer', 'watch']
+    const host = document.createElement('div')
+    host.className = 'surface-card'
+    host.style.position = 'fixed'
+    host.style.left = '-9999px'
+    host.style.top = '0'
+    const badges = {}
+    for (const palette of palettes) {
+      const el = document.createElement('span')
+      el.className = `sb-badge is-${palette}`
+      el.textContent = palette
+      host.appendChild(el)
+      badges[palette] = el
+    }
+    const roles = {}
+    for (const variant of roleVariants) {
+      for (const state of ['', ' is-active', ' is-danger']) {
+        const key = `${variant}${state}`
+        const el = document.createElement('span')
+        el.className = `role-chip role-${variant}${state}`
+        el.textContent = variant
+        host.appendChild(el)
+        roles[key] = el
+      }
+    }
+    document.body.appendChild(host)
+    const paletteStyles = palettes.map((palette) => {
+      const cs = getComputedStyle(badges[palette])
+      return {
+        palette,
+        bg: cs.backgroundColor,
+        fg: cs.color,
+        border: cs.borderTopColor,
+        radius: parseFloat(cs.borderTopLeftRadius)
+      }
+    })
+    const roleStyles = roleVariants.map((variant) => {
+      const read = (key) => {
+        const cs = getComputedStyle(roles[key])
+        return { bg: cs.backgroundColor, fg: cs.color, border: cs.borderTopColor, radius: parseFloat(cs.borderTopLeftRadius) }
+      }
+      return {
+        variant,
+        base: read(variant),
+        active: read(`${variant} is-active`),
+        danger: read(`${variant} is-danger`)
+      }
+    })
+    host.remove()
+    return { paletteStyles, roleStyles }
+  })
+
+  const seenBgs = new Map()
+  for (const item of sample.paletteStyles) {
+    const bgRgb = await resolveColorRgba(item.bg, `${label} 7-palette ${item.palette} bg`)
+    const fgRgb = await resolveColorRgba(item.fg, `${label} 7-palette ${item.palette} fg`)
+    const ratio = contrastRatio(fgRgb, bgRgb)
+    assert(ratio >= 4.5, `${label}: 7-palette ${item.palette} contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${item.bg})`)
+    assert(item.radius >= 99, `${label}: status badge ${item.palette} must stay pill-shaped, got radius ${item.radius}`)
+    if (item.palette === 'reported') {
+      await assertNotGreenRgb(item.bg, `${label} 7-palette reported bg`)
+      await assertNotGreenRgb(item.fg, `${label} 7-palette reported fg`)
+      await assertBlueAtLeastGreenRgb(item.bg, `${label} 7-palette reported bg`)
+      await assertBlueAtLeastGreenRgb(item.fg, `${label} 7-palette reported fg`)
+    }
+    const bgKey = bgRgb.slice(0, 3).join(',')
+    assert(!seenBgs.has(bgKey), `${label}: 7-palette bg collision between ${item.palette} and ${seenBgs.get(bgKey)} (${bgKey})`)
+    seenBgs.set(bgKey, item.palette)
+  }
+
+  const seenRoleBgs = new Map()
+  for (const role of sample.roleStyles) {
+    const bgRgb = await resolveColorRgba(role.base.bg, `${label} role-chip ${role.variant} bg`)
+    const fgRgb = await resolveColorRgba(role.base.fg, `${label} role-chip ${role.variant} fg`)
+    const ratio = contrastRatio(fgRgb, bgRgb)
+    assert(ratio >= 4.5, `${label}: role-chip ${role.variant} contrast ${ratio.toFixed(2)} < 4.5 (${role.base.fg} on ${role.base.bg})`)
+    assert(role.base.radius >= 4 && role.base.radius <= 8, `${label}: role-chip ${role.variant} must stay squared (radius 4-8px), got ${role.base.radius}`)
+    for (const [stateName, combo] of [['is-active', role.active], ['is-danger', role.danger]]) {
+      const comboBg = await resolveColorRgba(combo.bg, `${label} role-chip ${role.variant} ${stateName} bg`)
+      const comboFg = await resolveColorRgba(combo.fg, `${label} role-chip ${role.variant} ${stateName} fg`)
+      assert(
+        rgbEqual(comboBg, bgRgb) && rgbEqual(comboFg, fgRgb),
+        `${label}: role-chip ${role.variant} overridden by ${stateName} (${JSON.stringify({ base: role.base, combo })})`
+      )
+    }
+    const bgKey = bgRgb.slice(0, 3).join(',')
+    assert(!seenRoleBgs.has(bgKey), `${label}: role-chip bg collision between ${role.variant} and ${seenRoleBgs.get(bgKey)} (${bgKey})`)
+    seenRoleBgs.set(bgKey, role.variant)
+  }
+}
+
 async function auditWarmLightTheme(label, url, width, height, captureName, isSidebar = false) {
   await page.goto(url)
   const scale = await setViewport(width, height)
@@ -186,6 +285,7 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     const neutralSelectors = [
       '.inspector-task-row [data-task-state="reported"]',
       '.sb-badge.is-neutral',
+      '.outcome-pill.is-reported',
       '.outcome-pill.is-neutral'
     ]
     let neutralEl = null
@@ -196,7 +296,7 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     const neutral = neutralEl
       ? { bg: getComputedStyle(neutralEl).backgroundColor, fg: getComputedStyle(neutralEl).color }
       : null
-    const semanticBadges = [...document.querySelectorAll('.sb-badge.is-pass, .sb-badge.is-danger, .sb-badge.is-warn, .sb-badge.is-active, .proof-chip.is-pass, .proof-chip.is-danger, .proof-chip.is-warn, .proof-chip.is-active')]
+    const semanticBadges = [...document.querySelectorAll('.sb-badge.is-pass, .sb-badge.is-reported, .sb-badge.is-review, .sb-badge.is-danger, .sb-badge.is-circuit, .sb-badge.is-warn, .sb-badge.is-active, .proof-chip.is-pass, .proof-chip.is-reported, .proof-chip.is-review, .proof-chip.is-danger, .proof-chip.is-circuit, .proof-chip.is-warn, .proof-chip.is-active')]
       .filter(isVisible)
       .map((el) => ({
         cls: el.className,
@@ -269,16 +369,18 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     `${label}: live --orca-background mutation failed (${JSON.stringify({ mutatedRgb, restoredRgb })})`)
 
   await assertTabCountContrast(label)
+  await assertSevenPaletteAudit(label)
   await assertCleanLayout(label)
   await capture(captureName, width, height, scale)
 
   let neutral = tokens.neutral
   if (!neutral && isSidebar) {
-    await page.click('#tab-board', { label: 'open sidebar board tab to audit neutral subtle chip' })
-    await page.waitForSelector('.board-post .outcome-pill.is-neutral')
+    await page.click('#tab-board', { label: 'open sidebar board tab to audit reported/neutral chip' })
+    await page.waitForSelector('.board-post .outcome-pill.is-reported')
     await assertSearchPlaceholderContrast(`${label}-board`)
     neutral = await page.evaluate(() => {
-      const el = document.querySelector('.board-post .outcome-pill.is-neutral')
+      const el = document.querySelector('.board-post .outcome-pill.is-reported') ??
+        document.querySelector('.board-post .outcome-pill.is-neutral')
       return el ? { bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color } : null
     })
   }
@@ -289,6 +391,8 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     `${label}: neutral chip bg must differ from both body and card surfaces, got ${JSON.stringify(neutralBg)}`)
   await assertNotGreenRgb(neutral.bg, `${label} neutral chip bg`)
   await assertNotGreenRgb(neutral.fg, `${label} neutral chip fg`)
+  await assertBlueAtLeastGreenRgb(neutral.bg, `${label} reported chip bg`)
+  await assertBlueAtLeastGreenRgb(neutral.fg, `${label} reported chip fg`)
   const neutralContrast = contrastRatio(neutralFg, neutralBg)
   assert(neutralContrast >= 4.5, `${label}: neutral chip contrast ${neutralContrast.toFixed(2)} < 4.5`)
 }
@@ -374,6 +478,8 @@ for (const theme of ['light', 'dark']) {
     assert(badge.text === '已回报', `expected 已回报, got ${badge.text}`)
     await assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
     await assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
   }
   await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
@@ -416,6 +522,7 @@ for (const theme of ['light', 'dark']) {
   assert(expandedPassedCheck.expanded && expandedPassedCheck.hasGreenChip,
     `passed row expand check failed (${theme}): ${JSON.stringify(expandedPassedCheck)}`)
   await assertTabCountContrast(`canvas-progress-1440-${theme}`)
+  await assertSevenPaletteAudit(`canvas-1440-${theme}`)
   await assertCleanLayout(`canvas-progress-1440-${theme}`)
   await capture(`canvas-progress-1440-${theme}`, 1440, 860, scale1440)
   await page.click('.progress-tier-passed .progress-collapse-btn', { label: 'collapse passed row back to single line' })
@@ -454,12 +561,26 @@ for (const theme of ['light', 'dark']) {
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch to all handoffs' })
   const allBoardChecks = await page.evaluate(() => {
     const posts = [...document.querySelectorAll('.board-post')]
+    const threads = [...document.querySelectorAll('.board-thread')].map((section) => ({
+      key: section.getAttribute('data-thread-key'),
+      hasTrunk: Boolean(section.querySelector('.board-thread-trunk[data-depth="0"]')),
+      posts: [...section.querySelectorAll('.board-post')].map((el) => ({
+        id: el.getAttribute('data-post-id'),
+        depth: el.getAttribute('data-depth'),
+        left: Math.round(el.getBoundingClientRect().left),
+        palette: el.querySelector('.outcome-pill')?.getAttribute('data-palette') ?? ''
+      }))
+    }))
     const seg = document.querySelector('.board-mode-seg')
+    const p1 = document.querySelector('.board-post[data-post-id="p-1"]')
+    const p2 = document.querySelector('.board-post[data-post-id="p-2"]')
     return {
       count: posts.length,
+      threadCount: threads.length,
+      threads,
+      p1Left: Math.round(p1?.getBoundingClientRect().left ?? 0),
+      p2Left: Math.round(p2?.getBoundingClientRect().left ?? 0),
       segLensXAll: parseFloat(seg?.style.getPropertyValue('--lens-x') || '0'),
-      firstId: posts[0]?.getAttribute('data-post-id'),
-      lastId: posts.at(-1)?.getAttribute('data-post-id'),
       codePills: document.querySelectorAll('.inline-code').length,
       hasRawXssText: document.querySelector('#content')?.textContent?.includes('<img src=x onerror="window.__xss=1">') ?? false,
       hasTruncatedTag: [...document.querySelectorAll('button')]
@@ -467,11 +588,22 @@ for (const theme of ['light', 'dark']) {
     }
   })
   assert(
-    allBoardChecks.count === 5 && allBoardChecks.segLensXAll > boardGlassCheck.segLensXKey &&
-      allBoardChecks.firstId === 'p-5' && allBoardChecks.lastId === 'p-1' &&
+    allBoardChecks.count === 5 && allBoardChecks.threadCount === 3 &&
+      allBoardChecks.segLensXAll > boardGlassCheck.segLensXKey &&
+      allBoardChecks.threads[0]?.hasTrunk &&
+      JSON.stringify(allBoardChecks.threads[0]?.posts.map((p) => [p.id, p.depth])) === JSON.stringify([['p-4', '1'], ['p-5', '1']]) &&
+      allBoardChecks.threads[0]?.posts[0]?.palette === 'reported' &&
+      allBoardChecks.threads[0]?.posts[1]?.palette === 'circuit' &&
+      !allBoardChecks.threads[1]?.hasTrunk &&
+      JSON.stringify(allBoardChecks.threads[1]?.posts.map((p) => [p.id, p.depth])) === JSON.stringify([['p-3', '0']]) &&
+      !allBoardChecks.threads[2]?.hasTrunk &&
+      JSON.stringify(allBoardChecks.threads[2]?.posts.map((p) => [p.id, p.depth])) === JSON.stringify([['p-1', '0'], ['p-2', '1']]) &&
+      allBoardChecks.p2Left > allBoardChecks.p1Left + 10 &&
       allBoardChecks.codePills >= 3 && allBoardChecks.hasRawXssText && allBoardChecks.hasTruncatedTag,
-    `all-board newest-first checks failed (${theme}): ${JSON.stringify(allBoardChecks)}`
+    `all-board causal tree checks failed (${theme}): ${JSON.stringify(allBoardChecks)}`
   )
+  await assertCleanLayout(`canvas-board-all-1440-${theme}`)
+  await capture(`canvas-board-all-1440-${theme}`, 1440, 860, scale1440)
   if (theme === 'light') {
     const searchSetup = await page.evaluate(() => {
       const input = document.querySelector('.board-toolbar .search-input')
@@ -614,8 +746,22 @@ for (const theme of ['light', 'dark']) {
       const scroller = document.querySelector('.canvas-inner')
       return Boolean(banner?.hidden) && (scroller?.scrollTop ?? 999) <= 40
     })
-    const afterFlushFirst = await page.evaluate(() => document.querySelector('.board-post')?.getAttribute('data-post-id') ?? '')
-    assert(afterFlushFirst.startsWith('p-live-'), `new post should appear at top after banner click, got ${afterFlushFirst}`)
+    const afterFlushFirst = await page.evaluate(() => {
+      const topThread = document.querySelector('.board-thread')
+      const topPosts = [...(topThread?.querySelectorAll('.board-post') ?? [])]
+      const livePost = topPosts.find((el) => el.dataset.postId?.startsWith('p-live-'))
+      const p5 = topThread?.querySelector('.board-post[data-post-id="p-5"]')
+      return {
+        hasLive: Boolean(livePost),
+        liveDepth: livePost?.getAttribute('data-depth') ?? '',
+        liveLeft: Math.round(livePost?.getBoundingClientRect().left ?? 0),
+        p5Left: Math.round(p5?.getBoundingClientRect().left ?? 0)
+      }
+    })
+    assert(
+      afterFlushFirst.hasLive && afterFlushFirst.liveDepth === '2' && afterFlushFirst.liveLeft > afterFlushFirst.p5Left + 10,
+      `new posts should appear inside top thread nested at level 2 after banner click, got ${JSON.stringify(afterFlushFirst)}`
+    )
     await page.evaluate(() => window.resetSnapshot())
 
     await page.evaluate(() => window.seedBulkPosts(12))
@@ -630,7 +776,7 @@ for (const theme of ['light', 'dark']) {
       return { ids, bannerHidden: Boolean(banner?.hidden) }
     })
     assert(
-      JSON.stringify(switchTaskWhileScrolled.ids) === JSON.stringify(['p-2', 'p-1']) && switchTaskWhileScrolled.bannerHidden,
+      JSON.stringify(switchTaskWhileScrolled.ids) === JSON.stringify(['p-1', 'p-2']) && switchTaskWhileScrolled.bannerHidden,
       `switching task while scrolled away showed stale posts: ${JSON.stringify(switchTaskWhileScrolled)}`
     )
     await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear task-1 filter' })
@@ -667,7 +813,7 @@ for (const theme of ['light', 'dark']) {
       const scroller = document.querySelector('.canvas-inner')
       scroller.scrollTop = 260
       const beforePosts = [...document.querySelectorAll('.board-post')]
-      const eighth = beforePosts.at(-1)
+      const eighth = document.querySelector('.board-post[data-post-id="p-key-1"]')
       const eighthId = eighth?.getAttribute('data-post-id')
       const eighthTopBefore = Math.round(eighth?.getBoundingClientRect().top ?? -1)
       const arrival = structuredClone(snapshot)
@@ -1138,6 +1284,8 @@ for (const theme of ['light', 'dark']) {
     assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
     await assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
     await assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
   }
 
   await page.press('body', 'Escape')
@@ -1194,13 +1342,27 @@ for (const theme of ['light', 'dark']) {
     keyPostCount: document.querySelectorAll('.board-post').length,
     hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
       .some((button) => button.textContent === '已截断 · 查看完整内容'),
+    reportedOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-reported')].map((el) => ({
+      text: el.textContent?.trim() ?? '',
+      bg: getComputedStyle(el).backgroundColor,
+      fg: getComputedStyle(el).color
+    })),
     neutralOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-neutral')].map((el) => ({
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color
     }))
   }))
-  assert(sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag,
-    `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`)
+  assert(
+    sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag && sidebarBoardCheck.reportedOutcomes.length >= 1,
+    `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`
+  )
+  for (const c of sidebarBoardCheck.reportedOutcomes) {
+    assert(c.text === '成功', `expected 成功 on reported outcome pill, got ${c.text}`)
+    await assertNotGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
+    await assertNotGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
+  }
   for (const c of sidebarBoardCheck.neutralOutcomes) {
     await assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
     await assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
@@ -1210,6 +1372,10 @@ for (const theme of ['light', 'dark']) {
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch sidebar board to all handoffs' })
   const allCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
   assert(allCount === 5, `expected 5 total handoffs in sidebar, got ${allCount}`)
+  await assertCleanLayout(`sidebar-board-all-280-${theme}`)
+  await setViewport(240, 760)
+  await assertCleanLayout(`sidebar-board-all-240-${theme}`)
+  await setViewport(280, 760)
 
   await page.evaluate(() => {
     const nonPstack = structuredClone(snapshot)

@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { parseMetrics, readEvidence } from './evidence.ts'
+import { circuitFailures, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
   attachedMainMembers,
   chronologicalBoard,
@@ -15,9 +16,11 @@ import {
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import type { BoardPost, PostDetail, Slice, Snapshot } from './protocol.ts'
+import type { BoardPost, PostDetail, RunScope, Slice, Snapshot } from './protocol.ts'
+import { swarmView } from './swarm.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
+  buildBoardThreads,
   buildCausalChain,
   buildProgressLedger,
   describeBoardReviewPost,
@@ -41,7 +44,15 @@ import {
   postReference,
   preferNonMainSlice,
   resolveEffectiveTaskState,
+  resolveMemberStatePalette,
+  resolveOutcomePalette,
+  resolvePostActionPill,
+  resolveReviewBadgePalette,
+  resolveReviewDescPalette,
+  resolveRoleChipVariant,
   resolveSliceReviewJudgment,
+  resolveSliceStagePalette,
+  resolveTaskBadgePalette,
   reviewBadgeTone,
   sliceReviewHistory,
   sliceStatus,
@@ -2476,4 +2487,593 @@ test('panel.css defines Liquid Glass tokens with light/dark parity, reduced-moti
   const tabCountBlock = css.match(/\.tab-count\s*\{([^}]+)\}/)?.[1] ?? ''
   assert.match(tabCountBlock, /color:\s*var\(--sw-fg-muted\)/, '.tab-count must use --sw-fg-muted for >= 4.5:1 contrast on --sw-glass-track')
   assert.doesNotMatch(css, /transition:\s*all\b/i, 'panel.css must name explicit transition properties, never transition: all')
+})
+
+test('BadgePalette and RoleChipVariant helpers map all 7 semantic tiers and preserve CSS token parity', async () => {
+  assert.equal(resolveTaskBadgePalette({ label: '已回报', tone: 'neutral', kind: 'reported' }), 'reported')
+  assert.equal(resolveTaskBadgePalette({ label: '进行中', tone: 'active', kind: 'active' }), 'active')
+  assert.equal(resolveTaskBadgePalette({ label: '受阻', tone: 'danger', kind: 'blocked' }), 'danger')
+  for (const kind of ['pending', 'superseded', 'archived-failed', 'cancelled', 'unknown'] as const) {
+    assert.equal(resolveTaskBadgePalette({ label: '中性', tone: 'neutral', kind }), 'neutral')
+  }
+
+  assert.deepEqual(resolveOutcomePalette('succeeded'), { label: '成功', tone: 'neutral', palette: 'reported' })
+  assert.deepEqual(resolveOutcomePalette('PASS', { kind: 'review', type: 'VERIFIED' }), { label: '已通过', tone: 'pass', palette: 'pass' })
+  assert.deepEqual(resolveOutcomePalette('PASS', { kind: 'review', type: 'UNVERIFIED_PASS' }), { label: '待核验', tone: 'warn', palette: 'warn' })
+  assert.deepEqual(resolveOutcomePalette('failed'), { label: '失败', tone: 'danger', palette: 'danger' })
+  assert.deepEqual(resolveOutcomePalette('fail'), { label: '未通过', tone: 'danger', palette: 'danger' })
+  assert.deepEqual(resolveOutcomePalette('blocked'), { label: '受阻', tone: 'danger', palette: 'danger' })
+  assert.deepEqual(resolveOutcomePalette('pending'), { label: '待核验', tone: 'warn', palette: 'warn' })
+  assert.deepEqual(resolveOutcomePalette('abandoned'), { label: '已放弃', tone: 'neutral', palette: 'neutral' })
+  assert.equal(resolveOutcomePalette(null), null)
+
+  const basePost: BoardPost = {
+    ...postFields, id: 'p-a', sequence: 1, at: 1000, type: 'message', subject: 's', body: 'b',
+    from: '@main', to: '@implementer', member: null, recipient: null, taskId: null, dispatchId: null, outcome: null
+  }
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'dispatch' }), { label: '已派发', palette: 'active' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'assignment' }), { label: '已派发', palette: 'active' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'worker_start' }), { label: '已派发', palette: 'active' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'escalation' }), { label: '受阻上报', palette: 'danger' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'question' }), { label: '提问', palette: 'warn' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'ask' }), { label: '提问', palette: 'warn' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'reply' }), { label: '已回复', palette: 'active' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'handoff' }), { label: '交棒', palette: 'active' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'message', to: '@all' }), { label: '同步', palette: 'neutral' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'message', to: '@project' }), { label: '同步', palette: 'neutral' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'message', to: '@broadcast' }), { label: '同步', palette: 'neutral' })
+  assert.deepEqual(resolvePostActionPill({ ...basePost, type: 'message', to: '@main' }), { label: '消息', palette: 'neutral' })
+  assert.equal(resolvePostActionPill({ ...basePost, kind: 'review' }), null)
+
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'STARTED', verdict: 'PENDING' })), 'review')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'CIRCUIT_UNLOCK' })), 'review')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'CIRCUIT_ACK' })), 'review')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'REJECTED', verdict: 'FAIL' }), false), 'danger')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'REJECTED', verdict: 'FAIL' }), true), 'circuit')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'VERIFIED', verdict: 'PASS' })), 'pass')
+  assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'TAMPERED' })), 'warn')
+
+  assert.equal(resolveSliceStagePalette(mkSlice({ failures: 3, crossReview: 'fail', stage: 3 })), 'circuit')
+  assert.equal(resolveSliceStagePalette(mkSlice({ failures: null, failuresLowerBound: 3, crossReview: 'fail', stage: 3 })), 'circuit')
+  assert.equal(resolveSliceStagePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' })), 'review')
+  assert.equal(resolveReviewBadgePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' })), 'review')
+  assert.equal(resolveSliceStagePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pass' })), 'pass')
+  assert.equal(resolveSliceStagePalette(mkSlice({ stage: 1, verify: 'unknown', crossReview: 'unknown' })), 'active')
+  assert.equal(resolveSliceStagePalette(mkSlice({ stage: 2, verify: 'fail' })), 'danger')
+  assert.equal(resolveSliceStagePalette(mkSlice({ stage: 2, verify: 'stale' })), 'warn')
+  assert.equal(resolveSliceStagePalette(mkSlice({ main: true, tier: null, stage: null })), 'neutral')
+
+  assert.equal(resolveMemberStatePalette('working'), 'active')
+  assert.equal(resolveMemberStatePalette('waiting'), 'warn')
+  assert.equal(resolveMemberStatePalette('blocked'), 'danger')
+  assert.equal(resolveMemberStatePalette('done'), 'reported')
+  assert.equal(resolveMemberStatePalette('retired'), 'neutral')
+  assert.equal(resolveMemberStatePalette('unknown'), 'neutral')
+
+  assert.equal(resolveRoleChipVariant('@main'), 'main')
+  assert.equal(resolveRoleChipVariant('@coordinator'), 'main')
+  assert.equal(resolveRoleChipVariant('@reviewer'), 'reviewer')
+  assert.equal(resolveRoleChipVariant('watch-pr'), 'watch')
+  assert.equal(resolveRoleChipVariant('@implementer'), 'implementer')
+  assert.equal(resolveRoleChipVariant('unknown'), 'neutral')
+  assert.equal(resolveRoleChipVariant('@implementer', { role: 'reviewer' }), 'reviewer')
+
+  const dir = new URL('.', import.meta.url).pathname
+  const css = await readFile(join(dir, 'panel.css'), 'utf8')
+  const parseCustomProps = (block: string): Map<string, string> => {
+    const props = new Map<string, string>()
+    for (const m of block.matchAll(/(--[a-z-]+)\s*:\s*([^;]+);/g)) {
+      props.set(m[1]!, m[2]!.trim())
+    }
+    return props
+  }
+  const light = parseCustomProps(css.match(/:root\s*\{([^}]+)\}/)?.[1] ?? '')
+  const mediaDark = parseCustomProps(
+    css.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\.light\)\s*\{([^}]+)\}\s*\}/)?.[1] ?? ''
+  )
+  const classDark = parseCustomProps(css.match(/:root\.dark\s*\{([^}]+)\}/)?.[1] ?? '')
+
+  for (const tone of ['cyan', 'violet'] as const) {
+    for (const suffix of ['', '-bg', '-border', '-fg'] as const) {
+      const token = `--sw-${tone}${suffix}`
+      assert.ok(light.has(token), `light :root must define ${token}`)
+      assert.ok(mediaDark.has(token), `dark media must define ${token}`)
+      assert.ok(classDark.has(token), `:root.dark must define ${token}`)
+      assert.equal(mediaDark.get(token), classDark.get(token), `${token} must match across dark media and :root.dark`)
+    }
+    for (const [label, props] of [['light', light], ['media-dark', mediaDark], ['class-dark', classDark]] as const) {
+      assert.match(props.get(`--sw-${tone}-bg`) ?? '', /^color-mix\(in oklab,/, `${label} --sw-${tone}-bg must use oklab`)
+      assert.match(props.get(`--sw-${tone}-border`) ?? '', /^color-mix\(in oklab,/, `${label} --sw-${tone}-border must use oklab`)
+    }
+  }
+  assert.match(css, /\.sb-badge\.is-circuit,\s*\.outcome-pill\.is-circuit,\s*\.proof-chip\.is-circuit/)
+  assert.match(css, /\.role-chip\.role-reviewer\s*\{/)
+  assert.match(css, /\.role-chip\.role-main\s*\{/)
+  assert.match(css, /\.role-chip\.role-implementer\s*\{/)
+  assert.match(css, /\.role-chip\.role-watch\s*\{/)
+  const activeRoleIdx = css.indexOf('.role-chip.is-active')
+  const dangerRoleIdx = css.indexOf('.role-chip.is-danger')
+  for (const sel of ['.role-chip.role-reviewer', '.role-chip.role-main', '.role-chip.role-implementer', '.role-chip.role-watch'] as const) {
+    const idx = css.indexOf(sel)
+    assert.ok(idx > activeRoleIdx && idx > dangerRoleIdx, `${sel} must follow .role-chip.is-active/.is-danger so role tints are never overridden`)
+  }
+})
+
+test('working and blocked members keep role-specific .role-chip classes while .member-state carries status', () => {
+  const now = Date.UTC(2026, 11, 16, 11, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })
+  const childSlice = mkSlice({ key: 's-1', label: 'issue-18', head: 'aaaa1111', tier: 'L2', stage: 1, runScope: 'current' })
+  const snap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    slices: [mainSlice, childSlice],
+    members: [
+      { key: 'm-main', slice: 's-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, jump: 'terminal' }
+    ],
+    roster: [
+      { key: 'm-impl', slice: 's-1', label: 'issue-18', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, retired: false, jump: 'terminal' },
+      { key: 'm-rev', slice: 's-1', label: 'codex-rev', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'blocked', since: now + 1_000, retired: false, jump: 'terminal' },
+      { key: 'm-watch', slice: 's-1', label: 'pr-watch', role: 'watch-pr', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: now + 2_000, retired: false, jump: null }
+    ]
+  }
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const hasClass = (node: StubDomNode, cls: string) => node.className.split(/\s+/).includes(cls)
+    const membersCtx = makeStubCtx(snap, { ui: initialUiState('members') })
+    renderMembers(membersCtx)
+    const memberRoleChips = walk(membersCtx.contentEl as unknown as StubDomNode).filter((n) => hasClass(n, 'role-chip'))
+    assert.ok(memberRoleChips.length >= 4)
+    for (const chip of memberRoleChips) {
+      assert.ok(!hasClass(chip, 'is-active') && !hasClass(chip, 'is-danger'),
+        `members .role-chip must not carry status override classes: ${chip.className}`)
+    }
+    const variants = new Set(memberRoleChips.map((c) => c.dataset.roleVariant))
+    assert.deepEqual([...variants].sort(), ['implementer', 'main', 'reviewer', 'watch'])
+
+    const progressCtx = makeStubCtx(snap, { ui: initialUiState('progress') })
+    renderProgress(progressCtx)
+    const progressRoleChips = walk(progressCtx.contentEl as unknown as StubDomNode).filter((n) => hasClass(n, 'role-chip'))
+    assert.equal(progressRoleChips.length, 3)
+    for (const chip of progressRoleChips) {
+      assert.ok(!hasClass(chip, 'is-active') && !hasClass(chip, 'is-danger'),
+        `progress .role-chip must not carry status override classes: ${chip.className}`)
+    }
+  })
+})
+
+test('buildBoardThreads attaches interleaved Q&A replies to their matching parent questions via snapshot.threads and recipient fallback', () => {
+  const base = Date.UTC(2026, 11, 16, 12, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const workSlice = mkSlice({ key: 's-work', label: 'issue-18', head: '12345678', tier: 'L2', stage: 2 })
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: null, state: 'waiting' as const, since: base, retired: false, jump: null },
+    { key: 'm-impl', slice: 's-work', label: 'issue-18', role: 'implementer' as const, engine: 'antigravity', model: null, state: 'working' as const, since: base, retired: false, jump: null },
+    { key: 'm-rev', slice: 's-work', label: 'codex-rev', role: 'reviewer' as const, engine: 'codex', model: null, state: 'working' as const, since: base, retired: false, jump: null }
+  ]
+  const board: BoardPost[] = [
+    { ...postFields, id: 'p-disp', sequence: 1, at: base + 1_000, type: 'dispatch', subject: '派发', body: '启动', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-q1', sequence: 2, at: base + 2_000, type: 'question', subject: '执行者提问', body: '底色怎么混？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-q2', sequence: 3, at: base + 3_000, type: 'question', subject: '终审者提问', body: '边界范围？', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 'p-r1', sequence: 4, at: base + 4_000, type: 'reply', subject: '回复执行者', body: '保证 B >= G', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-r1b', sequence: 5, at: base + 4_500, type: 'reply', subject: '补充回复执行者', body: '同时覆盖暖色主题', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-r2', sequence: 6, at: base + 5_000, type: 'reply', subject: '回复终审者', body: '仅改视图层', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null }
+  ]
+  const withThreadsSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 6_000,
+    slices: [mainSlice, workSlice],
+    roster,
+    threads: [
+      { id: 'th-q1', subject: '执行者提问', posts: ['p-q1', 'p-r1', 'p-r1b'] },
+      { id: 'th-q2', subject: '终审者提问', posts: ['p-q2', 'p-r2'] }
+    ],
+    board
+  }
+  const threaded = buildBoardThreads(withThreadsSnap, board, roster)
+  assert.equal(threaded.length, 1)
+  assert.deepEqual(
+    threaded[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['p-disp', 0], ['p-q1', 1], ['p-r1', 2], ['p-r1b', 2], ['p-q2', 1], ['p-r2', 2]]
+  )
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(withThreadsSnap, { boardHandoffMode: 'all' })
+    renderBoard(ctx)
+    const items = walk(ctx.contentEl as unknown as StubDomNode).filter((n) => n.className === 'board-tree-item')
+    assert.equal(items.length, 2)
+    assert.deepEqual(
+      walk(items[0]!).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth]),
+      [['p-q1', '1'], ['p-r1', '2'], ['p-r1b', '2']]
+    )
+    assert.deepEqual(
+      walk(items[1]!).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth]),
+      [['p-q2', '1'], ['p-r2', '2']]
+    )
+  })
+
+  const noThreadsBoard = board.filter((p) => p.id !== 'p-r1b')
+  const noThreadsSnap: Snapshot = { ...withThreadsSnap, threads: [], board: noThreadsBoard }
+  const fallbackThreads = buildBoardThreads(noThreadsSnap, noThreadsBoard, roster)
+  assert.deepEqual(
+    fallbackThreads[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['p-disp', 0], ['p-q1', 1], ['p-r1', 2], ['p-q2', 1], ['p-r2', 2]]
+  )
+})
+
+test('filtering hidden parent questions and independent coordinator messages never misattach replies in board tree', () => {
+  const base = Date.UTC(2026, 11, 16, 13, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const workSlice = mkSlice({ key: 's-work', label: 'issue-18', head: '12345678', tier: 'L2', stage: 2 })
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: null, state: 'waiting' as const, since: base, retired: false, jump: null },
+    { key: 'm-impl', slice: 's-work', label: 'issue-18', role: 'implementer' as const, engine: 'antigravity', model: null, state: 'working' as const, since: base, retired: false, jump: null },
+    { key: 'm-rev', slice: 's-work', label: 'codex-rev', role: 'reviewer' as const, engine: 'codex', model: null, state: 'working' as const, since: base, retired: false, jump: null }
+  ]
+
+  const searchBoard: BoardPost[] = [
+    { ...postFields, id: 's-q1', sequence: 1, at: base + 1_000, type: 'question', subject: '验证提问', body: '是否需要补验证？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 's-q2', sequence: 2, at: base + 2_000, type: 'question', subject: '审查范围', body: '审查范围？', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 's-r2', sequence: 3, at: base + 3_000, type: 'reply', subject: '回复审查', body: '请审查验证脚本', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 's-r1', sequence: 4, at: base + 4_000, type: 'reply', subject: '回复执行', body: '需要', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null }
+  ]
+  const searchSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 5_000,
+    slices: [mainSlice, workSlice],
+    roster,
+    threads: [
+      { id: 'th-1', subject: '验证提问', posts: ['s-q1', 's-r1'] },
+      { id: 'th-2', subject: '审查范围', posts: ['s-q2', 's-r2'] }
+    ],
+    board: searchBoard
+  }
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(searchSnap, { boardHandoffMode: 'all', boardQuery: '验证' })
+    renderBoard(ctx)
+    const nodes = walk(ctx.contentEl as unknown as StubDomNode)
+    const items = nodes.filter((n) => n.className === 'board-tree-item')
+    const sublists = nodes.filter((n) => n.className === 'board-tree-sublist')
+    assert.equal(items.length, 2, 'filtered reply whose parent question is hidden must promote to its own level-1 item')
+    assert.equal(sublists.length, 0, 'filtered reply must NOT be nested under an unrelated question')
+    assert.deepEqual(
+      items.map((item) => walk(item).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth])),
+      [[['s-q1', '1']], [['s-r2', '1']]]
+    )
+  })
+
+  const indepBoard: BoardPost[] = [
+    { ...postFields, id: 'i-q1', sequence: 1, at: base + 1_000, type: 'question', subject: '执行提问', body: '边界怎么定？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'i-msg-rev', sequence: 2, at: base + 2_000, type: 'message', subject: '同步终审', body: '请先阅读规范', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 'i-msg-impl', sequence: 3, at: base + 2_500, type: 'message', subject: '常规同步', body: '已同步上游分支', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'i-r1', sequence: 4, at: base + 3_000, type: 'reply', subject: '回答执行', body: '只改视图层', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null }
+  ]
+  for (const threads of [
+    [{ id: 'th-q1', subject: '执行提问', posts: ['i-q1', 'i-r1'] }],
+    []
+  ]) {
+    const indepSnap: Snapshot = {
+      ...searchSnap,
+      threads,
+      board: indepBoard
+    }
+    const built = buildBoardThreads(indepSnap, indepBoard, roster)
+    assert.equal(built.length, 1)
+    assert.deepEqual(
+      built[0]!.nodes.map((n) => [n.post.id, n.depth]),
+      [['i-q1', 1], ['i-r1', 2], ['i-msg-rev', 1], ['i-msg-impl', 1]],
+      'independent coordinator messages must stay level-1 while explicit reply nests under its parent question'
+    )
+  }
+
+  const reworkBoard: BoardPost[] = [
+    { ...postFields, id: 'f-r1', kind: 'review', sequence: null, round: 1, sliceKey: 's-work', head: '1111aaaa', at: base + 1_000, type: 'REJECTED', subject: '终审 R1', body: 'FAIL', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+    { ...postFields, id: 'f-fix', sequence: 5, at: base + 2_000, type: 'worker_done', subject: '修复提交', body: '已完成验证修复', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: 'succeeded' }
+  ]
+  const reworkSnap: Snapshot = { ...searchSnap, threads: [], board: reworkBoard }
+  const filteredRework = buildBoardThreads(reworkSnap, [reworkBoard[1]!], roster)
+  assert.deepEqual(
+    filteredRework[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['f-fix', 1]],
+    'rework post whose failed review parent is hidden must promote to level 1'
+  )
+})
+
+test('buildBoardThreads constructs 3-level causal handoff trees, synthetic trunks, and chronological ordering', () => {
+  const base = Date.UTC(2026, 11, 16, 10, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const reviewSlice = mkSlice({ key: 's-rev', label: 'issue-18-rev', head: '2222bbbb', tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass' })
+  const qaSlice = mkSlice({ key: 's-qa', label: 'issue-18-qa', head: '3333cccc', tier: 'L2', stage: 1 })
+  const orphanSlice = mkSlice({ key: 's-orphan', label: 'issue-18-orphan', head: '4444dddd', tier: 'L3', stage: 3, failures: 3, crossReview: 'fail', verify: 'pass' })
+
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting' as const, since: base, retired: false, jump: 'terminal' as const },
+    { key: 'm-rev-impl', slice: 's-rev', label: 'issue-18-rev', role: 'implementer' as const, engine: 'antigravity', model: 'gemini-4-neon', state: 'done' as const, since: base, retired: false, jump: 'terminal' as const },
+    { key: 'm-rev-aud', slice: 's-rev', label: 'codex-review', role: 'reviewer' as const, engine: 'codex', model: 'gpt-6.3-astra', state: 'done' as const, since: base, retired: true, jump: null },
+    { key: 'm-qa-impl', slice: 's-qa', label: 'issue-18-qa', role: 'implementer' as const, engine: 'codex', model: 'gpt-6.3-astra', state: 'working' as const, since: base, retired: false, jump: 'terminal' as const },
+    { key: 'm-orphan', slice: 's-orphan', label: 'issue-18-orphan', role: 'implementer' as const, engine: 'antigravity', model: 'gemini-4-neon', state: 'working' as const, since: base, retired: false, jump: 'terminal' as const }
+  ]
+
+  const posts: BoardPost[] = [
+    { ...postFields, id: 'r-dispatch', sequence: 1, at: base + 1_000, type: 'dispatch', subject: '派发', body: '开始实现', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-rev-impl', taskId: 't-rev', dispatchId: 'd-rev', outcome: null },
+    { ...postFields, id: 'r-done-1', sequence: 2, at: base + 2_000, type: 'worker_done', subject: '首版完成', body: '已提交', from: '@implementer', to: '@main', member: 'm-rev-impl', recipient: 'm-main', taskId: 't-rev', dispatchId: 'd-rev', outcome: 'succeeded' },
+    { ...postFields, id: 'r-fail-1', kind: 'review', sequence: null, round: 1, sliceKey: 's-rev', head: '1111aaaa', at: base + 3_000, type: 'REJECTED', subject: '终审 R1', body: 'FAIL', from: '@reviewer', to: '@main', member: 'm-rev-aud', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+    { ...postFields, id: 'r-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-rev', head: '1111aaaa', at: base + 4_000, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: '调整边界', from: '@main', to: '@project', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+    { ...postFields, id: 'r-rework', sequence: 3, at: base + 5_000, type: 'worker_done', subject: '修复提交', body: '已按阻塞项修复', from: '@implementer', to: '@main', member: 'm-rev-impl', recipient: 'm-main', taskId: 't-rev', dispatchId: 'd-rev', outcome: 'succeeded' },
+    { ...postFields, id: 'r-pass-2', kind: 'review', sequence: null, round: 2, sliceKey: 's-rev', head: '2222bbbb', at: base + 6_000, type: 'VERIFIED', subject: '终审 R2', body: 'PASS', from: '@reviewer', to: '@main', member: 'm-rev-aud', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'PASS' },
+
+    { ...postFields, id: 'q-dispatch', sequence: 4, at: base + 10_000, type: 'dispatch', subject: '派发问答', body: '开始', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-qa-impl', taskId: 't-qa', dispatchId: 'd-qa', outcome: null },
+    { ...postFields, id: 'q-ask', sequence: 5, at: base + 11_000, type: 'question', subject: '边界确认', body: '是否保留旧字段？', from: '@implementer', to: '@main', member: 'm-qa-impl', recipient: 'm-main', taskId: 't-qa', dispatchId: 'd-qa', outcome: null },
+    { ...postFields, id: 'q-reply', sequence: 6, at: base + 12_000, type: 'reply', subject: '回复', body: '保持 SemanticTone 不变', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-qa-impl', taskId: 't-qa', dispatchId: 'd-qa', outcome: null },
+    { ...postFields, id: 'q-done', sequence: 7, at: base + 13_000, type: 'worker_done', subject: '回报', body: '已完成', from: '@implementer', to: '@main', member: 'm-qa-impl', recipient: 'm-main', taskId: 't-qa', dispatchId: 'd-qa', outcome: 'succeeded' },
+
+    { ...postFields, id: 'b-sync', sequence: 8, at: base + 15_000, type: 'message', subject: '全员同步', body: '注意规范', from: '@main', to: '@all', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+
+    { ...postFields, id: 'o-done', sequence: 9, at: base + 20_000, type: 'worker_done', subject: '交付', body: '首版完成', from: '@implementer', to: '@main', member: 'm-orphan', recipient: 'm-main', taskId: 't-orphan', dispatchId: 'd-orphan', outcome: 'succeeded' },
+    { ...postFields, id: 'o-fail', kind: 'review', sequence: null, round: 3, sliceKey: 's-orphan', head: '4444dddd', at: base + 21_000, type: 'REJECTED', subject: '终审 R3', body: '触发熔断', from: '@reviewer', to: '@main', member: null, recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' }
+  ]
+
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 25_000,
+    slices: [mainSlice, reviewSlice, qaSlice, orphanSlice],
+    roster,
+    tasks: [
+      { id: 't-rev', title: '复审链路', summary: '', state: 'done', members: ['m-rev-impl'], dependsOn: [], at: base, completedAt: base + 6_000 },
+      { id: 't-qa', title: '问答链路', summary: '', state: 'done', members: ['m-qa-impl'], dependsOn: [], at: base + 10_000, completedAt: base + 13_000 },
+      { id: 't-orphan', title: '无首条派发的切片', summary: '', state: 'running', members: ['m-orphan'], dependsOn: [], at: base + 20_000, completedAt: null }
+    ],
+    board: [...posts].reverse()
+  }
+
+  const threads = buildBoardThreads(snapshot, snapshot.board, roster)
+  assert.deepEqual(
+    threads.map((t) => t.key),
+    ['slice:s-orphan', 'singleton:b-sync', 'slice:s-qa', 'slice:s-rev'],
+    'threads must be ordered by latestAt descending'
+  )
+
+  const orphanThread = threads[0]!
+  assert.equal(orphanThread.hasSyntheticTrunk, true)
+  assert.deepEqual(orphanThread.nodes.map((n) => [n.post.id, n.depth]), [['o-done', 1], ['o-fail', 1]])
+
+  const broadcastThread = threads[1]!
+  assert.equal(broadcastThread.hasSyntheticTrunk, false)
+  assert.deepEqual(broadcastThread.nodes.map((n) => [n.post.id, n.depth]), [['b-sync', 0]])
+
+  const qaThread = threads[2]!
+  assert.equal(qaThread.hasSyntheticTrunk, false)
+  assert.deepEqual(
+    qaThread.nodes.map((n) => [n.post.id, n.depth]),
+    [['q-dispatch', 0], ['q-ask', 1], ['q-reply', 2], ['q-done', 1]]
+  )
+
+  const revThread = threads[3]!
+  assert.equal(revThread.hasSyntheticTrunk, false)
+  assert.deepEqual(
+    revThread.nodes.map((n) => [n.post.id, n.depth]),
+    [['r-dispatch', 0], ['r-done-1', 1], ['r-fail-1', 1], ['r-unlock', 2], ['r-rework', 2], ['r-pass-2', 1]]
+  )
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(snapshot, { boardHandoffMode: 'all' })
+    renderBoard(ctx)
+    const allNodes = walk(ctx.contentEl as unknown as StubDomNode)
+    const threadEls = allNodes.filter((n) => n.className.includes('board-thread') && n.tagName === 'section')
+    assert.equal(threadEls.length, 4)
+    assert.equal(allNodes.filter((n) => n.className.includes('board-thread-trunk')).length, 1)
+    const sublists = allNodes.filter((n) => n.className.includes('board-tree-sublist') && n.dataset.treeLevel === '2')
+    assert.equal(sublists.length, 2, 'qa reply and failed-review rework must each render a level-2 sublist')
+
+    const rUnlockEl = allNodes.find((n) => n.dataset.postId === 'r-unlock')
+    const rReworkEl = allNodes.find((n) => n.dataset.postId === 'r-rework')
+    const oFailPill = walk(allNodes.find((n) => n.dataset.postId === 'o-fail')!)
+      .find((n) => n.className.includes('outcome-pill'))
+    const qAskPill = walk(allNodes.find((n) => n.dataset.postId === 'q-ask')!)
+      .find((n) => n.className.includes('outcome-pill'))
+    const rDonePill = walk(allNodes.find((n) => n.dataset.postId === 'r-done-1')!)
+      .find((n) => n.className.includes('outcome-pill'))
+    assert.equal(rUnlockEl?.dataset.depth, '2')
+    assert.equal(rReworkEl?.dataset.depth, '2')
+    assert.equal(oFailPill?.dataset.palette, 'circuit')
+    assert.equal(qAskPill?.textContent, '提问')
+    assert.equal(qAskPill?.dataset.palette, 'warn')
+    assert.equal(rDonePill?.dataset.palette, 'reported')
+
+    const revSectionBefore = threadEls[3]
+    ctx.snapshot = { ...snapshot, revision: snapshot.revision + 1 }
+    renderBoard(ctx)
+    const revSectionAfter = walk(ctx.contentEl as unknown as StubDomNode)
+      .filter((n) => n.className.includes('board-thread') && n.tagName === 'section')[3]
+    assert.equal(revSectionAfter, revSectionBefore, 'unchanged board-thread section must be reused in place')
+  })
+})
+
+test('shared-worktree board synthetic trunk and review post descriptions isolate live slice state to visibleSlices(snapshot)', () => {
+  const ws = 'project::/repo/issue-18'
+  const runs: RunObservation[] = ['A', 'B'].map((id, i) => ({
+    id,
+    goal: `Run ${id}`,
+    at: Date.parse('2026-12-16T10:00:00Z') + i * 3_600_000,
+    coordinator: `boss${id}`,
+    exclusive: true,
+    foreignHandles: new Set<string>(),
+    waitingGate1: new Set<string>(),
+    taskWorkspaces: new Set([ws]),
+    tasks: [{ id: `task${id}`, title: i ? '修订功能' : '交付初版', status: i ? 'running' : 'succeeded' }],
+    members: [{
+      handles: [`worker${id}`],
+      workspace: ws,
+      run: id,
+      role: 'implementer',
+      dispatch: `dispatch${id}`,
+      task: `task${id}`,
+      session: null,
+      terminal: null,
+      since: Date.parse('2026-12-16T10:00:00Z') + i * 3_600_000,
+      engine: 'antigravity',
+      model: 'gemini-4-neon',
+      state: i ? 'working' : 'done'
+    }]
+  }))
+  const rows = [1, 2, 3].map((i) => ({
+    repo: '/repo/issue-18',
+    review_id: `aa11bb22cc3${i}`,
+    dispatch_id: `revB${i}`,
+    head: 'b'.repeat(40),
+    status: 'REJECTED',
+    verdict: 'FAIL',
+    tree_unchanged: true,
+    verified_at: Date.parse('2026-12-16T11:00:00Z') + 60_000 * i
+  }))
+  const metrics = parseMetrics({ text: rows.map((x) => JSON.stringify(x)).join('\n'), partial: false })
+  const failures = circuitFailures(metrics, '/repo/issue-18')
+  assert.equal(failures, 3)
+  const events = reviewEvents(metrics, '/repo/issue-18')
+  for (const row of rows) {
+    runs[1]!.members.push({
+      handles: [row.dispatch_id],
+      workspace: ws,
+      run: 'B',
+      role: 'reviewer',
+      dispatch: row.dispatch_id,
+      task: 'taskB',
+      session: null,
+      terminal: null,
+      since: row.verified_at,
+      engine: 'codex',
+      model: 'gpt-6.3-astra',
+      state: 'done'
+    })
+  }
+  const members: MemberObservation[] = runs.flatMap((r) => r.members)
+  const inbox = new Map([
+    ['A', [{
+      sequence: 1,
+      created_at: '2026-12-16T10:00:00Z',
+      from_handle: 'workerA',
+      to_handle: 'bossA',
+      type: 'worker_done',
+      subject: '初版已完成',
+      payload: { taskId: 'taskA', dispatchId: 'dispatchA', outcome: 'succeeded' }
+    }]]
+  ])
+
+  const makeSnap = (selectedId: 'A' | null): Snapshot => {
+    const runScope: RunScope = selectedId ? 'shared' : 'project'
+    const view = swarmView(
+      { state: 'available', members, runs, runCount: 2 },
+      selectedId,
+      new Map([[ws, { label: 'issue-18', path: '/repo/issue-18', runScope, events, jump: null }]]),
+      metrics,
+      inbox,
+      (x) => x,
+      true
+    )
+    const slice = mkSlice({
+      key: ws,
+      label: 'issue-18',
+      runScope,
+      failures,
+      lastRound: events.at(-1)!.details,
+      head: 'bbbbbbbb',
+      verify: 'pass',
+      crossReview: 'fail',
+      stage: 3
+    })
+    return {
+      ...emptySnapshot(),
+      ...view,
+      availability: 'ready',
+      slices: [slice],
+      alerts: selectedId ? [] : [{ slice: ws, kind: 'circuit' }],
+      externalAlerts: selectedId ? [{ slice: ws, kind: 'circuit', label: slice.label, reason: 'shared-worktree' }] : []
+    }
+  }
+
+  const runASnap = makeSnap('A')
+  const allRunsSnap = makeSnap(null)
+
+  const runAThreads = buildBoardThreads(runASnap, runASnap.board, normalizedRoster(runASnap))
+  assert.equal(runAThreads.length, 1)
+  assert.equal(runAThreads[0]!.sliceKey, ws)
+  assert.equal(runAThreads[0]!.sliceLabel, 'issue-18')
+  assert.equal(runAThreads[0]!.slice, null)
+  assert.equal(runAThreads[0]!.taskTitle, '交付初版')
+
+  const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+  const hasClass = (node: StubDomNode, cls: string) => node.className.split(/\s+/).includes(cls)
+
+  for (const mode of ['key', 'all'] as const) {
+    withStubDocument(() => {
+      const ctx = makeStubCtx(runASnap, { boardHandoffMode: mode })
+      renderBoard(ctx)
+      const feed = walk(ctx.contentEl as unknown as StubDomNode).find((n) => hasClass(n, 'board-feed'))!
+      const trunk = walk(feed).find((n) => hasClass(n, 'board-thread-trunk'))!
+      assert.match(feed.textContent, /初版已完成/)
+      assert.equal(walk(trunk).find((n) => hasClass(n, 'board-trunk-title'))?.textContent, 'issue-18')
+      assert.equal(walk(trunk).find((n) => hasClass(n, 'board-trunk-task'))?.textContent, '交付初版')
+      assert.ok(walk(trunk).some((n) => hasClass(n, 'status-glyph') && hasClass(n, 'is-neutral')))
+      assert.equal(walk(feed).filter((n) => hasClass(n, 'sb-badge')).length, 0)
+      assert.equal(walk(feed).filter((n) => n.dataset.palette === 'circuit').length, 0)
+      assert.doesNotMatch(feed.textContent, /已熔断/)
+
+      ctx.snapshot = allRunsSnap
+      renderBoard(ctx)
+      const allFeedNodes = walk(feed)
+      const trunkBadges = allFeedNodes.filter((n) => hasClass(n, 'sb-badge'))
+      assert.equal(trunkBadges.length, 1)
+      assert.equal(trunkBadges[0]!.textContent, '已熔断')
+      assert.equal(trunkBadges[0]!.dataset.palette, 'circuit')
+      assert.ok(allFeedNodes.filter((n) => n.dataset.palette === 'circuit').length >= 1)
+
+      ctx.snapshot = { ...runASnap, revision: runASnap.revision + 2 }
+      renderBoard(ctx)
+      assert.equal(walk(feed).filter((n) => hasClass(n, 'sb-badge')).length, 0)
+      assert.equal(walk(feed).filter((n) => n.dataset.palette === 'circuit').length, 0)
+    })
+  }
+
+  const foreignPassPost: BoardPost = {
+    ...postFields,
+    id: 'p-rev-shared',
+    kind: 'review',
+    round: 1,
+    sliceKey: ws,
+    head: 'aaaaaaaa',
+    at: Date.parse('2026-12-16T09:50:00Z'),
+    type: 'VERIFIED',
+    subject: '终审已通过',
+    body: 'PASS',
+    from: '@reviewer',
+    to: '@main',
+    member: null,
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'PASS'
+  }
+  const sharedDualPassSlice = mkSlice({
+    key: ws,
+    label: 'issue-18',
+    runScope: 'shared',
+    head: 'aaaaaaaa',
+    verify: 'pass',
+    crossReview: 'pass',
+    stage: 5
+  })
+  const foreignLiveSnap: Snapshot = {
+    ...runASnap,
+    slices: [sharedDualPassSlice],
+    board: [foreignPassPost]
+  }
+  const isolatedDesc = describeBoardReviewPost(foreignLiveSnap, foreignPassPost)
+  assert.equal(isolatedDesc?.tone, 'neutral', 'shared/non-owned slice live dual-pass must not turn selected-run review post green')
 })

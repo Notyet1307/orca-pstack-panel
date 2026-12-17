@@ -15,17 +15,21 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  isSliceCircuitOpen,
   isSliceVerifiedPass,
   isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
   newestBoard,
+  paletteToSemanticTone,
   postReference,
+  resolveMemberStatePalette,
+  resolveReviewBadgePalette,
+  resolveRoleChipVariant,
   resolveSliceReviewJudgment,
-  reviewBadgeTone,
+  resolveSliceStagePalette,
   ROLE_LABELS,
   sliceName,
-  sliceStatus,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
@@ -139,10 +143,18 @@ function makeMemberRow(
     ctx.dispatch({ type: 'switchTab', tab: 'board' })
   })
 
-  const statusPill = element('span', status.label, `member-state is-${status.tone}`)
+  const statusPalette = resolveMemberStatePalette(status.tone)
+  const statusPill = element(
+    'span',
+    status.label,
+    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`
+  )
   statusPill.dataset.memberState = status.tone
+  statusPill.dataset.palette = statusPalette
 
-  const roleChip = element('span', formatRoleEngineChip(member), `role-chip is-${tone}`)
+  const roleVariant = resolveRoleChipVariant(member.role, member)
+  const roleChip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}`)
+  roleChip.dataset.roleVariant = roleVariant
   titleGroup.append(filterBtn, statusPill, roleChip)
 
   const lastPost = newestPosts.find((p) =>
@@ -266,8 +278,8 @@ function renderMainRootCard(
   if (mainSlice) card.dataset.sliceKey = mainSlice.key
   card.dataset.treeRole = 'main-root'
 
-  const info = mainSlice ? sliceStatus(mainSlice) : { label: '只读协调', tone: 'idle' as const }
-  const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
+  const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice) : 'neutral'
+  const stageTone = paletteToSemanticTone(stagePalette)
   const attachedMain = allAttachedMain[0] ?? null
   const headTone: SemanticTone = attachedMain?.state === 'working'
     ? 'active'
@@ -278,10 +290,12 @@ function renderMainRootCard(
   const head = element('div', undefined, 'worktree-card-head')
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
+  const rootStageBadge = element('span', mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', `sb-badge is-${stagePalette}`)
+  rootStageBadge.dataset.palette = stagePalette
   titleRow.append(
     element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
     element('strong', mainSlice ? `${mainSlice.label} 主控` : 'main 主控', 'worktree-title'),
-    element('span', mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', `sb-badge is-${stageTone}`)
+    rootStageBadge
   )
   if (mainSlice?.tier) {
     titleRow.append(element('span', mainSlice.tier, `tier-pill tier-${mainSlice.tier.toLowerCase()}`))
@@ -295,22 +309,39 @@ function renderMainRootCard(
     if (mainSlice?.head) metaRow.append(document.createTextNode(' · '))
     if (attachedMain) {
       const status = memberStatusBadge(attachedMain)
+      const mainStatePalette = resolveMemberStatePalette(status.tone)
+      const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
+      const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
+      mainRoleChip.dataset.roleVariant = mainRoleVariant
+      const mainStatusPill = element(
+        'span',
+        status.label,
+        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`
+      )
+      mainStatusPill.dataset.memberState = status.tone
+      mainStatusPill.dataset.palette = mainStatePalette
       metaRow.append(
-        element('span', formatRoleEngineChip(attachedMain), `role-chip is-${memberSemanticTone(attachedMain)}`),
+        mainRoleChip,
         document.createTextNode(' · '),
-        element('span', status.label, `member-state is-${status.tone}`)
+        mainStatusPill
       )
     } else {
       metaRow.append(element('span', '主控会话未附着', 'muted'))
     }
   } else if (mainSlice) {
     const judgment = resolveSliceReviewJudgment(mainSlice)
+    const vTone = verifyBadgeTone(mainSlice)
+    const rPalette = resolveReviewBadgePalette(mainSlice)
+    const vBadge = element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${vTone}`)
+    vBadge.dataset.palette = vTone
+    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
+    rBadge.dataset.palette = rPalette
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
     metaRow.append(
       document.createTextNode('验证 '),
-      element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${verifyBadgeTone(mainSlice)}`),
+      vBadge,
       document.createTextNode(' · 终审 '),
-      element('span', judgment.badgeLabel, `sb-badge is-${reviewBadgeTone(mainSlice)}`)
+      rBadge
     )
   }
 
@@ -361,16 +392,15 @@ function renderWorktreeCard(
   const card = element('section', undefined, 'surface-card worktree-card tree-child-card')
   card.dataset.sliceKey = slice.key
 
-  const info = sliceStatus(slice)
   const judgment = resolveSliceReviewJudgment(slice)
   const readOnly = isReadOnlyMainSlice(slice)
   const sliceEvents = ctx.snapshot.timeline.filter((ev) => ev.slice === slice.key)
   const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
-  const isCircuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
-    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const isCircuit = isSliceCircuitOpen(slice)
   const verifiedPass = isSliceVerifiedPass(slice)
-  const stageTone: SemanticTone = info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone
+  const stagePalette = resolveSliceStagePalette(slice)
+  const stageTone = paletteToSemanticTone(stagePalette)
 
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
@@ -380,13 +410,15 @@ function renderWorktreeCard(
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
-    element('span', statusGlyphForTone(stageTone), `status-glyph is-${stageTone}`),
+    element('span', statusGlyphForTone(stageTone), `status-glyph is-${stagePalette}`),
     element('strong', slice.label, 'worktree-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  titleRow.append(element('span', formatSliceStageSummary(slice), `sb-badge is-${stageTone}`))
+  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+  stageBadge.dataset.palette = stagePalette
+  titleRow.append(stageBadge)
 
   const metaRow = element('div', undefined, 'worktree-meta-row')
   if (readOnly) {
@@ -396,25 +428,42 @@ function renderWorktreeCard(
     )
   } else {
     if (verifiedPass) {
-      metaRow.append(element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass mono'))
+      const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass mono')
+      passChip.dataset.palette = 'pass'
+      metaRow.append(passChip)
     } else {
       metaRow.append(element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : 'muted'))
     }
+    const vTone = verifyBadgeTone(slice)
+    const rPalette = resolveReviewBadgePalette(slice)
+    const vBadge = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
+    vBadge.dataset.palette = vTone
+    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
+    rBadge.dataset.palette = rPalette
     metaRow.append(
       document.createTextNode(' · 验证 '),
-      element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${verifyBadgeTone(slice)}`),
+      vBadge,
       document.createTextNode(' · 终审 '),
-      element('span', judgment.badgeLabel, `sb-badge is-${reviewBadgeTone(slice)}`)
+      rBadge
     )
     if (isCircuit) {
-      metaRow.append(document.createTextNode(' · '), element('span', '已熔断', 'sb-badge is-danger'))
+      const circuitBadge = element('span', '已熔断', 'sb-badge is-circuit')
+      circuitBadge.dataset.palette = 'circuit'
+      metaRow.append(document.createTextNode(' · '), circuitBadge)
     } else if (slice.failures !== null && slice.failures > 0) {
-      metaRow.append(document.createTextNode(' · '), element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn'))
+      const failBadge = element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn')
+      failBadge.dataset.palette = 'warn'
+      metaRow.append(document.createTextNode(' · '), failBadge)
     }
     if (hasCiReady) {
-      metaRow.append(document.createTextNode(' · '), element('span', 'CI 就绪', `sb-badge is-${verifiedPass ? 'pass' : 'active'}`))
+      const ciPalette = verifiedPass ? 'pass' : 'active'
+      const ciBadge = element('span', 'CI 就绪', `sb-badge is-${ciPalette}`)
+      ciBadge.dataset.palette = ciPalette
+      metaRow.append(document.createTextNode(' · '), ciBadge)
     } else if (hasPr) {
-      metaRow.append(document.createTextNode(' · '), element('span', '已关联 PR', 'sb-badge is-active'))
+      const prBadge = element('span', '已关联 PR', 'sb-badge is-active')
+      prBadge.dataset.palette = 'active'
+      metaRow.append(document.createTextNode(' · '), prBadge)
     }
   }
 
@@ -591,10 +640,12 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
       for (const item of ctx.snapshot.externalAlerts) {
         const li = element('li', undefined, 'external-alert-row')
         const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
+        const reasonBadge = element('span', reason, 'sb-badge is-warn')
+        reasonBadge.dataset.palette = 'warn'
         li.append(
           element('strong', item.label),
           element('span', ALERT_LABELS[item.kind], 'muted'),
-          element('span', reason, 'sb-badge is-warn')
+          reasonBadge
         )
         list.append(li)
       }

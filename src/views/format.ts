@@ -6,6 +6,15 @@ import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKi
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 export type SemanticTone = 'pass' | 'danger' | 'warn' | 'active' | 'neutral'
+export type BadgePalette = 'pass' | 'reported' | 'review' | 'active' | 'warn' | 'danger' | 'circuit' | 'neutral'
+export type RoleChipVariant = 'main' | 'implementer' | 'reviewer' | 'watch' | 'neutral'
+
+export function paletteToSemanticTone(palette: BadgePalette): SemanticTone {
+  if (palette === 'circuit') return 'danger'
+  if (palette === 'review') return 'active'
+  if (palette === 'reported') return 'neutral'
+  return palette
+}
 
 export function isReadOnlyMainSlice(slice: Pick<Slice, 'main' | 'stage' | 'tier' | 'verify' | 'crossReview'>): boolean {
   return slice.main && slice.stage === null && !slice.tier && slice.verify === 'unknown' && slice.crossReview === 'unknown'
@@ -210,6 +219,33 @@ export function memberStatusBadge(
   return { label: MEMBER_STATE_LABELS[member.state], tone: member.state }
 }
 
+export function resolveMemberStatePalette(tone: MemberStatusTone): BadgePalette {
+  if (tone === 'working') return 'active'
+  if (tone === 'waiting') return 'warn'
+  if (tone === 'blocked') return 'danger'
+  if (tone === 'done') return 'reported'
+  return 'neutral'
+}
+
+export function resolveRoleChipVariant(
+  roleOrFrom: Role | string,
+  member?: Pick<RosterMember, 'role'> | null
+): RoleChipVariant {
+  if (member?.role) {
+    if (member.role === 'main') return 'main'
+    if (member.role === 'reviewer') return 'reviewer'
+    if (member.role === 'watch-pr') return 'watch'
+    if (member.role === 'implementer') return 'implementer'
+    return 'neutral'
+  }
+  const clean = String(roleOrFrom).replace(/^@+/, '').trim().toLowerCase()
+  if (clean === 'main' || clean === 'coordinator') return 'main'
+  if (clean === 'reviewer' || clean.includes('review')) return 'reviewer'
+  if (clean === 'watch-pr' || clean.includes('watch')) return 'watch'
+  if (clean === 'implementer' || clean.includes('implement')) return 'implementer'
+  return 'neutral'
+}
+
 export function assessmentTone(assessment: Assessment): SemanticTone {
   if (assessment === 'pass') return 'pass'
   if (assessment === 'fail' || assessment === 'invalid') return 'danger'
@@ -236,6 +272,13 @@ export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): 
   if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
   if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
   return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
+}
+
+export function resolveTaskBadgePalette(badge: TaskStateBadge): BadgePalette {
+  if (badge.kind === 'reported') return 'reported'
+  if (badge.kind === 'active') return 'active'
+  if (badge.kind === 'blocked') return 'danger'
+  return 'neutral'
 }
 
 function taskTimestamp(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
@@ -295,6 +338,47 @@ export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'ki
   if (normalized === 'pending') return { label: '待核验', tone: 'warn' }
   if (normalized === 'cancelled' || normalized === 'canceled' || normalized === 'abandoned') return { label: '已放弃', tone: 'neutral' }
   return null
+}
+
+export function resolveOutcomePalette(
+  outcome: string | null,
+  post?: Pick<BoardPost, 'kind' | 'type'>
+): { label: string; tone: SemanticTone; palette: BadgePalette } | null {
+  const formatted = formatOutcome(outcome, post)
+  if (!formatted) return null
+  const normalized = outcome?.trim().toLowerCase() ?? ''
+  if (normalized === 'succeeded') return { ...formatted, palette: 'reported' }
+  if (normalized === 'pass') return { ...formatted, palette: formatted.tone === 'pass' ? 'pass' : 'warn' }
+  if (normalized === 'failed' || normalized === 'fail' || normalized === 'blocked') {
+    return { ...formatted, palette: 'danger' }
+  }
+  if (normalized === 'pending') return { ...formatted, palette: 'warn' }
+  if (normalized === 'cancelled' || normalized === 'canceled' || normalized === 'abandoned') {
+    return { ...formatted, palette: 'neutral' }
+  }
+  return { ...formatted, palette: formatted.tone }
+}
+
+export function resolvePostActionPill(post: BoardPost): { label: string; palette: BadgePalette } | null {
+  if (post.kind !== 'inbox') return null
+  if (/^(dispatch|assignment|worker_start)/i.test(post.type)) return { label: '已派发', palette: 'active' }
+  if (/^(escalation)$/i.test(post.type)) return { label: '受阻上报', palette: 'danger' }
+  if (/^(question|ask)$/i.test(post.type)) return { label: '提问', palette: 'warn' }
+  if (/^(reply)$/i.test(post.type)) return { label: '已回复', palette: 'active' }
+  if (/^(handoff)$/i.test(post.type)) return { label: '交棒', palette: 'active' }
+  const to = post.to.trim().toLowerCase()
+  if (to === '@all' || to === '@project' || to === '@broadcast') return { label: '同步', palette: 'neutral' }
+  return { label: '消息', palette: 'neutral' }
+}
+
+export function resolveReviewDescPalette(desc: ReviewStateDescription, isCircuit = false): BadgePalette {
+  if (isCircuit) return 'circuit'
+  if (desc.code === 'STARTED' || desc.code === 'CIRCUIT_UNLOCK' || desc.code === 'CIRCUIT_ACK') return 'review'
+  if (desc.tone === 'pass') return 'pass'
+  if (desc.tone === 'danger') return 'danger'
+  if (desc.tone === 'warn') return 'warn'
+  if (desc.tone === 'active') return 'review'
+  return 'neutral'
 }
 
 export type ReviewStateInput = {
@@ -913,9 +997,30 @@ export function reviewBadgeTone(slice: Slice): SemanticTone {
   return judgment.tone === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : judgment.tone
 }
 
+export function resolveReviewBadgePalette(slice: Slice): BadgePalette {
+  const judgment = resolveSliceReviewJudgment(slice)
+  if (judgment.kind === 'in-progress') return 'review'
+  return reviewBadgeTone(slice)
+}
+
+export function isSliceCircuitOpen(slice: Pick<Slice, 'failures' | 'failuresLowerBound'>): boolean {
+  return (slice.failures ?? slice.failuresLowerBound ?? 0) >= CIRCUIT_LIMIT
+}
+
+export function resolveSliceStagePalette(slice: Slice): BadgePalette {
+  if (isSliceCircuitOpen(slice)) return 'circuit'
+  const status = sliceStatus(slice)
+  if (status.tone === 'blocked') return 'danger'
+  if (status.tone === 'idle') return 'neutral'
+  if (status.tone === 'pass') return 'pass'
+  if (status.tone === 'warn') return 'warn'
+  if (slice.stage === 3 || resolveSliceReviewJudgment(slice).kind === 'in-progress') return 'review'
+  return 'active'
+}
+
 export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): ReviewStateDescription | null {
   if (post.kind !== 'review' && post.kind !== 'unlock') return null
-  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  const slice = post.sliceKey ? visibleSlices(snapshot).find((s) => s.key === post.sliceKey) ?? null : null
   const desc = describeReviewState({
     status: post.type,
     verdict: post.outcome,
