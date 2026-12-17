@@ -28,7 +28,7 @@ export type SwarmViewContext = {
   boardQuery: string
   memberQuery: string
   boardMemberFilter: BoardMemberFilter | null
-  boardTaskFilter: { id: string; label: string } | null
+  boardTaskFilter: { ids: string[]; label: string } | null
   boardKindFilter: BoardKindFilter
   inspectorMode: 'default' | 'evidence'
   inspectorSliceKey: string | null

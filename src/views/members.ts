@@ -7,6 +7,7 @@ import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
   clipPathLine,
+  createStatusPill,
   disambiguateMemberLabels,
   EVENT_LABELS,
   formatDateTime,
@@ -29,12 +30,14 @@ import {
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   ROLE_LABELS,
+  selectPrimaryProofSlot,
   sliceName,
+  statusGlyphForPalette,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
-import type { SemanticTone } from './format.ts'
+import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
 import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
 
@@ -81,13 +84,6 @@ export function renderMembers(ctx: SwarmViewContext) {
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
 }
 
-function memberSemanticTone(member: RosterMember): SemanticTone {
-  if (member.retired) return 'neutral'
-  if (member.state === 'working') return 'active'
-  if (member.state === 'blocked') return 'danger'
-  return 'neutral'
-}
-
 function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
   if (!member.jump || member.retired) return null
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
@@ -118,16 +114,16 @@ function makeMemberRow(
   const row = element('article', undefined, `member-row${member.retired ? ' is-retired' : ''}`)
   row.dataset.memberKey = member.key
 
-  const tone = memberSemanticTone(member)
-  const glyphEl = element('span', statusGlyphForTone(tone), `member-status-glyph status-glyph is-${tone}`)
+  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+  const status = memberStatusBadge(member)
+  const statusPalette = resolveMemberStatePalette(status.tone)
+  const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
   row.append(glyphEl)
 
   const info = element('div', undefined, 'member-info')
   const top = element('div', undefined, 'member-top')
   const titleGroup = element('div', undefined, 'member-title-group')
-  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
-  const status = memberStatusBadge(member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
   const unattached = isUnattachedMainMember(member)
 
@@ -143,11 +139,10 @@ function makeMemberRow(
     ctx.dispatch({ type: 'switchTab', tab: 'board' })
   })
 
-  const statusPalette = resolveMemberStatePalette(status.tone)
-  const statusPill = element(
-    'span',
+  const statusPill = createStatusPill(
     status.label,
-    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`
+    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`,
+    statusPalette
   )
   statusPill.dataset.memberState = status.tone
   statusPill.dataset.palette = statusPalette
@@ -278,7 +273,7 @@ function renderMainRootCard(
   if (mainSlice) card.dataset.sliceKey = mainSlice.key
   card.dataset.treeRole = 'main-root'
 
-  const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice) : 'neutral'
+  const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice, ctx.snapshot) : 'neutral'
   const stageTone = paletteToSemanticTone(stagePalette)
   const attachedMain = allAttachedMain[0] ?? null
   const headTone: SemanticTone = attachedMain?.state === 'working'
@@ -290,7 +285,11 @@ function renderMainRootCard(
   const head = element('div', undefined, 'worktree-card-head')
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
-  const rootStageBadge = element('span', mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', `sb-badge is-${stagePalette}`)
+  const rootStageBadge = createStatusPill(
+    mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调',
+    `sb-badge is-${stagePalette}`,
+    stagePalette
+  )
   rootStageBadge.dataset.palette = stagePalette
   titleRow.append(
     element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
@@ -313,10 +312,10 @@ function renderMainRootCard(
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
       const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
       mainRoleChip.dataset.roleVariant = mainRoleVariant
-      const mainStatusPill = element(
-        'span',
+      const mainStatusPill = createStatusPill(
         status.label,
-        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`
+        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`,
+        mainStatePalette
       )
       mainStatusPill.dataset.memberState = status.tone
       mainStatusPill.dataset.palette = mainStatePalette
@@ -332,17 +331,23 @@ function renderMainRootCard(
     const judgment = resolveSliceReviewJudgment(mainSlice)
     const vTone = verifyBadgeTone(mainSlice)
     const rPalette = resolveReviewBadgePalette(mainSlice)
-    const vBadge = element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${vTone}`)
-    vBadge.dataset.palette = vTone
-    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
-    rBadge.dataset.palette = rPalette
+    const mainSlots: Array<{ id: string; palette: BadgePalette; prefix: string; badgeText: string; plainText: string }> = [
+      { id: 'verify', palette: vTone, prefix: '验证 ', badgeText: ASSESSMENT_LABELS[mainSlice.verify], plainText: `验证 ${ASSESSMENT_LABELS[mainSlice.verify]}` },
+      { id: 'review', palette: rPalette, prefix: '终审 ', badgeText: judgment.badgeLabel, plainText: `终审 ${judgment.badgeLabel}` }
+    ]
+    const primaryId = selectPrimaryProofSlot(mainSlots)
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
-    metaRow.append(
-      document.createTextNode('验证 '),
-      vBadge,
-      document.createTextNode(' · 终审 '),
-      rBadge
-    )
+    mainSlots.forEach((slot, idx) => {
+      if (idx > 0) metaRow.append(document.createTextNode(' · '))
+      if (slot.id === primaryId) {
+        metaRow.append(document.createTextNode(slot.prefix))
+        const pill = createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
+        pill.dataset.palette = slot.palette
+        metaRow.append(pill)
+      } else {
+        metaRow.append(document.createTextNode(slot.plainText))
+      }
+    })
   }
 
   headInfo.append(titleRow, metaRow)
@@ -399,8 +404,7 @@ function renderWorktreeCard(
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
   const isCircuit = isSliceCircuitOpen(slice)
   const verifiedPass = isSliceVerifiedPass(slice)
-  const stagePalette = resolveSliceStagePalette(slice)
-  const stageTone = paletteToSemanticTone(stagePalette)
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
 
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
@@ -410,13 +414,13 @@ function renderWorktreeCard(
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
-    element('span', statusGlyphForTone(stageTone), `status-glyph is-${stagePalette}`),
+    element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`),
     element('strong', slice.label, 'worktree-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
   stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
 
@@ -427,44 +431,79 @@ function renderWorktreeCard(
       document.createTextNode(' · 只读协调')
     )
   } else {
-    if (verifiedPass) {
-      const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass mono')
-      passChip.dataset.palette = 'pass'
-      metaRow.append(passChip)
-    } else {
-      metaRow.append(element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : 'muted'))
-    }
     const vTone = verifyBadgeTone(slice)
     const rPalette = resolveReviewBadgePalette(slice)
-    const vBadge = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
-    vBadge.dataset.palette = vTone
-    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
-    rBadge.dataset.palette = rPalette
-    metaRow.append(
-      document.createTextNode(' · 验证 '),
-      vBadge,
-      document.createTextNode(' · 终审 '),
-      rBadge
-    )
+    type MetaSlot = {
+      id: string
+      palette: BadgePalette
+      prefix?: string
+      badgeText: string
+      plainText: string
+      isMono?: boolean
+      isPassChip?: boolean
+    }
+    const slots: MetaSlot[] = [
+      verifiedPass
+        ? {
+            id: 'head',
+            palette: 'pass',
+            badgeText: `✓ 已验审:${slice.head ?? 'HEAD'}`,
+            plainText: slice.head ?? 'HEAD 未知',
+            isMono: true,
+            isPassChip: true
+          }
+        : {
+            id: 'head',
+            palette: 'neutral',
+            badgeText: slice.head ?? 'HEAD 未知',
+            plainText: slice.head ?? 'HEAD 未知',
+            isMono: Boolean(slice.head)
+          },
+      {
+        id: 'verify',
+        palette: vTone,
+        prefix: '验证 ',
+        badgeText: ASSESSMENT_LABELS[slice.verify],
+        plainText: `验证 ${ASSESSMENT_LABELS[slice.verify]}`
+      },
+      {
+        id: 'review',
+        palette: rPalette,
+        prefix: '终审 ',
+        badgeText: judgment.badgeLabel,
+        plainText: `终审 ${judgment.badgeLabel}`
+      }
+    ]
     if (isCircuit) {
-      const circuitBadge = element('span', '已熔断', 'sb-badge is-circuit')
-      circuitBadge.dataset.palette = 'circuit'
-      metaRow.append(document.createTextNode(' · '), circuitBadge)
+      slots.push({ id: 'breaker', palette: 'circuit', badgeText: '已熔断', plainText: '已熔断' })
     } else if (slice.failures !== null && slice.failures > 0) {
-      const failBadge = element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn')
-      failBadge.dataset.palette = 'warn'
-      metaRow.append(document.createTextNode(' · '), failBadge)
+      const text = `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`
+      slots.push({ id: 'breaker', palette: 'warn', badgeText: text, plainText: text })
     }
     if (hasCiReady) {
-      const ciPalette = verifiedPass ? 'pass' : 'active'
-      const ciBadge = element('span', 'CI 就绪', `sb-badge is-${ciPalette}`)
-      ciBadge.dataset.palette = ciPalette
-      metaRow.append(document.createTextNode(' · '), ciBadge)
+      const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
+      const text = verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审'
+      slots.push({ id: 'delivery', palette: ciPalette, badgeText: text, plainText: text })
     } else if (hasPr) {
-      const prBadge = element('span', '已关联 PR', 'sb-badge is-active')
-      prBadge.dataset.palette = 'active'
-      metaRow.append(document.createTextNode(' · '), prBadge)
+      slots.push({ id: 'delivery', palette: 'neutral', badgeText: '已关联 PR', plainText: '已关联 PR' })
     }
+
+    const primaryId = selectPrimaryProofSlot(slots)
+    slots.forEach((slot, idx) => {
+      if (idx > 0) metaRow.append(document.createTextNode(' · '))
+      if (slot.id === primaryId) {
+        if (slot.prefix) metaRow.append(document.createTextNode(slot.prefix))
+        const pill = slot.isPassChip
+          ? element('span', slot.badgeText, 'proof-chip is-pass mono')
+          : createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
+        pill.dataset.palette = slot.palette
+        metaRow.append(pill)
+      } else if (slot.id === 'head') {
+        metaRow.append(element('span', slot.plainText, slot.isMono ? 'mono' : 'muted'))
+      } else {
+        metaRow.append(document.createTextNode(slot.plainText))
+      }
+    })
   }
 
   headMain.append(titleRow, metaRow)

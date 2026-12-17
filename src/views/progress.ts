@@ -6,6 +6,7 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ASSESSMENT_LABELS,
   clipPathLine,
+  createStatusPill,
   describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
@@ -22,6 +23,7 @@ import {
   isSliceVerifiedPass,
   newestBoard,
   nextStepSuggestion,
+  paletteToSemanticTone,
   postReference,
   resolveEffectiveTaskState,
   resolveReviewBadgePalette,
@@ -29,12 +31,14 @@ import {
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   reviewBadgeTone,
+  selectPrimaryProofSlot,
   sliceStatus,
+  statusGlyphForPalette,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
-import type { SemanticTone } from './format.ts'
+import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 
@@ -180,7 +184,7 @@ export function buildCausalChain(
   const raw: CausalChainItem[] = []
 
   for (const task of sliceTasks) {
-    const badge = resolveEffectiveTaskState(task, snapshot.tasks, roster)
+    const badge = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices)
     raw.push({
       id: `task:${task.id}`,
       kind: 'task',
@@ -243,11 +247,15 @@ export function buildCausalChain(
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, [...roster])
     const out = formatOutcome(post.outcome, post)
     const ref = postReference(post)
-    const isFailPost = out?.tone === 'danger' || post.type.toLowerCase() === 'escalation'
+    const isFailPost = out?.tone === 'danger' ||
+      post.type.toLowerCase() === 'escalation' ||
+      (/^handoff$/i.test(post.type) && (/^\[ci-blocked\]/i.test(post.body.trim()) || /^\[ci-blocked\]/i.test(post.subject.trim())))
+    const isReadyHandoff = /^handoff$/i.test(post.type) &&
+      (/^\[ready\]/i.test(post.body.trim()) || /^\[ready\]/i.test(post.subject.trim()))
     const tone: SemanticTone = isFailPost
       ? 'danger'
-      : /^(dispatch|assignment|worker_start)/i.test(post.type)
-        ? 'active'
+      : isReadyHandoff
+        ? 'pass'
         : out?.tone ?? 'neutral'
     raw.push({
       id: `post:${post.id}`,
@@ -333,7 +341,7 @@ export function buildCausalChain(
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
         kind: 'milestone',
         at: ev.at,
-        tone: ev.kind === 'ci-ready' && bothPass ? 'pass' : 'active',
+        tone: ev.kind === 'ci-ready' ? (bothPass ? 'pass' : 'warn') : 'neutral',
         title: EVENT_LABELS[ev.kind],
         meta: ev.head,
         detail: null,
@@ -399,11 +407,8 @@ export function buildCausalChain(
   return foldAdjacentCommits(raw)
 }
 
-function semanticToneOfSlice(slice: Slice): SemanticTone {
-  const status = sliceStatus(slice)
-  if (status.tone === 'blocked') return 'danger'
-  if (status.tone === 'idle') return 'neutral'
-  return status.tone
+function semanticToneOfSlice(slice: Slice, snapshot: Snapshot): SemanticTone {
+  return paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot))
 }
 
 function buildProgressSummary(
@@ -453,7 +458,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
     const tasks = snapshot.tasks.filter((t) => t.members.some((id) => nonMainKeys.has(id)))
-    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster).kind)
+    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'blocked'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'blocked')
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
@@ -503,7 +508,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       ? 'pass'
       : reportedOnly || tier === 'archived'
         ? 'neutral'
-        : semanticToneOfSlice(slice)
+        : semanticToneOfSlice(slice, snapshot)
 
     const activeJumpMember = members.find((m) => !m.retired && m.jump === 'terminal') ??
       members.find((m) => !m.retired && m.jump === 'workspace') ??
@@ -553,17 +558,6 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   const judgment = resolveSliceReviewJudgment(slice)
   const bar = element('div', undefined, 'progress-proof-bar mono')
 
-  if (verifiedPass) {
-    const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass')
-    passChip.dataset.tone = 'pass'
-    passChip.dataset.palette = 'pass'
-    bar.append(passChip)
-  } else {
-    const headChip = element('span', `HEAD ${slice.head ?? '未知'}`, 'proof-chip is-neutral')
-    headChip.dataset.palette = 'neutral'
-    bar.append(headChip)
-  }
-
   const vTone = verifyBadgeTone(slice)
   const verifyParts = slice.verifySummary
     ? [
@@ -572,42 +566,64 @@ function renderProofBar(item: ProgressItem): HTMLElement {
         ASSESSMENT_LABELS[slice.verify]
       ].filter(Boolean).join(' · ')
     : `验证 ${ASSESSMENT_LABELS[slice.verify]}`
-  const verifyChip = element('span', verifyParts, `proof-chip is-${vTone}`)
-  verifyChip.dataset.tone = vTone
-  verifyChip.dataset.palette = vTone
-  bar.append(verifyChip)
-
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
   const reviewTone = reviewBadgeTone(slice)
   const reviewPalette = resolveReviewBadgePalette(slice)
-  const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewPalette}`)
-  reviewChip.dataset.tone = reviewTone
-  reviewChip.dataset.palette = reviewPalette
-  bar.append(reviewChip)
-
   const isCircuit = isSliceCircuitOpen(slice)
+
+  type ProofSlot = { id: string; text: string; palette: BadgePalette; tone: SemanticTone }
+  const slots: ProofSlot[] = [
+    verifiedPass
+      ? { id: 'head', text: `✓ 已验审:${slice.head ?? 'HEAD'}`, palette: 'pass', tone: 'pass' }
+      : { id: 'head', text: `HEAD ${slice.head ?? '未知'}`, palette: 'neutral', tone: 'neutral' },
+    { id: 'verify', text: verifyParts, palette: vTone, tone: vTone },
+    { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}`, palette: reviewPalette, tone: reviewTone }
+  ]
+
   if (isCircuit) {
-    const circuitChip = element('span', `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`, 'proof-chip is-circuit')
-    circuitChip.dataset.tone = 'danger'
-    circuitChip.dataset.palette = 'circuit'
-    bar.append(circuitChip)
+    slots.push({
+      id: 'breaker',
+      text: `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`,
+      palette: 'circuit',
+      tone: 'danger'
+    })
   } else if (slice.failures !== null && slice.failures > 0) {
-    const failChip = element('span', `失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'proof-chip is-warn')
-    failChip.dataset.tone = 'warn'
-    failChip.dataset.palette = 'warn'
-    bar.append(failChip)
+    slots.push({
+      id: 'breaker',
+      text: `失败 ${slice.failures}/${CIRCUIT_LIMIT}`,
+      palette: 'warn',
+      tone: 'warn'
+    })
   }
 
   if (item.hasCiReady) {
-    const ciPalette = verifiedPass ? 'pass' : 'active'
-    const ciChip = element('span', 'CI 就绪', `proof-chip is-${ciPalette}`)
-    ciChip.dataset.palette = ciPalette
-    bar.append(ciChip)
+    const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
+    slots.push({
+      id: 'delivery',
+      text: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审',
+      palette: ciPalette,
+      tone: verifiedPass ? 'pass' : 'warn'
+    })
   } else if (item.hasPr) {
-    const prChip = element('span', 'PR 已关联', 'proof-chip is-active')
-    prChip.dataset.palette = 'active'
-    bar.append(prChip)
+    slots.push({ id: 'delivery', text: 'PR 已关联', palette: 'neutral', tone: 'neutral' })
   }
+
+  const primaryId = selectPrimaryProofSlot(slots)
+  slots.forEach((slot, idx) => {
+    if (idx > 0) {
+      const sep = element('span', '·', 'proof-sep')
+      sep.setAttribute('aria-hidden', 'true')
+      bar.append(sep)
+    }
+    if (slot.id === primaryId) {
+      const chip = createStatusPill(slot.text, `proof-chip is-${slot.palette}`, slot.palette)
+      chip.dataset.tone = slot.tone
+      chip.dataset.palette = slot.palette
+      bar.append(chip)
+    } else {
+      bar.append(element('span', slot.text, 'proof-meta'))
+    }
+  })
 
   return bar
 }
@@ -667,7 +683,7 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
         ctx.boardQuery = ''
         ctx.boardKindFilter = 'all'
         ctx.boardTaskFilter = post.taskId
-          ? { id: post.taskId, label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? item.slice.label }
+          ? { ids: [post.taskId], label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? item.slice.label }
           : null
         ctx.boardMemberFilter = !post.taskId && post.member
           ? {
@@ -704,15 +720,20 @@ function renderExpandedCard(
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const glyph = element('span', item.glyph, `status-glyph is-${item.tone}`)
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+  const stageTone = paletteToSemanticTone(stagePalette)
+  const glyphPalette = item.verifiedPass
+    ? 'pass'
+    : item.reportedOnly
+      ? 'submitted'
+      : stagePalette
+  const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   titleRow.append(glyph, element('strong', slice.label, 'progress-title'))
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageTone = semanticToneOfSlice(slice)
-  const stagePalette = resolveSliceStagePalette(slice)
-  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
   stageBadge.dataset.tone = stageTone
   stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
@@ -842,13 +863,15 @@ function renderCalmPassedRow(
   btn.setAttribute('aria-expanded', 'false')
 
   const left = element('span', undefined, 'progress-row-passed-main')
-  const glyph = element('span', verifiedPass ? '✓' : '○', `status-glyph is-${verifiedPass ? 'pass' : 'neutral'}`)
+  const isGoverned = slice.tier !== null || slice.verify !== 'unknown'
+  const glyphPalette = verifiedPass ? 'pass' : item.hasReportedEvidence ? 'submitted' : 'neutral'
+  const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   const name = element('strong', slice.label, 'progress-row-label')
   const statusText = verifiedPass
     ? `· 已验审 ${slice.head ?? ''}`.trim()
     : item.hasReportedEvidence
-      ? '· 已回报'
+      ? (isGoverned ? '· 已交卷（待验审）' : '· 已交卷')
       : item.tier === 'archived'
         ? `· 已归档${slice.head ? ` ${slice.head}` : ''}`
         : `· ${formatSliceStageSummary(slice)}`
@@ -857,13 +880,13 @@ function renderCalmPassedRow(
 
   const right = element('span', undefined, 'progress-row-right')
   if (item.hasCiReady) {
-    const ciPalette = verifiedPass ? 'pass' : 'neutral'
-    const ciBadge = element('span', 'CI 就绪', `sb-badge is-${ciPalette}`)
+    const ciPalette = verifiedPass ? 'pass' : 'warn'
+    const ciBadge = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `sb-badge is-${ciPalette}`)
     ciBadge.dataset.palette = ciPalette
     right.append(ciBadge)
   } else if (item.hasPr) {
-    const prBadge = element('span', 'PR', 'sb-badge is-active')
-    prBadge.dataset.palette = 'active'
+    const prBadge = element('span', 'PR', 'sb-badge is-neutral')
+    prBadge.dataset.palette = 'neutral'
     right.append(prBadge)
   }
   const chevron = element('span', undefined, 'chevron')
@@ -947,7 +970,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     section.dataset.tier = 'passed'
     const head = element('div', undefined, 'progress-tier-head')
     head.append(
-      element('h2', '已通过 / 已回报', 'progress-tier-title'),
+      element('h2', '已通过 / 已交卷', 'progress-tier-title'),
       element('span', String(ledger.passed.length), 'progress-tier-count')
     )
     const stack = element('div', undefined, 'progress-card-stack')

@@ -1,12 +1,16 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { BoardPost, RosterMember, Snapshot } from '../protocol.ts'
 import { appendFormattedText } from '../safe-text.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   appendSourceTokens,
   BOARD_KINDS,
+  buildBoardThreads,
+  buildDispatchGroups,
+  buildKeyHandoffPlan,
   classifyPostKind,
+  createStatusPill,
   describeBoardReviewPost,
   disambiguateMemberLabels,
   formatClock,
@@ -14,11 +18,9 @@ import {
   formatRoleEngineChip,
   formatSliceStageSummary,
   iconSvg,
-  isReadOnlyMainSlice,
   isSliceCircuitOpen,
   newestBoard,
   paletteToSemanticTone,
-  pickKeyHandoffs,
   pickPrimarySituation,
   postDetailControl,
   postMatchesMemberFilter,
@@ -33,32 +35,24 @@ import {
   resolveSliceStagePalette,
   resolveTaskBadgePalette,
   ROLE_CHIP_LABELS,
-  statusGlyphForTone,
+  statusGlyphForPalette,
   visibleSlices
 } from './format.ts'
-import type { BadgePalette, BoardMemberFilter, RoleChipVariant, SemanticTone } from './format.ts'
+import type {
+  BadgePalette,
+  BoardMemberFilter,
+  BoardThread,
+  BoardThreadDepth,
+  BoardThreadNode,
+  PostActionContext,
+  RoleChipVariant,
+  SemanticTone
+} from './format.ts'
 import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
 
-export type BoardThreadDepth = 0 | 1 | 2
-
-export type BoardThreadNode = {
-  post: BoardPost
-  depth: BoardThreadDepth
-}
-
-export type BoardThread = {
-  key: string
-  sliceKey: string | null
-  sliceLabel: string | null
-  slice: Slice | null
-  taskId: string | null
-  taskTitle: string | null
-  hasSyntheticTrunk: boolean
-  latestAt: number
-  latestSequence: number
-  nodes: BoardThreadNode[]
-}
+export { buildBoardThreads } from './format.ts'
+export type { BoardThread, BoardThreadDepth, BoardThreadNode } from './format.ts'
 
 type CachedPost = {
   el: HTMLElement
@@ -81,6 +75,7 @@ export type BoardMount = {
   filterBtn: HTMLButtonElement
   filterHost: HTMLElement
   newPostsBanner: HTMLButtonElement
+  moreThreadsBtn: HTMLButtonElement
   feedHost: HTMLElement
   postCache: Map<string, CachedPost>
   threadCache: Map<string, CachedThread>
@@ -91,312 +86,6 @@ export type BoardMount = {
   situationSig: string
   filterSig: string
   cleanup: () => void
-}
-
-function isMainHandle(raw: string): boolean {
-  const lower = raw.trim().toLowerCase()
-  return lower === '@main' || lower === '@coordinator'
-}
-
-function resolveChildSliceKey(
-  post: BoardPost,
-  sliceByKey: Map<string, Slice>,
-  rosterByKey: Map<string, RosterMember>,
-  taskById: Map<string, SwarmTask>
-): string | null {
-  if (post.sliceKey) {
-    const slice = sliceByKey.get(post.sliceKey)
-    if (!slice || !isReadOnlyMainSlice(slice)) return post.sliceKey
-  }
-  const isChildSlice = (key: string | null | undefined): key is string => {
-    if (!key) return false
-    const slice = sliceByKey.get(key)
-    return !slice || !slice.main
-  }
-  if (post.member) {
-    const sender = rosterByKey.get(post.member)
-    if (sender && isChildSlice(sender.slice)) return sender.slice
-  }
-  if (post.recipient) {
-    const target = rosterByKey.get(post.recipient)
-    if (target && isChildSlice(target.slice)) return target.slice
-  }
-  if (post.taskId) {
-    const task = taskById.get(post.taskId)
-    if (task) {
-      for (const memberKey of task.members) {
-        const member = rosterByKey.get(memberKey)
-        if (member && isChildSlice(member.slice)) return member.slice
-      }
-    }
-  }
-  return null
-}
-
-type ThreadBranch = {
-  parent: BoardPost
-  kind: 'question' | 'failed-review' | 'other'
-  sourceThreadId: string | null
-  askerMember: string | null
-  askerHandle: string
-  children: BoardPost[]
-}
-
-function isBroadcastHandle(raw: string): boolean {
-  const lower = raw.trim().toLowerCase()
-  return lower === '@all' || lower === '@project' || lower === '@broadcast'
-}
-
-function isCompatibleQuestionBranch(
-  post: BoardPost,
-  postThreadId: string | null,
-  branch: ThreadBranch
-): boolean {
-  const targetHandle = post.to.trim().toLowerCase()
-  if (isBroadcastHandle(targetHandle)) return false
-  if (postThreadId !== null && branch.sourceThreadId !== null && postThreadId !== branch.sourceThreadId) {
-    return false
-  }
-  if (post.recipient !== null && branch.askerMember !== null && post.recipient !== branch.askerMember) {
-    return false
-  }
-  if ((post.recipient === null || branch.askerMember === null) && targetHandle && branch.askerHandle && targetHandle !== branch.askerHandle) {
-    return false
-  }
-  return true
-}
-
-function matchReplyQuestionBranch(
-  post: BoardPost,
-  postThreadId: string | null,
-  branches: readonly ThreadBranch[],
-  openQuestions: readonly ThreadBranch[]
-): ThreadBranch | null {
-  if (!/^(reply)$/i.test(post.type)) return null
-  const targetHandle = post.to.trim().toLowerCase()
-  if (isBroadcastHandle(targetHandle)) return null
-
-  const matchesRecipient = (branch: ThreadBranch): boolean =>
-    Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember)
-  const matchesHandle = (branch: ThreadBranch): boolean =>
-    Boolean(targetHandle) && targetHandle === branch.askerHandle
-  const pickBest = (candidates: readonly ThreadBranch[]): ThreadBranch | null =>
-    candidates.find(matchesRecipient) ?? candidates.find(matchesHandle) ?? candidates[0] ?? null
-
-  if (postThreadId !== null) {
-    const openInThread = openQuestions.filter(
-      (b) => b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
-    )
-    if (openInThread.length > 0) return pickBest(openInThread)
-
-    const repliedInThread = branches.filter(
-      (b) => b.kind === 'question' && b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
-    )
-    if (repliedInThread.length > 0) return pickBest(repliedInThread)
-  }
-
-  const compatibleOpen = openQuestions.filter((b) => isCompatibleQuestionBranch(post, postThreadId, b))
-  return compatibleOpen.find(matchesRecipient) ?? compatibleOpen.find(matchesHandle) ?? null
-}
-
-function resolveGroupInfo(
-  post: BoardPost,
-  sliceByKey: Map<string, Slice>,
-  rosterByKey: Map<string, RosterMember>,
-  taskById: Map<string, SwarmTask>
-): { key: string; sliceKey: string | null } {
-  const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
-  const key = childSliceKey
-    ? `slice:${childSliceKey}`
-    : post.taskId
-      ? `task:${post.taskId}`
-      : post.dispatchId
-        ? `dispatch:${post.dispatchId}`
-        : `singleton:${post.id}`
-  return { key, sliceKey: childSliceKey }
-}
-
-export function buildBoardThreads(
-  snapshot: Snapshot,
-  posts: readonly BoardPost[],
-  roster: readonly RosterMember[]
-): BoardThread[] {
-  if (!posts.length) return []
-  const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
-  const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
-  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
-  const postSourceThreadId = new Map<string, string>()
-  for (const thread of snapshot.threads) {
-    for (const postId of thread.posts) {
-      if (!postSourceThreadId.has(postId)) postSourceThreadId.set(postId, thread.id)
-    }
-  }
-
-  const visibleIds = new Set(posts.map((p) => p.id))
-  const fullPostsById = new Map<string, BoardPost>()
-  for (const post of snapshot.board) fullPostsById.set(post.id, post)
-  for (const post of posts) fullPostsById.set(post.id, post)
-
-  const groups = new Map<string, { sliceKey: string | null; fullPosts: BoardPost[]; visiblePosts: BoardPost[] }>()
-  for (const post of fullPostsById.values()) {
-    const { key, sliceKey } = resolveGroupInfo(post, allSliceByKey, rosterByKey, taskById)
-    let group = groups.get(key)
-    if (!group) {
-      group = { sliceKey, fullPosts: [], visiblePosts: [] }
-      groups.set(key, group)
-    }
-    group.fullPosts.push(post)
-    if (visibleIds.has(post.id)) group.visiblePosts.push(post)
-  }
-
-  const threads: BoardThread[] = []
-  for (const [key, group] of groups) {
-    if (!group.visiblePosts.length) continue
-    const fullSorted = [...group.fullPosts].sort(
-      (a, b) =>
-        a.at - b.at ||
-        (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
-        a.id.localeCompare(b.id)
-    )
-    const latestAt = group.visiblePosts.reduce((max, post) => Math.max(max, post.at), -Infinity)
-    const latestSequence = group.visiblePosts.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
-    const sliceLabel = group.sliceKey ? allSliceByKey.get(group.sliceKey)?.label ?? null : null
-    const slice = group.sliceKey ? ownedSliceByKey.get(group.sliceKey) ?? null : null
-    const taskId = group.visiblePosts.find((p) => p.taskId)?.taskId ?? fullSorted.find((p) => p.taskId)?.taskId ?? null
-    const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
-
-    const nodes: BoardThreadNode[] = []
-    if (key.startsWith('singleton:')) {
-      nodes.push({ post: group.visiblePosts[0]!, depth: 0 })
-      threads.push({
-        key,
-        sliceKey: group.sliceKey,
-        sliceLabel,
-        slice,
-        taskId,
-        taskTitle,
-        hasSyntheticTrunk: false,
-        latestAt,
-        latestSequence,
-        nodes
-      })
-      continue
-    }
-
-    const first = fullSorted[0]!
-    const isRootInitiator = isMainHandle(first.from) &&
-      first.kind === 'inbox' &&
-      /^(dispatch|assignment|worker_start|handoff|message)/i.test(first.type)
-    const canonicalRoot = isRootInitiator ? first : null
-    const canonicalBody = isRootInitiator ? fullSorted.slice(1) : fullSorted
-
-    const branches: ThreadBranch[] = []
-    const openQuestions: ThreadBranch[] = []
-    let activeFailedReview: ThreadBranch | null = null
-
-    const pushBranch = (post: BoardPost, kind: ThreadBranch['kind']): ThreadBranch => {
-      const branch: ThreadBranch = {
-        parent: post,
-        kind,
-        sourceThreadId: postSourceThreadId.get(post.id) ?? null,
-        askerMember: post.member,
-        askerHandle: post.from.trim().toLowerCase(),
-        children: []
-      }
-      branches.push(branch)
-      return branch
-    }
-
-    for (const post of canonicalBody) {
-      if (post.kind === 'review') {
-        const desc = describeBoardReviewPost(snapshot, post)
-        const failedOrVoid = Boolean(
-          desc?.countsForBreaker ||
-          desc?.isVoid ||
-          post.outcome?.trim().toUpperCase() === 'FAIL'
-        )
-        const branch = pushBranch(post, failedOrVoid ? 'failed-review' : 'other')
-        activeFailedReview = failedOrVoid ? branch : null
-      } else if (post.kind === 'unlock') {
-        if (activeFailedReview) activeFailedReview.children.push(post)
-        else pushBranch(post, 'other')
-      } else if (/^(question|ask|escalation)$/i.test(post.type)) {
-        const branch = pushBranch(post, 'question')
-        openQuestions.push(branch)
-      } else if (isMainHandle(post.from)) {
-        const matchedQuestion = matchReplyQuestionBranch(
-          post,
-          postSourceThreadId.get(post.id) ?? null,
-          branches,
-          openQuestions
-        )
-        if (matchedQuestion) {
-          matchedQuestion.children.push(post)
-          const idx = openQuestions.indexOf(matchedQuestion)
-          if (idx >= 0) openQuestions.splice(idx, 1)
-        } else if (activeFailedReview) {
-          activeFailedReview.children.push(post)
-        } else {
-          pushBranch(post, 'other')
-        }
-      } else if (activeFailedReview) {
-        activeFailedReview.children.push(post)
-      } else {
-        pushBranch(post, 'other')
-        const fromLower = post.from.trim().toLowerCase()
-        for (let idx = openQuestions.length - 1; idx >= 0; idx -= 1) {
-          const q = openQuestions[idx]!
-          const sameWorker = post.member
-            ? q.askerMember === post.member
-            : !q.askerMember && q.askerHandle === fromLower
-          if (sameWorker) openQuestions.splice(idx, 1)
-        }
-      }
-    }
-
-    const hasVisibleRoot = Boolean(canonicalRoot && visibleIds.has(canonicalRoot.id))
-    const hasSyntheticTrunk = !hasVisibleRoot
-    if (hasVisibleRoot && canonicalRoot) {
-      nodes.push({ post: canonicalRoot, depth: 0 })
-    }
-
-    for (const branch of branches) {
-      const parentVisible = visibleIds.has(branch.parent.id)
-      const visibleChildren = branch.children.filter((child) => visibleIds.has(child.id))
-      if (parentVisible) {
-        nodes.push({ post: branch.parent, depth: 1 })
-        for (const child of visibleChildren) {
-          nodes.push({ post: child, depth: 2 })
-        }
-      } else {
-        for (const child of visibleChildren) {
-          nodes.push({ post: child, depth: 1 })
-        }
-      }
-    }
-
-    threads.push({
-      key,
-      sliceKey: group.sliceKey,
-      sliceLabel,
-      slice,
-      taskId,
-      taskTitle,
-      hasSyntheticTrunk,
-      latestAt,
-      latestSequence,
-      nodes
-    })
-  }
-
-  threads.sort(
-    (a, b) =>
-      b.latestAt - a.latestAt ||
-      b.latestSequence - a.latestSequence ||
-      a.key.localeCompare(b.key)
-  )
-  return threads
 }
 
 function getScrollContainer(mount: BoardMount): HTMLElement | null {
@@ -441,7 +130,7 @@ function boardScopeSignature(ctx: SwarmViewContext, effectiveMode: 'key' | 'all'
     ctx.snapshot.project,
     ctx.snapshot.selectedRun,
     effectiveMode,
-    ctx.boardTaskFilter?.id ?? null,
+    ctx.boardTaskFilter ? ctx.boardTaskFilter.ids.join(',') : null,
     ctx.boardMemberFilter?.key ?? null,
     ctx.boardKindFilter,
     ctx.boardQuery.trim().toLowerCase()
@@ -461,12 +150,47 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   const situation = pickPrimarySituation(ctx.snapshot)
   const roster = normalizedRoster(ctx.snapshot)
   const taskFilter = ctx.boardTaskFilter
-  const filteredTask = taskFilter ? ctx.snapshot.tasks.find((t) => t.id === taskFilter.id) ?? null : null
-  const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster) : null
-  const filteredTaskPalette = filteredTaskBadge ? resolveTaskBadgePalette(filteredTaskBadge) : null
+  const filteredTask = taskFilter
+    ? (ctx.snapshot.tasks.find((t) => t.id === taskFilter.ids.at(-1)) ??
+      ctx.snapshot.tasks.find((t) => taskFilter.ids.includes(t.id)) ??
+      null)
+    : null
+  const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster, ctx.snapshot.slices) : null
+  const dispatchGroups = filteredTask ? buildDispatchGroups(ctx.snapshot) : []
+  const matchedGroup = filteredTask
+    ? dispatchGroups.find((g) => g.latest.id === filteredTask.id) ?? null
+    : null
+  const matchedPrior = filteredTask && !matchedGroup
+    ? dispatchGroups.flatMap((g) => g.priorAttempts).find((p) => p.task.id === filteredTask.id) ?? null
+    : null
+  const bannerBadge = matchedGroup
+    ? {
+        label: matchedGroup.executionBadge.label,
+        tone: matchedGroup.executionBadge.tone,
+        palette: matchedGroup.executionBadge.palette
+      }
+    : matchedPrior
+      ? {
+          label: matchedPrior.badge.label,
+          tone: matchedPrior.badge.tone,
+          palette: matchedPrior.palette
+        }
+      : filteredTaskBadge
+        ? {
+            label: resolveTaskBadgePalette(filteredTaskBadge) === 'submitted' ? '◎ 已交卷' : filteredTaskBadge.label,
+            tone: filteredTaskBadge.tone,
+            palette: resolveTaskBadgePalette(filteredTaskBadge)
+          }
+        : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
-  const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked')
+  const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked' && bannerBadge)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const ownerSliceKey = filteredTask
+    ? (filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
+        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))?.slice ?? null)
+    : null
+  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
 
   const nextSig = JSON.stringify({
     showTaskBanner,
@@ -475,9 +199,10 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     taskTitle: filteredTask?.title ?? null,
     taskSummary: filteredTask?.summary ?? null,
     taskCompletedAt: filteredTask?.completedAt ?? null,
-    taskBadgeLabel: filteredTaskBadge?.label ?? null,
-    taskBadgeTone: filteredTaskBadge?.tone ?? null,
-    taskBadgePalette: filteredTaskPalette,
+    taskBadgeLabel: bannerBadge?.label ?? null,
+    taskBadgeTone: bannerBadge?.tone ?? null,
+    taskBadgePalette: bannerBadge?.palette ?? null,
+    ownerSliceKey,
     primaryIsBlocking,
     canOpenCanvas: ctx.canOpenCanvas,
     kind: situation.kind,
@@ -486,6 +211,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     body: situation.body,
     sourceLine: situation.sourceLine,
     sliceKey: situation.slice?.key ?? null,
+    targetSliceKey,
     nextPending: situation.nextPendingSliceKey,
     otherCount: situation.otherCount,
     extCount: situation.externalAlertCount
@@ -493,35 +219,31 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (mount.situationSig === nextSig && mount.situationHost.childNodes.length > 0) return
   mount.situationSig = nextSig
 
-  if (showTaskBanner && filteredTask && filteredTaskBadge && filteredTaskPalette) {
-    const badge = filteredTaskBadge
-    const card = element('section', undefined, `canvas-situation-card is-${badge.tone}`)
+  if (showTaskBanner && filteredTask && bannerBadge) {
+    const card = element('section', undefined, `canvas-situation-card is-${bannerBadge.tone}`)
     card.dataset.situationKind = 'task-filter'
-    card.dataset.tone = badge.tone
+    card.dataset.tone = bannerBadge.tone
 
     const main = element('div', undefined, 'canvas-situation-main')
     const headRow = element('div', undefined, 'canvas-situation-head')
-    const badgeEl = element('span', badge.label, `sb-badge is-${filteredTaskPalette}`)
-    badgeEl.dataset.tone = badge.tone
-    badgeEl.dataset.palette = filteredTaskPalette
+    const badgeEl = createStatusPill(bannerBadge.label, `sb-badge is-${bannerBadge.palette}`, bannerBadge.palette)
+    badgeEl.dataset.tone = bannerBadge.tone
+    badgeEl.dataset.palette = bannerBadge.palette
     headRow.append(
       element('h2', `筛选派工 · ${filteredTask.title}`, 'canvas-situation-title'),
       badgeEl
     )
     main.append(headRow)
-    main.append(element('p', filteredTask.summary || '正在查看该派工相关的交接与回报记录。', 'canvas-situation-body'))
+    main.append(element('p', filteredTask.summary || '正在查看该派工相关的交接与交付记录。', 'canvas-situation-body'))
 
     const actions = element('div', undefined, 'canvas-situation-actions')
     if (ctx.canOpenCanvas) {
-      const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-      const owner = filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
-        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))
       const openFullBtn = element('button', '在全宽画布中查看', 'toolbar-btn')
       openFullBtn.type = 'button'
       openFullBtn.dataset.action = 'task-open-canvas'
       openFullBtn.addEventListener('click', () => void ctx.openCanvas({
         taskId: filteredTask.id,
-        sliceKey: owner?.slice ?? null,
+        sliceKey: ownerSliceKey,
         tab: 'board',
         detail: false
       }))
@@ -575,8 +297,6 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   }
   if (metaRow.childNodes.length > 0) main.append(metaRow)
 
-  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
-
   const actions = element('div', undefined, 'canvas-situation-actions')
   const inspectBtn = element('button', '核对证据', 'primary-btn')
   inspectBtn.type = 'button'
@@ -620,6 +340,51 @@ function isCircuitReviewPost(
   return true
 }
 
+type ResolvedPostPill = {
+  label: string
+  tone: SemanticTone
+  palette: BadgePalette
+}
+
+function resolvePostPresentation(
+  snapshot: Snapshot,
+  post: BoardPost,
+  postCtx: PostActionContext,
+  supersededTaskIds: ReadonlySet<string>
+): { reviewDesc: ReturnType<typeof describeBoardReviewPost>; pill: ResolvedPostPill | null } {
+  const reviewDesc = describeBoardReviewPost(snapshot, post)
+  if (reviewDesc) {
+    const isCircuit = isCircuitReviewPost(snapshot, post, reviewDesc)
+    const palette = resolveReviewDescPalette(reviewDesc, isCircuit)
+    return {
+      reviewDesc,
+      pill: { label: reviewDesc.label, tone: reviewDesc.tone, palette }
+    }
+  }
+  if (post.kind === 'inbox' && /^(escalation|handoff|question|ask)$/i.test(post.type)) {
+    const action = resolvePostActionPill(post, postCtx)
+    return {
+      reviewDesc: null,
+      pill: action ? { label: action.label, tone: paletteToSemanticTone(action.palette), palette: action.palette } : null
+    }
+  }
+  const out = resolveOutcomePalette(post.outcome, post)
+  if (out) {
+    if (out.palette === 'danger' && post.taskId && supersededTaskIds.has(post.taskId)) {
+      return {
+        reviewDesc: null,
+        pill: { label: '前序失败', tone: 'neutral', palette: 'neutral' }
+      }
+    }
+    return { reviewDesc: null, pill: out }
+  }
+  const action = resolvePostActionPill(post, postCtx)
+  return {
+    reviewDesc: null,
+    pill: action ? { label: action.label, tone: paletteToSemanticTone(action.palette), palette: action.palette } : null
+  }
+}
+
 function renderPostContent(
   ctx: SwarmViewContext,
   article: HTMLElement,
@@ -628,6 +393,9 @@ function renderPostContent(
   roster: RosterMember[],
   memberLabels: Map<string, string>,
   roleChipInfo: { text: string; variant: RoleChipVariant } | null,
+  postCtx: PostActionContext,
+  supersededTaskIds: ReadonlySet<string>,
+  attachedPosts: readonly BoardPost[],
   onToggleExpand: () => void
 ) {
   article.replaceChildren()
@@ -639,24 +407,10 @@ function renderPostContent(
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
   const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
 
-  const reviewDesc = describeBoardReviewPost(ctx.snapshot, post)
-  const isCircuit = isCircuitReviewPost(ctx.snapshot, post, reviewDesc)
-  const out = reviewDesc ? null : resolveOutcomePalette(post.outcome, post)
-  const actionPill = !reviewDesc && !out ? resolvePostActionPill(post) : null
-  const pillPalette: BadgePalette = reviewDesc
-    ? resolveReviewDescPalette(reviewDesc, isCircuit)
-    : out
-      ? out.palette
-      : actionPill?.palette ?? 'neutral'
-  const postTone: SemanticTone = reviewDesc
-    ? reviewDesc.tone
-    : out
-      ? out.tone
-      : actionPill
-        ? paletteToSemanticTone(actionPill.palette)
-        : 'neutral'
+  const { reviewDesc, pill } = resolvePostPresentation(ctx.snapshot, post, postCtx, supersededTaskIds)
+  const pillPalette: BadgePalette = pill?.palette ?? 'neutral'
 
-  const glyphEl = element('span', statusGlyphForTone(postTone), `post-status-glyph status-glyph is-${pillPalette}`)
+  const glyphEl = element('span', statusGlyphForPalette(pillPalette), `post-status-glyph status-glyph is-${pillPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
   article.append(glyphEl)
 
@@ -671,21 +425,11 @@ function renderPostContent(
     route.append(chipEl)
   }
 
-  if (reviewDesc) {
-    const pill = element('span', reviewDesc.label, `outcome-pill is-${pillPalette}`)
-    pill.dataset.tone = reviewDesc.tone
-    pill.dataset.palette = pillPalette
-    route.append(pill)
-  } else if (out) {
-    const pill = element('span', out.label, `outcome-pill is-${out.palette}`)
-    pill.dataset.tone = out.tone
-    pill.dataset.palette = out.palette
-    route.append(pill)
-  } else if (actionPill) {
-    const pill = element('span', actionPill.label, `outcome-pill is-${actionPill.palette}`)
-    pill.dataset.tone = postTone
-    pill.dataset.palette = actionPill.palette
-    route.append(pill)
+  if (pill) {
+    const pillEl = createStatusPill(pill.label, `outcome-pill is-${pill.palette}`, pill.palette)
+    pillEl.dataset.tone = pill.tone
+    pillEl.dataset.palette = pill.palette
+    route.append(pillEl)
   }
 
   const timeWrap = element('span', undefined, 'post-time muted')
@@ -733,6 +477,60 @@ function renderPostContent(
     right.append(postDetailControl(post, ctx.openPostDetail))
   }
 
+  if (attachedPosts.length > 0) {
+    const attachedList = element('div', undefined, 'post-attached-list')
+    for (const att of attachedPosts) {
+      const attItem = element('div', undefined, 'post-attached-item')
+      attItem.dataset.attachedPostId = att.id
+      const attPres = resolvePostPresentation(ctx.snapshot, att, postCtx, supersededTaskIds)
+      const attFrom = (att.member ? memberLabels.get(att.member) : null) ?? formatHandleLabel(att.from, att.member, roster)
+      const attTo = (att.recipient ? memberLabels.get(att.recipient) : null) ?? formatHandleLabel(att.to, att.recipient, roster)
+
+      const attHead = element('div', undefined, 'post-attached-head')
+      if (attPres.pill) {
+        const tagClass = attPres.pill.palette === 'submitted' ? 'post-attached-tag is-submitted' : 'post-attached-tag'
+        const tag = element('span', attPres.pill.label, tagClass)
+        tag.dataset.palette = attPres.pill.palette
+        attHead.append(tag)
+      }
+      attHead.append(
+        element('span', `${attFrom} → ${attTo}`, 'post-attached-route muted')
+      )
+      const attTime = element('span', undefined, 'post-attached-time muted')
+      const attRef = postReference(att)
+      if (attRef) {
+        if (attRef.startsWith('#')) attTime.append(element('span', attRef, 'mono'))
+        else attTime.append(document.createTextNode(attRef))
+        attTime.append(document.createTextNode(' · '))
+      }
+      attTime.append(element('span', formatClock(att.at), 'mono'))
+      attHead.append(attTime)
+      attItem.append(attHead)
+
+      if (attPres.reviewDesc) {
+        attItem.append(element('p', attPres.reviewDesc.detail, 'post-attached-line'))
+        if (att.body && !attPres.reviewDesc.detail.includes(att.body)) {
+          const attBodyWrap = element('div', undefined, 'post-attached-body')
+          appendFormattedText(attBodyWrap, att.body)
+          attItem.append(attBodyWrap)
+        }
+      } else {
+        const attBodyWrap = element('div', undefined, 'post-attached-body')
+        if (att.subject && att.body && att.subject !== att.type && !att.body.startsWith(att.subject)) {
+          attBodyWrap.append(element('p', att.subject, 'post-attached-subject'))
+        }
+        appendFormattedText(attBodyWrap, att.body || att.subject)
+        attItem.append(attBodyWrap)
+      }
+
+      if (att.truncated) {
+        attItem.append(postDetailControl(att, ctx.openPostDetail))
+      }
+      attachedList.append(attItem)
+    }
+    right.append(attachedList)
+  }
+
   article.append(right)
 }
 
@@ -743,13 +541,12 @@ function postRenderSignature(
   fromLabel: string,
   toLabel: string,
   roleChipInfo: { text: string; variant: RoleChipVariant } | null,
+  postCtx: PostActionContext,
+  supersededTaskIds: ReadonlySet<string>,
+  attachedPosts: readonly BoardPost[],
   expanded: boolean
 ): string {
-  const reviewDesc = describeBoardReviewPost(snapshot, post)
-  const isCircuit = isCircuitReviewPost(snapshot, post, reviewDesc)
-  const pillPalette = reviewDesc
-    ? resolveReviewDescPalette(reviewDesc, isCircuit)
-    : resolveOutcomePalette(post.outcome, post)?.palette ?? resolvePostActionPill(post)?.palette ?? 'neutral'
+  const { reviewDesc, pill } = resolvePostPresentation(snapshot, post, postCtx, supersededTaskIds)
   return JSON.stringify([
     post.id,
     depth,
@@ -767,27 +564,38 @@ function postRenderSignature(
     post.tamperKind,
     post.unlock,
     reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
-    pillPalette,
+    pill ? [pill.label, pill.tone, pill.palette] : null,
     fromLabel,
     toLabel,
     roleChipInfo ? [roleChipInfo.text, roleChipInfo.variant] : null,
+    attachedPosts.map((att) => {
+      const pres = resolvePostPresentation(snapshot, att, postCtx, supersededTaskIds)
+      return [
+        att.id,
+        att.at,
+        att.subject,
+        att.body,
+        att.truncated,
+        pres.reviewDesc?.detail ?? null,
+        pres.pill ? [pres.pill.label, pres.pill.palette] : null
+      ]
+    }),
     expanded
   ])
 }
 
-function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
+function renderSyntheticTrunk(snapshot: Snapshot, thread: BoardThread): HTMLElement {
   const trunk = element('div', undefined, 'board-thread-trunk')
   trunk.dataset.depth = '0'
   const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
-  const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice) : 'neutral'
-  const stageTone = paletteToSemanticTone(stagePalette)
+  const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : 'neutral'
   const head = element('div', undefined, 'board-trunk-head')
-  const glyph = element('span', statusGlyphForTone(stageTone), `status-glyph is-${stagePalette}`)
+  const glyph = element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   head.append(glyph, element('strong', label, 'board-trunk-title'))
   if (thread.slice) {
     const stageLabel = isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)
-    const badge = element('span', stageLabel, `sb-badge is-${stagePalette}`)
+    const badge = createStatusPill(stageLabel, `sb-badge is-${stagePalette}`, stagePalette)
     badge.dataset.palette = stagePalette
     head.append(badge)
   }
@@ -795,17 +603,20 @@ function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
   if (thread.taskTitle && thread.taskTitle !== label) {
     trunk.append(element('span', thread.taskTitle, 'board-trunk-task'))
   }
+  if (thread.foldedPriorAttempts > 0) {
+    trunk.append(element('span', `已折叠 ${thread.foldedPriorAttempts} 次前序尝试`, 'board-folded-tag'))
+  }
   trunk.append(element('span', `${thread.nodes.length} 条`, 'board-trunk-count'))
   return trunk
 }
 
-function threadStructureSignature(thread: BoardThread): string {
+function threadStructureSignature(snapshot: Snapshot, thread: BoardThread): string {
   const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
   const trunkSig = thread.hasSyntheticTrunk
     ? [
         label,
         thread.slice ? (isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)) : null,
-        thread.slice ? resolveSliceStagePalette(thread.slice) : null,
+        thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : null,
         thread.taskTitle && thread.taskTitle !== label ? thread.taskTitle : null,
         thread.nodes.length
       ]
@@ -813,6 +624,7 @@ function threadStructureSignature(thread: BoardThread): string {
   return JSON.stringify([
     thread.key,
     trunkSig,
+    thread.foldedPriorAttempts,
     thread.nodes.map((node) => [node.post.id, node.depth])
   ])
 }
@@ -865,6 +677,10 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
   newPostsBanner.hidden = true
   newPostsAnchor.append(newPostsBanner)
 
+  const moreThreadsBtn = element('button', '', 'toolbar-btn board-more-threads-btn')
+  moreThreadsBtn.type = 'button'
+  moreThreadsBtn.dataset.action = 'board-show-all-threads'
+
   const feedHost = element('div', undefined, 'board-feed')
 
   root.append(situationHost, toolbar, filterHost, newPostsAnchor, feedHost)
@@ -905,6 +721,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     filterBtn,
     filterHost,
     newPostsBanner,
+    moreThreadsBtn,
     feedHost,
     postCache: new Map(),
     threadCache: new Map(),
@@ -916,6 +733,11 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     filterSig: '',
     cleanup
   }
+
+  moreThreadsBtn.addEventListener('click', () => {
+    ctx.boardHandoffMode = 'all'
+    updateBoardMount(ctx, mount)
+  })
 
   keyBtn.addEventListener('click', () => {
     ctx.boardHandoffMode = 'key'
@@ -1109,10 +931,11 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
 
   updateFilterHost(ctx, mount, roster, memberLabels, allPosts)
 
-  const basePosts = effectiveMode === 'key' ? pickKeyHandoffs(ctx.snapshot, 8) : allPosts
+  const keyPlan = effectiveMode === 'key' ? buildKeyHandoffPlan(ctx.snapshot) : null
+  const basePosts = keyPlan ? keyPlan.nodePosts : allPosts
   const needle = ctx.boardQuery.trim().toLowerCase()
   const filtered = basePosts.filter((post) => {
-    if (ctx.boardTaskFilter && post.taskId !== ctx.boardTaskFilter.id) return false
+    if (ctx.boardTaskFilter && (!post.taskId || !ctx.boardTaskFilter.ids.includes(post.taskId))) return false
     if (ctx.boardKindFilter !== 'all' && classifyPostKind(post) !== ctx.boardKindFilter) return false
     if (ctx.boardMemberFilter && !postMatchesMemberFilter(post, ctx.boardMemberFilter)) return false
     if (needle) {
@@ -1213,26 +1036,92 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     return
   }
 
-  const threads = buildBoardThreads(ctx.snapshot, visiblePosts, roster)
+  const rawThreads = buildBoardThreads(ctx.snapshot, visiblePosts, roster)
+  const threads = keyPlan
+    ? rawThreads
+        .map((t) => {
+          let latestAt = t.latestAt
+          let latestSequence = t.latestSequence
+          for (const node of t.nodes) {
+            for (const att of keyPlan.attachedByPostId.get(node.post.id) ?? []) {
+              if (att.at > latestAt) latestAt = att.at
+              if ((att.sequence ?? -1) > latestSequence) latestSequence = att.sequence ?? -1
+            }
+          }
+          return {
+            ...t,
+            latestAt,
+            latestSequence,
+            foldedPriorAttempts: keyPlan.foldedByThreadKey.get(t.key) ?? 0
+          }
+        })
+        .sort(
+          (a, b) =>
+            (keyPlan.priorityByThreadKey.get(a.key) ?? 2) - (keyPlan.priorityByThreadKey.get(b.key) ?? 2) ||
+            b.latestAt - a.latestAt ||
+            b.latestSequence - a.latestSequence ||
+            a.key.localeCompare(b.key)
+        )
+    : rawThreads
+
+  const knownTaskIds = new Set(ctx.snapshot.tasks.map((t) => t.id))
+  const activeBlockedTaskIds = new Set<string>()
+  const supersededTaskIds = new Set<string>()
+  for (const task of ctx.snapshot.tasks) {
+    const kind = resolveEffectiveTaskState(task, ctx.snapshot.tasks, roster, ctx.snapshot.slices).kind
+    if (kind === 'blocked') activeBlockedTaskIds.add(task.id)
+    if (kind === 'superseded' || kind === 'archived-failed') supersededTaskIds.add(task.id)
+  }
+
+  const visiblePostIdSet = new Set(visiblePosts.map((p) => p.id))
   const visibleIds = new Set<string>()
   const visibleThreadKeys = new Set<string>()
   const articleById = new Map<string, HTMLElement>()
 
   for (const thread of threads) {
+    const postCtx: PostActionContext = {
+      openQuestionIds: new Set(thread.openQuestionIds),
+      activeBlockedTaskIds,
+      knownTaskIds
+    }
     for (const { post, depth } of thread.nodes) {
       visibleIds.add(post.id)
       const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
       const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
       const roleChipInfo = roleChipForPost(post.from, post.member, roster)
+      const attachedPosts = (keyPlan?.attachedByPostId.get(post.id) ?? []).filter((att) => !visiblePostIdSet.has(att.id))
       const expanded = ctx.expandedPosts.has(post.id)
-      const sig = postRenderSignature(ctx.snapshot, post, depth, fromLabel, toLabel, roleChipInfo, expanded)
+      const sig = postRenderSignature(
+        ctx.snapshot,
+        post,
+        depth,
+        fromLabel,
+        toLabel,
+        roleChipInfo,
+        postCtx,
+        supersededTaskIds,
+        attachedPosts,
+        expanded
+      )
       const cached = mount.postCache.get(post.id)
       if (cached && cached.sig === sig) {
         articleById.set(post.id, cached.el)
         continue
       }
       const article = cached?.el ?? element('article', undefined, 'board-post')
-      renderPostContent(ctx, article, post, depth, roster, memberLabels, roleChipInfo, () => updateBoardMount(ctx, mount))
+      renderPostContent(
+        ctx,
+        article,
+        post,
+        depth,
+        roster,
+        memberLabels,
+        roleChipInfo,
+        postCtx,
+        supersededTaskIds,
+        attachedPosts,
+        () => updateBoardMount(ctx, mount)
+      )
       mount.postCache.set(post.id, { el: article, sig })
       articleById.set(post.id, article)
     }
@@ -1241,7 +1130,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   const desiredThreads: HTMLElement[] = []
   for (const thread of threads) {
     visibleThreadKeys.add(thread.key)
-    const structureSig = threadStructureSignature(thread)
+    const structureSig = threadStructureSignature(ctx.snapshot, thread)
     const cachedThread = mount.threadCache.get(thread.key)
     if (cachedThread && cachedThread.structureSig === structureSig) {
       desiredThreads.push(cachedThread.el)
@@ -1255,9 +1144,14 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
 
     let childNodes: BoardThreadNode[]
     if (thread.hasSyntheticTrunk) {
-      section.append(renderSyntheticTrunk(thread))
+      section.append(renderSyntheticTrunk(ctx.snapshot, thread))
       childNodes = thread.nodes
     } else {
+      if (thread.foldedPriorAttempts > 0) {
+        const foldedBar = element('div', undefined, 'board-thread-folded-bar')
+        foldedBar.append(element('span', `已折叠 ${thread.foldedPriorAttempts} 次前序尝试`, 'board-folded-tag'))
+        section.append(foldedBar)
+      }
       const rootNode = thread.nodes[0]!
       section.append(articleById.get(rootNode.post.id)!)
       childNodes = thread.nodes.slice(1)
@@ -1294,6 +1188,13 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
 
     mount.threadCache.set(thread.key, { el: section, structureSig })
     desiredThreads.push(section)
+  }
+
+  if (keyPlan && keyPlan.hiddenThreadCount > 0 && !useFrozenOrder) {
+    mount.moreThreadsBtn.textContent = keyPlan.hiddenCompletedCount === keyPlan.hiddenThreadCount
+      ? `另有 ${keyPlan.hiddenThreadCount} 个已完成线程 · 查看全部`
+      : `另有 ${keyPlan.hiddenThreadCount} 个线程 · 查看全部`
+    desiredThreads.push(mount.moreThreadsBtn)
   }
 
   for (const id of [...mount.postCache.keys()]) {

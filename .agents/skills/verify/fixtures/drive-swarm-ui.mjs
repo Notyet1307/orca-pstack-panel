@@ -58,12 +58,36 @@ async function assertCleanLayout(label) {
       fontSizes: fontList,
       xssFired: Boolean(window.__xss),
       injectedImg: document.querySelectorAll('main img').length,
-      injectedScript: document.querySelectorAll('main script').length
+      injectedScript: document.querySelectorAll('main script').length,
+      multiColoredRows: [
+        '.progress-title-row',
+        '.progress-proof-bar',
+        '.progress-row-passed',
+        '.worktree-title-row',
+        '.worktree-meta-row',
+        '.member-top',
+        '.post-head',
+        '.inspector-task-row',
+        '.inspector-prior-row'
+      ].flatMap((rowSel) =>
+        [...document.querySelectorAll(rowSel)].flatMap((row) => {
+          const colored = [...row.querySelectorAll(
+            '.sb-badge.is-circuit, .sb-badge.is-danger, .sb-badge.is-warn, .sb-badge.is-active, .sb-badge.is-pass, ' +
+            '.proof-chip.is-circuit, .proof-chip.is-danger, .proof-chip.is-warn, .proof-chip.is-active, .proof-chip.is-pass, ' +
+            '.outcome-pill.is-circuit, .outcome-pill.is-danger, .outcome-pill.is-warn, .outcome-pill.is-active, .outcome-pill.is-pass, ' +
+            '.member-state.is-circuit, .member-state.is-danger, .member-state.is-warn, .member-state.is-active, .member-state.is-pass, .member-state.is-working, .member-state.is-blocked'
+          )]
+          return colored.length > 1
+            ? [{ rowSel, count: colored.length, labels: colored.map((el) => el.textContent?.trim() ?? '') }]
+            : []
+        })
+      )
     }
   })
   assert(!metrics.overflowX, `${label}: horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} (tabs ${metrics.tabsScrollWidth}/${metrics.tabsClientWidth})`)
   assert(!metrics.xssFired, `${label}: XSS fired`)
   assert(metrics.injectedImg === 0 && metrics.injectedScript === 0, `${label}: raw HTML injected`)
+  assert(metrics.multiColoredRows.length === 0, `${label}: single colored pill per row violated: ${JSON.stringify(metrics.multiColoredRows)}`)
   assert(metrics.fontSizes.length <= 6 && metrics.fontSizes.every((s) => s >= 11),
     `${label}: font size audit failed (${JSON.stringify(metrics.fontSizes)})`)
   report.checks.push({ label, ...metrics })
@@ -165,14 +189,9 @@ async function assertTabCountContrast(label) {
   assert(unselectedRatio >= 4.5, `${label}: unselected .tab-count contrast ${unselectedRatio.toFixed(2)} < 4.5 (${sample.unselectedFg} on ${sample.trackBg})`)
 }
 
-async function assertBlueAtLeastGreenRgb(colorStr, label) {
-  const [r, g, b] = await resolveColorRgba(colorStr, label)
-  assert(b >= g, `${label}: expected ocean-cyan B >= G, got ${colorStr} -> rgb(${r}, ${g}, ${b})`)
-}
-
-async function assertSevenPaletteAudit(label) {
+async function assertFourColorDashedPaletteAudit(label) {
   const sample = await page.evaluate(() => {
-    const palettes = ['pass', 'reported', 'review', 'active', 'warn', 'danger', 'circuit']
+    const palettes = ['pass', 'submitted', 'active', 'warn', 'danger', 'circuit', 'neutral']
     const roleVariants = ['main', 'implementer', 'reviewer', 'watch']
     const host = document.createElement('div')
     host.className = 'surface-card'
@@ -180,87 +199,134 @@ async function assertSevenPaletteAudit(label) {
     host.style.left = '-9999px'
     host.style.top = '0'
     const badges = {}
+    let liveDot = null
     for (const palette of palettes) {
       const el = document.createElement('span')
       el.className = `sb-badge is-${palette}`
-      el.textContent = palette
+      if (palette === 'active') {
+        const dot = document.createElement('span')
+        dot.className = 'live-pulse-dot'
+        dot.setAttribute('aria-hidden', 'true')
+        const lbl = document.createElement('span')
+        lbl.className = 'pill-label'
+        lbl.textContent = palette
+        el.append(dot, lbl)
+        liveDot = dot
+      } else {
+        el.textContent = palette
+      }
       host.appendChild(el)
       badges[palette] = el
     }
+    const activeGlyph = document.createElement('span')
+    activeGlyph.className = 'status-glyph is-active'
+    activeGlyph.textContent = '●'
+    const staticGlyph = document.createElement('span')
+    staticGlyph.className = 'status-glyph is-pass'
+    staticGlyph.textContent = '✓'
+    host.append(activeGlyph, staticGlyph)
+
     const roles = {}
     for (const variant of roleVariants) {
-      for (const state of ['', ' is-active', ' is-danger']) {
-        const key = `${variant}${state}`
-        const el = document.createElement('span')
-        el.className = `role-chip role-${variant}${state}`
-        el.textContent = variant
-        host.appendChild(el)
-        roles[key] = el
-      }
+      const el = document.createElement('span')
+      el.className = `role-chip role-${variant}`
+      el.textContent = variant
+      host.appendChild(el)
+      roles[variant] = el
     }
     document.body.appendChild(host)
+    const cardBg = getComputedStyle(host).backgroundColor
     const paletteStyles = palettes.map((palette) => {
-      const cs = getComputedStyle(badges[palette])
+      const el = badges[palette]
+      const cs = getComputedStyle(el)
+      const beforeCs = getComputedStyle(el, '::before')
+      const afterCs = getComputedStyle(el, '::after')
       return {
         palette,
         bg: cs.backgroundColor,
         fg: cs.color,
         border: cs.borderTopColor,
-        radius: parseFloat(cs.borderTopLeftRadius)
+        borderStyle: cs.borderTopStyle,
+        radius: parseFloat(cs.borderTopLeftRadius),
+        anim: cs.animationName,
+        beforeAnim: beforeCs.animationName,
+        afterAnim: afterCs.animationName
       }
     })
+    const pulseAudit = {
+      dotAnim: liveDot ? getComputedStyle(liveDot).animationName : 'none',
+      dotRippleAnim: liveDot ? getComputedStyle(liveDot, '::after').animationName : 'none',
+      activeGlyphAnim: getComputedStyle(activeGlyph).animationName,
+      activeGlyphRipple: getComputedStyle(activeGlyph, '::after').animationName,
+      staticGlyphAnim: getComputedStyle(staticGlyph).animationName,
+      activeText: badges.active.textContent.trim()
+    }
     const roleStyles = roleVariants.map((variant) => {
-      const read = (key) => {
-        const cs = getComputedStyle(roles[key])
-        return { bg: cs.backgroundColor, fg: cs.color, border: cs.borderTopColor, radius: parseFloat(cs.borderTopLeftRadius) }
-      }
+      const cs = getComputedStyle(roles[variant])
       return {
         variant,
-        base: read(variant),
-        active: read(`${variant} is-active`),
-        danger: read(`${variant} is-danger`)
+        bg: cs.backgroundColor,
+        fg: cs.color,
+        border: cs.borderTopColor,
+        radius: parseFloat(cs.borderTopLeftRadius),
+        fontWeight: Number(cs.fontWeight)
       }
     })
     host.remove()
-    return { paletteStyles, roleStyles }
+    return { cardBg, paletteStyles, pulseAudit, roleStyles }
   })
 
+  const cardRgb = await resolveColorRgba(sample.cardBg, `${label} surface-card bg`)
   const seenBgs = new Map()
   for (const item of sample.paletteStyles) {
-    const bgRgb = await resolveColorRgba(item.bg, `${label} 7-palette ${item.palette} bg`)
-    const fgRgb = await resolveColorRgba(item.fg, `${label} 7-palette ${item.palette} fg`)
+    const bgRgb = await resolveColorRgba(item.bg, `${label} palette ${item.palette} bg`)
+    const fgRgb = await resolveColorRgba(item.fg, `${label} palette ${item.palette} fg`)
     const ratio = contrastRatio(fgRgb, bgRgb)
-    assert(ratio >= 4.5, `${label}: 7-palette ${item.palette} contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${item.bg})`)
+    assert(ratio >= 4.5, `${label}: palette ${item.palette} contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${item.bg})`)
     assert(item.radius >= 99, `${label}: status badge ${item.palette} must stay pill-shaped, got radius ${item.radius}`)
-    if (item.palette === 'reported') {
-      await assertNotGreenRgb(item.bg, `${label} 7-palette reported bg`)
-      await assertNotGreenRgb(item.fg, `${label} 7-palette reported fg`)
-      await assertBlueAtLeastGreenRgb(item.bg, `${label} 7-palette reported bg`)
-      await assertBlueAtLeastGreenRgb(item.fg, `${label} 7-palette reported fg`)
+    if (item.palette === 'submitted') {
+      assert(item.borderStyle === 'dashed', `${label}: submitted badge must use dashed border, got ${item.borderStyle}`)
+      await assertNotGreenRgb(item.bg, `${label} palette submitted bg`)
+      await assertNotGreenRgb(item.fg, `${label} palette submitted fg`)
+      assert(!rgbEqual(bgRgb, cardRgb), `${label}: submitted bg must remain distinct from surface-card bg`)
     }
-    const bgKey = bgRgb.slice(0, 3).join(',')
-    assert(!seenBgs.has(bgKey), `${label}: 7-palette bg collision between ${item.palette} and ${seenBgs.get(bgKey)} (${bgKey})`)
-    seenBgs.set(bgKey, item.palette)
-  }
-
-  const seenRoleBgs = new Map()
-  for (const role of sample.roleStyles) {
-    const bgRgb = await resolveColorRgba(role.base.bg, `${label} role-chip ${role.variant} bg`)
-    const fgRgb = await resolveColorRgba(role.base.fg, `${label} role-chip ${role.variant} fg`)
-    const ratio = contrastRatio(fgRgb, bgRgb)
-    assert(ratio >= 4.5, `${label}: role-chip ${role.variant} contrast ${ratio.toFixed(2)} < 4.5 (${role.base.fg} on ${role.base.bg})`)
-    assert(role.base.radius >= 4 && role.base.radius <= 8, `${label}: role-chip ${role.variant} must stay squared (radius 4-8px), got ${role.base.radius}`)
-    for (const [stateName, combo] of [['is-active', role.active], ['is-danger', role.danger]]) {
-      const comboBg = await resolveColorRgba(combo.bg, `${label} role-chip ${role.variant} ${stateName} bg`)
-      const comboFg = await resolveColorRgba(combo.fg, `${label} role-chip ${role.variant} ${stateName} fg`)
+    if (item.palette === 'active') {
+      assert(item.beforeAnim === 'sw-live-surface', `${label}: active badge ::before must pulse with sw-live-surface, got ${item.beforeAnim}`)
+    } else {
       assert(
-        rgbEqual(comboBg, bgRgb) && rgbEqual(comboFg, fgRgb),
-        `${label}: role-chip ${role.variant} overridden by ${stateName} (${JSON.stringify({ base: role.base, combo })})`
+        item.anim === 'none' && item.beforeAnim === 'none' && item.afterAnim === 'none',
+        `${label}: static palette ${item.palette} must have zero CSS animation, got ${JSON.stringify(item)}`
       )
     }
     const bgKey = bgRgb.slice(0, 3).join(',')
-    assert(!seenRoleBgs.has(bgKey), `${label}: role-chip bg collision between ${role.variant} and ${seenRoleBgs.get(bgKey)} (${bgKey})`)
-    seenRoleBgs.set(bgKey, role.variant)
+    assert(!seenBgs.has(bgKey), `${label}: palette bg collision between ${item.palette} and ${seenBgs.get(bgKey)} (${bgKey})`)
+    seenBgs.set(bgKey, item.palette)
+  }
+
+  assert(
+    sample.pulseAudit.dotAnim === 'sw-live-dot' &&
+      sample.pulseAudit.dotRippleAnim === 'sw-live-ripple' &&
+      sample.pulseAudit.activeGlyphAnim === 'sw-live-dot' &&
+      sample.pulseAudit.activeGlyphRipple === 'sw-live-ripple' &&
+      sample.pulseAudit.staticGlyphAnim === 'none' &&
+      sample.pulseAudit.activeText === 'active',
+    `${label}: T3 live pulse audit failed: ${JSON.stringify(sample.pulseAudit)}`
+  )
+
+  let unifiedRoleBg = null
+  for (const role of sample.roleStyles) {
+    const bgRgb = await resolveColorRgba(role.bg, `${label} role-chip ${role.variant} bg`)
+    const fgRgb = await resolveColorRgba(role.fg, `${label} role-chip ${role.variant} fg`)
+    const ratio = contrastRatio(fgRgb, bgRgb)
+    assert(ratio >= 4.5, `${label}: role-chip ${role.variant} contrast ${ratio.toFixed(2)} < 4.5 (${role.fg} on ${role.bg})`)
+    assert(role.radius >= 4 && role.radius <= 8, `${label}: role-chip ${role.variant} must stay squared (radius 4-8px), got ${role.radius}`)
+    if (!unifiedRoleBg) unifiedRoleBg = bgRgb
+    else assert(rgbEqual(bgRgb, unifiedRoleBg), `${label}: role-chip ${role.variant} bg must match unified neutral surface`)
+    if (role.variant === 'main') {
+      assert(role.fontWeight >= 600, `${label}: role-chip.role-main must be bold (>=600), got ${role.fontWeight}`)
+    } else {
+      assert(role.fontWeight <= 500, `${label}: role-chip.${role.variant} must be regular/medium (<=500), got ${role.fontWeight}`)
+    }
   }
 }
 
@@ -283,9 +349,9 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
       ? getComputedStyle(document.querySelector('.brand-mark')).backgroundColor
       : null
     const neutralSelectors = [
-      '.inspector-task-row [data-task-state="reported"]',
+      '.sb-badge.is-submitted',
+      '.outcome-pill.is-submitted',
       '.sb-badge.is-neutral',
-      '.outcome-pill.is-reported',
       '.outcome-pill.is-neutral'
     ]
     let neutralEl = null
@@ -294,9 +360,14 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
       if (candidate) { neutralEl = candidate; break }
     }
     const neutral = neutralEl
-      ? { bg: getComputedStyle(neutralEl).backgroundColor, fg: getComputedStyle(neutralEl).color }
+      ? {
+          bg: getComputedStyle(neutralEl).backgroundColor,
+          fg: getComputedStyle(neutralEl).color,
+          borderStyle: getComputedStyle(neutralEl).borderTopStyle,
+          isSubmitted: neutralEl.classList.contains('is-submitted')
+        }
       : null
-    const semanticBadges = [...document.querySelectorAll('.sb-badge.is-pass, .sb-badge.is-reported, .sb-badge.is-review, .sb-badge.is-danger, .sb-badge.is-circuit, .sb-badge.is-warn, .sb-badge.is-active, .proof-chip.is-pass, .proof-chip.is-reported, .proof-chip.is-review, .proof-chip.is-danger, .proof-chip.is-circuit, .proof-chip.is-warn, .proof-chip.is-active')]
+    const semanticBadges = [...document.querySelectorAll('.sb-badge.is-pass, .sb-badge.is-submitted, .sb-badge.is-danger, .sb-badge.is-circuit, .sb-badge.is-warn, .sb-badge.is-active, .proof-chip.is-pass, .proof-chip.is-submitted, .proof-chip.is-danger, .proof-chip.is-circuit, .proof-chip.is-warn, .proof-chip.is-active')]
       .filter(isVisible)
       .map((el) => ({
         cls: el.className,
@@ -338,8 +409,8 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
 
   assert(tokens.semanticBadges.length >= 2, `${label}: expected >= 2 visible semantic badges`)
   const hasPass = tokens.semanticBadges.some((b) => b.cls.includes('is-pass'))
-  const hasDanger = tokens.semanticBadges.some((b) => b.cls.includes('is-danger'))
-  assert(hasPass && hasDanger, `${label}: expected both pass and danger semantic badges`)
+  const hasDanger = tokens.semanticBadges.some((b) => b.cls.includes('is-danger') || b.cls.includes('is-circuit'))
+  assert(hasPass && hasDanger, `${label}: expected both pass and danger/circuit semantic badges`)
   for (const badge of tokens.semanticBadges) {
     const bgRgb = await resolveColorRgba(badge.bg, `${label} semantic badge bg (${badge.text})`)
     const fgRgb = await resolveColorRgba(badge.fg, `${label} semantic badge fg (${badge.text})`)
@@ -369,30 +440,38 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     `${label}: live --orca-background mutation failed (${JSON.stringify({ mutatedRgb, restoredRgb })})`)
 
   await assertTabCountContrast(label)
-  await assertSevenPaletteAudit(label)
+  await assertFourColorDashedPaletteAudit(label)
   await assertCleanLayout(label)
   await capture(captureName, width, height, scale)
 
   let neutral = tokens.neutral
-  if (!neutral && isSidebar) {
-    await page.click('#tab-board', { label: 'open sidebar board tab to audit reported/neutral chip' })
-    await page.waitForSelector('.board-post .outcome-pill.is-reported')
+  if ((!neutral || !neutral.isSubmitted) && isSidebar) {
+    await page.click('#tab-board', { label: 'open sidebar board tab to audit submitted dashed chip' })
+    await page.waitForSelector('.board-post .outcome-pill.is-submitted')
     await assertSearchPlaceholderContrast(`${label}-board`)
     neutral = await page.evaluate(() => {
-      const el = document.querySelector('.board-post .outcome-pill.is-reported') ??
+      const el = document.querySelector('.board-post .outcome-pill.is-submitted') ??
         document.querySelector('.board-post .outcome-pill.is-neutral')
-      return el ? { bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color } : null
+      return el
+        ? {
+            bg: getComputedStyle(el).backgroundColor,
+            fg: getComputedStyle(el).color,
+            borderStyle: getComputedStyle(el).borderTopStyle,
+            isSubmitted: el.classList.contains('is-submitted')
+          }
+        : null
     })
   }
-  assert(neutral, `${label}: expected visible neutral subtle chip`)
+  assert(neutral, `${label}: expected visible submitted or neutral chip`)
   const neutralBg = await resolveColorRgba(neutral.bg, `${label} neutral chip bg`)
   const neutralFg = await resolveColorRgba(neutral.fg, `${label} neutral chip fg`)
   assert(!rgbEqual(neutralBg, gruvboxBg) && !rgbEqual(neutralBg, gruvboxCard),
     `${label}: neutral chip bg must differ from both body and card surfaces, got ${JSON.stringify(neutralBg)}`)
   await assertNotGreenRgb(neutral.bg, `${label} neutral chip bg`)
   await assertNotGreenRgb(neutral.fg, `${label} neutral chip fg`)
-  await assertBlueAtLeastGreenRgb(neutral.bg, `${label} reported chip bg`)
-  await assertBlueAtLeastGreenRgb(neutral.fg, `${label} reported chip fg`)
+  if (neutral.isSubmitted) {
+    assert(neutral.borderStyle === 'dashed', `${label}: submitted chip must have dashed border, got ${neutral.borderStyle}`)
+  }
   const neutralContrast = contrastRatio(neutralFg, neutralBg)
   assert(neutralContrast >= 4.5, `${label}: neutral chip contrast ${neutralContrast.toFixed(2)} < 4.5`)
 }
@@ -417,11 +496,16 @@ for (const theme of ['light', 'dark']) {
     const inspDisplay = inspEl ? getComputedStyle(inspEl).display : 'none'
     const stripEl = document.querySelector('#situation-strip')
     const stripDisplay = stripEl ? getComputedStyle(stripEl).display : 'none'
-    const reportedBadges = [...document.querySelectorAll('.inspector-task-row [data-task-state="reported"]')].map((el) => ({
-      text: el.textContent?.trim() ?? '',
-      bg: getComputedStyle(el).backgroundColor,
-      fg: getComputedStyle(el).color
-    }))
+    const dispatchRows = [...document.querySelectorAll('.inspector-task-row')].map((row) => {
+      const badge = row.querySelector('.sb-badge')
+      return {
+        taskId: row.getAttribute('data-task-id') ?? '',
+        sub: row.querySelector('.inspector-task-sub')?.textContent?.trim() ?? '',
+        badgeText: badge?.textContent?.trim() ?? '',
+        palette: badge?.getAttribute('data-palette') ?? ''
+      }
+    })
+    const inspectorCount = document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? ''
     const shellText = [
       document.querySelector('.brand-name')?.textContent ?? '',
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
@@ -448,7 +532,8 @@ for (const theme of ['light', 'dark']) {
       inspectorWidth: Math.round(inspRect?.width ?? 0),
       inspDisplay,
       stripDisplay,
-      reportedBadges,
+      inspectorCount,
+      dispatchRows,
       badEnglish
     }
   })
@@ -473,13 +558,69 @@ for (const theme of ['light', 'dark']) {
   assert(wideAudit.mainWidth >= 640, `1440px main column must be >= 640px, got ${wideAudit.mainWidth}px`)
   assert(wideAudit.stripDisplay === 'none', `1440px situation strip must be hidden`)
   assert(wideAudit.badEnglish.length === 0, `canvas shell English leak (${theme}): ${wideAudit.badEnglish.join(', ')}`)
-  assert(wideAudit.reportedBadges.length === 2, `expected 2 reported task badges in inspector (${theme})`)
-  for (const badge of wideAudit.reportedBadges) {
-    assert(badge.text === '已回报', `expected 已回报, got ${badge.text}`)
-    await assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
-    await assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
-    await assertBlueAtLeastGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
-    await assertBlueAtLeastGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
+  assert(
+    wideAudit.inspectorCount === '2 / 3 完成 · 1 需处理' &&
+      wideAudit.dispatchRows.length === 3 &&
+      wideAudit.dispatchRows[0]?.palette === 'pass' &&
+      wideAudit.dispatchRows[0]?.sub.includes('执行：已交卷') &&
+      wideAudit.dispatchRows[1]?.palette === 'pass' &&
+      wideAudit.dispatchRows[2]?.palette === 'circuit' &&
+      wideAudit.dispatchRows[2]?.badgeText === '熔断 3/3',
+    `inspector dispatch groups audit failed (${theme}): ${JSON.stringify({ count: wideAudit.inspectorCount, rows: wideAudit.dispatchRows })}`
+  )
+  if (theme === 'light') {
+    const rescueAudit = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const rescue = structuredClone(snapshot)
+      rescue.revision += 1
+      rescue.slices = [
+        rescue.slices[0],
+        { ...rescue.slices[1], stage: 1, failures: 0, crossReview: 'unknown', verify: 'unknown', lastRound: null, report: null, unlockable: false }
+      ]
+      rescue.alerts = []
+      rescue.roster = [
+        { key: 'm-try-1', slice: 'slice', label: 'issue-20', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'done', since: base, retired: true, jump: null },
+        { key: 'm-try-2', slice: 'slice', label: 'issue-20', role: 'implementer', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: base + 20_000, retired: false, jump: 'terminal' }
+      ]
+      rescue.tasks = [
+        { id: 't-try-1', title: '首次尝试', summary: '熔断退出', state: 'failed', members: ['m-try-1'], dependsOn: [], at: base, completedAt: base + 10_000 },
+        { id: 't-try-2', title: '救援尝试', summary: '执行中', state: 'running', members: ['m-try-2'], dependsOn: [], at: base + 20_000, completedAt: null }
+      ]
+      snapshot.revision = rescue.revision
+      listeners.get('swarm.snapshot')(rescue)
+      const countText = document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? ''
+      const mainRow = document.querySelector('.inspector-task-row[data-task-id="t-try-2"]')
+      const subText = mainRow?.querySelector('.inspector-task-sub')?.textContent?.trim() ?? ''
+      const activeDot = mainRow?.querySelector('.live-pulse-dot')
+      const dotAnim = activeDot ? getComputedStyle(activeDot).animationName : 'none'
+      const details = document.querySelector('.inspector-prior-attempts')
+      const summaryText = details?.querySelector('.inspector-prior-summary')?.textContent?.trim() ?? ''
+      if (details) details.open = true
+      const priorBadge = details?.querySelector('.inspector-prior-row .sb-badge')
+      const res = {
+        countText,
+        subText,
+        mainBadge: mainRow?.querySelector('.sb-badge')?.textContent?.trim() ?? '',
+        dotAnim,
+        summaryText,
+        priorBadgeText: priorBadge?.textContent?.trim() ?? '',
+        priorBadgePalette: priorBadge?.getAttribute('data-palette') ?? ''
+      }
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return res
+    })
+    assert(
+      rescueAudit.countText === '0 / 1 完成 · 含 1 次接替' &&
+        rescueAudit.subText.includes('第 2 次尝试 · 接替第 1 次（前序失败）') &&
+        rescueAudit.mainBadge === '执行中' &&
+        rescueAudit.dotAnim === 'sw-live-dot' &&
+        rescueAudit.summaryText === '▸ 1 次前序尝试' &&
+        rescueAudit.priorBadgeText === '前序失败' &&
+        rescueAudit.priorBadgePalette === 'neutral',
+      `2-attempt rescue inspector audit failed: ${JSON.stringify(rescueAudit)}`
+    )
   }
   await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
@@ -522,7 +663,7 @@ for (const theme of ['light', 'dark']) {
   assert(expandedPassedCheck.expanded && expandedPassedCheck.hasGreenChip,
     `passed row expand check failed (${theme}): ${JSON.stringify(expandedPassedCheck)}`)
   await assertTabCountContrast(`canvas-progress-1440-${theme}`)
-  await assertSevenPaletteAudit(`canvas-1440-${theme}`)
+  await assertFourColorDashedPaletteAudit(`canvas-1440-${theme}`)
   await assertCleanLayout(`canvas-progress-1440-${theme}`)
   await capture(`canvas-progress-1440-${theme}`, 1440, 860, scale1440)
   await page.click('.progress-tier-passed .progress-collapse-btn', { label: 'collapse passed row back to single line' })
@@ -592,7 +733,7 @@ for (const theme of ['light', 'dark']) {
       allBoardChecks.segLensXAll > boardGlassCheck.segLensXKey &&
       allBoardChecks.threads[0]?.hasTrunk &&
       JSON.stringify(allBoardChecks.threads[0]?.posts.map((p) => [p.id, p.depth])) === JSON.stringify([['p-4', '1'], ['p-5', '1']]) &&
-      allBoardChecks.threads[0]?.posts[0]?.palette === 'reported' &&
+      allBoardChecks.threads[0]?.posts[0]?.palette === 'submitted' &&
       allBoardChecks.threads[0]?.posts[1]?.palette === 'circuit' &&
       !allBoardChecks.threads[1]?.hasTrunk &&
       JSON.stringify(allBoardChecks.threads[1]?.posts.map((p) => [p.id, p.depth])) === JSON.stringify([['p-3', '0']]) &&
@@ -782,25 +923,26 @@ for (const theme of ['light', 'dark']) {
     await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'clear task-1 filter' })
     await page.evaluate(() => window.resetSnapshot())
 
-    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode 8-item scroll freeze and expand' })
+    await page.click('.board-mode-seg .seg-btn[data-mode="key"]', { label: 'test key-mode causal pruning, 6-thread cap, and scroll freeze' })
     const keyFreeze = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
       const next = structuredClone(snapshot)
       next.revision += 1
-      for (let i = 1; i <= 8; i += 1) {
+      for (let i = 1; i <= 7; i += 1) {
         const longLines = i === 1
-          ? ['第 1 行：关键回报正文', '第 2 行：检查 8 条截断边界', '第 3 行：展开按钮只更新当前条目', '第 4 行：不得清空待展示集合', '第 5 行：不得挤掉末条记录', '第 6 行：保持阅读位置稳定', '第 7 行：验证结束'].join('\n')
-          : '关键回报正文 #' + i + '：验证 8 条关键交接在离顶阅读时不被新回报挤出导致跳位。'
+          ? ['第 1 行：关键交卷正文', '第 2 行：检查因果剪枝与滚动冻结', '第 3 行：展开按钮只更新当前条目', '第 4 行：不得清空待展示集合', '第 5 行：不得挤掉末条记录', '第 6 行：保持阅读位置稳定', '第 7 行：验证结束'].join('\n')
+          : '关键交卷正文 #' + i + '：验证因果剪枝后离顶阅读不被新交卷挤出导致跳位。'
         next.board.push({
           ...postDefaults,
           id: 'p-key-' + i,
           sequence: 200 + i,
           at: base + 70_000 + i * 1000,
           type: 'worker_done',
-          subject: '关键回报 #' + i,
+          subject: '关键交卷 #' + i,
           body: longLines,
           from: '@implementer',
           to: '@main',
-          member: 'member',
+          member: null,
           recipient: 'm-main',
           taskId: 'task-k-' + i,
           dispatchId: 'd-k-' + i,
@@ -810,28 +952,30 @@ for (const theme of ['light', 'dark']) {
       snapshot.revision = next.revision
       snapshot.board = next.board
       listeners.get('swarm.snapshot')(next)
+      const keyThreadsBefore = document.querySelectorAll('.board-thread').length
+      const moreBtnText = document.querySelector('[data-action="board-show-all-threads"]')?.textContent?.trim() ?? ''
       const scroller = document.querySelector('.canvas-inner')
       scroller.scrollTop = 260
       const beforePosts = [...document.querySelectorAll('.board-post')]
-      const eighth = document.querySelector('.board-post[data-post-id="p-key-1"]')
-      const eighthId = eighth?.getAttribute('data-post-id')
-      const eighthTopBefore = Math.round(eighth?.getBoundingClientRect().top ?? -1)
+      const anchorEl = document.querySelector('.board-post[data-post-id="p-key-4"]') ?? beforePosts.at(-1)
+      const anchorId = anchorEl?.getAttribute('data-post-id')
+      const anchorTopBefore = Math.round(anchorEl?.getBoundingClientRect().top ?? -1)
       const arrival = structuredClone(snapshot)
       arrival.revision += 1
       arrival.board.push({
         ...postDefaults,
-        id: 'p-key-9',
-        sequence: 209,
+        id: 'p-key-8',
+        sequence: 208,
         at: base + 90_000,
         type: 'worker_done',
-        subject: '第 9 条关键回报',
-        body: '新到达的第 9 条独立派工回报。',
+        subject: '第 8 条关键交卷',
+        body: '新到达的第 8 条独立派工交卷。',
         from: '@implementer',
         to: '@main',
         member: 'member',
         recipient: 'm-main',
-        taskId: 'task-k-9',
-        dispatchId: 'd-k-9',
+        taskId: 'task-k-8',
+        dispatchId: 'd-k-8',
         outcome: 'succeeded'
       })
       snapshot.revision = arrival.revision
@@ -839,41 +983,34 @@ for (const theme of ['light', 'dark']) {
       listeners.get('swarm.snapshot')(arrival)
       window.pushStatusOnlySnapshot()
       const afterPosts = [...document.querySelectorAll('.board-post')]
-      const eighthAfter = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
+      const anchorAfter = document.querySelector(`.board-post[data-post-id="${anchorId}"]`)
       const banner = document.querySelector('.new-posts-banner')
-      const expandBtn = eighthAfter?.querySelector('.link-btn')
-      expandBtn?.click()
-      const afterExpandPosts = [...document.querySelectorAll('.board-post')]
-      const eighthAfterExpand = document.querySelector(`.board-post[data-post-id="${eighthId}"]`)
       const res = {
+        keyThreadsBefore,
+        moreBtnText,
         beforeCount: beforePosts.length,
         afterCount: afterPosts.length,
-        eighthPreserved: Boolean(eighthAfter),
-        eighthTopBefore,
-        eighthTopAfter: Math.round(eighthAfter?.getBoundingClientRect().top ?? -1),
+        anchorPreserved: Boolean(anchorAfter),
+        anchorTopBefore,
+        anchorTopAfter: Math.round(anchorAfter?.getBoundingClientRect().top ?? -1),
         bannerVisible: Boolean(banner && !banner.hidden),
-        bannerText: banner?.textContent ?? '',
-        afterExpandCount: afterExpandPosts.length,
-        eighthStillPresentAfterExpand: Boolean(eighthAfterExpand),
-        eighthToggleTextAfterExpand: eighthAfterExpand?.querySelector('.link-btn')?.textContent ?? '',
-        bannerStillVisibleAfterExpand: Boolean(banner && !banner.hidden)
+        bannerText: banner?.textContent ?? ''
       }
-      const clean = structuredClone(snapshot)
-      clean.revision += 1
-      clean.board = clean.board.filter((p) => !p.id.startsWith('p-key-'))
-      snapshot.revision = clean.revision
-      snapshot.board = clean.board
-      listeners.get('swarm.snapshot')(clean)
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      snapshot.board = saved.board
+      listeners.get('swarm.snapshot')(saved)
       scroller.scrollTop = 0
       return res
     })
     assert(
-      keyFreeze.beforeCount === 8 && keyFreeze.afterCount === 8 && keyFreeze.eighthPreserved &&
-        Math.abs(keyFreeze.eighthTopAfter - keyFreeze.eighthTopBefore) <= 1 &&
-        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息') &&
-        keyFreeze.afterExpandCount === 8 && keyFreeze.eighthStillPresentAfterExpand &&
-        keyFreeze.eighthToggleTextAfterExpand === '收起' && keyFreeze.bannerStillVisibleAfterExpand,
-      `key-mode 8-item scroll freeze or expand failed: ${JSON.stringify(keyFreeze)}`
+      keyFreeze.keyThreadsBefore === 6 &&
+        keyFreeze.moreBtnText === '另有 3 个已完成线程 · 查看全部' &&
+        keyFreeze.afterCount === keyFreeze.beforeCount &&
+        keyFreeze.anchorPreserved &&
+        Math.abs(keyFreeze.anchorTopAfter - keyFreeze.anchorTopBefore) <= 1 &&
+        keyFreeze.bannerVisible && keyFreeze.bannerText.includes('1 条新消息'),
+      `key-mode 6-thread cap or scroll freeze failed: ${JSON.stringify(keyFreeze)}`
     )
     await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'restore all mode' })
   }
@@ -913,9 +1050,13 @@ for (const theme of ['light', 'dark']) {
       listeners.get('swarm.snapshot')(next)
       const row = [...document.querySelectorAll('.member-row')].find((el) => el.textContent?.includes('issue-1b'))
       const pill = row?.querySelector('.member-state')
+      const dot = pill?.querySelector('.live-pulse-dot')
       return {
-        label: pill?.textContent ?? '',
+        label: pill?.textContent?.trim() ?? '',
         tone: pill?.getAttribute('data-member-state') ?? '',
+        borderStyle: pill ? getComputedStyle(pill).borderTopStyle : '',
+        dotAnim: dot ? getComputedStyle(dot).animationName : 'none',
+        pillAnim: pill ? getComputedStyle(pill).animationName : 'none',
         hasPostBody: row?.querySelector('.member-summary')?.textContent?.includes('载荷安全自检') ?? false,
         hasFocusBtn: row?.querySelector('.ghost-btn')?.textContent === '定位终端'
       }
@@ -928,7 +1069,10 @@ for (const theme of ['light', 'dark']) {
   })
   assert(
     JSON.stringify(canvasTransitions.map((x) => [x.label, x.tone])) ===
-      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['已回报', 'done']]) &&
+      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['已交卷', 'done']]) &&
+      canvasTransitions[0]?.dotAnim === 'sw-live-dot' &&
+      canvasTransitions[3]?.borderStyle === 'dashed' &&
+      canvasTransitions[3]?.pillAnim === 'none' &&
       canvasTransitions.every((x) => x.hasPostBody && x.hasFocusBtn),
     `canvas member state transitions failed (${theme}): ${JSON.stringify(canvasTransitions)}`
   )
@@ -1272,21 +1416,20 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('[data-action="inspector-back"]', { label: 'view task list inside 280px sidebar drawer' })
   await page.waitForSelector('.inspector-task-row')
-  const sidebarReportedBadges = await page.evaluate(() =>
-    [...document.querySelectorAll('.inspector-task-row [data-task-state="reported"]')].map((el) => ({
+  const sidebarTaskAudit = await page.evaluate(() => ({
+    count: document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? '',
+    badges: [...document.querySelectorAll('.inspector-task-row .sb-badge')].map((el) => ({
       text: el.textContent?.trim() ?? '',
-      bg: getComputedStyle(el).backgroundColor,
-      fg: getComputedStyle(el).color
+      palette: el.getAttribute('data-palette') ?? ''
     }))
+  }))
+  assert(
+    sidebarTaskAudit.count === '2 / 3 完成 · 1 需处理' &&
+      sidebarTaskAudit.badges.length === 3 &&
+      sidebarTaskAudit.badges[0]?.palette === 'pass' &&
+      sidebarTaskAudit.badges[2]?.palette === 'circuit',
+    `280px sidebar drawer task groups check failed (${theme}): ${JSON.stringify(sidebarTaskAudit)}`
   )
-  assert(sidebarReportedBadges.length === 2, `expected 2 reported task badges in sidebar drawer (${theme})`)
-  for (const badge of sidebarReportedBadges) {
-    assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
-    await assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
-    await assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
-    await assertBlueAtLeastGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
-    await assertBlueAtLeastGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
-  }
 
   await page.press('body', 'Escape')
   const sidebarEscAudit = await page.evaluate(() => ({
@@ -1342,10 +1485,12 @@ for (const theme of ['light', 'dark']) {
     keyPostCount: document.querySelectorAll('.board-post').length,
     hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
       .some((button) => button.textContent === '已截断 · 查看完整内容'),
-    reportedOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-reported')].map((el) => ({
+    submittedOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-submitted')].map((el) => ({
       text: el.textContent?.trim() ?? '',
       bg: getComputedStyle(el).backgroundColor,
-      fg: getComputedStyle(el).color
+      fg: getComputedStyle(el).color,
+      borderStyle: getComputedStyle(el).borderTopStyle,
+      anim: getComputedStyle(el).animationName
     })),
     neutralOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-neutral')].map((el) => ({
       bg: getComputedStyle(el).backgroundColor,
@@ -1353,15 +1498,18 @@ for (const theme of ['light', 'dark']) {
     }))
   }))
   assert(
-    sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag && sidebarBoardCheck.reportedOutcomes.length >= 1,
+    sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag && sidebarBoardCheck.submittedOutcomes.length >= 1,
     `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`
   )
-  for (const c of sidebarBoardCheck.reportedOutcomes) {
-    assert(c.text === '成功', `expected 成功 on reported outcome pill, got ${c.text}`)
-    await assertNotGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
-    await assertNotGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
-    await assertBlueAtLeastGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
-    await assertBlueAtLeastGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
+  for (const c of sidebarBoardCheck.submittedOutcomes) {
+    assert(c.text === '◎ 已交卷', `expected ◎ 已交卷 on submitted outcome pill, got ${c.text}`)
+    assert(c.borderStyle === 'dashed', `expected dashed border on submitted outcome pill, got ${c.borderStyle}`)
+    assert(c.anim === 'none', `expected static submitted outcome pill, got anim ${c.anim}`)
+    await assertNotGreenRgb(c.bg, `sidebar submitted outcome bg (${theme})`)
+    await assertNotGreenRgb(c.fg, `sidebar submitted outcome fg (${theme})`)
+    const bgRgb = await resolveColorRgba(c.bg, `sidebar submitted outcome bg (${theme})`)
+    const fgRgb = await resolveColorRgba(c.fg, `sidebar submitted outcome fg (${theme})`)
+    assert(contrastRatio(fgRgb, bgRgb) >= 4.5, `sidebar submitted outcome contrast < 4.5 (${theme})`)
   }
   for (const c of sidebarBoardCheck.neutralOutcomes) {
     await assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
