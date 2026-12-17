@@ -329,27 +329,94 @@ function resolveTaskChildSliceKey(
   return null
 }
 
-function dependsTransitivelyOnSucceeded(
-  later: SwarmTask,
-  earlierId: string,
-  taskById: ReadonlyMap<string, SwarmTask>
-): boolean {
-  const earlier = taskById.get(earlierId)
-  if (!earlier || taskStateBadge(earlier).kind !== 'reported') return false
-  const visited = new Set<string>()
-  const queue = [...later.dependsOn]
-  while (queue.length > 0) {
-    const depId = queue.shift()!
-    if (depId === earlierId) return true
-    if (visited.has(depId)) continue
-    visited.add(depId)
-    const dep = taskById.get(depId)
-    if (dep && taskStateBadge(dep).kind === 'reported') {
-      for (const nextDep of dep.dependsOn) {
-        if (!visited.has(nextDep)) queue.push(nextDep)
+type TaskDagContext = {
+  validDepsById: Map<string, string[]>
+  dependentsById: Map<string, Set<string>>
+  ancestorsById: Map<string, Set<string>>
+  descendantsById: Map<string, Set<string>>
+}
+
+function buildTaskDagContext(tasks: readonly SwarmTask[]): TaskDagContext {
+  const taskById = new Map(tasks.map((t) => [t.id, t]))
+  const validDepsById = new Map<string, string[]>()
+  const dependentsById = new Map<string, Set<string>>()
+
+  for (const task of tasks) {
+    const seen = new Set<string>()
+    const deps: string[] = []
+    for (const depId of task.dependsOn) {
+      if (depId !== task.id && taskById.has(depId) && !seen.has(depId)) {
+        seen.add(depId)
+        deps.push(depId)
+        let set = dependentsById.get(depId)
+        if (!set) {
+          set = new Set()
+          dependentsById.set(depId, set)
+        }
+        set.add(task.id)
       }
     }
+    validDepsById.set(task.id, deps)
   }
+
+  const ancestorsById = new Map<string, Set<string>>()
+  const descendantsById = new Map<string, Set<string>>()
+
+  for (const task of tasks) {
+    const ancestors = new Set<string>()
+    const ancestorQueue = [...(validDepsById.get(task.id) ?? [])]
+    while (ancestorQueue.length > 0) {
+      const id = ancestorQueue.shift()!
+      if (id === task.id || ancestors.has(id)) continue
+      ancestors.add(id)
+      for (const nextId of validDepsById.get(id) ?? []) {
+        if (!ancestors.has(nextId)) ancestorQueue.push(nextId)
+      }
+    }
+    ancestorsById.set(task.id, ancestors)
+
+    const descendants = new Set<string>()
+    const descendantQueue = [...(dependentsById.get(task.id) ?? [])]
+    while (descendantQueue.length > 0) {
+      const id = descendantQueue.shift()!
+      if (id === task.id || descendants.has(id)) continue
+      descendants.add(id)
+      for (const nextId of dependentsById.get(id) ?? []) {
+        if (!descendants.has(nextId)) descendantQueue.push(nextId)
+      }
+    }
+    descendantsById.set(task.id, descendants)
+  }
+
+  return { validDepsById, dependentsById, ancestorsById, descendantsById }
+}
+
+function areStructurallyDistinctInDag(
+  prev: SwarmTask,
+  curr: SwarmTask,
+  dag: TaskDagContext
+): boolean {
+  const prevAncestors = dag.ancestorsById.get(prev.id)
+  const currAncestors = dag.ancestorsById.get(curr.id)
+  if (currAncestors?.has(prev.id) || prevAncestors?.has(curr.id)) return true
+
+  const prevDescendants = dag.descendantsById.get(prev.id)
+  const currDescendants = dag.descendantsById.get(curr.id)
+  if (prevDescendants && currDescendants && prevDescendants.size > 0 && currDescendants.size > 0) {
+    for (const downstreamId of prevDescendants) {
+      if (currDescendants.has(downstreamId)) return true
+    }
+  }
+
+  const currDeps = dag.validDepsById.get(curr.id) ?? []
+  if (currDeps.some((depId) => !prevAncestors?.has(depId))) return true
+
+  if (taskStateBadge(prev).kind === 'reported') {
+    const prevHasDependents = (dag.dependentsById.get(prev.id)?.size ?? 0) > 0
+    const prevHasDeps = (dag.validDepsById.get(prev.id)?.length ?? 0) > 0
+    if (prevHasDependents || prevHasDeps || currDeps.length > 0) return true
+  }
+
   return false
 }
 
@@ -373,11 +440,12 @@ function isSequentialAttemptOrder(
 }
 
 function canFoldAttempt(
-  prev: SwarmTask,
+  chain: readonly SwarmTask[],
   curr: SwarmTask,
-  taskById: ReadonlyMap<string, SwarmTask>,
+  dag: TaskDagContext,
   originalOrder: ReadonlyMap<string, number>
 ): boolean {
+  const prev = chain.at(-1)!
   if (prev.id === curr.id) return false
   if (taskOutcome(prev) === 'active') return false
   const prevKind = taskStateBadge(prev).kind
@@ -386,8 +454,7 @@ function canFoldAttempt(
   if (!isSequentialAttemptOrder(prev, curr, originalOrder.get(prev.id) ?? 0, originalOrder.get(curr.id) ?? 0)) {
     return false
   }
-  if (prevKind === 'blocked' || prevKind === 'cancelled') return true
-  return !dependsTransitivelyOnSucceeded(curr, prev.id, taskById)
+  return chain.every((memberTask) => !areStructurallyDistinctInDag(memberTask, curr, dag))
 }
 
 type RawTaskChain = {
@@ -405,7 +472,7 @@ function partitionTaskAttemptChains(
   if (!tasks.length) return { chains: [], priorTaskIds: new Set() }
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const sliceByKey = slices ? new Map(slices.map((s) => [s.key, s])) : undefined
-  const taskById = new Map(tasks.map((t) => [t.id, t]))
+  const dag = buildTaskDagContext(tasks)
   const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
 
   const tasksBySlice = new Map<string, SwarmTask[]>()
@@ -441,7 +508,7 @@ function partitionTaskAttemptChains(
       for (let i = chains.length - 1; i >= 0; i -= 1) {
         const candidate = chains[i]!
         const tail = candidate.at(-1)!
-        if (!canFoldAttempt(tail, curr, taskById, originalOrder)) continue
+        if (!canFoldAttempt(candidate, curr, dag, originalOrder)) continue
         if (taskStateBadge(tail).kind === 'blocked') {
           targetChain = candidate
           break
@@ -1950,6 +2017,7 @@ export function buildBoardThreads(
   const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const effectiveTaskKind = new Map(
     snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
   )
@@ -1990,7 +2058,9 @@ export function buildBoardThreads(
     const latestSequence = group.visiblePosts.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
     const sliceLabel = group.sliceKey ? allSliceByKey.get(group.sliceKey)?.label ?? null : null
     const slice = group.sliceKey ? ownedSliceByKey.get(group.sliceKey) ?? null : null
-    const visibleNonPriorTaskId = group.visiblePosts.find((p) => p.taskId && effectiveTaskKind.get(p.taskId) !== 'superseded')?.taskId
+    const visibleNonPriorTaskId = group.visiblePosts.find(
+      (p) => p.taskId && !priorTaskIds.has(p.taskId) && effectiveTaskKind.get(p.taskId) !== 'superseded'
+    )?.taskId
     const taskId = visibleNonPriorTaskId ?? group.visiblePosts.find((p) => p.taskId)?.taskId ?? fullSorted.find((p) => p.taskId)?.taskId ?? null
     const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
 
@@ -2137,7 +2207,7 @@ export function buildBoardThreads(
       .map((q) => q.parent.id)
 
     const isSupersededPost = (post: BoardPost): boolean =>
-      Boolean(post.taskId && effectiveTaskKind.get(post.taskId) === 'superseded')
+      Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
 
     let promotedBranch: ThreadBranch | null = null
     const hasVisibleRoot = Boolean(canonicalRoot && visibleIds.has(canonicalRoot.id))
@@ -2446,8 +2516,14 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
       badge = executionBadge
     }
 
+    const isInFlightExecution =
+      latestEffective.kind === 'active' ||
+      latestEffective.kind === 'waiting' ||
+      latestEffective.kind === 'pending'
     const closed = Boolean(
-      (authoritativeBadge && (authoritativeBadge.palette === 'pass' || authoritativeBadge.label === '✓ 已收尾')) ||
+      (!isInFlightExecution &&
+        authoritativeBadge &&
+        (authoritativeBadge.palette === 'pass' || authoritativeBadge.label === '✓ 已收尾')) ||
       (!governed && executionBadge.palette === 'submitted') ||
       latestEffective.kind === 'cancelled'
     )

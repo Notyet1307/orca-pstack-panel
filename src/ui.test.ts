@@ -4071,3 +4071,163 @@ test('round-3 review regressions: lossless companion compaction preserves answer
     assert.deepEqual(readStagePill(mountedInspector), ['active', true, true], 'mounted evidence inspector must resume live pulse when work resumes')
   })
 })
+
+test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, sequential fan-out A->[B,C], and co-prerequisite failures on the same child worktree', () => {
+  const base = Date.UTC(2026, 11, 17, 16, 0, 0)
+  const workspace = 'repo::/tmp/issue-20'
+  const rawTasks = ([
+    ['B', '单元测试', [] as string[]],
+    ['C', '界面检查', [] as string[]],
+    ['D', '汇总结果', ['B', 'C']]
+  ] as const).map(([id, title, deps], idx) => ({
+    id,
+    title,
+    deps: [...deps],
+    status: idx === 2 ? 'running' : 'succeeded',
+    created_at: base + idx * 120_000,
+    completed_at: idx === 2 ? null : base + idx * 120_000 + 90_000
+  }))
+  const members: MemberObservation[] = rawTasks.map(({ id, status }) => ({
+    workspace,
+    dispatch: `d-${id}`,
+    run: 'run1',
+    task: id,
+    handles: [id],
+    session: null,
+    terminal: null,
+    role: 'implementer',
+    state: status === 'running' ? 'working' : 'done',
+    since: base,
+    engine: 'codex',
+    model: null
+  }))
+  const run: RunObservation = {
+    id: 'run1',
+    goal: '交付',
+    at: base,
+    coordinator: 'coord',
+    exclusive: true,
+    foreignHandles: new Set<string>(),
+    waitingGate1: new Set<string>(),
+    taskWorkspaces: new Set([workspace]),
+    tasks: rawTasks,
+    members
+  }
+  const rows = rawTasks.flatMap(({ id, title, completed_at, created_at }, idx) => {
+    const payload = { taskId: id, dispatchId: `d-${id}` }
+    const dispatchRow: Record<string, unknown> = {
+      sequence: idx * 2 + 1,
+      created_at,
+      from_handle: 'coord',
+      to_handle: id,
+      type: 'dispatch',
+      subject: title,
+      body: title,
+      payload
+    }
+    return [
+      dispatchRow,
+      ...(completed_at
+        ? [{
+            sequence: idx * 2 + 2,
+            created_at: completed_at,
+            from_handle: id,
+            to_handle: 'coord',
+            type: 'worker_done',
+            subject: title,
+            body: `${title}完成`,
+            payload: { ...payload, outcome: 'succeeded' }
+          }]
+        : [])
+    ]
+  })
+  const view = swarmView(
+    { state: 'available', runs: [run], runCount: 1, members },
+    run.id,
+    new Map([[workspace, { label: 'issue-20', path: null, runScope: 'current', jump: null }]]),
+    parseMetrics({ text: '', partial: false }),
+    new Map([[run.id, rows]]),
+    (k) => k,
+    true
+  )
+  const slice = mkSlice({
+    key: workspace, label: 'issue-20', main: false, stage: 1, tier: 'L2',
+    verify: 'unknown', crossReview: 'unknown', head: 'abcd1234', verifyHead: null, receiptHead: null,
+    runScope: 'current', review: null, implementation: 1, failures: 0, unlocksUsed: 0
+  })
+  const fanInSnap: Snapshot = {
+    ...emptySnapshot(),
+    ...view,
+    availability: 'ready',
+    at: base + 300_000,
+    slices: [slice]
+  }
+  const fanInGroups = buildDispatchGroups(fanInSnap)
+  assert.deepEqual(
+    fanInGroups.map((g) => g.taskIds),
+    [['task:run1:B'], ['task:run1:C'], ['task:run1:D']],
+    'two succeeded co-prerequisites of summary task D must remain 3 independent dispatch groups'
+  )
+  assert.ok(fanInGroups.every((g) => g.priorAttempts.length === 0))
+  assert.equal(formatDispatchHeaderCounter(fanInGroups), '0 / 3 完成 · 2 待验审')
+  const fanInPlan = buildKeyHandoffPlan(fanInSnap)
+  assert.equal(fanInPlan.posts.length, 5, 'all 5 posts across B, C, and D must be preserved in key handoffs')
+  assert.deepEqual(
+    fanInPlan.posts.map((p) => p.body),
+    ['汇总结果', '界面检查完成', '界面检查', '单元测试完成', '单元测试']
+  )
+
+  const fanOutSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 100_000,
+    slices: [slice],
+    roster: [
+      { key: 'm-fan-a', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base, retired: false, jump: null },
+      { key: 'm-fan-b', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base + 20_000, retired: false, jump: null },
+      { key: 'm-fan-c', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'working', since: base + 50_000, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 'fan-a', title: '底座实现', summary: '', state: 'succeeded', members: ['m-fan-a'], dependsOn: [], at: base, completedAt: base + 15_000 },
+      { id: 'fan-b', title: '单元测试', summary: '', state: 'succeeded', members: ['m-fan-b'], dependsOn: ['fan-a'], at: base + 20_000, completedAt: base + 40_000 },
+      { id: 'fan-c', title: '界面检查', summary: '', state: 'running', members: ['m-fan-c'], dependsOn: ['fan-a'], at: base + 50_000, completedAt: null }
+    ]
+  }
+  const fanOutGroups = buildDispatchGroups(fanOutSnap)
+  assert.deepEqual(fanOutGroups.map((g) => g.taskIds), [['fan-a'], ['fan-b'], ['fan-c']])
+  assert.ok(fanOutGroups.every((g) => g.priorAttempts.length === 0))
+
+  const failedCoPrereqSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 100_000,
+    slices: [slice],
+    roster: [
+      { key: 'm-cp-b1', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base, retired: false, jump: null },
+      { key: 'm-cp-c', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base + 20_000, retired: false, jump: null },
+      { key: 'm-cp-d', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'waiting', since: base + 45_000, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 'cp-b1', title: '单元测试', summary: '断言失败', state: 'failed', members: ['m-cp-b1'], dependsOn: [], at: base, completedAt: base + 15_000 },
+      { id: 'cp-c', title: '界面检查', summary: '', state: 'succeeded', members: ['m-cp-c'], dependsOn: [], at: base + 20_000, completedAt: base + 40_000 },
+      { id: 'cp-d', title: '汇总结果', summary: '', state: 'pending', members: ['m-cp-d'], dependsOn: ['cp-b1', 'cp-c'], at: base + 45_000, completedAt: null }
+    ]
+  }
+  const coPrereqGroups = buildDispatchGroups(failedCoPrereqSnap)
+  assert.deepEqual(coPrereqGroups.map((g) => g.taskIds), [['cp-b1'], ['cp-c'], ['cp-d']])
+  assert.equal(coPrereqGroups[0]!.badge.palette, 'danger', 'sibling prerequisite C must not swallow failed co-prerequisite B1')
+
+  const rescuedCoPrereqGroups = buildDispatchGroups({
+    ...failedCoPrereqSnap,
+    roster: [
+      ...failedCoPrereqSnap.roster,
+      { key: 'm-cp-b2', slice: workspace, label: 'issue-20', role: 'implementer', engine: 'codex', model: null, state: 'working', since: base + 55_000, retired: false, jump: null }
+    ],
+    tasks: [
+      ...failedCoPrereqSnap.tasks,
+      { id: 'cp-b2', title: '重跑单元测试', summary: '', state: 'running', members: ['m-cp-b2'], dependsOn: [], at: base + 55_000, completedAt: null }
+    ]
+  })
+  assert.deepEqual(rescuedCoPrereqGroups.map((g) => g.taskIds), [['cp-b1', 'cp-b2'], ['cp-c'], ['cp-d']])
+  assert.equal(rescuedCoPrereqGroups[0]!.priorAttempts.length, 1)
+})
