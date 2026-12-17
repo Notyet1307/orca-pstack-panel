@@ -61,12 +61,201 @@ async function assertCleanLayout(label) {
   return metrics
 }
 
-function assertNotGreenRgb(colorStr, label) {
-  const m = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
-  if (!m) return
-  const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])]
+async function resolveColorRgba(colorStr, label) {
+  const rgba = await page.evaluate((input) => {
+    if (typeof input !== 'string' || !input.trim() || !CSS.supports('color', input)) return null
+    const canvas = document.createElement('canvas')
+    canvas.width = 1
+    canvas.height = 1
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    const sample = (sentinel) => {
+      ctx.clearRect(0, 0, 1, 1)
+      ctx.fillStyle = sentinel
+      ctx.fillStyle = input
+      ctx.fillRect(0, 0, 1, 1)
+      return [...ctx.getImageData(0, 0, 1, 1).data]
+    }
+    const a = sample('#010203')
+    const b = sample('#fefdfc')
+    if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2] || a[3] !== b[3]) return null
+    return a
+  }, colorStr)
+  assert(
+    Array.isArray(rgba) && rgba.length === 4 && rgba.every((n) => Number.isInteger(n) && n >= 0 && n <= 255),
+    `${label}: failed to decode CSS color ${JSON.stringify(colorStr)}`
+  )
+  assert(rgba[3] === 255, `${label}: expected opaque color, got ${colorStr} (${JSON.stringify(rgba)})`)
+  return rgba
+}
+
+async function assertNotGreenRgb(colorStr, label) {
+  const [r, g, b] = await resolveColorRgba(colorStr, label)
   const isGreen = g > r + 25 && g > b + 20
-  assert(!isGreen, `${label}: forbidden green color ${colorStr}`)
+  assert(!isGreen, `${label}: forbidden green color ${colorStr} -> rgb(${r}, ${g}, ${b})`)
+}
+
+function rgbEqual(actual, expected) {
+  return actual[0] === expected[0] && actual[1] === expected[1] && actual[2] === expected[2]
+}
+
+function contrastRatio(rgb1, rgb2) {
+  const lum = ([r, g, b]) => {
+    const [sr, sg, sb] = [r, g, b].map((v) => {
+      const s = v / 255
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    })
+    return 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+  }
+  const l1 = lum(rgb1)
+  const l2 = lum(rgb2)
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+async function assertSearchPlaceholderContrast(label) {
+  const sample = await page.evaluate(() => {
+    const field = document.querySelector('.search-field')
+    const input = field?.querySelector('.search-input')
+    if (!field || !input) return null
+    const placeholderStyle = getComputedStyle(input, '::placeholder')
+    return {
+      fieldBg: getComputedStyle(field).backgroundColor,
+      placeholderColor: placeholderStyle.color,
+      placeholderOpacity: Number(placeholderStyle.opacity)
+    }
+  })
+  assert(sample, `${label}: expected visible .search-field .search-input`)
+  assert(sample.placeholderOpacity === 1, `${label}: expected placeholder opacity 1, got ${sample.placeholderOpacity}`)
+  const bgRgb = await resolveColorRgba(sample.fieldBg, `${label} .search-field bg`)
+  const fgRgb = await resolveColorRgba(sample.placeholderColor, `${label} .search-input::placeholder color`)
+  const ratio = contrastRatio(fgRgb, bgRgb)
+  assert(ratio >= 4.5, `${label}: .search-input::placeholder contrast ${ratio.toFixed(2)} < 4.5 (${sample.placeholderColor} on ${sample.fieldBg})`)
+}
+
+async function auditWarmLightTheme(label, url, width, height, captureName, isSidebar = false) {
+  await page.goto(url)
+  const scale = await setViewport(width, height)
+  await page.waitForSelector('.progress-card')
+
+  const tokens = await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false
+      const rect = el.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0
+    }
+    const bodyBg = getComputedStyle(document.body).backgroundColor
+    const cardBg = getComputedStyle(document.querySelector('.progress-card')).backgroundColor
+    const proofBarEl = document.querySelector('.progress-proof-bar')
+    const proofBarBg = isVisible(proofBarEl) ? getComputedStyle(proofBarEl).backgroundColor : null
+    const brandBg = document.querySelector('.brand-mark')
+      ? getComputedStyle(document.querySelector('.brand-mark')).backgroundColor
+      : null
+    const neutralSelectors = [
+      '.inspector-task-row [data-task-state="reported"]',
+      '.sb-badge.is-neutral',
+      '.outcome-pill.is-neutral'
+    ]
+    let neutralEl = null
+    for (const sel of neutralSelectors) {
+      const candidate = [...document.querySelectorAll(sel)].find(isVisible)
+      if (candidate) { neutralEl = candidate; break }
+    }
+    const neutral = neutralEl
+      ? { bg: getComputedStyle(neutralEl).backgroundColor, fg: getComputedStyle(neutralEl).color }
+      : null
+    const semanticBadges = [...document.querySelectorAll('.sb-badge.is-pass, .sb-badge.is-danger, .sb-badge.is-warn, .sb-badge.is-active, .proof-chip.is-pass, .proof-chip.is-danger, .proof-chip.is-warn, .proof-chip.is-active')]
+      .filter(isVisible)
+      .map((el) => ({
+        cls: el.className,
+        text: el.textContent?.trim() ?? '',
+        bg: getComputedStyle(el).backgroundColor,
+        fg: getComputedStyle(el).color
+      }))
+    const statusPillEl = document.querySelector('#live-pill.status-pill')
+    const statusPill = statusPillEl
+      ? { text: statusPillEl.textContent?.trim() ?? '', fg: getComputedStyle(statusPillEl).color }
+      : null
+    return { bodyBg, cardBg, proofBarBg, brandBg, neutral, semanticBadges, statusPill }
+  })
+
+  const gruvboxBg = [251, 241, 199]
+  const gruvboxCard = [242, 229, 188]
+  const pureWhite = [255, 255, 255]
+  const legacyWhiteMint = [236, 253, 243]
+  const legacyWhiteRed = [254, 242, 242]
+  const gruvboxPrimaryRed = [157, 0, 6]
+
+  const bodyRgb = await resolveColorRgba(tokens.bodyBg, `${label} body bg`)
+  assert(rgbEqual(bodyRgb, gruvboxBg) && !rgbEqual(bodyRgb, pureWhite),
+    `${label}: expected body bg rgb(251,241,199), got ${tokens.bodyBg} (${JSON.stringify(bodyRgb)})`)
+
+  const cardRgb = await resolveColorRgba(tokens.cardBg, `${label} progress-card bg`)
+  assert(rgbEqual(cardRgb, gruvboxCard) && !rgbEqual(cardRgb, pureWhite),
+    `${label}: expected .progress-card bg rgb(242,229,188), got ${tokens.cardBg} (${JSON.stringify(cardRgb)})`)
+
+  assert(tokens.proofBarBg, `${label}: expected visible .progress-proof-bar`)
+  const proofBarRgb = await resolveColorRgba(tokens.proofBarBg, `${label} progress-proof-bar bg`)
+  assert(!rgbEqual(proofBarRgb, gruvboxBg) && !rgbEqual(proofBarRgb, gruvboxCard),
+    `${label}: .progress-proof-bar subtle bg must differ from both body and card surfaces, got ${JSON.stringify(proofBarRgb)}`)
+
+  assert(tokens.brandBg, `${label}: expected .brand-mark element`)
+  const brandRgb = await resolveColorRgba(tokens.brandBg, `${label} brand-mark bg`)
+  assert(!rgbEqual(brandRgb, gruvboxPrimaryRed),
+    `${label}: .brand-mark must not adopt --orca-primary red, got ${JSON.stringify(brandRgb)}`)
+
+  assert(tokens.semanticBadges.length >= 2, `${label}: expected >= 2 visible semantic badges`)
+  const hasPass = tokens.semanticBadges.some((b) => b.cls.includes('is-pass'))
+  const hasDanger = tokens.semanticBadges.some((b) => b.cls.includes('is-danger'))
+  assert(hasPass && hasDanger, `${label}: expected both pass and danger semantic badges`)
+  for (const badge of tokens.semanticBadges) {
+    const bgRgb = await resolveColorRgba(badge.bg, `${label} semantic badge bg (${badge.text})`)
+    const fgRgb = await resolveColorRgba(badge.fg, `${label} semantic badge fg (${badge.text})`)
+    assert(!rgbEqual(bgRgb, legacyWhiteMint) && !rgbEqual(bgRgb, legacyWhiteRed),
+      `${label}: semantic badge ${badge.text} used hardcoded white-tint bg ${JSON.stringify(bgRgb)}`)
+    const ratio = contrastRatio(fgRgb, bgRgb)
+    assert(ratio >= 4.5, `${label}: semantic badge ${badge.text} contrast ${ratio.toFixed(2)} < 4.5 (${badge.fg} on ${badge.bg})`)
+  }
+
+  assert(tokens.statusPill, `${label}: expected #live-pill.status-pill element`)
+  const pillFg = await resolveColorRgba(tokens.statusPill.fg, `${label} status-pill fg`)
+  const pillRatio = contrastRatio(pillFg, bodyRgb)
+  assert(pillRatio >= 4.5, `${label}: status-pill contrast ${pillRatio.toFixed(2)} < 4.5`)
+
+  const liveMutation = await page.evaluate(() => {
+    const rootStyle = document.documentElement.style
+    const prev = rootStyle.getPropertyValue('--orca-background')
+    rootStyle.setProperty('--orca-background', '#efe3c2')
+    const updated = getComputedStyle(document.body).backgroundColor
+    rootStyle.setProperty('--orca-background', prev)
+    const restored = getComputedStyle(document.body).backgroundColor
+    return { updated, restored }
+  })
+  const mutatedRgb = await resolveColorRgba(liveMutation.updated, `${label} live-mutated body bg`)
+  const restoredRgb = await resolveColorRgba(liveMutation.restored, `${label} restored body bg`)
+  assert(rgbEqual(mutatedRgb, [239, 227, 194]) && rgbEqual(restoredRgb, gruvboxBg),
+    `${label}: live --orca-background mutation failed (${JSON.stringify({ mutatedRgb, restoredRgb })})`)
+
+  await assertCleanLayout(label)
+  await capture(captureName, width, height, scale)
+
+  let neutral = tokens.neutral
+  if (!neutral && isSidebar) {
+    await page.click('#tab-board', { label: 'open sidebar board tab to audit neutral subtle chip' })
+    await page.waitForSelector('.board-post .outcome-pill.is-neutral')
+    await assertSearchPlaceholderContrast(`${label}-board`)
+    neutral = await page.evaluate(() => {
+      const el = document.querySelector('.board-post .outcome-pill.is-neutral')
+      return el ? { bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color } : null
+    })
+  }
+  assert(neutral, `${label}: expected visible neutral subtle chip`)
+  const neutralBg = await resolveColorRgba(neutral.bg, `${label} neutral chip bg`)
+  const neutralFg = await resolveColorRgba(neutral.fg, `${label} neutral chip fg`)
+  assert(!rgbEqual(neutralBg, gruvboxBg) && !rgbEqual(neutralBg, gruvboxCard),
+    `${label}: neutral chip bg must differ from both body and card surfaces, got ${JSON.stringify(neutralBg)}`)
+  await assertNotGreenRgb(neutral.bg, `${label} neutral chip bg`)
+  await assertNotGreenRgb(neutral.fg, `${label} neutral chip fg`)
+  const neutralContrast = contrastRatio(neutralFg, neutralBg)
+  assert(neutralContrast >= 4.5, `${label}: neutral chip contrast ${neutralContrast.toFixed(2)} < 4.5`)
 }
 
 for (const theme of ['light', 'dark']) {
@@ -137,8 +326,8 @@ for (const theme of ['light', 'dark']) {
   assert(wideAudit.reportedBadges.length === 2, `expected 2 reported task badges in inspector (${theme})`)
   for (const badge of wideAudit.reportedBadges) {
     assert(badge.text === '已回报', `expected 已回报, got ${badge.text}`)
-    assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
-    assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
+    await assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
+    await assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
   }
   await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
@@ -186,6 +375,7 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('#tab-board', { label: 'open Board tab' })
   await page.waitForSelector('.canvas-situation-card')
+  await assertSearchPlaceholderContrast(`canvas-board-1440-${theme}`)
   const keyPostCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
   assert(keyPostCount >= 2 && keyPostCount < 5, `expected key handoffs subset on board, got ${keyPostCount}`)
   await assertCleanLayout(`canvas-board-1440-${theme}`)
@@ -752,8 +942,8 @@ for (const theme of ['light', 'dark']) {
   assert(sidebarReportedBadges.length === 2, `expected 2 reported task badges in sidebar drawer (${theme})`)
   for (const badge of sidebarReportedBadges) {
     assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
-    assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
-    assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
+    await assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
+    await assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
   }
 
   await page.press('body', 'Escape')
@@ -818,8 +1008,8 @@ for (const theme of ['light', 'dark']) {
   assert(sidebarBoardCheck.keyPostCount >= 2 && sidebarBoardCheck.hasTruncatedTag,
     `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`)
   for (const c of sidebarBoardCheck.neutralOutcomes) {
-    assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
-    assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
+    await assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)
+    await assertNotGreenRgb(c.fg, `sidebar neutral outcome fg (${theme})`)
   }
   await assertCleanLayout(`sidebar-board-280-${theme}`)
   await capture(`sidebar-board-280-${theme}`, 280, 760, narrowScale)
@@ -851,6 +1041,9 @@ for (const theme of ['light', 'dark']) {
   await assertCleanLayout(`sidebar-non-pstack-${theme}`)
   await capture(`sidebar-non-pstack-${theme}`, 280, 760, narrowScale)
 }
+
+await auditWarmLightTheme('canvas-progress-1440-light-warm', `${URL}canvas?theme=light-warm`, 1440, 860, 'canvas-progress-1440-light-warm')
+await auditWarmLightTheme('sidebar-progress-280-light-warm', `${URL}?theme=light-warm`, 280, 760, 'sidebar-progress-280-light-warm', true)
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')

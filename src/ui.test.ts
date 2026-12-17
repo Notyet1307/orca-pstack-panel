@@ -149,6 +149,71 @@ test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral 
   assert.ok(memberWorkingBlock && memberWorkingBlock.includes('--sw-blue') && !memberWorkingBlock.includes('--sw-green'), '.member-state.is-working must use blue')
 })
 
+test('CSS theme tokens bind to Orca host variables across light/dark modes using oklab mixes', async () => {
+  const dir = new URL('.', import.meta.url).pathname
+  const css = await readFile(join(dir, 'panel.css'), 'utf8')
+
+  const parseCustomProps = (block: string): Map<string, string> => {
+    const props = new Map<string, string>()
+    for (const m of block.matchAll(/(--[a-z-]+)\s*:\s*([^;]+);/g)) {
+      props.set(m[1]!, m[2]!.trim())
+    }
+    return props
+  }
+
+  const rootMatch = css.match(/:root\s*\{([^}]+)\}/)?.[1]
+  const mediaDarkMatch = css.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\.light\)\s*\{([^}]+)\}\s*\}/)?.[1]
+  const classDarkMatch = css.match(/:root\.dark\s*\{([^}]+)\}/)?.[1]
+  assert.ok(rootMatch && mediaDarkMatch && classDarkMatch, 'panel.css must define :root, prefers-color-scheme dark, and :root.dark blocks')
+
+  const light = parseCustomProps(rootMatch)
+  const mediaDark = parseCustomProps(mediaDarkMatch)
+  const classDark = parseCustomProps(classDarkMatch)
+  assert.deepEqual([...mediaDark.entries()], [...classDark.entries()], 'dark media query and :root.dark custom properties must stay identical')
+
+  assert.doesNotMatch(css, /\bin\s+oklch\b/i, 'panel.css must never use color-mix(in oklch, ...)')
+  assert.doesNotMatch(css, /--sw-(?:bg|surface)\s*:\s*#fff(?:fff)?\b/i, 'panel.css must not hardcode white --sw-bg or --sw-surface')
+  assert.ok(!css.includes('--orca-primary'), 'panel.css must not bind --sw-accent to --orca-primary')
+
+  for (const [label, props] of [['light', light], ['media-dark', mediaDark], ['class-dark', classDark]] as const) {
+    assert.match(props.get('--sw-bg') ?? '', /^var\(--orca-background,/, `${label} --sw-bg must bind --orca-background`)
+    assert.match(props.get('--sw-surface') ?? '', /^var\(--orca-card,/, `${label} --sw-surface must bind --orca-card`)
+    assert.match(props.get('--sw-fg') ?? '', /^var\(--orca-foreground,/, `${label} --sw-fg must bind --orca-foreground`)
+    assert.match(props.get('--sw-fg-muted') ?? '', /color-mix\(in oklab,\s*var\(--orca-muted-foreground,/, `${label} --sw-fg-muted must derive from --orca-muted-foreground via oklab`)
+    assert.match(props.get('--sw-fg-soft') ?? '', /^var\(--orca-muted-foreground,/, `${label} --sw-fg-soft must bind --orca-muted-foreground`)
+    assert.match(props.get('--sw-border') ?? '', /^var\(--orca-border,/, `${label} --sw-border must bind --orca-border`)
+    assert.match(props.get('--sw-ring') ?? '', /^var\(--orca-ring,/, `${label} --sw-ring must bind --orca-ring`)
+    assert.match(props.get('--sw-code-bg') ?? '', /^color-mix\(in oklab,/, `${label} --sw-code-bg must use color-mix(in oklab, ...)`)
+
+    for (const tone of ['green', 'red', 'amber', 'blue'] as const) {
+      assert.match(props.get(`--sw-${tone}-bg`) ?? '', /^color-mix\(in oklab,/, `${label} --sw-${tone}-bg must use color-mix(in oklab, ...)`)
+      assert.match(props.get(`--sw-${tone}-border`) ?? '', /^color-mix\(in oklab,/, `${label} --sw-${tone}-border must use color-mix(in oklab, ...)`)
+    }
+  }
+
+  assert.equal(light.get('--sw-surface'), 'var(--orca-card, var(--sw-bg))')
+  assert.match(light.get('--sw-subtle') ?? '', /^color-mix\(in oklab,/)
+  assert.match(light.get('--sw-subtle-hover') ?? '', /^color-mix\(in oklab,/)
+  assert.ok(!light.get('--sw-subtle')?.includes('--orca-muted'), '--sw-subtle must not map directly to --orca-muted')
+  assert.equal(light.get('--sw-accent'), 'var(--sw-fg)')
+  assert.equal(light.get('--sw-accent-fg'), 'var(--sw-bg)')
+  assert.equal(light.get('--sw-code-fg'), 'var(--sw-fg)')
+
+  for (const [label, props] of [['media-dark', mediaDark], ['class-dark', classDark]] as const) {
+    for (const inherited of ['--sw-subtle', '--sw-subtle-hover', '--sw-accent', '--sw-accent-fg', '--sw-code-fg'] as const) {
+      const value = props.get(inherited)
+      if (value === undefined) continue
+      if (inherited === '--sw-accent') assert.equal(value, 'var(--sw-fg)', `${label} ${inherited} must stay var(--sw-fg)`)
+      else if (inherited === '--sw-accent-fg') assert.equal(value, 'var(--sw-bg)', `${label} ${inherited} must stay var(--sw-bg)`)
+      else if (inherited === '--sw-code-fg') assert.equal(value, 'var(--sw-fg)', `${label} ${inherited} must stay var(--sw-fg)`)
+      else assert.match(value, /^color-mix\(in oklab,/, `${label} ${inherited} must use color-mix(in oklab, ...)`)
+    }
+  }
+
+  const placeholderBlock = css.match(/\.search-input::placeholder\s*\{([^}]+)\}/)?.[1] ?? ''
+  assert.match(placeholderBlock, /color:\s*var\(--sw-fg-muted\)/, '.search-input::placeholder must use --sw-fg-muted for >= 4.5:1 contrast on --sw-subtle')
+})
+
 test('HTML shell templates contain no unwhitelisted English labels', async () => {
   const dir = new URL('.', import.meta.url).pathname
   const allowed = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'pstack', 'Pstack', 'Swarm'])
