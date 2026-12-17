@@ -9,11 +9,14 @@ async function entry(name) {
 }
 const [panel, canvas] = await Promise.all([entry('panel'), entry('swarm-canvas')])
 const script = String.raw`
-const light = new URL(location).searchParams.get('theme') === 'light'
-document.documentElement.classList.add(light ? 'light' : 'dark')
-const colors = light
-  ? { background:'#ffffff', foreground:'#111827', card:'#ffffff', border:'#e6e8ec', muted:'#f3f4f6', 'muted-foreground':'#6b7280', primary:'#111827', 'primary-foreground':'#ffffff', destructive:'#dc2626', 'destructive-foreground':'#ffffff' }
-  : { background:'#14171c', foreground:'#f1f5f9', card:'#1b2028', border:'#2c3440', muted:'#232a35', 'muted-foreground':'#94a3b8', primary:'#f1f5f9', 'primary-foreground':'#111827', destructive:'#dc2626', 'destructive-foreground':'#ffffff' }
+const themeParam = new URL(location).searchParams.get('theme')
+const isLight = themeParam === 'light' || themeParam === 'light-warm'
+document.documentElement.classList.add(isLight ? 'light' : 'dark')
+const colors = themeParam === 'light-warm'
+  ? { background:'#fbf1c7', foreground:'#3c3836', card:'#f2e5bc', border:'#a89984', muted:'#f2e5bc', 'muted-foreground':'#665c54', accent:'#ebdbb2', primary:'#9d0006', 'primary-foreground':'#fbf1c7', ring:'#9d0006', destructive:'#dc2626', 'destructive-foreground':'#ffffff' }
+  : themeParam === 'light'
+    ? { background:'#ffffff', foreground:'#111827', card:'#ffffff', border:'#e6e8ec', muted:'#f3f4f6', 'muted-foreground':'#6b7280', primary:'#111827', 'primary-foreground':'#ffffff', destructive:'#dc2626', 'destructive-foreground':'#ffffff' }
+    : { background:'#14171c', foreground:'#f1f5f9', card:'#1b2028', border:'#2c3440', muted:'#232a35', 'muted-foreground':'#94a3b8', primary:'#f1f5f9', 'primary-foreground':'#111827', destructive:'#dc2626', 'destructive-foreground':'#ffffff' }
 for (const [name,value] of Object.entries(colors)) document.documentElement.style.setProperty('--orca-' + name, value)
 const listeners = new Map()
 const head = '1e2f3a4b'.repeat(5)
