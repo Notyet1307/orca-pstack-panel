@@ -1,6 +1,6 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import type { BoardPost, RosterMember } from '../protocol.ts'
+import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import { appendFormattedText } from '../safe-text.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
@@ -11,29 +11,62 @@ import {
   disambiguateMemberLabels,
   formatClock,
   formatHandleLabel,
-  formatOutcome,
   formatRoleEngineChip,
+  formatSliceStageSummary,
   iconSvg,
+  isReadOnlyMainSlice,
+  isSliceCircuitOpen,
   newestBoard,
+  paletteToSemanticTone,
   pickKeyHandoffs,
   pickPrimarySituation,
-  postMatchesMemberFilter,
   postDetailControl,
+  postMatchesMemberFilter,
   postReference,
   reconcileKeyedChildren,
   resolveEffectiveTaskState,
+  resolveOutcomePalette,
+  resolvePostActionPill,
+  resolveReviewDescPalette,
+  resolveRoleChipVariant,
   resolveSituationTargetSlice,
+  resolveSliceStagePalette,
+  resolveTaskBadgePalette,
   ROLE_CHIP_LABELS,
   statusGlyphForTone,
   visibleSlices
 } from './format.ts'
-import type { BoardMemberFilter, SemanticTone } from './format.ts'
+import type { BadgePalette, BoardMemberFilter, RoleChipVariant, SemanticTone } from './format.ts'
 import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
+
+export type BoardThreadDepth = 0 | 1 | 2
+
+export type BoardThreadNode = {
+  post: BoardPost
+  depth: BoardThreadDepth
+}
+
+export type BoardThread = {
+  key: string
+  sliceKey: string | null
+  slice: Slice | null
+  taskId: string | null
+  taskTitle: string | null
+  hasSyntheticTrunk: boolean
+  latestAt: number
+  latestSequence: number
+  nodes: BoardThreadNode[]
+}
 
 type CachedPost = {
   el: HTMLElement
   sig: string
+}
+
+type CachedThread = {
+  el: HTMLElement
+  structureSig: string
 }
 
 export type BoardMount = {
@@ -49,6 +82,7 @@ export type BoardMount = {
   newPostsBanner: HTMLButtonElement
   feedHost: HTMLElement
   postCache: Map<string, CachedPost>
+  threadCache: Map<string, CachedThread>
   knownPostIds: Set<string>
   pendingNewIds: Set<string>
   renderedOrderIds: string[]
@@ -56,6 +90,161 @@ export type BoardMount = {
   situationSig: string
   filterSig: string
   cleanup: () => void
+}
+
+function isMainHandle(raw: string): boolean {
+  const lower = raw.trim().toLowerCase()
+  return lower === '@main' || lower === '@coordinator'
+}
+
+function resolveChildSliceKey(
+  post: BoardPost,
+  sliceByKey: Map<string, Slice>,
+  rosterByKey: Map<string, RosterMember>,
+  taskById: Map<string, SwarmTask>
+): string | null {
+  if (post.sliceKey) {
+    const slice = sliceByKey.get(post.sliceKey)
+    if (!slice || !isReadOnlyMainSlice(slice)) return post.sliceKey
+  }
+  const isChildSlice = (key: string | null | undefined): key is string => {
+    if (!key) return false
+    const slice = sliceByKey.get(key)
+    return !slice || !slice.main
+  }
+  if (post.member) {
+    const sender = rosterByKey.get(post.member)
+    if (sender && isChildSlice(sender.slice)) return sender.slice
+  }
+  if (post.recipient) {
+    const target = rosterByKey.get(post.recipient)
+    if (target && isChildSlice(target.slice)) return target.slice
+  }
+  if (post.taskId) {
+    const task = taskById.get(post.taskId)
+    if (task) {
+      for (const memberKey of task.members) {
+        const member = rosterByKey.get(memberKey)
+        if (member && isChildSlice(member.slice)) return member.slice
+      }
+    }
+  }
+  return null
+}
+
+export function buildBoardThreads(
+  snapshot: Snapshot,
+  posts: readonly BoardPost[],
+  roster: readonly RosterMember[]
+): BoardThread[] {
+  if (!posts.length) return []
+  const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+
+  const groups = new Map<string, { sliceKey: string | null; posts: BoardPost[] }>()
+  for (const post of posts) {
+    const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
+    const key = childSliceKey
+      ? `slice:${childSliceKey}`
+      : post.taskId
+        ? `task:${post.taskId}`
+        : post.dispatchId
+          ? `dispatch:${post.dispatchId}`
+          : `singleton:${post.id}`
+    const existing = groups.get(key)
+    if (existing) existing.posts.push(post)
+    else groups.set(key, { sliceKey: childSliceKey, posts: [post] })
+  }
+
+  const threads: BoardThread[] = []
+  for (const [key, group] of groups) {
+    const sorted = [...group.posts].sort(
+      (a, b) =>
+        a.at - b.at ||
+        (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
+        a.id.localeCompare(b.id)
+    )
+    const latestAt = sorted.reduce((max, post) => Math.max(max, post.at), -Infinity)
+    const latestSequence = sorted.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
+    const slice = group.sliceKey ? sliceByKey.get(group.sliceKey) ?? null : null
+    const taskId = sorted.find((p) => p.taskId)?.taskId ?? null
+    const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
+
+    const nodes: BoardThreadNode[] = []
+    let hasSyntheticTrunk = false
+    let childPosts: BoardPost[] = []
+
+    if (key.startsWith('singleton:')) {
+      nodes.push({ post: sorted[0]!, depth: 0 })
+    } else {
+      const first = sorted[0]!
+      const isRootInitiator = isMainHandle(first.from) &&
+        first.kind === 'inbox' &&
+        /^(dispatch|assignment|worker_start|handoff|message)/i.test(first.type)
+      if (isRootInitiator) {
+        nodes.push({ post: first, depth: 0 })
+        childPosts = sorted.slice(1)
+      } else {
+        hasSyntheticTrunk = true
+        childPosts = sorted
+      }
+    }
+
+    let openSubthread: 'question' | 'failed-review' | null = null
+    for (const post of childPosts) {
+      if (post.kind === 'review') {
+        nodes.push({ post, depth: 1 })
+        const desc = describeBoardReviewPost(snapshot, post)
+        const failedOrVoid = Boolean(
+          desc?.countsForBreaker ||
+          desc?.isVoid ||
+          post.outcome?.trim().toUpperCase() === 'FAIL'
+        )
+        openSubthread = failedOrVoid ? 'failed-review' : null
+      } else if (post.kind === 'unlock') {
+        const depth: BoardThreadDepth = openSubthread === 'failed-review' ? 2 : 1
+        nodes.push({ post, depth })
+      } else if (/^(question|ask|escalation)$/i.test(post.type)) {
+        nodes.push({ post, depth: 1 })
+        openSubthread = 'question'
+      } else if (isMainHandle(post.from)) {
+        if (openSubthread === 'question') {
+          nodes.push({ post, depth: 2 })
+          openSubthread = null
+        } else if (openSubthread === 'failed-review') {
+          nodes.push({ post, depth: 2 })
+        } else {
+          nodes.push({ post, depth: 1 })
+        }
+      } else if (openSubthread === 'failed-review') {
+        nodes.push({ post, depth: 2 })
+      } else {
+        nodes.push({ post, depth: 1 })
+        openSubthread = null
+      }
+    }
+
+    threads.push({
+      key,
+      sliceKey: group.sliceKey,
+      slice,
+      taskId,
+      taskTitle,
+      hasSyntheticTrunk,
+      latestAt,
+      latestSequence,
+      nodes
+    })
+  }
+
+  threads.sort(
+    (a, b) =>
+      b.latestAt - a.latestAt ||
+      b.latestSequence - a.latestSequence ||
+      a.key.localeCompare(b.key)
+  )
+  return threads
 }
 
 function getScrollContainer(mount: BoardMount): HTMLElement | null {
@@ -122,6 +311,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   const taskFilter = ctx.boardTaskFilter
   const filteredTask = taskFilter ? ctx.snapshot.tasks.find((t) => t.id === taskFilter.id) ?? null : null
   const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster) : null
+  const filteredTaskPalette = filteredTaskBadge ? resolveTaskBadgePalette(filteredTaskBadge) : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
   const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked')
@@ -135,6 +325,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     taskCompletedAt: filteredTask?.completedAt ?? null,
     taskBadgeLabel: filteredTaskBadge?.label ?? null,
     taskBadgeTone: filteredTaskBadge?.tone ?? null,
+    taskBadgePalette: filteredTaskPalette,
     primaryIsBlocking,
     canOpenCanvas: ctx.canOpenCanvas,
     kind: situation.kind,
@@ -150,7 +341,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (mount.situationSig === nextSig && mount.situationHost.childNodes.length > 0) return
   mount.situationSig = nextSig
 
-  if (showTaskBanner && filteredTask && filteredTaskBadge) {
+  if (showTaskBanner && filteredTask && filteredTaskBadge && filteredTaskPalette) {
     const badge = filteredTaskBadge
     const card = element('section', undefined, `canvas-situation-card is-${badge.tone}`)
     card.dataset.situationKind = 'task-filter'
@@ -158,9 +349,12 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
 
     const main = element('div', undefined, 'canvas-situation-main')
     const headRow = element('div', undefined, 'canvas-situation-head')
+    const badgeEl = element('span', badge.label, `sb-badge is-${filteredTaskPalette}`)
+    badgeEl.dataset.tone = badge.tone
+    badgeEl.dataset.palette = filteredTaskPalette
     headRow.append(
       element('h2', `筛选派工 · ${filteredTask.title}`, 'canvas-situation-title'),
-      element('span', badge.label, `sb-badge is-${badge.tone}`)
+      badgeEl
     )
     main.append(headRow)
     main.append(element('p', filteredTask.summary || '正在查看该派工相关的交接与回报记录。', 'canvas-situation-body'))
@@ -246,45 +440,71 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   mount.situationHost.replaceChildren(card)
 }
 
-function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): string | null {
+function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): { text: string; variant: RoleChipVariant } | null {
   if (memberKey) {
     const match = roster.find((m) => m.key === memberKey)
-    if (match) return formatRoleEngineChip(match)
+    if (match) return { text: formatRoleEngineChip(match), variant: resolveRoleChipVariant(match.role, match) }
   }
   const lower = from.replace(/^@+/, '').toLowerCase()
-  if (lower === 'main' || lower === 'coordinator') return ROLE_CHIP_LABELS.main
-  if (lower.includes('review')) return ROLE_CHIP_LABELS.reviewer
-  if (lower.includes('watch')) return ROLE_CHIP_LABELS['watch-pr']
-  if (lower === 'implementer') return ROLE_CHIP_LABELS.implementer
+  if (lower === 'main' || lower === 'coordinator') return { text: ROLE_CHIP_LABELS.main, variant: 'main' }
+  if (lower.includes('review')) return { text: ROLE_CHIP_LABELS.reviewer, variant: 'reviewer' }
+  if (lower.includes('watch')) return { text: ROLE_CHIP_LABELS['watch-pr'], variant: 'watch' }
+  if (lower === 'implementer') return { text: ROLE_CHIP_LABELS.implementer, variant: 'implementer' }
   return null
+}
+
+function isCircuitReviewPost(
+  snapshot: Snapshot,
+  post: BoardPost,
+  desc: ReturnType<typeof describeBoardReviewPost>
+): boolean {
+  if (!desc || post.kind !== 'review' || !desc.countsForBreaker) return false
+  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  if (!slice || !isSliceCircuitOpen(slice)) return false
+  if (slice.lastRound?.round !== null && slice.lastRound?.round !== undefined && post.round !== null && post.round !== slice.lastRound.round) {
+    return false
+  }
+  if (slice.head && post.head && post.head !== slice.head) return false
+  return true
 }
 
 function renderPostContent(
   ctx: SwarmViewContext,
   article: HTMLElement,
   post: BoardPost,
+  depth: BoardThreadDepth,
   roster: RosterMember[],
   memberLabels: Map<string, string>,
-  chipText: string | null,
+  roleChipInfo: { text: string; variant: RoleChipVariant } | null,
   onToggleExpand: () => void
 ) {
   article.replaceChildren()
+  const depthClass = depth === 0 ? 'is-tree-root' : depth === 1 ? 'is-tree-branch' : 'is-tree-leaf'
+  article.className = `board-post ${depthClass}`
+  article.dataset.postId = post.id
+  article.dataset.depth = String(depth)
+
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
   const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
 
   const reviewDesc = describeBoardReviewPost(ctx.snapshot, post)
-  const out = reviewDesc ? null : formatOutcome(post.outcome, post)
+  const isCircuit = isCircuitReviewPost(ctx.snapshot, post, reviewDesc)
+  const out = reviewDesc ? null : resolveOutcomePalette(post.outcome, post)
+  const actionPill = !reviewDesc && !out ? resolvePostActionPill(post) : null
+  const pillPalette: BadgePalette = reviewDesc
+    ? resolveReviewDescPalette(reviewDesc, isCircuit)
+    : out
+      ? out.palette
+      : actionPill?.palette ?? 'neutral'
   const postTone: SemanticTone = reviewDesc
     ? reviewDesc.tone
     : out
       ? out.tone
-      : post.type.toLowerCase() === 'escalation'
-        ? 'danger'
-        : /^(dispatch|assignment|worker_start)/i.test(post.type)
-          ? 'active'
-          : 'neutral'
+      : actionPill
+        ? paletteToSemanticTone(actionPill.palette)
+        : 'neutral'
 
-  const glyphEl = element('span', statusGlyphForTone(postTone), `post-status-glyph status-glyph is-${postTone}`)
+  const glyphEl = element('span', statusGlyphForTone(postTone), `post-status-glyph status-glyph is-${pillPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
   article.append(glyphEl)
 
@@ -293,17 +513,26 @@ function renderPostContent(
   const route = element('div', undefined, 'post-route')
   route.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
 
-  if (chipText) {
-    route.append(element('span', chipText, 'role-chip is-neutral'))
+  if (roleChipInfo) {
+    const chipEl = element('span', roleChipInfo.text, `role-chip role-${roleChipInfo.variant}`)
+    chipEl.dataset.roleVariant = roleChipInfo.variant
+    route.append(chipEl)
   }
 
   if (reviewDesc) {
-    const pill = element('span', reviewDesc.label, `outcome-pill is-${reviewDesc.tone}`)
+    const pill = element('span', reviewDesc.label, `outcome-pill is-${pillPalette}`)
     pill.dataset.tone = reviewDesc.tone
+    pill.dataset.palette = pillPalette
     route.append(pill)
   } else if (out) {
-    const pill = element('span', out.label, `outcome-pill is-${out.tone}`)
+    const pill = element('span', out.label, `outcome-pill is-${out.palette}`)
     pill.dataset.tone = out.tone
+    pill.dataset.palette = out.palette
+    route.append(pill)
+  } else if (actionPill) {
+    const pill = element('span', actionPill.label, `outcome-pill is-${actionPill.palette}`)
+    pill.dataset.tone = postTone
+    pill.dataset.palette = actionPill.palette
     route.append(pill)
   }
 
@@ -358,14 +587,20 @@ function renderPostContent(
 function postRenderSignature(
   snapshot: SwarmViewContext['snapshot'],
   post: BoardPost,
+  depth: BoardThreadDepth,
   fromLabel: string,
   toLabel: string,
-  chipText: string | null,
+  roleChipInfo: { text: string; variant: RoleChipVariant } | null,
   expanded: boolean
 ): string {
   const reviewDesc = describeBoardReviewPost(snapshot, post)
+  const isCircuit = isCircuitReviewPost(snapshot, post, reviewDesc)
+  const pillPalette = reviewDesc
+    ? resolveReviewDescPalette(reviewDesc, isCircuit)
+    : resolveOutcomePalette(post.outcome, post)?.palette ?? resolvePostActionPill(post)?.palette ?? 'neutral'
   return JSON.stringify([
     post.id,
+    depth,
     post.at,
     post.kind,
     post.type,
@@ -380,10 +615,52 @@ function postRenderSignature(
     post.tamperKind,
     post.unlock,
     reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
+    pillPalette,
     fromLabel,
     toLabel,
-    chipText,
+    roleChipInfo ? [roleChipInfo.text, roleChipInfo.variant] : null,
     expanded
+  ])
+}
+
+function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
+  const trunk = element('div', undefined, 'board-thread-trunk')
+  trunk.dataset.depth = '0'
+  const label = thread.slice?.label ?? thread.taskTitle ?? '交接线程'
+  const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice) : 'neutral'
+  const stageTone = paletteToSemanticTone(stagePalette)
+  const head = element('div', undefined, 'board-trunk-head')
+  const glyph = element('span', statusGlyphForTone(stageTone), `status-glyph is-${stagePalette}`)
+  glyph.setAttribute('aria-hidden', 'true')
+  head.append(glyph, element('strong', label, 'board-trunk-title'))
+  if (thread.slice) {
+    const stageLabel = isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)
+    const badge = element('span', stageLabel, `sb-badge is-${stagePalette}`)
+    badge.dataset.palette = stagePalette
+    head.append(badge)
+  }
+  trunk.append(head)
+  if (thread.slice && thread.taskTitle && thread.taskTitle !== thread.slice.label) {
+    trunk.append(element('span', thread.taskTitle, 'board-trunk-task'))
+  }
+  trunk.append(element('span', `${thread.nodes.length} 条`, 'board-trunk-count'))
+  return trunk
+}
+
+function threadStructureSignature(thread: BoardThread): string {
+  const trunkSig = thread.hasSyntheticTrunk
+    ? [
+        thread.slice?.label ?? thread.taskTitle ?? '交接线程',
+        thread.slice ? (isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)) : null,
+        thread.slice ? resolveSliceStagePalette(thread.slice) : null,
+        thread.slice && thread.taskTitle && thread.taskTitle !== thread.slice.label ? thread.taskTitle : null,
+        thread.nodes.length
+      ]
+    : null
+  return JSON.stringify([
+    thread.key,
+    trunkSig,
+    thread.nodes.map((node) => [node.post.id, node.depth])
   ])
 }
 
@@ -477,6 +754,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     newPostsBanner,
     feedHost,
     postCache: new Map(),
+    threadCache: new Map(),
     knownPostIds: new Set(),
     pendingNewIds: new Set(),
     renderedOrderIds: [],
@@ -736,6 +1014,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
 
   if (!visiblePosts.length) {
     mount.postCache.clear()
+    mount.threadCache.clear()
     mount.feedHost.replaceChildren()
     if (!allPosts.length) {
       const guide = element('div', undefined, 'surface-card board-empty-guide')
@@ -781,31 +1060,96 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     return
   }
 
-  const desiredEls: HTMLElement[] = []
+  const threads = buildBoardThreads(ctx.snapshot, visiblePosts, roster)
   const visibleIds = new Set<string>()
-  for (const post of visiblePosts) {
-    visibleIds.add(post.id)
-    const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
-    const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
-    const chipText = roleChipForPost(post.from, post.member, roster)
-    const expanded = ctx.expandedPosts.has(post.id)
-    const sig = postRenderSignature(ctx.snapshot, post, fromLabel, toLabel, chipText, expanded)
-    const cached = mount.postCache.get(post.id)
-    if (cached && cached.sig === sig) {
-      desiredEls.push(cached.el)
+  const visibleThreadKeys = new Set<string>()
+  const articleById = new Map<string, HTMLElement>()
+
+  for (const thread of threads) {
+    for (const { post, depth } of thread.nodes) {
+      visibleIds.add(post.id)
+      const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
+      const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
+      const roleChipInfo = roleChipForPost(post.from, post.member, roster)
+      const expanded = ctx.expandedPosts.has(post.id)
+      const sig = postRenderSignature(ctx.snapshot, post, depth, fromLabel, toLabel, roleChipInfo, expanded)
+      const cached = mount.postCache.get(post.id)
+      if (cached && cached.sig === sig) {
+        articleById.set(post.id, cached.el)
+        continue
+      }
+      const article = cached?.el ?? element('article', undefined, 'board-post')
+      renderPostContent(ctx, article, post, depth, roster, memberLabels, roleChipInfo, () => updateBoardMount(ctx, mount))
+      mount.postCache.set(post.id, { el: article, sig })
+      articleById.set(post.id, article)
+    }
+  }
+
+  const desiredThreads: HTMLElement[] = []
+  for (const thread of threads) {
+    visibleThreadKeys.add(thread.key)
+    const structureSig = threadStructureSignature(thread)
+    const cachedThread = mount.threadCache.get(thread.key)
+    if (cachedThread && cachedThread.structureSig === structureSig) {
+      desiredThreads.push(cachedThread.el)
       continue
     }
-    const article = cached?.el ?? element('article', undefined, 'board-post')
-    article.dataset.postId = post.id
-    renderPostContent(ctx, article, post, roster, memberLabels, chipText, () => updateBoardMount(ctx, mount))
-    mount.postCache.set(post.id, { el: article, sig })
-    desiredEls.push(article)
+
+    const section = cachedThread?.el ?? element('section', undefined, 'surface-card board-thread')
+    section.className = `surface-card board-thread${thread.nodes.length === 1 && !thread.hasSyntheticTrunk ? ' is-singleton' : ''}`
+    section.dataset.threadKey = thread.key
+    section.replaceChildren()
+
+    let childNodes: BoardThreadNode[]
+    if (thread.hasSyntheticTrunk) {
+      section.append(renderSyntheticTrunk(thread))
+      childNodes = thread.nodes
+    } else {
+      const rootNode = thread.nodes[0]!
+      section.append(articleById.get(rootNode.post.id)!)
+      childNodes = thread.nodes.slice(1)
+    }
+
+    if (childNodes.length > 0) {
+      const branchList = element('div', undefined, 'board-tree-branch-list')
+      branchList.dataset.treeLevel = '1'
+      let i = 0
+      while (i < childNodes.length) {
+        const branchItem = element('div', undefined, 'board-tree-item')
+        const branchNode = childNodes[i]!
+        branchItem.append(articleById.get(branchNode.post.id)!)
+        i += 1
+        const subNodes: BoardThreadNode[] = []
+        while (i < childNodes.length && childNodes[i]!.depth === 2) {
+          subNodes.push(childNodes[i]!)
+          i += 1
+        }
+        if (subNodes.length > 0) {
+          const subList = element('div', undefined, 'board-tree-sublist')
+          subList.dataset.treeLevel = '2'
+          for (const sub of subNodes) {
+            const subItem = element('div', undefined, 'board-tree-subitem')
+            subItem.append(articleById.get(sub.post.id)!)
+            subList.append(subItem)
+          }
+          branchItem.append(subList)
+        }
+        branchList.append(branchItem)
+      }
+      section.append(branchList)
+    }
+
+    mount.threadCache.set(thread.key, { el: section, structureSig })
+    desiredThreads.push(section)
   }
 
   for (const id of [...mount.postCache.keys()]) {
     if (!visibleIds.has(id)) mount.postCache.delete(id)
   }
-  reconcileKeyedChildren(mount.feedHost, desiredEls)
+  for (const key of [...mount.threadCache.keys()]) {
+    if (!visibleThreadKeys.has(key)) mount.threadCache.delete(key)
+  }
+  reconcileKeyedChildren(mount.feedHost, desiredThreads)
 }
 
 export function renderBoard(ctx: SwarmViewContext) {

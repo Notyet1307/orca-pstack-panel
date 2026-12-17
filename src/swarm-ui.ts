@@ -17,6 +17,7 @@ export {
   formatSliceStageSummary,
   headerStatus,
   isReadOnlyMainSlice,
+  isSliceCircuitOpen,
   isSliceVerifiedPass,
   isUnattachedMainMember,
   memberSortRank,
@@ -29,8 +30,16 @@ export {
   postReference,
   preferNonMainSlice,
   resolveEffectiveTaskState,
+  resolveMemberStatePalette,
+  resolveOutcomePalette,
+  resolvePostActionPill,
+  resolveReviewBadgePalette,
+  resolveReviewDescPalette,
+  resolveRoleChipVariant,
   resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
+  resolveSliceStagePalette,
+  resolveTaskBadgePalette,
   reviewBadgeTone,
   sliceReviewHistory,
   sliceStatus,
@@ -38,10 +47,12 @@ export {
   verifyBadgeTone
 } from './views/format.ts'
 export type {
+  BadgePalette,
   MemberStatusTone,
   PrimarySituation,
   ReviewStateDescription,
   ReviewStateInput,
+  RoleChipVariant,
   SemanticTone,
   SituationKind,
   SliceReviewEntry,
@@ -50,6 +61,8 @@ export type {
   TaskStateBadge,
   TaskStateKind
 } from './views/format.ts'
+export { buildBoardThreads } from './views/board.ts'
+export type { BoardThread, BoardThreadDepth, BoardThreadNode } from './views/board.ts'
 export { buildCausalChain, buildProgressLedger } from './views/progress.ts'
 export type { CausalChainItem, CausalChainKind, ProgressItem, ProgressLedger, ProgressTier } from './views/progress.ts'
 

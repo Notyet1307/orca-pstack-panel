@@ -18,12 +18,16 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  isSliceCircuitOpen,
   isSliceVerifiedPass,
   newestBoard,
   nextStepSuggestion,
   postReference,
   resolveEffectiveTaskState,
+  resolveReviewBadgePalette,
+  resolveRoleChipVariant,
   resolveSliceReviewJudgment,
+  resolveSliceStagePalette,
   reviewBadgeTone,
   sliceStatus,
   statusGlyphForTone,
@@ -552,9 +556,11 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   if (verifiedPass) {
     const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass')
     passChip.dataset.tone = 'pass'
+    passChip.dataset.palette = 'pass'
     bar.append(passChip)
   } else {
     const headChip = element('span', `HEAD ${slice.head ?? '未知'}`, 'proof-chip is-neutral')
+    headChip.dataset.palette = 'neutral'
     bar.append(headChip)
   }
 
@@ -568,26 +574,39 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     : `验证 ${ASSESSMENT_LABELS[slice.verify]}`
   const verifyChip = element('span', verifyParts, `proof-chip is-${vTone}`)
   verifyChip.dataset.tone = vTone
+  verifyChip.dataset.palette = vTone
   bar.append(verifyChip)
 
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
   const reviewTone = reviewBadgeTone(slice)
-  const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewTone}`)
+  const reviewPalette = resolveReviewBadgePalette(slice)
+  const reviewChip = element('span', `终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewPalette}`)
   reviewChip.dataset.tone = reviewTone
+  reviewChip.dataset.palette = reviewPalette
   bar.append(reviewChip)
 
-  const isCircuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
-    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const isCircuit = isSliceCircuitOpen(slice)
   if (isCircuit) {
-    bar.append(element('span', `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`, 'proof-chip is-danger'))
+    const circuitChip = element('span', `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`, 'proof-chip is-circuit')
+    circuitChip.dataset.tone = 'danger'
+    circuitChip.dataset.palette = 'circuit'
+    bar.append(circuitChip)
   } else if (slice.failures !== null && slice.failures > 0) {
-    bar.append(element('span', `失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'proof-chip is-warn'))
+    const failChip = element('span', `失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'proof-chip is-warn')
+    failChip.dataset.tone = 'warn'
+    failChip.dataset.palette = 'warn'
+    bar.append(failChip)
   }
 
   if (item.hasCiReady) {
-    bar.append(element('span', 'CI 就绪', `proof-chip is-${verifiedPass ? 'pass' : 'active'}`))
+    const ciPalette = verifiedPass ? 'pass' : 'active'
+    const ciChip = element('span', 'CI 就绪', `proof-chip is-${ciPalette}`)
+    ciChip.dataset.palette = ciPalette
+    bar.append(ciChip)
   } else if (item.hasPr) {
-    bar.append(element('span', 'PR 已关联', 'proof-chip is-active'))
+    const prChip = element('span', 'PR 已关联', 'proof-chip is-active')
+    prChip.dataset.palette = 'active'
+    bar.append(prChip)
   }
 
   return bar
@@ -692,8 +711,10 @@ function renderExpandedCard(
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
   const stageTone = semanticToneOfSlice(slice)
-  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stageTone}`)
+  const stagePalette = resolveSliceStagePalette(slice)
+  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
   stageBadge.dataset.tone = stageTone
+  stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
 
   const headRight = element('div', undefined, 'progress-head-right')
@@ -716,7 +737,10 @@ function renderExpandedCard(
   if (activeMembers.length) {
     const chips = element('div', undefined, 'progress-role-chips')
     for (const member of activeMembers.slice(0, 3)) {
-      const chip = element('span', formatRoleEngineChip(member), `role-chip is-${member.state === 'working' ? 'active' : member.state === 'blocked' ? 'danger' : 'neutral'}`)
+      const roleVariant = resolveRoleChipVariant(member.role, member)
+      const stateClass = member.state === 'working' ? ' is-active' : member.state === 'blocked' ? ' is-danger' : ''
+      const chip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}${stateClass}`)
+      chip.dataset.roleVariant = roleVariant
       chips.append(chip)
     }
     card.append(chips)
@@ -834,9 +858,14 @@ function renderCalmPassedRow(
 
   const right = element('span', undefined, 'progress-row-right')
   if (item.hasCiReady) {
-    right.append(element('span', 'CI 就绪', `sb-badge is-${verifiedPass ? 'pass' : 'neutral'}`))
+    const ciPalette = verifiedPass ? 'pass' : 'neutral'
+    const ciBadge = element('span', 'CI 就绪', `sb-badge is-${ciPalette}`)
+    ciBadge.dataset.palette = ciPalette
+    right.append(ciBadge)
   } else if (item.hasPr) {
-    right.append(element('span', 'PR', 'sb-badge is-active'))
+    const prBadge = element('span', 'PR', 'sb-badge is-active')
+    prBadge.dataset.palette = 'active'
+    right.append(prBadge)
   }
   const chevron = element('span', undefined, 'chevron')
   chevron.append(iconSvg('M4.5 6.5 L8 10 L11.5 6.5', 13))
@@ -858,10 +887,12 @@ function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLEl
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
+  const roBadge = element('span', '只读协调', 'sb-badge is-neutral')
+  roBadge.dataset.palette = 'neutral'
   titleRow.append(
     element('span', '○', 'status-glyph is-neutral'),
     element('strong', mainSlice.label, 'progress-title'),
-    element('span', '只读协调', 'sb-badge is-neutral')
+    roBadge
   )
   head.append(titleRow)
   if (mainSlice.head) {

@@ -14,6 +14,7 @@ import {
   headerStatus,
   iconSvg,
   isReadOnlyMainSlice,
+  isSliceCircuitOpen,
   nextStepSuggestion,
   pickPrimarySituation,
   preferNonMainSlice,
@@ -21,8 +22,12 @@ import {
   renderReviewExcerpts,
   renderVerifySummary,
   resolveEffectiveTaskState,
+  resolveReviewBadgePalette,
+  resolveReviewDescPalette,
   resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
+  resolveSliceStagePalette,
+  resolveTaskBadgePalette,
   reviewBadgeTone,
   sliceName,
   sliceReviewHistory,
@@ -190,7 +195,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     if (slice.tier) {
       titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
     }
-    const stagePill = element('span', formatSliceStageSummary(slice), `sb-badge is-${info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone}`)
+    const stagePalette = resolveSliceStagePalette(slice)
+    const stagePill = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+    stagePill.dataset.palette = stagePalette
     titleRow.append(stagePill)
     card.append(titleRow)
 
@@ -205,6 +212,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
         const vTone = verifyBadgeTone(slice)
         const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
         pill.dataset.tone = vTone
+        pill.dataset.palette = vTone
         dd.append(pill)
         if (slice.verify === 'stale' && slice.verifyHead) {
           dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
@@ -213,8 +221,10 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
 
       renderDetailRow(dl, '独立终审', (dd) => {
         const rTone = reviewBadgeTone(slice)
-        const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+        const rPalette = resolveReviewBadgePalette(slice)
+        const pill = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
         pill.dataset.tone = rTone
+        pill.dataset.palette = rPalette
         dd.append(pill)
         if (judgment.kind === 'stale' && slice.receiptHead) {
           dd.append(
@@ -319,6 +329,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
       const badge = taskBadges.get(task.id)!
       const selected = ctx.boardTaskFilter?.id === task.id
       const subText = taskMetaText(ctx, task, rosterByKey)
+      const badgePalette = resolveTaskBadgePalette(badge)
       let entry = state.taskRows.get(task.id)
       if (!entry) {
         const el = element('button', undefined, 'inspector-task-row')
@@ -328,7 +339,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
         const titleEl = element('span', task.title, 'inspector-task-title')
         const subEl = element('span', subText, 'inspector-task-sub')
         main.append(titleEl, subEl)
-        const badgeEl = element('span', badge.label, `sb-badge is-${badge.tone}`)
+        const badgeEl = element('span', badge.label, `sb-badge is-${badgePalette}`)
         el.append(main, badgeEl)
         entry = { el, titleEl, subEl, badgeEl, taskId: task.id, taskTitle: task.title }
         const ref = entry
@@ -353,10 +364,11 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
       if (entry.titleEl.textContent !== task.title) entry.titleEl.textContent = task.title
       if (entry.subEl.textContent !== subText) entry.subEl.textContent = subText
       if (entry.badgeEl.textContent !== badge.label) entry.badgeEl.textContent = badge.label
-      const nextBadgeClass = `sb-badge is-${badge.tone}`
+      const nextBadgeClass = `sb-badge is-${badgePalette}`
       if (entry.badgeEl.className !== nextBadgeClass) entry.badgeEl.className = nextBadgeClass
       entry.badgeEl.dataset.taskState = badge.kind
       entry.badgeEl.dataset.tone = badge.tone
+      entry.badgeEl.dataset.palette = badgePalette
       const nextRowClass = `inspector-task-row${selected ? ' is-selected' : ''}`
       if (entry.el.className !== nextRowClass) entry.el.className = nextRowClass
       entry.el.setAttribute('aria-pressed', String(selected))
@@ -451,7 +463,10 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  titleRow.append(element('span', formatSliceStageSummary(slice), `sb-badge is-${info.tone === 'blocked' ? 'danger' : info.tone === 'idle' ? 'neutral' : info.tone}`))
+  const stagePalette = resolveSliceStagePalette(slice)
+  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+  stageBadge.dataset.palette = stagePalette
+  titleRow.append(stageBadge)
   card.append(titleRow)
 
   const dl = element('dl', undefined, 'inspector-dl')
@@ -465,14 +480,17 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       const vTone = verifyBadgeTone(slice)
       const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
       pill.dataset.tone = vTone
+      pill.dataset.palette = vTone
       dd.append(pill)
       renderVerifySummary(dd, slice)
     })
 
     renderDetailRow(dl, '独立终审', (dd) => {
       const rTone = reviewBadgeTone(slice)
-      const pill = element('span', judgment.badgeLabel, `sb-badge is-${rTone}`)
+      const rPalette = resolveReviewBadgePalette(slice)
+      const pill = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
       pill.dataset.tone = rTone
+      pill.dataset.palette = rPalette
       dd.append(pill)
       if (judgment.note) {
         dd.append(element('p', judgment.note, 'inspector-note'))
@@ -507,14 +525,23 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     roundsSection.append(element('p', '当前工作树暂无终审轮次记录。', 'inspector-empty'))
   } else {
     const list = element('ul', undefined, 'inspector-round-list')
+    const sliceInCircuit = isSliceCircuitOpen(slice)
     for (const item of history.slice(0, 6)) {
       const li = element('li', undefined, 'inspector-round-item')
       const head = element('div', undefined, 'inspector-round-head')
       const tag = item.kind === 'unlock' ? '熔断解锁' : item.round !== null ? `终审 R${item.round}` : '终审记录'
+      const isCircuitRound = sliceInCircuit &&
+        item.kind === 'review' &&
+        item.desc.countsForBreaker &&
+        (slice.lastRound?.round === null || slice.lastRound?.round === undefined || item.round === null || item.round === slice.lastRound.round)
+      const roundPalette = resolveReviewDescPalette(item.desc, isCircuitRound)
+      const roundBadge = element('span', item.desc.label, `sb-badge is-${roundPalette}`)
+      roundBadge.dataset.tone = item.desc.tone
+      roundBadge.dataset.palette = roundPalette
       const left = element('span', undefined, 'inspector-round-left')
       left.append(
         element('span', tag, item.round !== null ? 'mono' : undefined),
-        element('span', item.desc.label, `sb-badge is-${item.desc.tone}`)
+        roundBadge
       )
       if (item.desc.isVoid) {
         left.append(element('span', '不计入熔断', 'void-tag'))
@@ -633,11 +660,12 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
       ? '查看派工'
       : '打开检查栏'
 
-  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, worktreeLabel, situation.body, sliceKey, actionLabel])
+  const stripBadgePalette = situation.kind === 'circuit' ? 'circuit' : pill.tone
+  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, stripBadgePalette, worktreeLabel, situation.body, sliceKey, actionLabel])
   let state = stripStates.get(stripEl)
   if (!state || !stripEl.contains(state.btn)) {
     const left = element('div', undefined, 'strip-main')
-    const badgeEl = element('span', pill.text, `sb-badge is-${pill.tone}`)
+    const badgeEl = element('span', pill.text, `sb-badge is-${stripBadgePalette}`)
     const treeEl = element('strong', worktreeLabel, 'strip-worktree')
     const sep = element('span', '·', 'strip-sep muted')
     const factEl = element('span', situation.body, 'strip-fact')
@@ -663,8 +691,9 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   stripEl.className = `situation-strip is-${situation.tone}`
   stripEl.dataset.tone = situation.tone
   state.badgeEl.textContent = pill.text
-  state.badgeEl.className = `sb-badge is-${pill.tone}`
+  state.badgeEl.className = `sb-badge is-${stripBadgePalette}`
   state.badgeEl.dataset.tone = pill.tone
+  state.badgeEl.dataset.palette = stripBadgePalette
   state.treeEl.textContent = worktreeLabel
   state.factEl.textContent = situation.body
   state.btn.textContent = actionLabel
