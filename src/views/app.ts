@@ -12,6 +12,7 @@ import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
+  buildDispatchGroups,
   formatClock,
   headerStatus,
   renderSourceNotice
@@ -412,7 +413,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       const slice = ctx.snapshot.slices.find((item) => item.key === intent.sliceKey)
       if ((intent.taskId && !task) || (intent.sliceKey && !slice)) return
       if (task) {
-        ctx.boardTaskFilter = { id: task.id, label: task.title }
+        const matchedGroup = buildDispatchGroups(ctx.snapshot).find((g) => g.latest.id === task.id)
+        ctx.boardTaskFilter = { ids: matchedGroup ? [...matchedGroup.taskIds] : [task.id], label: task.title }
         ctx.boardMemberFilter = null
         ctx.boardKindFilter = 'all'
         ctx.boardQuery = ''

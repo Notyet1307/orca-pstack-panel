@@ -7,6 +7,7 @@ import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
   clipPathLine,
+  createStatusPill,
   disambiguateMemberLabels,
   EVENT_LABELS,
   formatDateTime,
@@ -30,6 +31,7 @@ import {
   resolveSliceStagePalette,
   ROLE_LABELS,
   sliceName,
+  statusGlyphForPalette,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
@@ -81,13 +83,6 @@ export function renderMembers(ctx: SwarmViewContext) {
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
 }
 
-function memberSemanticTone(member: RosterMember): SemanticTone {
-  if (member.retired) return 'neutral'
-  if (member.state === 'working') return 'active'
-  if (member.state === 'blocked') return 'danger'
-  return 'neutral'
-}
-
 function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
   if (!member.jump || member.retired) return null
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
@@ -118,16 +113,16 @@ function makeMemberRow(
   const row = element('article', undefined, `member-row${member.retired ? ' is-retired' : ''}`)
   row.dataset.memberKey = member.key
 
-  const tone = memberSemanticTone(member)
-  const glyphEl = element('span', statusGlyphForTone(tone), `member-status-glyph status-glyph is-${tone}`)
+  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+  const status = memberStatusBadge(member)
+  const statusPalette = resolveMemberStatePalette(status.tone)
+  const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
   row.append(glyphEl)
 
   const info = element('div', undefined, 'member-info')
   const top = element('div', undefined, 'member-top')
   const titleGroup = element('div', undefined, 'member-title-group')
-  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
-  const status = memberStatusBadge(member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
   const unattached = isUnattachedMainMember(member)
 
@@ -143,11 +138,10 @@ function makeMemberRow(
     ctx.dispatch({ type: 'switchTab', tab: 'board' })
   })
 
-  const statusPalette = resolveMemberStatePalette(status.tone)
-  const statusPill = element(
-    'span',
+  const statusPill = createStatusPill(
     status.label,
-    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`
+    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`,
+    statusPalette
   )
   statusPill.dataset.memberState = status.tone
   statusPill.dataset.palette = statusPalette
@@ -290,7 +284,11 @@ function renderMainRootCard(
   const head = element('div', undefined, 'worktree-card-head')
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
-  const rootStageBadge = element('span', mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', `sb-badge is-${stagePalette}`)
+  const rootStageBadge = createStatusPill(
+    mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调',
+    `sb-badge is-${stagePalette}`,
+    stagePalette
+  )
   rootStageBadge.dataset.palette = stagePalette
   titleRow.append(
     element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
@@ -313,10 +311,10 @@ function renderMainRootCard(
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
       const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
       mainRoleChip.dataset.roleVariant = mainRoleVariant
-      const mainStatusPill = element(
-        'span',
+      const mainStatusPill = createStatusPill(
         status.label,
-        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`
+        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`,
+        mainStatePalette
       )
       mainStatusPill.dataset.memberState = status.tone
       mainStatusPill.dataset.palette = mainStatePalette
@@ -334,7 +332,7 @@ function renderMainRootCard(
     const rPalette = resolveReviewBadgePalette(mainSlice)
     const vBadge = element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${vTone}`)
     vBadge.dataset.palette = vTone
-    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
+    const rBadge = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)
     rBadge.dataset.palette = rPalette
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
     metaRow.append(
@@ -400,7 +398,6 @@ function renderWorktreeCard(
   const isCircuit = isSliceCircuitOpen(slice)
   const verifiedPass = isSliceVerifiedPass(slice)
   const stagePalette = resolveSliceStagePalette(slice)
-  const stageTone = paletteToSemanticTone(stagePalette)
 
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
@@ -410,13 +407,13 @@ function renderWorktreeCard(
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
-    element('span', statusGlyphForTone(stageTone), `status-glyph is-${stagePalette}`),
+    element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`),
     element('strong', slice.label, 'worktree-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = element('span', formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`)
+  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
   stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
 
@@ -438,7 +435,7 @@ function renderWorktreeCard(
     const rPalette = resolveReviewBadgePalette(slice)
     const vBadge = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
     vBadge.dataset.palette = vTone
-    const rBadge = element('span', judgment.badgeLabel, `sb-badge is-${rPalette}`)
+    const rBadge = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)
     rBadge.dataset.palette = rPalette
     metaRow.append(
       document.createTextNode(' · 验证 '),
@@ -456,13 +453,13 @@ function renderWorktreeCard(
       metaRow.append(document.createTextNode(' · '), failBadge)
     }
     if (hasCiReady) {
-      const ciPalette = verifiedPass ? 'pass' : 'active'
-      const ciBadge = element('span', 'CI 就绪', `sb-badge is-${ciPalette}`)
+      const ciPalette = verifiedPass ? 'pass' : 'warn'
+      const ciBadge = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `sb-badge is-${ciPalette}`)
       ciBadge.dataset.palette = ciPalette
       metaRow.append(document.createTextNode(' · '), ciBadge)
     } else if (hasPr) {
-      const prBadge = element('span', '已关联 PR', 'sb-badge is-active')
-      prBadge.dataset.palette = 'active'
+      const prBadge = element('span', '已关联 PR', 'sb-badge is-neutral')
+      prBadge.dataset.palette = 'neutral'
       metaRow.append(document.createTextNode(' · '), prBadge)
     }
   }

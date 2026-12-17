@@ -1,18 +1,17 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES } from '../protocol.ts'
+import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 export type SemanticTone = 'pass' | 'danger' | 'warn' | 'active' | 'neutral'
-export type BadgePalette = 'pass' | 'reported' | 'review' | 'active' | 'warn' | 'danger' | 'circuit' | 'neutral'
+export type BadgePalette = 'pass' | 'submitted' | 'active' | 'warn' | 'danger' | 'circuit' | 'neutral'
 export type RoleChipVariant = 'main' | 'implementer' | 'reviewer' | 'watch' | 'neutral'
 
 export function paletteToSemanticTone(palette: BadgePalette): SemanticTone {
   if (palette === 'circuit') return 'danger'
-  if (palette === 'review') return 'active'
-  if (palette === 'reported') return 'neutral'
+  if (palette === 'submitted') return 'neutral'
   return palette
 }
 
@@ -38,6 +37,31 @@ export function statusGlyphForTone(tone: SemanticTone | 'blocked' | 'idle'): str
   if (tone === 'danger' || tone === 'blocked' || tone === 'warn') return '!'
   if (tone === 'active') return '●'
   return '○'
+}
+
+export function statusGlyphForPalette(palette: BadgePalette): string {
+  if (palette === 'pass') return '✓'
+  if (palette === 'submitted') return '◎'
+  if (palette === 'danger' || palette === 'circuit' || palette === 'warn') return '!'
+  if (palette === 'active') return '●'
+  return '○'
+}
+
+export function setStatusPillContent(pill: HTMLElement, text: string, palette: BadgePalette) {
+  if (palette === 'active') {
+    const dot = element('span', undefined, 'live-pulse-dot')
+    dot.setAttribute('aria-hidden', 'true')
+    const label = element('span', text, 'pill-label')
+    pill.replaceChildren(dot, label)
+  } else {
+    pill.textContent = text
+  }
+}
+
+export function createStatusPill(text: string, className: string, palette: BadgePalette): HTMLSpanElement {
+  const pill = element('span', undefined, className)
+  setStatusPillContent(pill, text, palette)
+  return pill
 }
 
 export function clipPathLine(raw: string, maxLen = 110): string {
@@ -196,7 +220,7 @@ export const MEMBER_STATE_LABELS: Record<AgentState, string> = {
   working: '工作中',
   waiting: '等待中',
   blocked: '阻塞',
-  done: '已回报',
+  done: '已交卷',
   unknown: '未知'
 }
 
@@ -223,7 +247,7 @@ export function resolveMemberStatePalette(tone: MemberStatusTone): BadgePalette 
   if (tone === 'working') return 'active'
   if (tone === 'waiting') return 'warn'
   if (tone === 'blocked') return 'danger'
-  if (tone === 'done') return 'reported'
+  if (tone === 'done') return 'submitted'
   return 'neutral'
 }
 
@@ -268,20 +292,24 @@ export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): 
   const state = task.state.trim().toLowerCase()
   if (/^(pending|queued)$/.test(state)) return { label: '待开始', tone: 'neutral', kind: 'pending' }
   if (/^(running|working|in_progress|started|open|waiting)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
-  if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已回报', tone: 'neutral', kind: 'reported' }
+  if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已交卷', tone: 'neutral', kind: 'reported' }
   if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
   if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
   return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
 }
 
 export function resolveTaskBadgePalette(badge: TaskStateBadge): BadgePalette {
-  if (badge.kind === 'reported') return 'reported'
+  if (badge.kind === 'reported') return 'submitted'
   if (badge.kind === 'active') return 'active'
   if (badge.kind === 'blocked') return 'danger'
   return 'neutral'
 }
 
-function taskTimestamp(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
+function taskStartTime(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
+  return task.at ?? task.completedAt
+}
+
+function taskEndTime(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
   return task.completedAt ?? task.at
 }
 
@@ -297,27 +325,43 @@ export function resolveEffectiveTaskState(
   const taskMembers = task.members
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
-  const taskSlices = new Set(taskMembers.map((m) => m.slice).filter(Boolean))
-  const taskTime = taskTimestamp(task)
+  const nonMainSlices = new Set(
+    taskMembers.filter((m) => m.role !== 'main' && m.slice).map((m) => m.slice)
+  )
+  const taskSlices = nonMainSlices.size > 0
+    ? nonMainSlices
+    : new Set(taskMembers.map((m) => m.slice).filter(Boolean))
+  const start = taskStartTime(task)
+  const end = taskEndTime(task)
+  const taskIndex = tasks.indexOf(task)
 
-  if (taskSlices.size > 0 && taskTime !== null) {
-    const hasLaterRescue = tasks.some((other) => {
+  if (taskSlices.size > 0) {
+    const hasLaterAttempt = tasks.some((other, otherIndex) => {
       if (other.id === task.id) return false
-      if (taskStateBadge(other).kind !== 'reported') return false
-      const otherTime = taskTimestamp(other)
-      if (otherTime === null || otherTime <= taskTime) return false
-      return other.members.some((id) => {
+      if (taskStateBadge(other).kind === 'cancelled') return false
+      const sharesSlice = other.members.some((id) => {
         const member = rosterByKey.get(id)
-        return Boolean(member?.slice && taskSlices.has(member.slice))
+        if (!member?.slice || !taskSlices.has(member.slice)) return false
+        return nonMainSlices.size === 0 || member.role !== 'main'
       })
+      if (!sharesSlice) return false
+      const otherStart = taskStartTime(other)
+      if (otherStart !== null && start !== null && otherStart < start) return false
+      if (otherStart !== null && end !== null && otherStart >= end) {
+        if (otherStart > end) return true
+        if (start !== null && otherStart > start) return true
+        return otherIndex > taskIndex
+      }
+      if (otherStart !== null && start !== null && otherStart > start) return true
+      return otherStart === null && end === null && otherIndex > taskIndex
     })
-    if (hasLaterRescue) {
-      return { label: '已替代', tone: 'neutral', kind: 'superseded' }
+    if (hasLaterAttempt) {
+      return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
     }
   }
 
   if (taskMembers.length > 0 && taskMembers.length === task.members.length && taskMembers.every((m) => m.retired)) {
-    return { label: '已归档失败', tone: 'neutral', kind: 'archived-failed' }
+    return { label: '已归档·未完成', tone: 'neutral', kind: 'archived-failed' }
   }
 
   return base
@@ -327,7 +371,7 @@ export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'ki
   if (!outcome) return null
   const normalized = outcome.trim().toLowerCase()
   if (!normalized) return null
-  if (normalized === 'succeeded') return { label: '成功', tone: 'neutral' }
+  if (normalized === 'succeeded') return { label: '已交卷', tone: 'neutral' }
   if (normalized === 'failed') return { label: '失败', tone: 'danger' }
   if (normalized === 'fail') return { label: '未通过', tone: 'danger' }
   if (normalized === 'blocked') return { label: '受阻', tone: 'danger' }
@@ -347,7 +391,7 @@ export function resolveOutcomePalette(
   const formatted = formatOutcome(outcome, post)
   if (!formatted) return null
   const normalized = outcome?.trim().toLowerCase() ?? ''
-  if (normalized === 'succeeded') return { ...formatted, palette: 'reported' }
+  if (normalized === 'succeeded') return { ...formatted, label: '◎ 已交卷', palette: 'submitted' }
   if (normalized === 'pass') return { ...formatted, palette: formatted.tone === 'pass' ? 'pass' : 'warn' }
   if (normalized === 'failed' || normalized === 'fail' || normalized === 'blocked') {
     return { ...formatted, palette: 'danger' }
@@ -359,13 +403,47 @@ export function resolveOutcomePalette(
   return { ...formatted, palette: formatted.tone }
 }
 
-export function resolvePostActionPill(post: BoardPost): { label: string; palette: BadgePalette } | null {
+export type PostActionContext = {
+  openQuestionIds?: ReadonlySet<string>
+  activeBlockedTaskIds?: ReadonlySet<string>
+  knownTaskIds?: ReadonlySet<string>
+}
+
+function isHandoffWithPrefix(post: Pick<BoardPost, 'body' | 'subject'>, pattern: RegExp): boolean {
+  return pattern.test(post.body.trim()) || pattern.test(post.subject.trim())
+}
+
+export function resolvePostActionPill(
+  post: BoardPost,
+  context?: PostActionContext
+): { label: string; palette: BadgePalette } | null {
   if (post.kind !== 'inbox') return null
-  if (/^(dispatch|assignment|worker_start)/i.test(post.type)) return { label: '已派发', palette: 'active' }
-  if (/^(escalation)$/i.test(post.type)) return { label: '受阻上报', palette: 'danger' }
-  if (/^(question|ask)$/i.test(post.type)) return { label: '提问', palette: 'warn' }
-  if (/^(reply)$/i.test(post.type)) return { label: '已回复', palette: 'active' }
-  if (/^(handoff)$/i.test(post.type)) return { label: '交棒', palette: 'active' }
+  if (/^(dispatch|assignment|worker_start)/i.test(post.type)) return { label: '派发', palette: 'neutral' }
+  if (/^(reply)$/i.test(post.type)) return { label: '回复', palette: 'neutral' }
+  if (/^(handoff)$/i.test(post.type)) {
+    if (isHandoffWithPrefix(post, /^\[ready\]/i)) return { label: 'CI 就绪', palette: 'pass' }
+    if (isHandoffWithPrefix(post, /^\[ci-blocked\]/i)) return { label: 'CI 受阻', palette: 'danger' }
+    return { label: '交棒', palette: 'neutral' }
+  }
+  if (/^(question|ask)$/i.test(post.type)) {
+    const isOpen = context?.openQuestionIds ? context.openQuestionIds.has(post.id) : true
+    return isOpen ? { label: '待回复', palette: 'warn' } : { label: '提问·已答', palette: 'neutral' }
+  }
+  if (/^(escalation)$/i.test(post.type)) {
+    let isActivelyBlocked = true
+    if (context) {
+      if (post.taskId && context.knownTaskIds?.has(post.taskId) && context.activeBlockedTaskIds) {
+        isActivelyBlocked = context.activeBlockedTaskIds.has(post.taskId)
+      } else if (post.taskId && context.activeBlockedTaskIds && !context.knownTaskIds) {
+        isActivelyBlocked = context.activeBlockedTaskIds.has(post.taskId)
+      } else if (context.openQuestionIds) {
+        isActivelyBlocked = context.openQuestionIds.has(post.id)
+      }
+    }
+    return isActivelyBlocked
+      ? { label: '受阻上报', palette: 'danger' }
+      : { label: '受阻上报·已处理', palette: 'neutral' }
+  }
   const to = post.to.trim().toLowerCase()
   if (to === '@all' || to === '@project' || to === '@broadcast') return { label: '同步', palette: 'neutral' }
   return { label: '消息', palette: 'neutral' }
@@ -373,11 +451,12 @@ export function resolvePostActionPill(post: BoardPost): { label: string; palette
 
 export function resolveReviewDescPalette(desc: ReviewStateDescription, isCircuit = false): BadgePalette {
   if (isCircuit) return 'circuit'
-  if (desc.code === 'STARTED' || desc.code === 'CIRCUIT_UNLOCK' || desc.code === 'CIRCUIT_ACK') return 'review'
+  if (desc.code === 'CIRCUIT_UNLOCK' || desc.code === 'CIRCUIT_ACK') return 'neutral'
+  if (desc.code === 'STARTED') return desc.tone === 'active' ? 'active' : 'neutral'
   if (desc.tone === 'pass') return 'pass'
   if (desc.tone === 'danger') return 'danger'
   if (desc.tone === 'warn') return 'warn'
-  if (desc.tone === 'active') return 'review'
+  if (desc.tone === 'active') return 'active'
   return 'neutral'
 }
 
@@ -393,6 +472,7 @@ export type ReviewStateInput = {
   tamperKind?: string | null
   unlock?: CircuitReset | null
   unlockLimit?: number | null
+  isLiveOpenRound?: boolean
 }
 
 export type ReviewStateDescription = {
@@ -436,7 +516,7 @@ function formatUnlockDetail(input: ReviewStateInput, fallback: string): string {
 const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   ['STARTED/PENDING', {
     code: 'STARTED',
-    label: '终审已派发',
+    label: '终审中',
     detail: () => '已发起独立跨家族终审轮次',
     tone: 'active',
     countsForBreaker: false,
@@ -444,7 +524,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   }],
   ['STARTED', {
     code: 'STARTED',
-    label: '终审已派发',
+    label: '终审中',
     detail: () => '已发起独立跨家族终审轮次',
     tone: 'active',
     countsForBreaker: false,
@@ -556,7 +636,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   }],
   ['CIRCUIT_UNLOCK', {
     code: 'CIRCUIT_UNLOCK',
-    label: '已解除熔断',
+    label: '↺ 已解除熔断',
     detail: (input) => formatUnlockDetail(input, '已重置连续失败计数，仍需重新发起终审'),
     tone: 'neutral',
     countsForBreaker: false,
@@ -564,7 +644,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   }],
   ['CIRCUIT_ACK', {
     code: 'CIRCUIT_ACK',
-    label: '已确认解除熔断',
+    label: '↺ 已确认解除熔断',
     detail: (input) => formatUnlockDetail(input, '已记录熔断解除确认，需重新发起终审'),
     tone: 'neutral',
     countsForBreaker: false,
@@ -585,6 +665,19 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
       label: '终审状态未知',
       detail: '未识别的终审状态记录',
       tone: 'neutral',
+      countsForBreaker: false,
+      isVoid: false
+    }
+  }
+  if (entry.code === 'STARTED') {
+    const isLiveStarted = input.isLiveOpenRound !== undefined
+      ? input.isLiveOpenRound
+      : (input.currentAssessment === undefined || input.currentAssessment === null || input.currentAssessment === 'pending')
+    return {
+      code: entry.code,
+      label: isLiveStarted ? '终审中' : '终审派发',
+      detail: entry.detail(input),
+      tone: isLiveStarted ? 'active' : 'neutral',
       countsForBreaker: false,
       isVoid: false
     }
@@ -610,7 +703,7 @@ export const BOARD_KINDS = [
   { id: 'question', label: '提问 / 回复' },
   { id: 'review', label: '终审' },
   { id: 'verify', label: '验证' },
-  { id: 'done', label: '已回报' }
+  { id: 'done', label: '已交卷' }
 ] as const
 
 export type BoardKindFilter = typeof BOARD_KINDS[number]['id']
@@ -999,7 +1092,7 @@ export function reviewBadgeTone(slice: Slice): SemanticTone {
 
 export function resolveReviewBadgePalette(slice: Slice): BadgePalette {
   const judgment = resolveSliceReviewJudgment(slice)
-  if (judgment.kind === 'in-progress') return 'review'
+  if (judgment.kind === 'in-progress') return 'active'
   return reviewBadgeTone(slice)
 }
 
@@ -1014,13 +1107,36 @@ export function resolveSliceStagePalette(slice: Slice): BadgePalette {
   if (status.tone === 'idle') return 'neutral'
   if (status.tone === 'pass') return 'pass'
   if (status.tone === 'warn') return 'warn'
-  if (slice.stage === 3 || resolveSliceReviewJudgment(slice).kind === 'in-progress') return 'review'
   return 'active'
+}
+
+export function isLiveOpenStartedReview(snapshot: Snapshot, slice: Slice | null, post: BoardPost): boolean {
+  if (post.kind !== 'review' || post.type.trim().toUpperCase() !== 'STARTED') return false
+  if (!slice) return false
+  if (resolveSliceReviewJudgment(slice).kind !== 'in-progress') return false
+  if (slice.head && post.head && post.head !== slice.head) return false
+  const sliceReviewPosts = snapshot.board.filter(
+    (entry) => (entry.kind === 'review' || entry.kind === 'unlock') && entry.sliceKey === post.sliceKey
+  )
+  for (const other of sliceReviewPosts) {
+    if (other.id === post.id) continue
+    const otherStatus = other.type.trim().toUpperCase()
+    if (other.kind === 'review' && otherStatus !== 'STARTED') {
+      if (post.round !== null && other.round !== null && other.round >= post.round) return false
+      if (other.at >= post.at) return false
+    } else if (other.at > post.at || (other.at === post.at && (other.round ?? -1) > (post.round ?? -1))) {
+      return false
+    }
+  }
+  return true
 }
 
 export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): ReviewStateDescription | null {
   if (post.kind !== 'review' && post.kind !== 'unlock') return null
   const slice = post.sliceKey ? visibleSlices(snapshot).find((s) => s.key === post.sliceKey) ?? null : null
+  const isLiveOpenRound = post.kind === 'review' && post.type.trim().toUpperCase() === 'STARTED'
+    ? isLiveOpenStartedReview(snapshot, slice, post)
+    : undefined
   const desc = describeReviewState({
     status: post.type,
     verdict: post.outcome,
@@ -1031,7 +1147,8 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
     currentAssessment: slice?.crossReview ?? null,
     tamperKind: post.tamperKind,
     unlock: post.unlock,
-    unlockLimit: slice?.unlockLimit ?? null
+    unlockLimit: slice?.unlockLimit ?? null,
+    isLiveOpenRound
   })
   const bothPass = slice ? isSliceVerifiedPass(slice) : false
   const tone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
@@ -1486,16 +1603,31 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
   }
 
-  const reportedTasks = snapshot.tasks.filter((t) => taskStateBadge(t).kind === 'reported').length
-  const allReported = snapshot.tasks.length > 0 && reportedTasks === snapshot.tasks.length
+  const groups = buildDispatchGroups(snapshot)
+  const allClosed = groups.length > 0 && groups.every((g) => g.closed)
+  const pendingVerifyCount = groups.filter((g) => g.pendingVerify).length
+  const allSubmittedOrClosed = groups.length > 0 &&
+    groups.every((g) => g.closed || g.executionBadge.palette === 'submitted')
   const primarySlice = preferNonMainSlice(visibleSlices(snapshot))
+  const idleTitle = allClosed
+    ? '全部完成'
+    : allSubmittedOrClosed && pendingVerifyCount > 0
+      ? `已全部交卷 · ${pendingVerifyCount} 项待验审`
+      : allSubmittedOrClosed
+        ? '全部完成'
+        : '当前空闲'
+  const idleBody = allClosed
+    ? `本次 ${groups.length} 项派工均已完成，可核对证据或发起下一步。`
+    : allSubmittedOrClosed && pendingVerifyCount > 0
+      ? `本次 ${groups.length} 项派工均已交卷，其中 ${pendingVerifyCount} 项尚待本地验证或跨家族终审。`
+      : allSubmittedOrClosed
+        ? `本次 ${groups.length} 项派工均已交卷，可核对证据或发起下一步。`
+        : '当前没有活跃派工或待处理提醒。'
   return {
     kind: 'idle',
     tone: 'neutral',
-    title: allReported ? '全部已回报' : '当前空闲',
-    body: allReported
-      ? `本次 ${reportedTasks} 项派工均已回报（尚待独立验审确认），可核对证据或发起下一步。`
-      : '当前没有活跃派工或待处理提醒。',
+    title: idleTitle,
+    body: idleBody,
     sourceLine: snapshot.at !== null ? `快照 ${formatClock(snapshot.at, now)}` : null,
     slice: primarySlice,
     nextPendingSliceKey: null,
@@ -1505,71 +1637,1167 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
 }
 
-export function pickKeyHandoffs(snapshot: Snapshot, limit = 8): BoardPost[] {
-  const posts = newestBoard(snapshot)
-  if (!posts.length || limit <= 0) return []
-  const selectedIds = new Set<string>()
+export type BoardThreadDepth = 0 | 1 | 2
 
-  const latestExecByKey = new Set<string>()
-  for (const post of posts) {
-    if (post.kind !== 'inbox') continue
-    const groupKey = post.taskId ?? post.dispatchId
-    if (!groupKey || latestExecByKey.has(groupKey)) continue
-    if (/^(worker_done|escalation|question|ask)$/i.test(post.type)) {
-      latestExecByKey.add(groupKey)
-      selectedIds.add(post.id)
+export type BoardThreadNode = {
+  post: BoardPost
+  depth: BoardThreadDepth
+  parentId: string | null
+}
+
+export type BoardThread = {
+  key: string
+  sliceKey: string | null
+  sliceLabel: string | null
+  slice: Slice | null
+  taskId: string | null
+  taskTitle: string | null
+  hasSyntheticTrunk: boolean
+  latestAt: number
+  latestSequence: number
+  openQuestionIds: string[]
+  foldedPriorAttempts: number
+  nodes: BoardThreadNode[]
+}
+
+function isMainHandle(raw: string): boolean {
+  const lower = raw.trim().toLowerCase()
+  return lower === '@main' || lower === '@coordinator'
+}
+
+function isBroadcastHandle(raw: string): boolean {
+  const lower = raw.trim().toLowerCase()
+  return lower === '@all' || lower === '@project' || lower === '@broadcast'
+}
+
+function resolveChildSliceKey(
+  post: BoardPost,
+  sliceByKey: Map<string, Slice>,
+  rosterByKey: Map<string, RosterMember>,
+  taskById: Map<string, SwarmTask>
+): string | null {
+  if (post.sliceKey) {
+    const slice = sliceByKey.get(post.sliceKey)
+    if (!slice || !isReadOnlyMainSlice(slice)) return post.sliceKey
+  }
+  const isChildSlice = (key: string | null | undefined): key is string => {
+    if (!key) return false
+    const slice = sliceByKey.get(key)
+    return !slice || !slice.main
+  }
+  if (post.member) {
+    const sender = rosterByKey.get(post.member)
+    if (sender && isChildSlice(sender.slice)) return sender.slice
+  }
+  if (post.recipient) {
+    const target = rosterByKey.get(post.recipient)
+    if (target && isChildSlice(target.slice)) return target.slice
+  }
+  if (post.taskId) {
+    const task = taskById.get(post.taskId)
+    if (task) {
+      for (const memberKey of task.members) {
+        const member = rosterByKey.get(memberKey)
+        if (member && isChildSlice(member.slice)) return member.slice
+      }
     }
   }
+  return null
+}
+
+type ThreadBranch = {
+  parent: BoardPost
+  kind: 'question' | 'failed-review' | 'other'
+  sourceThreadId: string | null
+  askerMember: string | null
+  askerHandle: string
+  children: BoardPost[]
+}
+
+function isCompatibleQuestionBranch(
+  post: BoardPost,
+  postThreadId: string | null,
+  branch: ThreadBranch
+): boolean {
+  const targetHandle = post.to.trim().toLowerCase()
+  if (isBroadcastHandle(targetHandle)) return false
+  if (postThreadId !== null && branch.sourceThreadId !== null && postThreadId !== branch.sourceThreadId) {
+    return false
+  }
+  if (post.recipient !== null && branch.askerMember !== null && post.recipient !== branch.askerMember) {
+    return false
+  }
+  if ((post.recipient === null || branch.askerMember === null) && targetHandle && branch.askerHandle && targetHandle !== branch.askerHandle) {
+    return false
+  }
+  return true
+}
+
+function matchReplyQuestionBranch(
+  post: BoardPost,
+  postThreadId: string | null,
+  branches: readonly ThreadBranch[],
+  openQuestions: readonly ThreadBranch[]
+): ThreadBranch | null {
+  if (!/^(reply)$/i.test(post.type)) return null
+  const targetHandle = post.to.trim().toLowerCase()
+  if (isBroadcastHandle(targetHandle)) return null
+
+  const matchesRecipient = (branch: ThreadBranch): boolean =>
+    Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember)
+  const matchesHandle = (branch: ThreadBranch): boolean =>
+    Boolean(targetHandle) && targetHandle === branch.askerHandle
+  const pickBest = (candidates: readonly ThreadBranch[]): ThreadBranch | null =>
+    candidates.find(matchesRecipient) ?? candidates.find(matchesHandle) ?? candidates[0] ?? null
+
+  if (postThreadId !== null) {
+    const openInThread = openQuestions.filter(
+      (b) => b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+    )
+    if (openInThread.length > 0) return pickBest(openInThread)
+
+    const repliedInThread = branches.filter(
+      (b) => b.kind === 'question' && b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+    )
+    if (repliedInThread.length > 0) return pickBest(repliedInThread)
+  }
+
+  const compatibleOpen = openQuestions.filter((b) => isCompatibleQuestionBranch(post, postThreadId, b))
+  return compatibleOpen.find(matchesRecipient) ?? compatibleOpen.find(matchesHandle) ?? null
+}
+
+function resolveGroupInfo(
+  post: BoardPost,
+  sliceByKey: Map<string, Slice>,
+  rosterByKey: Map<string, RosterMember>,
+  taskById: Map<string, SwarmTask>
+): { key: string; sliceKey: string | null } {
+  const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
+  const key = childSliceKey
+    ? `slice:${childSliceKey}`
+    : post.taskId
+      ? `task:${post.taskId}`
+      : post.dispatchId
+        ? `dispatch:${post.dispatchId}`
+        : `singleton:${post.id}`
+  return { key, sliceKey: childSliceKey }
+}
+
+export function buildBoardThreads(
+  snapshot: Snapshot,
+  posts: readonly BoardPost[],
+  roster: readonly RosterMember[]
+): BoardThread[] {
+  if (!posts.length) return []
+  const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
+  const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+  const effectiveTaskKind = new Map(
+    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster).kind])
+  )
+  const postSourceThreadId = new Map<string, string>()
+  for (const thread of snapshot.threads) {
+    for (const postId of thread.posts) {
+      if (!postSourceThreadId.has(postId)) postSourceThreadId.set(postId, thread.id)
+    }
+  }
+
+  const visibleIds = new Set(posts.map((p) => p.id))
+  const fullPostsById = new Map<string, BoardPost>()
+  for (const post of snapshot.board) fullPostsById.set(post.id, post)
+  for (const post of posts) fullPostsById.set(post.id, post)
+
+  const groups = new Map<string, { sliceKey: string | null; fullPosts: BoardPost[]; visiblePosts: BoardPost[] }>()
+  for (const post of fullPostsById.values()) {
+    const { key, sliceKey } = resolveGroupInfo(post, allSliceByKey, rosterByKey, taskById)
+    let group = groups.get(key)
+    if (!group) {
+      group = { sliceKey, fullPosts: [], visiblePosts: [] }
+      groups.set(key, group)
+    }
+    group.fullPosts.push(post)
+    if (visibleIds.has(post.id)) group.visiblePosts.push(post)
+  }
+
+  const threads: BoardThread[] = []
+  for (const [key, group] of groups) {
+    if (!group.visiblePosts.length) continue
+    const fullSorted = [...group.fullPosts].sort(
+      (a, b) =>
+        a.at - b.at ||
+        (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
+        a.id.localeCompare(b.id)
+    )
+    const latestAt = group.visiblePosts.reduce((max, post) => Math.max(max, post.at), -Infinity)
+    const latestSequence = group.visiblePosts.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
+    const sliceLabel = group.sliceKey ? allSliceByKey.get(group.sliceKey)?.label ?? null : null
+    const slice = group.sliceKey ? ownedSliceByKey.get(group.sliceKey) ?? null : null
+    const visibleNonPriorTaskId = group.visiblePosts.find((p) => p.taskId && effectiveTaskKind.get(p.taskId) !== 'superseded')?.taskId
+    const taskId = visibleNonPriorTaskId ?? group.visiblePosts.find((p) => p.taskId)?.taskId ?? fullSorted.find((p) => p.taskId)?.taskId ?? null
+    const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
+
+    const nodes: BoardThreadNode[] = []
+    if (key.startsWith('singleton:')) {
+      const single = group.visiblePosts[0]!
+      const openQuestionIds = single.kind === 'inbox' && /^(question|ask|escalation)$/i.test(single.type)
+        ? [single.id]
+        : []
+      nodes.push({ post: single, depth: 0, parentId: null })
+      threads.push({
+        key,
+        sliceKey: group.sliceKey,
+        sliceLabel,
+        slice,
+        taskId,
+        taskTitle,
+        hasSyntheticTrunk: false,
+        latestAt,
+        latestSequence,
+        openQuestionIds,
+        foldedPriorAttempts: 0,
+        nodes
+      })
+      continue
+    }
+
+    const first = fullSorted[0]!
+    const isRootInitiator = isMainHandle(first.from) &&
+      first.kind === 'inbox' &&
+      /^(dispatch|assignment|worker_start|handoff|message)/i.test(first.type)
+    const canonicalRoot = isRootInitiator ? first : null
+    const canonicalBody = isRootInitiator ? fullSorted.slice(1) : fullSorted
+
+    const branches: ThreadBranch[] = []
+    const openQuestions: ThreadBranch[] = []
+    let activeFailedReview: ThreadBranch | null = null
+
+    const pushBranch = (post: BoardPost, kind: ThreadBranch['kind']): ThreadBranch => {
+      const branch: ThreadBranch = {
+        parent: post,
+        kind,
+        sourceThreadId: postSourceThreadId.get(post.id) ?? null,
+        askerMember: post.member,
+        askerHandle: post.from.trim().toLowerCase(),
+        children: []
+      }
+      branches.push(branch)
+      return branch
+    }
+
+    const closeSameWorkerQuestions = (post: BoardPost) => {
+      const fromLower = post.from.trim().toLowerCase()
+      for (let idx = openQuestions.length - 1; idx >= 0; idx -= 1) {
+        const q = openQuestions[idx]!
+        const sameWorker = post.member
+          ? q.askerMember === post.member
+          : !q.askerMember && q.askerHandle === fromLower
+        if (sameWorker) openQuestions.splice(idx, 1)
+      }
+    }
+
+    for (const post of canonicalBody) {
+      if (post.kind === 'review') {
+        const desc = describeBoardReviewPost(snapshot, post)
+        const failedOrVoid = Boolean(
+          desc?.countsForBreaker ||
+          desc?.isVoid ||
+          post.outcome?.trim().toUpperCase() === 'FAIL'
+        )
+        const branch = pushBranch(post, failedOrVoid ? 'failed-review' : 'other')
+        activeFailedReview = failedOrVoid ? branch : null
+      } else if (post.kind === 'unlock') {
+        if (activeFailedReview) activeFailedReview.children.push(post)
+        else pushBranch(post, 'other')
+      } else if (/^(question|ask|escalation)$/i.test(post.type)) {
+        const branch = pushBranch(post, 'question')
+        openQuestions.push(branch)
+      } else if (isMainHandle(post.from)) {
+        const matchedQuestion = matchReplyQuestionBranch(
+          post,
+          postSourceThreadId.get(post.id) ?? null,
+          branches,
+          openQuestions
+        )
+        if (matchedQuestion) {
+          matchedQuestion.children.push(post)
+          const idx = openQuestions.indexOf(matchedQuestion)
+          if (idx >= 0) openQuestions.splice(idx, 1)
+        } else {
+          if (/^(dispatch|assignment|worker_start)/i.test(post.type)) {
+            for (let idx = openQuestions.length - 1; idx >= 0; idx -= 1) {
+              const q = openQuestions[idx]!
+              const differentAttempt = (post.taskId && q.parent.taskId && post.taskId !== q.parent.taskId) ||
+                (post.dispatchId && q.parent.dispatchId && post.dispatchId !== q.parent.dispatchId)
+              if (differentAttempt && /^escalation$/i.test(q.parent.type)) {
+                openQuestions.splice(idx, 1)
+              }
+            }
+          }
+          if (activeFailedReview) activeFailedReview.children.push(post)
+          else pushBranch(post, 'other')
+        }
+      } else if (activeFailedReview) {
+        activeFailedReview.children.push(post)
+        closeSameWorkerQuestions(post)
+      } else {
+        pushBranch(post, 'other')
+        closeSameWorkerQuestions(post)
+      }
+    }
+
+    const latestSuccessDoneAt = fullSorted.reduce((max, p) =>
+      p.kind === 'inbox' && /^worker_done$/i.test(p.type) && p.outcome?.trim().toLowerCase() === 'succeeded'
+        ? Math.max(max, p.at)
+        : max,
+      -Infinity
+    )
+    const openQuestionIds = openQuestions
+      .filter((q) => {
+        const tKind = q.parent.taskId ? effectiveTaskKind.get(q.parent.taskId) : undefined
+        if (tKind === 'superseded' || tKind === 'cancelled' || tKind === 'archived-failed') return false
+        if (/^escalation$/i.test(q.parent.type)) {
+          if (tKind === 'reported') return false
+          if (latestSuccessDoneAt > q.parent.at) return false
+        }
+        return true
+      })
+      .map((q) => q.parent.id)
+
+    const isSupersededPost = (post: BoardPost): boolean =>
+      Boolean(post.taskId && effectiveTaskKind.get(post.taskId) === 'superseded')
+
+    let promotedBranch: ThreadBranch | null = null
+    const hasVisibleRoot = Boolean(canonicalRoot && visibleIds.has(canonicalRoot.id))
+    if (!hasVisibleRoot) {
+      const firstVisibleBranch = branches.find(
+        (b) => visibleIds.has(b.parent.id) || b.children.some((c) => visibleIds.has(c.id))
+      )
+      if (
+        firstVisibleBranch &&
+        visibleIds.has(firstVisibleBranch.parent.id) &&
+        firstVisibleBranch.children.length === 0 &&
+        isMainHandle(firstVisibleBranch.parent.from) &&
+        firstVisibleBranch.parent.kind === 'inbox' &&
+        /^(dispatch|assignment|worker_start)/i.test(firstVisibleBranch.parent.type)
+      ) {
+        const earlierPosts = fullSorted.slice(0, fullSorted.indexOf(firstVisibleBranch.parent))
+        if (earlierPosts.length > 0 && earlierPosts.every((p) => !visibleIds.has(p.id) && isSupersededPost(p))) {
+          promotedBranch = firstVisibleBranch
+        }
+      }
+    }
+
+    const hasSyntheticTrunk = !hasVisibleRoot && !promotedBranch
+    const visibleRootId = hasVisibleRoot && canonicalRoot
+      ? canonicalRoot.id
+      : promotedBranch
+        ? promotedBranch.parent.id
+        : canonicalRoot?.id ?? null
+
+    if (hasVisibleRoot && canonicalRoot) {
+      nodes.push({ post: canonicalRoot, depth: 0, parentId: null })
+    } else if (promotedBranch) {
+      nodes.push({ post: promotedBranch.parent, depth: 0, parentId: null })
+    }
+
+    for (const branch of branches) {
+      if (branch === promotedBranch) continue
+      const parentVisible = visibleIds.has(branch.parent.id)
+      const visibleChildren = branch.children.filter((child) => visibleIds.has(child.id))
+      if (parentVisible) {
+        nodes.push({ post: branch.parent, depth: 1, parentId: visibleRootId })
+        for (const child of visibleChildren) {
+          nodes.push({ post: child, depth: 2, parentId: branch.parent.id })
+        }
+      } else {
+        for (const child of visibleChildren) {
+          nodes.push({ post: child, depth: 1, parentId: branch.parent.id })
+        }
+      }
+    }
+
+    threads.push({
+      key,
+      sliceKey: group.sliceKey,
+      sliceLabel,
+      slice,
+      taskId,
+      taskTitle,
+      hasSyntheticTrunk,
+      latestAt,
+      latestSequence,
+      openQuestionIds,
+      foldedPriorAttempts: 0,
+      nodes
+    })
+  }
+
+  threads.sort(
+    (a, b) =>
+      b.latestAt - a.latestAt ||
+      b.latestSequence - a.latestSequence ||
+      a.key.localeCompare(b.key)
+  )
+  return threads
+}
+
+export type DispatchBadge = {
+  label: string
+  palette: BadgePalette
+  tone: SemanticTone
+  source: 'authoritative' | 'execution'
+}
+
+export type DispatchPriorAttempt = {
+  task: SwarmTask
+  attemptNumber: number
+  badge: TaskStateBadge
+  palette: BadgePalette
+  reasonLabel: string
+}
+
+export type DispatchGroup = {
+  key: string
+  sliceKey: string | null
+  sliceLabel: string | null
+  ownedSlice: Slice | null
+  governed: boolean
+  latest: SwarmTask
+  latestAttemptNumber: number
+  totalAttempts: number
+  tasks: SwarmTask[]
+  taskIds: string[]
+  priorAttempts: DispatchPriorAttempt[]
+  executionBadge: DispatchBadge
+  authoritativeBadge: DispatchBadge | null
+  badge: DispatchBadge
+  closed: boolean
+  pendingVerify: boolean
+  needsAttention: boolean
+  worktreeRemoved: boolean
+}
+
+const PALETTE_PRIORITY: Record<BadgePalette, number> = {
+  circuit: 6,
+  danger: 5,
+  warn: 4,
+  active: 3,
+  pass: 2,
+  submitted: 1,
+  neutral: 0
+}
+
+function dependsTransitivelyOnSucceeded(
+  later: SwarmTask,
+  earlierId: string,
+  taskById: Map<string, SwarmTask>
+): boolean {
+  const earlier = taskById.get(earlierId)
+  if (!earlier || taskStateBadge(earlier).kind !== 'reported') return false
+  const visited = new Set<string>()
+  const queue = [...later.dependsOn]
+  while (queue.length > 0) {
+    const depId = queue.shift()!
+    if (depId === earlierId) return true
+    if (visited.has(depId)) continue
+    visited.add(depId)
+    const dep = taskById.get(depId)
+    if (dep && taskStateBadge(dep).kind === 'reported') {
+      for (const nextDep of dep.dependsOn) {
+        if (!visited.has(nextDep)) queue.push(nextDep)
+      }
+    }
+  }
+  return false
+}
+
+function canFoldAttempt(prev: SwarmTask, curr: SwarmTask, taskById: Map<string, SwarmTask>): boolean {
+  if (taskOutcome(prev) === 'active') return false
+  const prevKind = taskStateBadge(prev).kind
+  if (prevKind === 'blocked' || prevKind === 'cancelled') {
+    const currStart = curr.at ?? Number.POSITIVE_INFINITY
+    const prevStart = prev.at ?? Number.NEGATIVE_INFINITY
+    return currStart >= prevStart
+  }
+  if (dependsTransitivelyOnSucceeded(curr, prev.id, taskById)) return false
+  const currStart = curr.at ?? Number.POSITIVE_INFINITY
+  const prevEnd = prev.completedAt ?? prev.at ?? Number.NEGATIVE_INFINITY
+  return currStart >= prevEnd
+}
+
+function resolveAuthoritativeTrack(
+  snapshot: Snapshot,
+  ownedSlice: Slice | null,
+  worktreeRemoved: boolean,
+  latestKind: TaskStateKind
+): DispatchBadge | null {
+  if (ownedSlice) {
+    const judgment = resolveSliceReviewJudgment(ownedSlice)
+    const hasCiReady = snapshot.timeline.some((ev) => ev.slice === ownedSlice.key && ev.kind === 'ci-ready')
+    if (isSliceCircuitOpen(ownedSlice)) {
+      const failNum = ownedSlice.failures ?? (ownedSlice.failuresLowerBound !== null ? `≥${ownedSlice.failuresLowerBound}` : CIRCUIT_LIMIT)
+      return { label: `熔断 ${failNum}/${CIRCUIT_LIMIT}`, palette: 'circuit', tone: 'danger', source: 'authoritative' }
+    }
+    if (judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail') {
+      const label = judgment.round !== null ? `终审打回 R${judgment.round}` : '终审打回'
+      return { label, palette: 'danger', tone: 'danger', source: 'authoritative' }
+    }
+    if (ownedSlice.verify === 'fail' || ownedSlice.verify === 'invalid') {
+      return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
+    }
+    if (ownedSlice.verify === 'stale' || judgment.kind === 'stale') {
+      return { label: '旧 HEAD', palette: 'warn', tone: 'warn', source: 'authoritative' }
+    }
+    if (
+      judgment.kind === 'settled-void' ||
+      judgment.kind === 'unverified-pass' ||
+      judgment.kind === 'invalid-receipt' ||
+      judgment.kind === 'invalid-report'
+    ) {
+      return { label: '待复核', palette: 'warn', tone: 'warn', source: 'authoritative' }
+    }
+    if (judgment.kind === 'in-progress') {
+      const label = judgment.round !== null ? `终审中 R${judgment.round}` : '终审中'
+      return { label, palette: 'active', tone: 'active', source: 'authoritative' }
+    }
+    if (isSliceVerifiedPass(ownedSlice) && hasCiReady) {
+      return { label: '✓ CI 就绪·待放行', palette: 'pass', tone: 'pass', source: 'authoritative' }
+    }
+    if (isSliceVerifiedPass(ownedSlice)) {
+      return { label: '✓ 已验审', palette: 'pass', tone: 'pass', source: 'authoritative' }
+    }
+    return null
+  }
+  if (worktreeRemoved && latestKind === 'reported') {
+    return { label: '✓ 已收尾', palette: 'neutral', tone: 'neutral', source: 'authoritative' }
+  }
+  return null
+}
+
+function buildPriorAttemptRecord(task: SwarmTask, attemptNumber: number): DispatchPriorAttempt {
+  const raw = taskStateBadge(task)
+  if (raw.kind === 'blocked') {
+    return {
+      task,
+      attemptNumber,
+      badge: { label: '前序失败', tone: 'neutral', kind: 'superseded' },
+      palette: 'neutral',
+      reasonLabel: '前序失败'
+    }
+  }
+  if (raw.kind === 'reported') {
+    return {
+      task,
+      attemptNumber,
+      badge: { label: '◎ 已交卷', tone: 'neutral', kind: 'reported' },
+      palette: 'submitted',
+      reasonLabel: '已交卷'
+    }
+  }
+  if (raw.kind === 'cancelled') {
+    return {
+      task,
+      attemptNumber,
+      badge: { label: '已放弃', tone: 'neutral', kind: 'cancelled' },
+      palette: 'neutral',
+      reasonLabel: '已放弃'
+    }
+  }
+  return {
+    task,
+    attemptNumber,
+    badge: { label: raw.label, tone: 'neutral', kind: raw.kind },
+    palette: 'neutral',
+    reasonLabel: raw.label
+  }
+}
+
+export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
+  const tasks = snapshot.tasks
+  if (!tasks.length) return []
+  const roster = normalizedRoster(snapshot)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
+  const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
+  const taskById = new Map(tasks.map((t) => [t.id, t]))
+  const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
+
+  const canonicalThreads = buildBoardThreads(snapshot, newestBoard(snapshot), roster)
+  const openQuestionIds = new Set(canonicalThreads.flatMap((t) => t.openQuestionIds))
+  const openQuestionPosts = snapshot.board.filter(
+    (p) => openQuestionIds.has(p.id) && /^(question|ask)$/i.test(p.type)
+  )
+
+  const resolveTaskSlice = (task: SwarmTask): string | null => {
+    for (const memberId of task.members) {
+      const member = rosterByKey.get(memberId)
+      if (!member || !member.slice || member.role === 'main') continue
+      const slice = allSliceByKey.get(member.slice)
+      if (slice && isReadOnlyMainSlice(slice)) continue
+      return member.slice
+    }
+    return null
+  }
+
+  type RawGroup = { key: string; sliceKey: string | null; tasks: SwarmTask[]; firstIndex: number }
+  const tasksBySlice = new Map<string, SwarmTask[]>()
+  const rawGroups: RawGroup[] = []
+
+  for (const task of tasks) {
+    const sliceKey = resolveTaskSlice(task)
+    if (!sliceKey) {
+      rawGroups.push({
+        key: `task:${task.id}`,
+        sliceKey: null,
+        tasks: [task],
+        firstIndex: originalOrder.get(task.id) ?? 0
+      })
+      continue
+    }
+    const list = tasksBySlice.get(sliceKey)
+    if (list) list.push(task)
+    else tasksBySlice.set(sliceKey, [task])
+  }
+
+  for (const [sliceKey, sliceTasks] of tasksBySlice) {
+    const sorted = [...sliceTasks].sort(
+      (a, b) =>
+        (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+        (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+        (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
+    )
+    const chains: SwarmTask[][] = []
+    for (const curr of sorted) {
+      let targetChain: SwarmTask[] | null = null
+      for (let i = chains.length - 1; i >= 0; i -= 1) {
+        const candidate = chains[i]!
+        if (canFoldAttempt(candidate.at(-1)!, curr, taskById)) {
+          targetChain = candidate
+          break
+        }
+      }
+      if (targetChain) targetChain.push(curr)
+      else chains.push([curr])
+    }
+    for (const chain of chains) {
+      const key = chains.length === 1 ? `slice:${sliceKey}` : `slice:${sliceKey}:${chain[0]!.id}`
+      const firstIndex = Math.min(...chain.map((t) => originalOrder.get(t.id) ?? 0))
+      rawGroups.push({ key, sliceKey, tasks: chain, firstIndex })
+    }
+  }
+
+  rawGroups.sort((a, b) => a.firstIndex - b.firstIndex)
+
+  return rawGroups.map((raw) => {
+    const latest = raw.tasks.at(-1)!
+    const priorAttempts: DispatchPriorAttempt[] = []
+    for (let i = 0; i < raw.tasks.length - 1; i += 1) {
+      const attempt = raw.tasks[i]!
+      if (taskOutcome(attempt) !== 'active') {
+        priorAttempts.push(buildPriorAttemptRecord(attempt, i + 1))
+      }
+    }
+
+    const sliceKey = raw.sliceKey
+    const ownedSlice = sliceKey ? ownedSliceByKey.get(sliceKey) ?? null : null
+    const sliceLabel = sliceKey
+      ? ownedSlice?.label ?? allSliceByKey.get(sliceKey)?.label ??
+        latest.members.map((id) => rosterByKey.get(id)).find((m) => m && m.role !== 'main')?.label ?? null
+      : null
+    const governed = Boolean(ownedSlice && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
+    const worktreeRemoved = Boolean(sliceKey !== null && snapshot.slices.every((s) => s.key !== sliceKey))
+
+    const hasOpenQuestion = openQuestionPosts.some((p) =>
+      p.taskId === latest.id ||
+      (p.taskId === null && p.member !== null && latest.members.includes(p.member)) ||
+      (p.taskId === null && p.member === null && sliceKey !== null && p.sliceKey === sliceKey)
+    )
+
+    const latestRaw = taskStateBadge(latest)
+    const latestEffective = resolveEffectiveTaskState(latest, tasks, roster)
+    const isWaitingState = latest.state.trim().toLowerCase() === 'waiting'
+    let executionBadge: DispatchBadge
+    if (latestEffective.kind === 'active' && !(isWaitingState && hasOpenQuestion)) {
+      executionBadge = { label: '执行中', palette: 'active', tone: 'active', source: 'execution' }
+    } else if (hasOpenQuestion) {
+      executionBadge = { label: '待回复', palette: 'warn', tone: 'warn', source: 'execution' }
+    } else if (latestEffective.kind === 'blocked') {
+      executionBadge = { label: '受阻', palette: 'danger', tone: 'danger', source: 'execution' }
+    } else if (latestEffective.kind === 'reported') {
+      executionBadge = { label: '◎ 已交卷', palette: 'submitted', tone: 'neutral', source: 'execution' }
+    } else if (latestEffective.kind === 'pending') {
+      executionBadge = { label: '待开始', palette: 'neutral', tone: 'neutral', source: 'execution' }
+    } else if (latestEffective.kind === 'cancelled') {
+      executionBadge = { label: '已放弃', palette: 'neutral', tone: 'neutral', source: 'execution' }
+    } else if (latestEffective.kind === 'archived-failed') {
+      executionBadge = { label: '已归档·未完成', palette: 'neutral', tone: 'neutral', source: 'execution' }
+    } else {
+      executionBadge = { label: latestRaw.label, palette: 'neutral', tone: 'neutral', source: 'execution' }
+    }
+
+    const authoritativeBadge = resolveAuthoritativeTrack(snapshot, ownedSlice, worktreeRemoved, latestEffective.kind)
+    let badge: DispatchBadge
+    if (!authoritativeBadge) {
+      badge = executionBadge
+    } else if (worktreeRemoved && authoritativeBadge.label === '✓ 已收尾') {
+      badge = authoritativeBadge
+    } else if (PALETTE_PRIORITY[authoritativeBadge.palette] >= PALETTE_PRIORITY[executionBadge.palette]) {
+      badge = authoritativeBadge
+    } else {
+      badge = executionBadge
+    }
+
+    const closed = Boolean(
+      (authoritativeBadge && (authoritativeBadge.palette === 'pass' || authoritativeBadge.label === '✓ 已收尾')) ||
+      (!governed && executionBadge.palette === 'submitted') ||
+      latestEffective.kind === 'cancelled'
+    )
+    const needsAttention = badge.palette === 'circuit' || badge.palette === 'danger' || badge.palette === 'warn'
+    const pendingVerify = !closed && !needsAttention && governed && executionBadge.palette === 'submitted'
+
+    return {
+      key: raw.key,
+      sliceKey,
+      sliceLabel,
+      ownedSlice,
+      governed,
+      latest,
+      latestAttemptNumber: raw.tasks.length,
+      totalAttempts: raw.tasks.length,
+      tasks: raw.tasks,
+      taskIds: raw.tasks.map((t) => t.id),
+      priorAttempts,
+      executionBadge,
+      authoritativeBadge,
+      badge,
+      closed,
+      pendingVerify,
+      needsAttention,
+      worktreeRemoved
+    }
+  })
+}
+
+export function formatDispatchHeaderCounter(groups: readonly DispatchGroup[]): string {
+  if (!groups.length) return '暂无派工'
+  const closedCount = groups.filter((g) => g.closed).length
+  const pendingVerifyCount = groups.filter((g) => g.pendingVerify).length
+  const attentionCount = groups.filter((g) => g.needsAttention).length
+  const priorTotal = groups.reduce((sum, g) => sum + g.priorAttempts.length, 0)
+  const parts = [`${closedCount} / ${groups.length} 完成`]
+  if (pendingVerifyCount > 0) parts.push(`${pendingVerifyCount} 待验审`)
+  if (attentionCount > 0) parts.push(`${attentionCount} 需处理`)
+  if (priorTotal > 0) parts.push(`含 ${priorTotal} 次接替`)
+  return parts.join(' · ')
+}
+
+export const KEY_THREAD_LIMIT = 6
+export const HEALTHY_THREAD_NODE_CAP = 5
+export const BLOCKED_THREAD_NODE_CAP = 12
+
+export type KeyHandoffPlan = {
+  posts: BoardPost[]
+  threads: BoardThread[]
+  foldedByThreadKey: Map<string, number>
+  priorityByThreadKey: Map<string, number>
+  hiddenThreadCount: number
+  hiddenCompletedCount: number
+}
+
+function isCircuitTriggerPost(post: BoardPost): boolean {
+  return post.kind === 'review' &&
+    post.round !== null &&
+    post.round >= CIRCUIT_LIMIT &&
+    (post.type.trim().toUpperCase() === 'REJECTED' || post.outcome?.trim().toUpperCase() === 'FAIL')
+}
+
+function isUnlockPost(post: BoardPost): boolean {
+  return post.kind === 'unlock' || /^CIRCUIT_(UNLOCK|ACK)$/i.test(post.type.trim())
+}
+
+function isSettledReviewPost(post: BoardPost): boolean {
+  return post.kind === 'review' && post.type.trim().toUpperCase() !== 'STARTED'
+}
+
+export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
+  const allPosts = newestBoard(snapshot)
+  const emptyPlan: KeyHandoffPlan = {
+    posts: [],
+    threads: [],
+    foldedByThreadKey: new Map(),
+    priorityByThreadKey: new Map(),
+    hiddenThreadCount: 0,
+    hiddenCompletedCount: 0
+  }
+  if (!allPosts.length) return emptyPlan
 
   const roster = normalizedRoster(snapshot)
-  const resolvedTaskKind = new Map(
-    snapshot.tasks.map((task) => [task.id, resolveEffectiveTaskState(task, snapshot.tasks, roster).kind])
-  )
-  const blockedTaskKeys = new Set<string>()
-  for (const task of snapshot.tasks) {
-    if (resolvedTaskKind.get(task.id) === 'blocked') blockedTaskKeys.add(task.id)
-  }
-  for (const post of posts) {
-    if (post.kind !== 'inbox') continue
-    const isBlockedPost = /^(escalation)$/i.test(post.type) ||
-      /^(fail|failed|blocked|rejected)$/i.test(post.outcome ?? '')
-    if (!isBlockedPost) continue
-    const taskKind = post.taskId ? resolvedTaskKind.get(post.taskId) : undefined
-    if (taskKind === 'superseded' || taskKind === 'archived-failed') continue
-    if (post.taskId) blockedTaskKeys.add(post.taskId)
-    if (post.dispatchId) blockedTaskKeys.add(post.dispatchId)
-  }
-  if (blockedTaskKeys.size > 0) {
-    const oldestFirst = [...posts].reverse()
-    for (const key of blockedTaskKeys) {
-      const candidates = oldestFirst.filter((p) => p.kind === 'inbox' && (p.taskId === key || p.dispatchId === key))
-      const original = candidates.find((p) => /^(dispatch|assignment|worker_start)/i.test(p.type)) ?? candidates[0]
-      if (original) selectedIds.add(original.id)
-    }
-  }
-
-  const latestReviewBySlice = new Set<string>()
-  const circuitTriggerBySlice = new Set<string>()
-  for (const post of posts) {
-    if (post.kind !== 'review' && post.kind !== 'unlock') continue
-    const sliceKey = post.sliceKey ?? '__default__'
-    if (!latestReviewBySlice.has(sliceKey)) {
-      latestReviewBySlice.add(sliceKey)
-      selectedIds.add(post.id)
-    }
-    const isCircuitTrigger = post.kind === 'review' &&
-      post.round !== null && post.round >= CIRCUIT_LIMIT &&
-      (post.type.toUpperCase() === 'REJECTED' || post.outcome?.toUpperCase() === 'FAIL')
-    if (isCircuitTrigger && !circuitTriggerBySlice.has(sliceKey)) {
-      circuitTriggerBySlice.add(sliceKey)
-      selectedIds.add(post.id)
-    }
-  }
-
+  const canonicalThreads = buildBoardThreads(snapshot, allPosts, roster)
+  const dispatchGroups = buildDispatchGroups(snapshot)
   const situation = pickPrimarySituation(snapshot)
-  if (situation.postId) selectedIds.add(situation.postId)
+  const effectiveTaskKind = new Map(
+    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster).kind])
+  )
 
-  return posts.filter((p) => selectedIds.has(p.id)).slice(0, limit)
+  const priorTaskIdsGlobal = new Set<string>()
+  for (const group of dispatchGroups) {
+    for (const prior of group.priorAttempts) priorTaskIdsGlobal.add(prior.task.id)
+  }
+  for (const [taskId, kind] of effectiveTaskKind) {
+    if (kind === 'superseded') priorTaskIdsGlobal.add(taskId)
+  }
+
+  type ScoredThread = {
+    thread: BoardThread
+    priority: number
+    keptIds: Set<string>
+    foldedPriorAttempts: number
+    latestAt: number
+    latestSequence: number
+  }
+
+  const scoredThreads: ScoredThread[] = []
+
+  for (const thread of canonicalThreads) {
+    if (thread.key.startsWith('singleton:')) {
+      const single = thread.nodes[0]?.post
+      if (!single) continue
+      const isBroadcast = single.kind === 'inbox' && isBroadcastHandle(single.to)
+      const isPlainChat = single.kind === 'inbox' && /^(message|reply)$/i.test(single.type)
+      const keepSingle = single.id === situation.postId ||
+        single.kind === 'review' ||
+        single.kind === 'unlock' ||
+        (!isBroadcast && !isPlainChat && /^(handoff|question|ask|escalation|worker_done)$/i.test(single.type))
+      if (!keepSingle) continue
+      const isBlockedSingle = single.kind === 'inbox' &&
+        (/^(escalation)$/i.test(single.type) ||
+          (/^handoff$/i.test(single.type) && isHandoffWithPrefix(single, /^\[ci-blocked\]/i)) ||
+          thread.openQuestionIds.includes(single.id))
+      scoredThreads.push({
+        thread,
+        priority: isBlockedSingle ? 0 : 2,
+        keptIds: new Set([single.id]),
+        foldedPriorAttempts: 0,
+        latestAt: single.at,
+        latestSequence: single.sequence ?? -1
+      })
+      continue
+    }
+
+    const nodes = thread.nodes
+    const nodeById = new Map(nodes.map((n) => [n.post.id, n]))
+    const openQSet = new Set(thread.openQuestionIds)
+    const threadTaskIds = new Set(nodes.map((n) => n.post.taskId).filter((id): id is string => Boolean(id)))
+    const threadGroups = dispatchGroups.filter((g) =>
+      (thread.sliceKey !== null && g.sliceKey === thread.sliceKey) ||
+      g.taskIds.some((id) => threadTaskIds.has(id))
+    )
+
+    const ownedSlice = thread.slice
+    const ownedJudgment = ownedSlice ? resolveSliceReviewJudgment(ownedSlice) : null
+    const ownedSliceBlocked = Boolean(
+      ownedSlice && (
+        isSliceCircuitOpen(ownedSlice) ||
+        ownedJudgment?.kind === 'settled-fail' ||
+        ownedJudgment?.kind === 'unsettled-fail' ||
+        ownedSlice.verify === 'fail' ||
+        ownedSlice.verify === 'invalid'
+      )
+    )
+    const handoffPosts = nodes
+      .map((n) => n.post)
+      .filter((p) => p.kind === 'inbox' && /^handoff$/i.test(p.type))
+      .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
+    const latestHandoff = handoffPosts.at(-1) ?? null
+    const latestHandoffBlocked = Boolean(latestHandoff && isHandoffWithPrefix(latestHandoff, /^\[ci-blocked\]/i))
+
+    const isPriorPost = (p: BoardPost): boolean => Boolean(p.taskId && priorTaskIdsGlobal.has(p.taskId))
+
+    const hasCurrentAttemptBlocker = nodes.some(({ post }) => {
+      if (post.kind !== 'inbox' || isPriorPost(post)) return false
+      const tKind = post.taskId ? effectiveTaskKind.get(post.taskId) : undefined
+      if (tKind === 'superseded' || tKind === 'archived-failed' || tKind === 'reported' || tKind === 'cancelled') {
+        return false
+      }
+      if (/^escalation$/i.test(post.type)) return true
+      if (/^worker_done$/i.test(post.type) && /^(fail|failed|blocked|rejected)$/i.test(post.outcome ?? '')) {
+        return true
+      }
+      return false
+    })
+
+    const isBlocked = Boolean(
+      ownedSliceBlocked ||
+      threadGroups.some((g) => g.badge.palette === 'circuit' || g.badge.palette === 'danger') ||
+      thread.openQuestionIds.length > 0 ||
+      hasCurrentAttemptBlocker ||
+      latestHandoffBlocked
+    )
+
+    const isActive = !isBlocked && Boolean(
+      threadGroups.some((g) => g.badge.palette === 'active' || g.executionBadge.palette === 'active') ||
+      (ownedSlice && (ownedJudgment?.kind === 'in-progress' || sliceStatus(ownedSlice).tone === 'active')) ||
+      (thread.sliceKey !== null && roster.some((m) => !m.retired && m.slice === thread.sliceKey && m.state === 'working'))
+    )
+
+    const priority = isBlocked ? 0 : isActive ? 1 : 2
+
+    const settledRoundsBySlice = new Map<string, { rounds: Set<number>; maxRound: number; maxAt: number }>()
+    for (const { post } of nodes) {
+      if (!isSettledReviewPost(post)) continue
+      const sk = post.sliceKey ?? '__default__'
+      let entry = settledRoundsBySlice.get(sk)
+      if (!entry) {
+        entry = { rounds: new Set(), maxRound: -1, maxAt: -Infinity }
+        settledRoundsBySlice.set(sk, entry)
+      }
+      if (post.round !== null) {
+        entry.rounds.add(post.round)
+        if (post.round > entry.maxRound) entry.maxRound = post.round
+      }
+      if (post.at > entry.maxAt) entry.maxAt = post.at
+    }
+
+    const isPrunedStarted = (post: BoardPost): boolean => {
+      if (post.kind !== 'review' || post.type.trim().toUpperCase() !== 'STARTED') return false
+      const sk = post.sliceKey ?? '__default__'
+      const settled = settledRoundsBySlice.get(sk)
+      if (!settled) return false
+      if (post.round !== null && (settled.rounds.has(post.round) || settled.maxRound >= post.round)) return true
+      return settled.maxAt >= post.at
+    }
+
+    const keptIds = new Set<string>()
+    const protectedIds = new Set<string>()
+    const prunedPriorTasks = new Set<string>()
+
+    const keep = (id: string, isProtected = false) => {
+      keptIds.add(id)
+      if (isProtected) protectedIds.add(id)
+    }
+
+    for (const { post } of nodes) {
+      if (openQSet.has(post.id)) keep(post.id, true)
+    }
+
+    for (const node of nodes) {
+      const { post } = node
+      if (post.kind !== 'inbox') continue
+      if (!isBlocked && isPriorPost(post)) {
+        if (/^(dispatch|assignment|worker_start|worker_done|escalation)$/i.test(post.type) && post.taskId) {
+          prunedPriorTasks.add(post.taskId)
+        }
+        continue
+      }
+      if (/^(question|ask)$/i.test(post.type)) {
+        const replies = nodes.filter((n) => n.parentId === post.id && /^reply$/i.test(n.post.type))
+        if (replies.length > 0) {
+          keep(post.id, false)
+          for (const r of replies) keep(r.post.id, false)
+        }
+      }
+    }
+
+    const inboxNodes = nodes.filter(({ post }) => post.kind === 'inbox')
+    const currentInbox = isBlocked ? inboxNodes : inboxNodes.filter(({ post }) => !isPriorPost(post))
+    const canonicalRootNode = nodes.find((n) => n.depth === 0) ?? null
+    const rootWasPrunedPrior = Boolean(canonicalRootNode && !isBlocked && isPriorPost(canonicalRootNode.post))
+    const promotedRootId = rootWasPrunedPrior
+      ? [...currentInbox]
+          .map((n) => n.post)
+          .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
+          .find((p) => isMainHandle(p.from) && /^(dispatch|assignment|worker_start)/i.test(p.type))?.id ?? null
+      : null
+    const byTaskScope = new Map<string, BoardPost[]>()
+    for (const { post } of currentInbox) {
+      const scopeKey = post.taskId ?? post.dispatchId ?? '__thread__'
+      const list = byTaskScope.get(scopeKey)
+      if (list) list.push(post)
+      else byTaskScope.set(scopeKey, [post])
+    }
+    for (const scopePosts of byTaskScope.values()) {
+      const chronological = [...scopePosts].sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
+      const initiator = chronological.find((p) => /^(dispatch|assignment|worker_start)/i.test(p.type))
+      if (initiator) {
+        const isRootNode = nodeById.get(initiator.id)?.depth === 0 || initiator.id === promotedRootId
+        keep(initiator.id, isRootNode)
+      }
+      const donePosts = chronological.filter((p) => /^worker_done$/i.test(p.type))
+      const latestDone = donePosts.at(-1)
+      if (latestDone) keep(latestDone.id, true)
+      if (isBlocked) {
+        for (const p of chronological) {
+          if (/^escalation$/i.test(p.type)) keep(p.id, false)
+          if (/^worker_done$/i.test(p.type) && /^(fail|failed|blocked|rejected)$/i.test(p.outcome ?? '')) {
+            keep(p.id, false)
+          }
+        }
+      }
+    }
+
+    const reviewsBySlice = new Map<string, BoardPost[]>()
+    for (const { post } of nodes) {
+      if (post.kind !== 'review' && post.kind !== 'unlock') continue
+      if (isPrunedStarted(post)) continue
+      const sk = post.sliceKey ?? '__default__'
+      const list = reviewsBySlice.get(sk)
+      if (list) list.push(post)
+      else reviewsBySlice.set(sk, [post])
+    }
+    for (const slicePosts of reviewsBySlice.values()) {
+      const chronological = [...slicePosts].sort(
+        (a, b) => a.at - b.at || (a.round ?? -1) - (b.round ?? -1) || a.id.localeCompare(b.id)
+      )
+      const latestRev = chronological.at(-1)
+      if (latestRev) keep(latestRev.id, true)
+
+      const unlocks = chronological.filter(isUnlockPost)
+      if (unlocks.length > 0) {
+        const latestUnlock = unlocks.at(-1)!
+        const unlockIdx = chronological.indexOf(latestUnlock)
+        keep(latestUnlock.id, true)
+        const triggerBefore = [...chronological.slice(0, unlockIdx)].reverse().find(isCircuitTriggerPost) ??
+          [...chronological.slice(0, unlockIdx)].reverse().find(
+            (p) => p.kind === 'review' && (p.type.trim().toUpperCase() === 'REJECTED' || p.outcome?.trim().toUpperCase() === 'FAIL')
+          )
+        if (triggerBefore) keep(triggerBefore.id, true)
+        const latestAfterUnlock = [...chronological.slice(unlockIdx + 1)].reverse().find((p) => p.kind === 'review')
+        if (latestAfterUnlock) keep(latestAfterUnlock.id, true)
+      } else {
+        const latestTrigger = [...chronological].reverse().find(isCircuitTriggerPost)
+        if (latestTrigger) keep(latestTrigger.id, true)
+      }
+
+      if (isBlocked) {
+        const failedReviews = chronological.filter(
+          (p) => p.kind === 'review' && (p.type.trim().toUpperCase() === 'REJECTED' || p.outcome?.trim().toUpperCase() === 'FAIL')
+        )
+        for (const failPost of failedReviews.slice(-CIRCUIT_LIMIT)) {
+          keep(failPost.id, false)
+        }
+      }
+    }
+
+    if (latestHandoff) keep(latestHandoff.id, true)
+    const latestReadyHandoff = [...handoffPosts].reverse().find((p) => isHandoffWithPrefix(p, /^\[ready\]/i))
+    if (latestReadyHandoff) keep(latestReadyHandoff.id, true)
+    const latestBlockedHandoff = [...handoffPosts].reverse().find((p) => isHandoffWithPrefix(p, /^\[ci-blocked\]/i))
+    if (latestBlockedHandoff) keep(latestBlockedHandoff.id, true)
+
+    if (situation.postId && nodeById.has(situation.postId)) {
+      keep(situation.postId, true)
+    }
+
+    for (const id of [...keptIds]) {
+      let cur = nodeById.get(id)
+      while (cur && cur.parentId) {
+        const parent = nodeById.get(cur.parentId)
+        if (!parent) break
+        if (!isBlocked && isPriorPost(parent.post)) break
+        if (isPrunedStarted(parent.post)) break
+        keptIds.add(parent.post.id)
+        if (parent.depth === 0) protectedIds.add(parent.post.id)
+        cur = parent
+      }
+    }
+
+    const cap = isBlocked ? BLOCKED_THREAD_NODE_CAP : HEALTHY_THREAD_NODE_CAP
+    if (keptIds.size > cap) {
+      const unprotected = nodes
+        .filter((n) => keptIds.has(n.post.id) && !protectedIds.has(n.post.id))
+        .sort((a, b) => a.post.at - b.post.at || (a.post.sequence ?? 0) - (b.post.sequence ?? 0))
+
+      const hasKeptProtectedDescendant = (id: string): boolean => {
+        for (const n of nodes) {
+          if (n.parentId === id && keptIds.has(n.post.id)) {
+            if (protectedIds.has(n.post.id) || hasKeptProtectedDescendant(n.post.id)) return true
+          }
+        }
+        return false
+      }
+
+      const dropWithUnprotectedChildren = (id: string) => {
+        if (!keptIds.has(id) || protectedIds.has(id)) return
+        if (hasKeptProtectedDescendant(id)) return
+        for (const n of nodes) {
+          if (n.parentId === id && keptIds.has(n.post.id)) {
+            dropWithUnprotectedChildren(n.post.id)
+          }
+        }
+        keptIds.delete(id)
+      }
+
+      for (const candidate of unprotected) {
+        if (keptIds.size <= cap) break
+        if (!keptIds.has(candidate.post.id)) continue
+        dropWithUnprotectedChildren(candidate.post.id)
+      }
+    }
+
+    if (keptIds.size === 0) continue
+
+    const keptList = nodes.filter((n) => keptIds.has(n.post.id)).map((n) => n.post)
+    const keptLatestAt = keptList.reduce((max, p) => Math.max(max, p.at), -Infinity)
+    const keptLatestSeq = keptList.reduce((max, p) => Math.max(max, p.sequence ?? -1), -1)
+
+    scoredThreads.push({
+      thread,
+      priority,
+      keptIds,
+      foldedPriorAttempts: isBlocked ? 0 : prunedPriorTasks.size,
+      latestAt: keptLatestAt,
+      latestSequence: keptLatestSeq
+    })
+  }
+
+  scoredThreads.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      b.latestAt - a.latestAt ||
+      b.latestSequence - a.latestSequence ||
+      a.thread.key.localeCompare(b.thread.key)
+  )
+
+  const shown = scoredThreads.slice(0, KEY_THREAD_LIMIT)
+  const hidden = scoredThreads.slice(KEY_THREAD_LIMIT)
+  const shownPostIds = new Set<string>()
+  const foldedByThreadKey = new Map<string, number>()
+  const priorityByThreadKey = new Map<string, number>()
+
+  for (const item of shown) {
+    for (const id of item.keptIds) shownPostIds.add(id)
+    if (item.foldedPriorAttempts > 0) foldedByThreadKey.set(item.thread.key, item.foldedPriorAttempts)
+    priorityByThreadKey.set(item.thread.key, item.priority)
+  }
+
+  const keptPosts = allPosts.filter((p) => shownPostIds.has(p.id))
+  const rebuiltThreads = buildBoardThreads(snapshot, keptPosts, roster).map((t) => ({
+    ...t,
+    foldedPriorAttempts: foldedByThreadKey.get(t.key) ?? 0
+  }))
+  rebuiltThreads.sort(
+    (a, b) =>
+      (priorityByThreadKey.get(a.key) ?? 2) - (priorityByThreadKey.get(b.key) ?? 2) ||
+      b.latestAt - a.latestAt ||
+      b.latestSequence - a.latestSequence ||
+      a.key.localeCompare(b.key)
+  )
+
+  return {
+    posts: keptPosts,
+    threads: rebuiltThreads,
+    foldedByThreadKey,
+    priorityByThreadKey,
+    hiddenThreadCount: hidden.length,
+    hiddenCompletedCount: hidden.filter((item) => item.priority === 2).length
+  }
+}
+
+export function pickKeyHandoffs(snapshot: Snapshot, limit?: number): BoardPost[] {
+  const plan = buildKeyHandoffPlan(snapshot)
+  if (limit === undefined) return plan.posts
+  return limit <= 0 ? [] : plan.posts.slice(0, limit)
 }
 
 export function nextStepSuggestion(slice: Slice): string {
@@ -1848,7 +3076,10 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         currentAssessment: slice.crossReview,
         tamperKind: post.tamperKind,
         unlock: post.unlock,
-        unlockLimit: slice.unlockLimit
+        unlockLimit: slice.unlockLimit,
+        isLiveOpenRound: post.kind === 'review' && post.type.trim().toUpperCase() === 'STARTED'
+          ? isLiveOpenStartedReview(snapshot, slice, post)
+          : undefined
       })
     }))
   }

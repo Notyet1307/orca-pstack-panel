@@ -5,11 +5,15 @@ import type { SwarmSurfaceId } from './views/surface.ts'
 
 export {
   assessmentTone,
+  buildBoardThreads,
+  buildDispatchGroups,
+  buildKeyHandoffPlan,
   clipPathLine,
   describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
   formatClock,
+  formatDispatchHeaderCounter,
   formatEngineModel,
   formatHandleLabel,
   formatOutcome,
@@ -24,6 +28,7 @@ export {
   memberStatusBadge,
   newestBoard,
   nextStepSuggestion,
+  paletteToSemanticTone,
   pickKeyHandoffs,
   pickPrimarySituation,
   postMatchesMemberFilter,
@@ -48,7 +53,15 @@ export {
 } from './views/format.ts'
 export type {
   BadgePalette,
+  BoardThread,
+  BoardThreadDepth,
+  BoardThreadNode,
+  DispatchBadge,
+  DispatchGroup,
+  DispatchPriorAttempt,
+  KeyHandoffPlan,
   MemberStatusTone,
+  PostActionContext,
   PrimarySituation,
   ReviewStateDescription,
   ReviewStateInput,
@@ -61,8 +74,6 @@ export type {
   TaskStateBadge,
   TaskStateKind
 } from './views/format.ts'
-export { buildBoardThreads } from './views/board.ts'
-export type { BoardThread, BoardThreadDepth, BoardThreadNode } from './views/board.ts'
 export { buildCausalChain, buildProgressLedger } from './views/progress.ts'
 export type { CausalChainItem, CausalChainKind, ProgressItem, ProgressLedger, ProgressTier } from './views/progress.ts'
 
