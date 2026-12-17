@@ -2701,6 +2701,87 @@ test('buildBoardThreads attaches interleaved Q&A replies to their matching paren
   )
 })
 
+test('filtering hidden parent questions and independent coordinator messages never misattach replies in board tree', () => {
+  const base = Date.UTC(2026, 11, 16, 13, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const workSlice = mkSlice({ key: 's-work', label: 'issue-18', head: '12345678', tier: 'L2', stage: 2 })
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: null, state: 'waiting' as const, since: base, retired: false, jump: null },
+    { key: 'm-impl', slice: 's-work', label: 'issue-18', role: 'implementer' as const, engine: 'antigravity', model: null, state: 'working' as const, since: base, retired: false, jump: null },
+    { key: 'm-rev', slice: 's-work', label: 'codex-rev', role: 'reviewer' as const, engine: 'codex', model: null, state: 'working' as const, since: base, retired: false, jump: null }
+  ]
+
+  const searchBoard: BoardPost[] = [
+    { ...postFields, id: 's-q1', sequence: 1, at: base + 1_000, type: 'question', subject: '验证提问', body: '是否需要补验证？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 's-q2', sequence: 2, at: base + 2_000, type: 'question', subject: '审查范围', body: '审查范围？', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 's-r2', sequence: 3, at: base + 3_000, type: 'reply', subject: '回复审查', body: '请审查验证脚本', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 's-r1', sequence: 4, at: base + 4_000, type: 'reply', subject: '回复执行', body: '需要', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null }
+  ]
+  const searchSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 5_000,
+    slices: [mainSlice, workSlice],
+    roster,
+    threads: [
+      { id: 'th-1', subject: '验证提问', posts: ['s-q1', 's-r1'] },
+      { id: 'th-2', subject: '审查范围', posts: ['s-q2', 's-r2'] }
+    ],
+    board: searchBoard
+  }
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(searchSnap, { boardHandoffMode: 'all', boardQuery: '验证' })
+    renderBoard(ctx)
+    const nodes = walk(ctx.contentEl as unknown as StubDomNode)
+    const items = nodes.filter((n) => n.className === 'board-tree-item')
+    const sublists = nodes.filter((n) => n.className === 'board-tree-sublist')
+    assert.equal(items.length, 2, 'filtered reply whose parent question is hidden must promote to its own level-1 item')
+    assert.equal(sublists.length, 0, 'filtered reply must NOT be nested under an unrelated question')
+    assert.deepEqual(
+      items.map((item) => walk(item).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth])),
+      [[['s-q1', '1']], [['s-r2', '1']]]
+    )
+  })
+
+  const indepBoard: BoardPost[] = [
+    { ...postFields, id: 'i-q1', sequence: 1, at: base + 1_000, type: 'question', subject: '执行提问', body: '边界怎么定？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'i-msg-rev', sequence: 2, at: base + 2_000, type: 'message', subject: '同步终审', body: '请先阅读规范', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 'i-msg-impl', sequence: 3, at: base + 2_500, type: 'message', subject: '常规同步', body: '已同步上游分支', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'i-r1', sequence: 4, at: base + 3_000, type: 'reply', subject: '回答执行', body: '只改视图层', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null }
+  ]
+  for (const threads of [
+    [{ id: 'th-q1', subject: '执行提问', posts: ['i-q1', 'i-r1'] }],
+    []
+  ]) {
+    const indepSnap: Snapshot = {
+      ...searchSnap,
+      threads,
+      board: indepBoard
+    }
+    const built = buildBoardThreads(indepSnap, indepBoard, roster)
+    assert.equal(built.length, 1)
+    assert.deepEqual(
+      built[0]!.nodes.map((n) => [n.post.id, n.depth]),
+      [['i-q1', 1], ['i-r1', 2], ['i-msg-rev', 1], ['i-msg-impl', 1]],
+      'independent coordinator messages must stay level-1 while explicit reply nests under its parent question'
+    )
+  }
+
+  const reworkBoard: BoardPost[] = [
+    { ...postFields, id: 'f-r1', kind: 'review', sequence: null, round: 1, sliceKey: 's-work', head: '1111aaaa', at: base + 1_000, type: 'REJECTED', subject: '终审 R1', body: 'FAIL', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+    { ...postFields, id: 'f-fix', sequence: 5, at: base + 2_000, type: 'worker_done', subject: '修复提交', body: '已完成验证修复', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: 'succeeded' }
+  ]
+  const reworkSnap: Snapshot = { ...searchSnap, threads: [], board: reworkBoard }
+  const filteredRework = buildBoardThreads(reworkSnap, [reworkBoard[1]!], roster)
+  assert.deepEqual(
+    filteredRework[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['f-fix', 1]],
+    'rework post whose failed review parent is hidden must promote to level 1'
+  )
+})
+
 test('buildBoardThreads constructs 3-level causal handoff trees, synthetic trunks, and chronological ordering', () => {
   const base = Date.UTC(2026, 11, 16, 10, 0, 0)
   const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })

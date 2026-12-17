@@ -141,37 +141,78 @@ type ThreadBranch = {
   children: BoardPost[]
 }
 
+function isBroadcastHandle(raw: string): boolean {
+  const lower = raw.trim().toLowerCase()
+  return lower === '@all' || lower === '@project' || lower === '@broadcast'
+}
+
+function isCompatibleQuestionBranch(
+  post: BoardPost,
+  postThreadId: string | null,
+  branch: ThreadBranch
+): boolean {
+  const targetHandle = post.to.trim().toLowerCase()
+  if (isBroadcastHandle(targetHandle)) return false
+  if (postThreadId !== null && branch.sourceThreadId !== null && postThreadId !== branch.sourceThreadId) {
+    return false
+  }
+  if (post.recipient !== null && branch.askerMember !== null && post.recipient !== branch.askerMember) {
+    return false
+  }
+  if ((post.recipient === null || branch.askerMember === null) && targetHandle && branch.askerHandle && targetHandle !== branch.askerHandle) {
+    return false
+  }
+  return true
+}
+
 function matchReplyQuestionBranch(
   post: BoardPost,
   postThreadId: string | null,
   branches: readonly ThreadBranch[],
   openQuestions: readonly ThreadBranch[]
 ): ThreadBranch | null {
+  if (!/^(reply)$/i.test(post.type)) return null
   const targetHandle = post.to.trim().toLowerCase()
-  const matchesAsker = (branch: ThreadBranch): boolean =>
-    Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember) ||
-    (Boolean(targetHandle) && targetHandle === branch.askerHandle)
+  if (isBroadcastHandle(targetHandle)) return null
 
-  if (postThreadId) {
-    const openInThread = openQuestions.filter((b) => b.sourceThreadId === postThreadId)
-    if (openInThread.length === 1) return openInThread[0]!
-    if (openInThread.length > 1) {
-      return openInThread.find(matchesAsker) ?? openInThread[0]!
-    }
-    const repliedInThread = branches.filter((b) => b.kind === 'question' && b.sourceThreadId === postThreadId)
-    if (repliedInThread.length === 1 && /^(reply)$/i.test(post.type)) {
-      return repliedInThread[0]!
-    }
-    if (repliedInThread.length > 1 && /^(reply)$/i.test(post.type)) {
-      const exact = repliedInThread.find(matchesAsker)
-      if (exact) return exact
-    }
+  const matchesRecipient = (branch: ThreadBranch): boolean =>
+    Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember)
+  const matchesHandle = (branch: ThreadBranch): boolean =>
+    Boolean(targetHandle) && targetHandle === branch.askerHandle
+  const pickBest = (candidates: readonly ThreadBranch[]): ThreadBranch | null =>
+    candidates.find(matchesRecipient) ?? candidates.find(matchesHandle) ?? candidates[0] ?? null
+
+  if (postThreadId !== null) {
+    const openInThread = openQuestions.filter(
+      (b) => b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+    )
+    if (openInThread.length > 0) return pickBest(openInThread)
+
+    const repliedInThread = branches.filter(
+      (b) => b.kind === 'question' && b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+    )
+    if (repliedInThread.length > 0) return pickBest(repliedInThread)
   }
 
-  if (openQuestions.length > 0) {
-    return openQuestions.find(matchesAsker) ?? openQuestions[0]!
-  }
-  return null
+  const compatibleOpen = openQuestions.filter((b) => isCompatibleQuestionBranch(post, postThreadId, b))
+  return compatibleOpen.find(matchesRecipient) ?? compatibleOpen.find(matchesHandle) ?? null
+}
+
+function resolveGroupInfo(
+  post: BoardPost,
+  sliceByKey: Map<string, Slice>,
+  rosterByKey: Map<string, RosterMember>,
+  taskById: Map<string, SwarmTask>
+): { key: string; sliceKey: string | null } {
+  const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
+  const key = childSliceKey
+    ? `slice:${childSliceKey}`
+    : post.taskId
+      ? `task:${post.taskId}`
+      : post.dispatchId
+        ? `dispatch:${post.dispatchId}`
+        : `singleton:${post.id}`
+  return { key, sliceKey: childSliceKey }
 }
 
 export function buildBoardThreads(
@@ -190,54 +231,61 @@ export function buildBoardThreads(
     }
   }
 
-  const groups = new Map<string, { sliceKey: string | null; posts: BoardPost[] }>()
-  for (const post of posts) {
-    const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
-    const key = childSliceKey
-      ? `slice:${childSliceKey}`
-      : post.taskId
-        ? `task:${post.taskId}`
-        : post.dispatchId
-          ? `dispatch:${post.dispatchId}`
-          : `singleton:${post.id}`
-    const existing = groups.get(key)
-    if (existing) existing.posts.push(post)
-    else groups.set(key, { sliceKey: childSliceKey, posts: [post] })
+  const visibleIds = new Set(posts.map((p) => p.id))
+  const fullPostsById = new Map<string, BoardPost>()
+  for (const post of snapshot.board) fullPostsById.set(post.id, post)
+  for (const post of posts) fullPostsById.set(post.id, post)
+
+  const groups = new Map<string, { sliceKey: string | null; fullPosts: BoardPost[]; visiblePosts: BoardPost[] }>()
+  for (const post of fullPostsById.values()) {
+    const { key, sliceKey } = resolveGroupInfo(post, sliceByKey, rosterByKey, taskById)
+    let group = groups.get(key)
+    if (!group) {
+      group = { sliceKey, fullPosts: [], visiblePosts: [] }
+      groups.set(key, group)
+    }
+    group.fullPosts.push(post)
+    if (visibleIds.has(post.id)) group.visiblePosts.push(post)
   }
 
   const threads: BoardThread[] = []
   for (const [key, group] of groups) {
-    const sorted = [...group.posts].sort(
+    if (!group.visiblePosts.length) continue
+    const fullSorted = [...group.fullPosts].sort(
       (a, b) =>
         a.at - b.at ||
         (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
         a.id.localeCompare(b.id)
     )
-    const latestAt = sorted.reduce((max, post) => Math.max(max, post.at), -Infinity)
-    const latestSequence = sorted.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
+    const latestAt = group.visiblePosts.reduce((max, post) => Math.max(max, post.at), -Infinity)
+    const latestSequence = group.visiblePosts.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
     const slice = group.sliceKey ? sliceByKey.get(group.sliceKey) ?? null : null
-    const taskId = sorted.find((p) => p.taskId)?.taskId ?? null
+    const taskId = group.visiblePosts.find((p) => p.taskId)?.taskId ?? fullSorted.find((p) => p.taskId)?.taskId ?? null
     const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
 
     const nodes: BoardThreadNode[] = []
-    let hasSyntheticTrunk = false
-    let childPosts: BoardPost[] = []
-
     if (key.startsWith('singleton:')) {
-      nodes.push({ post: sorted[0]!, depth: 0 })
-    } else {
-      const first = sorted[0]!
-      const isRootInitiator = isMainHandle(first.from) &&
-        first.kind === 'inbox' &&
-        /^(dispatch|assignment|worker_start|handoff|message)/i.test(first.type)
-      if (isRootInitiator) {
-        nodes.push({ post: first, depth: 0 })
-        childPosts = sorted.slice(1)
-      } else {
-        hasSyntheticTrunk = true
-        childPosts = sorted
-      }
+      nodes.push({ post: group.visiblePosts[0]!, depth: 0 })
+      threads.push({
+        key,
+        sliceKey: group.sliceKey,
+        slice,
+        taskId,
+        taskTitle,
+        hasSyntheticTrunk: false,
+        latestAt,
+        latestSequence,
+        nodes
+      })
+      continue
     }
+
+    const first = fullSorted[0]!
+    const isRootInitiator = isMainHandle(first.from) &&
+      first.kind === 'inbox' &&
+      /^(dispatch|assignment|worker_start|handoff|message)/i.test(first.type)
+    const canonicalRoot = isRootInitiator ? first : null
+    const canonicalBody = isRootInitiator ? fullSorted.slice(1) : fullSorted
 
     const branches: ThreadBranch[] = []
     const openQuestions: ThreadBranch[] = []
@@ -256,7 +304,7 @@ export function buildBoardThreads(
       return branch
     }
 
-    for (const post of childPosts) {
+    for (const post of canonicalBody) {
       if (post.kind === 'review') {
         const desc = describeBoardReviewPost(snapshot, post)
         const failedOrVoid = Boolean(
@@ -303,10 +351,24 @@ export function buildBoardThreads(
       }
     }
 
+    const hasVisibleRoot = Boolean(canonicalRoot && visibleIds.has(canonicalRoot.id))
+    const hasSyntheticTrunk = !hasVisibleRoot
+    if (hasVisibleRoot && canonicalRoot) {
+      nodes.push({ post: canonicalRoot, depth: 0 })
+    }
+
     for (const branch of branches) {
-      nodes.push({ post: branch.parent, depth: 1 })
-      for (const child of branch.children) {
-        nodes.push({ post: child, depth: 2 })
+      const parentVisible = visibleIds.has(branch.parent.id)
+      const visibleChildren = branch.children.filter((child) => visibleIds.has(child.id))
+      if (parentVisible) {
+        nodes.push({ post: branch.parent, depth: 1 })
+        for (const child of visibleChildren) {
+          nodes.push({ post: child, depth: 2 })
+        }
+      } else {
+        for (const child of visibleChildren) {
+          nodes.push({ post: child, depth: 1 })
+        }
       }
     }
 
