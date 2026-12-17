@@ -53,6 +53,11 @@ import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
 import { renderSourceNotice } from './views/format.ts'
+import {
+  attachSlidingGlassLens,
+  createGlassButtonGroup,
+  enhanceGlassSearchField
+} from './views/glass.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
 
@@ -650,6 +655,8 @@ class StubDomNode {
   disabled = false
   hidden = false
   open = false
+  tabIndex = 0
+  focused = false
   scrollTop = 0
   scrollHeight = 0
   clientHeight = 0
@@ -657,7 +664,7 @@ class StubDomNode {
   attributes: Record<string, string> = {}
   childNodes: StubDomNode[] = []
   parentNode: StubDomNode | null = null
-  listeners = new Map<string, Array<() => void>>()
+  listeners = new Map<string, Array<(event?: unknown) => void>>()
   private ownText = ''
 
   constructor(tagName: string, text = '') {
@@ -744,12 +751,18 @@ class StubDomNode {
     this.append(...children)
   }
 
-  addEventListener(type: string, fn: () => void) {
+  addEventListener(type: string, fn: (event?: unknown) => void) {
     const list = this.listeners.get(type) ?? []
     list.push(fn)
     this.listeners.set(type, list)
   }
   removeEventListener() {}
+  dispatch(type: string, event?: unknown) {
+    for (const fn of this.listeners.get(type) ?? []) fn(event)
+  }
+  focus() {
+    this.focused = true
+  }
   click() {
     for (const fn of this.listeners.get('click') ?? []) fn()
   }
@@ -2264,4 +2277,203 @@ test('opening post detail from Progress skips swarm.post.detail and fallback not
     assert.match(dialog.textContent, /仅载入已缓存片段/)
     assert.match(dialog.textContent, /已截断的缓存片段…/)
   })
+})
+
+test('Liquid Glass primitives support roving toolbar navigation, reveal items, StubDomNode-safe sliding lens, and search clear control', () => {
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const clicks: string[] = []
+    const group = createGlassButtonGroup({
+      ariaLabel: '工具栏测试',
+      className: 'custom-toolbar',
+      items: [
+        { label: '刷新', iconPath: 'M3 8 H13', reveal: true, onClick: () => clicks.push('refresh') },
+        { label: '禁用项', disabled: true, onClick: () => clicks.push('disabled') },
+        { label: '展开全宽', iconPath: 'M2 2 L14 14', reveal: true, onClick: () => clicks.push('expand') }
+      ]
+    }) as unknown as StubDomNode
+
+    assert.equal(group.attributes.role, 'toolbar')
+    assert.equal(group.attributes['aria-label'], '工具栏测试')
+    assert.equal(group.attributes.focusgroup, 'toolbar wrap')
+    assert.ok(group.className.includes('glass-btn-group') && group.className.includes('custom-toolbar'))
+
+    const seps = group.childNodes.filter((n) => n.className.includes('glass-group-sep'))
+    assert.equal(seps.length, 2)
+    assert.equal(seps[0]!.attributes.role, 'separator')
+    assert.equal(seps[0]!.attributes['aria-orientation'], 'vertical')
+
+    const btns = group.childNodes.filter((n) => n.tagName === 'button')
+    assert.equal(btns.length, 3)
+    assert.ok(btns[0]!.className.includes('glass-group-item') && btns[0]!.className.includes('has-reveal'))
+    const revealNodes = walk(btns[0]!)
+    assert.ok(revealNodes.some((n) => n.tagName === 'svg' && n.attributes['aria-hidden'] === 'true'))
+    assert.ok(revealNodes.some((n) => n.className.includes('glass-reveal-label') && n.textContent === '刷新'))
+    assert.equal(btns[0]!.textContent, '刷新')
+    assert.equal(btns[2]!.textContent, '展开全宽')
+
+    assert.equal(btns[0]!.tabIndex, 0)
+    assert.equal(btns[1]!.tabIndex, -1)
+    assert.equal(btns[2]!.tabIndex, -1)
+
+    let prevented = 0
+    group.dispatch('keydown', { key: 'ArrowRight', target: btns[0], preventDefault: () => { prevented += 1 } })
+    assert.equal(prevented, 1)
+    assert.equal(btns[0]!.tabIndex, -1)
+    assert.equal(btns[2]!.tabIndex, 0, 'ArrowRight must skip disabled item')
+    assert.equal(btns[2]!.focused, true)
+
+    group.dispatch('keydown', { key: 'ArrowRight', target: btns[2], preventDefault: () => { prevented += 1 } })
+    assert.equal(btns[0]!.tabIndex, 0, 'ArrowRight must wrap back to first enabled item')
+
+    group.dispatch('keydown', { key: 'End', target: btns[0], preventDefault: () => { prevented += 1 } })
+    assert.equal(btns[2]!.tabIndex, 0)
+
+    group.dispatch('keydown', { key: 'Home', target: btns[2], preventDefault: () => { prevented += 1 } })
+    assert.equal(btns[0]!.tabIndex, 0)
+
+    group.dispatch('keydown', { key: 'Tab', target: btns[0], preventDefault: () => { prevented += 1 } })
+    assert.equal(prevented, 4, 'Tab must not be intercepted')
+
+    const nested = createGlassButtonGroup({
+      ariaLabel: '子分组',
+      nested: true,
+      separators: false,
+      items: [{ label: '查看交接' }]
+    }) as unknown as StubDomNode
+    assert.equal(nested.attributes.role, 'group')
+    assert.equal(nested.attributes.focusgroup, undefined)
+
+    const stubTrack = new StubDomNode('nav')
+    const stubTab = new StubDomNode('button', '交付进展')
+    stubTrack.append(stubTab)
+    const stubHandle = attachSlidingGlassLens(stubTrack as unknown as HTMLElement, '[role="tab"]')
+    assert.equal(stubTrack.firstChild?.className, 'glass-sliding-lens')
+    assert.equal(stubTrack.firstChild?.attributes['aria-hidden'], 'true')
+    assert.doesNotThrow(() => stubHandle.sync())
+    assert.doesNotThrow(() => stubHandle.disconnect())
+
+    const styles = new Map<string, string>()
+    const measuredTabs = [
+      {
+        selected: true,
+        left: 104,
+        width: 82,
+        getAttribute(name: string) { return name === 'aria-selected' ? String(this.selected) : null },
+        getBoundingClientRect() { return { left: this.left, width: this.width } },
+        offsetLeft: 4,
+        offsetWidth: 82
+      },
+      {
+        selected: false,
+        left: 190,
+        width: 96,
+        getAttribute(name: string) { return name === 'aria-selected' ? String(this.selected) : null },
+        getBoundingClientRect() { return { left: this.left, width: this.width } },
+        offsetLeft: 90,
+        offsetWidth: 96
+      }
+    ]
+    const measuredTrack = new StubDomNode('nav') as StubDomNode & {
+      style: { setProperty: (k: string, v: string) => void }
+      clientLeft: number
+      scrollLeft: number
+      getBoundingClientRect: () => { left: number; width: number }
+      querySelectorAll: () => typeof measuredTabs
+    }
+    measuredTrack.style = { setProperty: (k, v) => { styles.set(k, v) } }
+    measuredTrack.clientLeft = 1
+    measuredTrack.scrollLeft = 0
+    measuredTrack.getBoundingClientRect = () => ({ left: 100, width: 320 })
+    measuredTrack.querySelectorAll = () => measuredTabs
+
+    const measuredHandle = attachSlidingGlassLens(measuredTrack as unknown as HTMLElement, '[role="tab"]')
+    assert.equal(styles.get('--lens-x'), '3.00px')
+    assert.equal(styles.get('--lens-w'), '82.00px')
+    assert.equal(measuredTrack.dataset.lensReady, 'true')
+
+    measuredTabs[0]!.selected = false
+    measuredTabs[1]!.selected = true
+    measuredHandle.sync()
+    assert.equal(styles.get('--lens-x'), '89.00px')
+    assert.equal(styles.get('--lens-w'), '96.00px')
+    measuredHandle.disconnect()
+
+    const searchWrap = new StubDomNode('div')
+    const searchInput = new StubDomNode('input')
+    searchWrap.append(searchInput)
+    let clearedCount = 0
+    const searchHandle = enhanceGlassSearchField(
+      searchWrap as unknown as HTMLElement,
+      searchInput as unknown as HTMLInputElement,
+      () => { clearedCount += 1 }
+    )
+    const clearBtn = searchHandle.clearBtn as unknown as StubDomNode
+    assert.equal(clearBtn.className, 'search-clear-btn')
+    assert.equal(clearBtn.attributes['aria-label'], '清空搜索')
+    assert.equal(clearBtn.hidden, true)
+
+    searchInput.value = '工作树'
+    searchInput.dispatch('input')
+    assert.equal(clearBtn.hidden, false)
+
+    clearBtn.click()
+    assert.equal(searchInput.value, '')
+    assert.equal(clearedCount, 1)
+    assert.equal(clearBtn.hidden, true)
+    assert.equal(searchInput.focused, true)
+  })
+})
+
+test('panel.css defines Liquid Glass tokens with light/dark parity, reduced-motion guards, and forced-colors fallback', async () => {
+  const dir = new URL('.', import.meta.url).pathname
+  const css = await readFile(join(dir, 'panel.css'), 'utf8')
+
+  const parseCustomProps = (block: string): Map<string, string> => {
+    const props = new Map<string, string>()
+    for (const m of block.matchAll(/(--[a-z-]+)\s*:\s*([^;]+);/g)) {
+      props.set(m[1]!, m[2]!.trim())
+    }
+    return props
+  }
+
+  const light = parseCustomProps(css.match(/:root\s*\{([^}]+)\}/)?.[1] ?? '')
+  const mediaDark = parseCustomProps(
+    css.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\.light\)\s*\{([^}]+)\}\s*\}/)?.[1] ?? ''
+  )
+  const classDark = parseCustomProps(css.match(/:root\.dark\s*\{([^}]+)\}/)?.[1] ?? '')
+
+  for (const radiusToken of ['--sw-radius-card', '--sw-radius-inner', '--sw-radius-pill'] as const) {
+    assert.ok(light.has(radiusToken), `light :root must define ${radiusToken}`)
+  }
+
+  const glassTokens = [
+    '--sw-glass-track',
+    '--sw-glass-pill',
+    '--sw-glass-pill-hover',
+    '--sw-glass-pill-active',
+    '--sw-glass-frost',
+    '--sw-glass-rim',
+    '--sw-glass-rim-bottom',
+    '--sw-glass-border',
+    '--sw-glass-shadow',
+    '--sw-glass-shadow-hover',
+    '--sw-card-shadow'
+  ] as const
+
+  for (const token of glassTokens) {
+    assert.ok(light.has(token), `light :root must define ${token}`)
+    assert.ok(mediaDark.has(token), `dark media block must define ${token}`)
+    assert.ok(classDark.has(token), `:root.dark must define ${token}`)
+    assert.equal(mediaDark.get(token), classDark.get(token), `${token} must match across dark media and :root.dark`)
+  }
+
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*no-preference\)/)
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/)
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)/)
+  assert.match(css, /@starting-style/)
+  assert.match(css, /\.search-clear-btn:active:not\(:disabled\)\s*\{[^}]*transform:\s*scale\(/)
+  const tabCountBlock = css.match(/\.tab-count\s*\{([^}]+)\}/)?.[1] ?? ''
+  assert.match(tabCountBlock, /color:\s*var\(--sw-fg-muted\)/, '.tab-count must use --sw-fg-muted for >= 4.5:1 contrast on --sw-glass-track')
+  assert.doesNotMatch(css, /transition:\s*all\b/i, 'panel.css must name explicit transition properties, never transition: all')
 })

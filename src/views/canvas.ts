@@ -12,6 +12,7 @@ import {
   formatSliceStageSummary,
   formatUnlockQuota,
   headerStatus,
+  iconSvg,
   isReadOnlyMainSlice,
   nextStepSuggestion,
   pickPrimarySituation,
@@ -104,9 +105,11 @@ function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<s
 }
 
 function makeDrawerCloseBtn(ctx: SwarmViewContext): HTMLButtonElement {
-  const btn = element('button', '×', 'drawer-close-btn')
+  const btn = element('button', undefined, 'drawer-close-btn')
   btn.type = 'button'
   btn.setAttribute('aria-label', '关闭检查栏')
+  btn.title = '关闭检查栏'
+  btn.append(iconSvg('M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5', 13))
   btn.addEventListener('click', () => ctx.closeInspectorDrawer(true))
   return btn
 }

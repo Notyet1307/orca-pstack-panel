@@ -16,6 +16,7 @@ import {
   headerStatus,
   renderSourceNotice
 } from './format.ts'
+import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import { renderMembers } from './members.ts'
 import { buildProgressLedger, renderProgress } from './progress.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
@@ -66,6 +67,10 @@ export function createPostDetailOpener(deps: {
 export function mountSwarmView(config: SwarmSurfaceConfig) {
   const isSidebar = config.id === 'panel'
   const shellEl = document.querySelector<HTMLElement>('.swarm-shell')
+  const innerEl = document.querySelector<HTMLElement>('.canvas-inner')
+  const headerEl = document.querySelector<HTMLElement>('.canvas-header')
+  const tabsNavEl = document.querySelector<HTMLElement>('.swarm-tabs')
+  const headerActionGroupEl = document.querySelector<HTMLElement>('.header-action-group')
   const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
   const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
@@ -87,6 +92,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   const accept = snapshotOrder()
   let pending = false
+  const tabLens = tabsNavEl ? attachSlidingGlassLens(tabsNavEl, '[role="tab"]') : null
+  const headerToolbar = headerActionGroupEl ? wireGlassToolbarNavigation(headerActionGroupEl) : null
+  const syncHeaderScrolled = () => {
+    if (!headerEl || !innerEl) return
+    headerEl.classList.toggle('is-scrolled', innerEl.scrollTop > 6)
+  }
+  innerEl?.addEventListener('scroll', syncHeaderScrolled, { passive: true })
+  syncHeaderScrolled()
   const postDetail = createPostDetailOpener({
     getRevision: () => ctx.snapshot.revision,
     requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
@@ -112,6 +125,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       button.tabIndex = selected ? 0 : -1
     }
     contentEl.setAttribute('aria-labelledby', `tab-${ctx.ui.tab}`)
+    tabLens?.sync()
   }
 
   function syncSourceNotice() {
@@ -321,6 +335,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (progressCountEl) progressCountEl.textContent = ledger.totalCount ? String(ledger.totalCount) : ''
     if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
     if (membersCountEl) membersCountEl.textContent = String(activeMembers)
+    tabLens?.sync()
+    headerToolbar?.sync()
   }
 
   function redraw(next: Snapshot) {
@@ -522,6 +538,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false
       if (openCanvasBtn) openCanvasBtn.disabled = ctx.snapshot.availability !== 'ready'
+      headerToolbar?.sync()
     }
   }
 

@@ -31,6 +31,8 @@ import {
   visibleSlices
 } from './format.ts'
 import type { SemanticTone } from './format.ts'
+import { createGlassButtonGroup } from './glass.ts'
+import type { GlassButtonGroupItem } from './glass.ts'
 
 export type ProgressTier = 'active' | 'passed' | 'archived'
 
@@ -727,57 +729,73 @@ function renderExpandedCard(
   card.append(renderProofBar(item))
 
   const chainOpen = ctx.expandedProgressChains.has(slice.key)
-  const actions = element('div', undefined, 'progress-card-actions')
+  const actionItems: GlassButtonGroupItem[] = []
 
   if (item.activeJumpMember?.jump) {
     const jumpMember = item.activeJumpMember
-    const jumpBtn = element('button', jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区', 'ghost-btn')
-    jumpBtn.type = 'button'
-    jumpBtn.dataset.action = 'progress-jump'
     const revision = ctx.snapshot.revision
-    jumpBtn.addEventListener('click', async () => {
-      jumpBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
-        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        ctx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        jumpBtn.disabled = false
+    actionItems.push({
+      label: jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区',
+      iconPath: jumpMember.jump === 'terminal'
+        ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
+        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
+      iconSize: 13,
+      className: 'ghost-btn',
+      dataset: { action: 'progress-jump' },
+      onClick: async (_event, btn) => {
+        btn.disabled = true
+        try {
+          const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
+          ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+        } catch {
+          ctx.setStatus('定位失败。终端或工作区不可用。')
+        } finally {
+          btn.disabled = false
+        }
       }
     })
-    actions.append(jumpBtn)
   }
 
-  const chainToggle = element(
-    'button',
-    item.chain.length ? `${item.chain.length} 条推进记录` : '暂无推进记录',
-    `toolbar-btn progress-chain-toggle${chainOpen ? ' is-open' : ''}`
-  )
-  chainToggle.type = 'button'
-  chainToggle.dataset.action = 'toggle-causal-chain'
-  chainToggle.setAttribute('aria-expanded', String(chainOpen))
-  chainToggle.disabled = item.chain.length === 0
-  chainToggle.addEventListener('click', () => {
-    if (ctx.expandedProgressChains.has(slice.key)) ctx.expandedProgressChains.delete(slice.key)
-    else ctx.expandedProgressChains.add(slice.key)
-    onRerender()
+  actionItems.push({
+    label: item.chain.length ? `${item.chain.length} 条推进记录` : '暂无推进记录',
+    iconPath: 'M4.5 3.5 V12.5 M4.5 6 H11.5 M4.5 10 H9.5',
+    iconSize: 13,
+    className: `toolbar-btn progress-chain-toggle${chainOpen ? ' is-open' : ''}`,
+    dataset: { action: 'toggle-causal-chain' },
+    ariaExpanded: chainOpen,
+    disabled: item.chain.length === 0,
+    onClick: () => {
+      if (ctx.expandedProgressChains.has(slice.key)) ctx.expandedProgressChains.delete(slice.key)
+      else ctx.expandedProgressChains.add(slice.key)
+      onRerender()
+    }
   })
-  actions.append(chainToggle)
 
-  const inspectBtn = element('button', '核对证据', 'toolbar-btn')
-  inspectBtn.type = 'button'
-  inspectBtn.dataset.action = 'progress-inspect-evidence'
-  inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(slice.key, inspectBtn))
-  actions.append(inspectBtn)
+  actionItems.push({
+    label: '核对证据',
+    iconPath: 'M8 2.5 L12.5 4.5 V8 C12.5 10.8 10.6 12.8 8 13.5 C5.4 12.8 3.5 10.8 3.5 8 V4.5 Z M6 8 L7.4 9.4 L10.2 6.6',
+    iconSize: 13,
+    className: 'toolbar-btn',
+    dataset: { action: 'progress-inspect-evidence' },
+    onClick: (_event, btn) => ctx.inspectSliceEvidence(slice.key, btn)
+  })
 
   if (slice.reportRef) {
-    const reportBtn = element('button', '打开报告', 'toolbar-btn')
-    reportBtn.type = 'button'
-    reportBtn.dataset.action = 'progress-open-report'
-    reportBtn.addEventListener('click', () => void ctx.openReport(slice.key))
-    actions.append(reportBtn)
+    actionItems.push({
+      label: '打开报告',
+      iconPath: 'M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9.5 2.5 V5 H12 M6.5 8 H10 M6.5 10.5 H9',
+      iconSize: 13,
+      className: 'toolbar-btn',
+      dataset: { action: 'progress-open-report' },
+      onClick: () => void ctx.openReport(slice.key)
+    })
   }
+
+  const actions = createGlassButtonGroup({
+    ariaLabel: '工作树操作',
+    className: 'progress-card-actions',
+    items: actionItems
+  })
 
   card.append(actions)
 
