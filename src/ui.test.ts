@@ -3799,3 +3799,212 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
     assert.equal(walk(filterCard).filter((n) => n.className.includes('live-pulse-dot')).length, 0, 'filtered waiting task banner must not pulse active')
   })
 })
+
+test('round-3 review regressions: lossless companion compaction preserves answered Q&A across 5-event, 6-event, and 8-event rescued lifecycles within <=5 nodes without eviction overshoot', () => {
+  const base = Date.UTC(2026, 11, 17, 15, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const qaSlicePreReady = mkSlice({
+    key: 's-qa6', label: 'issue-20', head: 'abcd1234', verifyHead: 'abcd1234', receiptHead: 'abcd1234',
+    tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass', review: 1, failures: 0, unlocksUsed: 0
+  })
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: null, state: 'waiting' as const, since: base, retired: false, jump: null },
+    { key: 'm-impl', slice: 's-qa6', label: 'issue-20', role: 'implementer' as const, engine: 'codex', model: null, state: 'done' as const, since: base, retired: false, jump: null }
+  ]
+  const tasks = [
+    { id: 't-qa6', title: '常规问答交付', summary: '', state: 'succeeded', members: ['m-impl'], dependsOn: [], at: base + 1_000, completedAt: base + 20_000 }
+  ]
+  const pDispatch: BoardPost = {
+    ...postFields, id: 'qa6-disp', sequence: 1, at: base + 1_000, type: 'dispatch',
+    subject: '派发任务', body: '启动实现', from: '@main', to: '@implementer',
+    member: 'm-main', recipient: 'm-impl', taskId: 't-qa6', dispatchId: 'd-qa6', outcome: null
+  }
+  const pQuestion: BoardPost = {
+    ...postFields, id: 'qa6-q', sequence: 2, at: base + 2_000, type: 'question',
+    subject: '样式确认', body: '保留虚线边框吗？', from: '@implementer', to: '@main',
+    member: 'm-impl', recipient: 'm-main', taskId: 't-qa6', dispatchId: 'd-qa6', outcome: null
+  }
+  const pReply: BoardPost = {
+    ...postFields, id: 'qa6-r', sequence: 3, at: base + 3_000, type: 'reply',
+    subject: '回复样式', body: '请保留虚线边框', from: '@main', to: '@implementer',
+    member: 'm-main', recipient: 'm-impl', taskId: 't-qa6', dispatchId: 'd-qa6', outcome: null
+  }
+  const pR1Pass: BoardPost = {
+    ...postFields, id: 'qa6-r1', kind: 'review', sequence: null, round: 1, sliceKey: 's-qa6', head: 'abcd1234',
+    at: base + 17_000, type: 'VERIFIED', subject: '终审 R1', body: 'PASS',
+    from: '@reviewer', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'PASS'
+  }
+  const pDone: BoardPost = {
+    ...postFields, id: 'qa6-done', sequence: 20, at: base + 20_000, truncated: true, type: 'worker_done',
+    subject: '完成交付', body: '交卷摘要：单测与验单全部通过', from: '@implementer', to: '@main',
+    member: 'm-impl', recipient: 'm-main', taskId: 't-qa6', dispatchId: 'd-qa6', outcome: 'succeeded'
+  }
+  const pReady: BoardPost = {
+    ...postFields, id: 'qa6-ready', sequence: 23, at: base + 23_000, type: 'handoff',
+    subject: 'CI 状态', body: '[ready] CI 全绿可合并', from: '@watch-pr', to: '@main',
+    member: null, recipient: 'm-main', taskId: 't-qa6', dispatchId: 'd-qa6', outcome: null
+  }
+
+  const snap5: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 21_000,
+    slices: [mainSlice, qaSlicePreReady],
+    roster,
+    tasks,
+    threads: [{ id: 'th-qa6', subject: pQuestion.body, posts: [pQuestion.id, pReply.id] }],
+    board: [pDispatch, pQuestion, pReply, pR1Pass, pDone]
+  }
+  const snap6: Snapshot = {
+    ...snap5,
+    at: base + 25_000,
+    slices: [mainSlice, { ...qaSlicePreReady, stage: 5 }],
+    board: [pDispatch, pQuestion, pReply, pR1Pass, pDone, pReady]
+  }
+
+  const plan5 = buildKeyHandoffPlan(snap5)
+  assert.equal(plan5.threads.length, 1)
+  assert.equal(plan5.threads[0]!.hasSyntheticTrunk, false)
+  assert.equal(plan5.threads[0]!.nodes.length, 5)
+  assert.equal(plan5.attachedByPostId.size, 0)
+
+  const plan6 = buildKeyHandoffPlan(snap6)
+  assert.equal(plan6.threads.length, 1)
+  assert.equal(plan6.threads[0]!.hasSyntheticTrunk, false)
+  assert.equal(plan6.threads[0]!.nodes.length, 5)
+  assert.deepEqual(
+    plan6.threads[0]!.nodes.map((n) => n.post.id),
+    ['qa6-disp', 'qa6-q', 'qa6-r1', 'qa6-done', 'qa6-ready']
+  )
+  assert.deepEqual(
+    plan6.attachedByPostId.get('qa6-q')?.map((p) => p.id),
+    ['qa6-r'],
+    '6-event lifecycle must attach reply onto question rather than evicting Q&A'
+  )
+  assert.equal(plan6.posts.length, 6)
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(snap5, { boardHandoffMode: 'key' })
+    renderBoard(ctx)
+    const nodes5 = walk(ctx.contentEl as unknown as StubDomNode)
+    assert.equal(nodes5.filter((n) => n.className.includes('board-thread-trunk')).length, 0)
+    assert.deepEqual(
+      nodes5.filter((n) => n.className.includes('board-post')).map((n) => n.dataset.postId),
+      ['qa6-disp', 'qa6-q', 'qa6-r', 'qa6-r1', 'qa6-done']
+    )
+    const text5 = ctx.contentEl.textContent ?? ''
+    assert.match(text5, /保留虚线边框吗？/)
+    assert.match(text5, /请保留虚线边框/)
+    assert.match(text5, /提问·已答/)
+    assert.match(text5, /回复/)
+    assert.match(text5, /交卷摘要：单测与验单全部通过/)
+
+    ctx.snapshot = { ...snap6, revision: snap5.revision + 1 }
+    renderBoard(ctx)
+    const nodes6 = walk(ctx.contentEl as unknown as StubDomNode)
+    assert.equal(nodes6.filter((n) => n.className.includes('board-thread-trunk')).length, 0)
+    const posts6 = nodes6.filter((n) => n.className.includes('board-post'))
+    assert.equal(posts6.length, 5)
+    assert.deepEqual(
+      posts6.map((n) => n.dataset.postId),
+      ['qa6-disp', 'qa6-q', 'qa6-r1', 'qa6-done', 'qa6-ready']
+    )
+    const qArticle6 = posts6.find((n) => n.dataset.postId === 'qa6-q')!
+    const qPill6 = walk(qArticle6).find((n) => n.className.includes('outcome-pill'))!
+    assert.equal(qPill6.textContent, '提问·已答')
+    const attachedReply6 = walk(qArticle6).find((n) => n.dataset.attachedPostId === 'qa6-r')!
+    assert.ok(attachedReply6, 'reply must render inside .post-attached-list on question post')
+    const replyTag6 = walk(attachedReply6).find((n) => n.className.includes('post-attached-tag'))!
+    assert.equal(replyTag6.textContent, '回复')
+    const text6 = ctx.contentEl.textContent ?? ''
+    assert.match(text6, /保留虚线边框吗？/)
+    assert.match(text6, /请保留虚线边框/)
+    assert.match(text6, /交卷摘要：单测与验单全部通过/)
+    assert.match(text6, /\[ready\] CI 全绿可合并/)
+    assert.match(text6, /CI 就绪/)
+  })
+
+  const pR3Fail: BoardPost = {
+    ...postFields, id: 'qa8-r3', kind: 'review', sequence: null, round: 3, sliceKey: 's-qa6', head: 'abcd0003',
+    at: base + 8_000, type: 'REJECTED', subject: 'R3 熔断', body: 'FAIL',
+    from: '@reviewer', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL'
+  }
+  const pUnlock: BoardPost = {
+    ...postFields, id: 'qa8-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-qa6', head: 'abcd0003',
+    at: base + 10_000, type: 'CIRCUIT_UNLOCK', subject: '解除熔断', body: '先无损合并再裁剪',
+    from: '@main', to: '@project', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null
+  }
+  const pR4Pass: BoardPost = {
+    ...postFields, id: 'qa8-r4', kind: 'review', sequence: null, round: 4, sliceKey: 's-qa6', head: 'abcd1234',
+    at: base + 17_000, type: 'VERIFIED', subject: 'R4 通过', body: 'PASS',
+    from: '@reviewer', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'PASS'
+  }
+  const snap8: Snapshot = {
+    ...snap6,
+    slices: [mainSlice, { ...qaSlicePreReady, stage: 5, review: 4, unlocksUsed: 1 }],
+    board: [pDispatch, pQuestion, pReply, pR3Fail, pUnlock, pR4Pass, pDone, pReady]
+  }
+  const plan8 = buildKeyHandoffPlan(snap8)
+  assert.equal(plan8.threads.length, 1)
+  assert.equal(plan8.threads[0]!.hasSyntheticTrunk, false)
+  assert.equal(plan8.threads[0]!.nodes.length, 5)
+  assert.equal(plan8.posts.length, 8, 'all 8 causal lifecycle posts must be preserved losslessly in plan.posts')
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    let openedId: string | null = null
+    const ctx8 = makeStubCtx(snap8, {
+      boardHandoffMode: 'key',
+      openPostDetail: (p) => { openedId = p.id }
+    })
+    renderBoard(ctx8)
+    const nodes8 = walk(ctx8.contentEl as unknown as StubDomNode)
+    assert.equal(nodes8.filter((n) => n.className.includes('board-thread-trunk')).length, 0)
+    const posts8 = nodes8.filter((n) => n.className.includes('board-post'))
+    assert.equal(posts8.length, 5, '8-event rescued Q&A lifecycle must compact to <= 5 board-post nodes')
+    const text8 = ctx8.contentEl.textContent ?? ''
+    assert.match(text8, /保留虚线边框吗？/)
+    assert.match(text8, /请保留虚线边框/)
+    assert.match(text8, /提问·已答/)
+    assert.match(text8, /回复/)
+    assert.match(text8, /↺ 已解除熔断/)
+    assert.match(text8, /先无损合并再裁剪/)
+    assert.match(text8, /R4/)
+    assert.match(text8, /已通过/)
+    assert.match(text8, /◎ 已交卷/)
+    assert.match(text8, /交卷摘要：单测与验单全部通过/)
+    assert.match(text8, /\[ready\] CI 全绿可合并/)
+    assert.match(text8, /CI 就绪/)
+    const detailBtn8 = nodes8.find((n) => n.tagName.toLowerCase() === 'button' && n.textContent === '已截断 · 查看完整内容')
+    assert.ok(detailBtn8, 'attached truncated worker_done must retain its detail button in 8-event compacted view')
+    detailBtn8.click()
+    assert.equal(openedId, 'qa6-done')
+  })
+
+  const openOverflowBoard: BoardPost[] = [
+    pDispatch,
+    ...Array.from({ length: 13 }, (_, idx) => ({
+      ...postFields,
+      id: `open-q-${idx + 1}`,
+      sequence: idx + 2,
+      at: base + (idx + 2) * 1_000,
+      type: 'question',
+      subject: `未答问题 ${idx + 1}`,
+      body: `待答正文 ${idx + 1}`,
+      from: '@implementer',
+      to: '@main',
+      member: 'm-impl',
+      recipient: 'm-main',
+      taskId: 't-qa6',
+      dispatchId: 'd-qa6',
+      outcome: null
+    }))
+  ]
+  const openOverflowPlan = buildKeyHandoffPlan({
+    ...snap5,
+    tasks: [{ ...tasks[0]!, state: 'waiting', completedAt: null }],
+    board: openOverflowBoard
+  })
+  assert.equal(openOverflowPlan.threads[0]!.nodes.length, 12, 'single-victim trimUpToTier must stop at exact cap without overshooting')
+})

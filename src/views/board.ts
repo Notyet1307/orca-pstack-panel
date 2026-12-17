@@ -1036,7 +1036,22 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   const rawThreads = buildBoardThreads(ctx.snapshot, visiblePosts, roster)
   const threads = keyPlan
     ? rawThreads
-        .map((t) => ({ ...t, foldedPriorAttempts: keyPlan.foldedByThreadKey.get(t.key) ?? 0 }))
+        .map((t) => {
+          let latestAt = t.latestAt
+          let latestSequence = t.latestSequence
+          for (const node of t.nodes) {
+            for (const att of keyPlan.attachedByPostId.get(node.post.id) ?? []) {
+              if (att.at > latestAt) latestAt = att.at
+              if ((att.sequence ?? -1) > latestSequence) latestSequence = att.sequence ?? -1
+            }
+          }
+          return {
+            ...t,
+            latestAt,
+            latestSequence,
+            foldedPriorAttempts: keyPlan.foldedByThreadKey.get(t.key) ?? 0
+          }
+        })
         .sort(
           (a, b) =>
             (keyPlan.priorityByThreadKey.get(a.key) ?? 2) - (keyPlan.priorityByThreadKey.get(b.key) ?? 2) ||

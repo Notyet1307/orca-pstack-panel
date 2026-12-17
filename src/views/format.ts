@@ -2684,6 +2684,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       if (openQSet.has(post.id)) keep(post.id, 3)
     }
 
+    const answeredQaPairs: Array<{ questionId: string; replyIds: string[]; at: number; sequence: number }> = []
     for (const node of nodes) {
       const { post } = node
       if (post.kind !== 'inbox') continue
@@ -2694,13 +2695,23 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         continue
       }
       if (/^(question|ask)$/i.test(post.type)) {
-        const replies = nodes.filter((n) => n.parentId === post.id && /^reply$/i.test(n.post.type))
+        const replies = nodes
+          .filter((n) => n.parentId === post.id && /^reply$/i.test(n.post.type) && (isBlocked || !isPriorPost(n.post)))
+          .sort((a, b) => a.post.at - b.post.at || (a.post.sequence ?? 0) - (b.post.sequence ?? 0))
         if (replies.length > 0) {
-          keep(post.id, 0)
-          for (const r of replies) keep(r.post.id, 0)
+          const qaTier: 0 | 1 = isPriorPost(post) ? 0 : 1
+          keep(post.id, qaTier)
+          for (const r of replies) keep(r.post.id, isPriorPost(r.post) ? 0 : qaTier)
+          answeredQaPairs.push({
+            questionId: post.id,
+            replyIds: replies.map((r) => r.post.id),
+            at: post.at,
+            sequence: post.sequence ?? 0
+          })
         }
       }
     }
+    answeredQaPairs.sort((a, b) => a.at - b.at || a.sequence - b.sequence)
 
     const inboxNodes = nodes.filter(({ post }) => post.kind === 'inbox')
     const currentInbox = isBlocked ? inboxNodes : inboxNodes.filter(({ post }) => !isPriorPost(post))
@@ -2712,7 +2723,8 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
           .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
           .find((p) => isMainHandle(p.from) && /^(dispatch|assignment|worker_start)/i.test(p.type))?.id ?? null
       : null
-    const latestDoneIds: string[] = []
+    const latestDonePosts: BoardPost[] = []
+    const nonRootInitiatorPairs: Array<{ initiatorId: string; doneId: string; at: number; sequence: number }> = []
     const byTaskScope = new Map<string, BoardPost[]>()
     for (const { post } of currentInbox) {
       const scopeKey = post.taskId ?? post.dispatchId ?? '__thread__'
@@ -2723,15 +2735,25 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
     for (const scopePosts of byTaskScope.values()) {
       const chronological = [...scopePosts].sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
       const initiator = chronological.find((p) => /^(dispatch|assignment|worker_start)/i.test(p.type))
+      const isRootNode = Boolean(
+        initiator && (nodeById.get(initiator.id)?.depth === 0 || initiator.id === promotedRootId)
+      )
       if (initiator) {
-        const isRootNode = nodeById.get(initiator.id)?.depth === 0 || initiator.id === promotedRootId
         keep(initiator.id, isRootNode ? 3 : 0)
       }
       const donePosts = chronological.filter((p) => /^worker_done$/i.test(p.type))
       const latestDone = donePosts.at(-1)
       if (latestDone) {
         keep(latestDone.id, 2)
-        latestDoneIds.push(latestDone.id)
+        latestDonePosts.push(latestDone)
+        if (initiator && !isRootNode) {
+          nonRootInitiatorPairs.push({
+            initiatorId: initiator.id,
+            doneId: latestDone.id,
+            at: initiator.at,
+            sequence: initiator.sequence ?? 0
+          })
+        }
       }
       if (isBlocked) {
         for (const p of chronological) {
@@ -2742,6 +2764,10 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         }
       }
     }
+    const latestDoneIds = latestDonePosts
+      .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
+      .map((p) => p.id)
+    nonRootInitiatorPairs.sort((a, b) => a.at - b.at || a.sequence - b.sequence)
 
     const triadMerges: Array<{ triggerId: string | null; unlockId: string; afterId: string | null; latestRevId: string | null }> = []
     let latestThreadReviewId: string | null = null
@@ -2854,19 +2880,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
           if (!candidates.length) break
           const victim = candidates[0]!
           keptIds.delete(victim.post.id)
-          if (maxTier === 0 && /^reply$/i.test(victim.post.type) && victim.parentId) {
-            const parent = nodeById.get(victim.parentId)
-            if (
-              parent &&
-              keptIds.has(parent.post.id) &&
-              parent.post.id !== rootId &&
-              (nodeTier.get(parent.post.id) ?? 0) === 0 &&
-              /^(question|ask)$/i.test(parent.post.type) &&
-              !hasKeptChild(parent.post.id)
-            ) {
-              keptIds.delete(parent.post.id)
-            }
-          }
+          attachedByHostId.delete(victim.post.id)
         }
       }
 
@@ -2887,7 +2901,13 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         return true
       }
 
-      trimUpToTier(0)
+      for (const pair of answeredQaPairs) {
+        if (keptIds.size <= cap) break
+        for (const replyId of pair.replyIds) {
+          if (keptIds.size <= cap) break
+          attachCompanion(pair.questionId, replyId)
+        }
+      }
 
       if (keptIds.size > cap) {
         for (const triad of triadMerges) {
@@ -2897,27 +2917,61 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
           }
         }
       }
+
       if (keptIds.size > cap && latestHandoff) {
         for (const h of handoffPosts) {
           if (keptIds.size <= cap) break
           if (h.id !== latestHandoff.id) attachCompanion(latestHandoff.id, h.id)
         }
       }
-      if (keptIds.size > cap && !isBlocked) {
-        const doneHost = (latestHandoff && keptIds.has(latestHandoff.id) ? latestHandoff.id : null) ??
+
+      const doneHost = !isBlocked
+        ? (latestHandoff && keptIds.has(latestHandoff.id) ? latestHandoff.id : null) ??
           (latestThreadReviewId && keptIds.has(latestThreadReviewId) ? latestThreadReviewId : null)
+        : null
+      if (keptIds.size > cap && doneHost) {
         for (const doneId of latestDoneIds) {
           if (keptIds.size <= cap) break
           attachCompanion(doneHost, doneId)
         }
       }
+
       if (keptIds.size > cap) {
         for (const triad of triadMerges) {
           if (keptIds.size <= cap) break
           attachCompanion(triad.afterId ?? triad.latestRevId, triad.triggerId)
         }
       }
-      for (const maxTier of [1, 2, 3] as const) {
+
+      if (keptIds.size > cap) {
+        const keptQuestionIds = answeredQaPairs
+          .map((pair) => pair.questionId)
+          .filter((id) => keptIds.has(id))
+        if (keptQuestionIds.length > 1) {
+          const latestQuestionId = keptQuestionIds.at(-1)!
+          for (const olderQuestionId of keptQuestionIds.slice(0, -1)) {
+            if (keptIds.size <= cap) break
+            attachCompanion(latestQuestionId, olderQuestionId)
+          }
+        }
+      }
+
+      if (keptIds.size > cap) {
+        for (const pair of nonRootInitiatorPairs) {
+          if (keptIds.size <= cap) break
+          const hostId = keptIds.has(pair.doneId) ? pair.doneId : doneHost
+          attachCompanion(hostId, pair.initiatorId)
+        }
+      }
+
+      if (keptIds.size > cap) {
+        for (const triad of triadMerges) {
+          if (keptIds.size <= cap) break
+          attachCompanion(triad.afterId ?? triad.latestRevId, triad.triggerId)
+        }
+      }
+
+      for (const maxTier of [0, 1, 2, 3] as const) {
         if (keptIds.size <= cap) break
         trimUpToTier(maxTier)
       }
@@ -2975,14 +3029,26 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
 
   const nodePosts = allPosts.filter((p) => shownNodeIds.has(p.id))
   const keptPosts = allPosts.filter((p) => shownAllIds.has(p.id))
-  const rebuiltThreads = buildBoardThreads(snapshot, nodePosts, roster).map((t) => ({
-    ...t,
-    foldedPriorAttempts: foldedByThreadKey.get(t.key) ?? 0,
-    nodes: t.nodes.map((node) => {
+  const rebuiltThreads = buildBoardThreads(snapshot, nodePosts, roster).map((t) => {
+    let latestAt = t.latestAt
+    let latestSequence = t.latestSequence
+    const nodes = t.nodes.map((node) => {
       const attached = attachedByPostId.get(node.post.id)
-      return attached?.length ? { ...node, attachedPosts: attached } : node
+      if (!attached?.length) return node
+      for (const att of attached) {
+        if (att.at > latestAt) latestAt = att.at
+        if ((att.sequence ?? -1) > latestSequence) latestSequence = att.sequence ?? -1
+      }
+      return { ...node, attachedPosts: attached }
     })
-  }))
+    return {
+      ...t,
+      latestAt,
+      latestSequence,
+      foldedPriorAttempts: foldedByThreadKey.get(t.key) ?? 0,
+      nodes
+    }
+  })
   rebuiltThreads.sort(
     (a, b) =>
       (priorityByThreadKey.get(a.key) ?? 2) - (priorityByThreadKey.get(b.key) ?? 2) ||
