@@ -185,6 +185,12 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
   const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked' && bannerBadge)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const ownerSliceKey = filteredTask
+    ? (filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
+        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))?.slice ?? null)
+    : null
+  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
 
   const nextSig = JSON.stringify({
     showTaskBanner,
@@ -196,6 +202,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     taskBadgeLabel: bannerBadge?.label ?? null,
     taskBadgeTone: bannerBadge?.tone ?? null,
     taskBadgePalette: bannerBadge?.palette ?? null,
+    ownerSliceKey,
     primaryIsBlocking,
     canOpenCanvas: ctx.canOpenCanvas,
     kind: situation.kind,
@@ -204,6 +211,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     body: situation.body,
     sourceLine: situation.sourceLine,
     sliceKey: situation.slice?.key ?? null,
+    targetSliceKey,
     nextPending: situation.nextPendingSliceKey,
     otherCount: situation.otherCount,
     extCount: situation.externalAlertCount
@@ -230,15 +238,12 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
 
     const actions = element('div', undefined, 'canvas-situation-actions')
     if (ctx.canOpenCanvas) {
-      const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-      const owner = filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
-        item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))
       const openFullBtn = element('button', '在全宽画布中查看', 'toolbar-btn')
       openFullBtn.type = 'button'
       openFullBtn.dataset.action = 'task-open-canvas'
       openFullBtn.addEventListener('click', () => void ctx.openCanvas({
         taskId: filteredTask.id,
-        sliceKey: owner?.slice ?? null,
+        sliceKey: ownerSliceKey,
         tab: 'board',
         detail: false
       }))
@@ -291,8 +296,6 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     metaRow.append(extBtn)
   }
   if (metaRow.childNodes.length > 0) main.append(metaRow)
-
-  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
 
   const actions = element('div', undefined, 'canvas-situation-actions')
   const inspectBtn = element('button', '核对证据', 'primary-btn')

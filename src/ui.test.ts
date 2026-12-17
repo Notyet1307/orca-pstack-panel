@@ -4007,4 +4007,67 @@ test('round-3 review regressions: lossless companion compaction preserves answer
     board: openOverflowBoard
   })
   assert.equal(openOverflowPlan.threads[0]!.nodes.length, 12, 'single-victim trimUpToTier must stop at exact cap without overshooting')
+
+  const stage1Slice = mkSlice({
+    key: 's-ev-live', label: 'issue-20', head: 'abcd1234', verifyHead: null, receiptHead: null,
+    tier: 'L2', stage: 1, verify: 'unknown', crossReview: 'unknown', review: null, implementation: 1, failures: 0, unlocksUsed: 0
+  })
+  const workingWorker = {
+    key: 'm-ev', slice: 's-ev-live', role: 'implementer' as const, engine: 'codex', model: null,
+    label: 'issue-20', state: 'working' as const, retired: false, since: base, jump: null
+  }
+  const runningTask = {
+    id: 't-ev', state: 'running', members: ['m-ev'], at: base, completedAt: null, title: '实现', summary: '', dependsOn: []
+  }
+  const evWorkingSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    revision: 1,
+    at: base,
+    slices: [stage1Slice],
+    roster: [workingWorker],
+    tasks: [runningTask]
+  }
+  const evWaitingSnap: Snapshot = {
+    ...evWorkingSnap,
+    revision: 2,
+    at: base + 10_000,
+    roster: [{ ...workingWorker, state: 'waiting' }]
+  }
+  const evDoneSnap: Snapshot = {
+    ...evWorkingSnap,
+    revision: 3,
+    at: base + 20_000,
+    roster: [{ ...workingWorker, state: 'done' }],
+    tasks: [{ ...runningTask, state: 'succeeded', completedAt: base + 20_000 }]
+  }
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const mountedInspector = new StubDomNode('aside')
+    const evCtx = makeStubCtx(evWorkingSnap, { inspectorMode: 'evidence', inspectorSliceKey: 's-ev-live' })
+    const readStagePill = (el: StubDomNode): [string | undefined, boolean, boolean] => {
+      const titleRow = walk(el).find((n) => n.className.includes('inspector-slice-title-row'))!
+      const dot = walk(titleRow).find((n) => n.className.includes('thread-dot'))!
+      const badge = walk(titleRow).find((n) => n.className.includes('sb-badge'))!
+      return [
+        badge.dataset.palette,
+        walk(badge).some((n) => n.className === 'live-pulse-dot'),
+        dot.className.includes('is-active')
+      ]
+    }
+    renderCanvasInspector(evCtx, mountedInspector as unknown as HTMLElement, null, null)
+    assert.deepEqual(readStagePill(mountedInspector), ['active', true, true])
+
+    evCtx.snapshot = evWaitingSnap
+    renderCanvasInspector(evCtx, mountedInspector as unknown as HTMLElement, null, null)
+    assert.deepEqual(readStagePill(mountedInspector), ['neutral', false, false], 'mounted evidence inspector must stop pulsing on working -> waiting')
+
+    evCtx.snapshot = evDoneSnap
+    renderCanvasInspector(evCtx, mountedInspector as unknown as HTMLElement, null, null)
+    assert.deepEqual(readStagePill(mountedInspector), ['neutral', false, false], 'mounted evidence inspector must stay motionless on waiting -> done')
+
+    evCtx.snapshot = { ...evWorkingSnap, revision: 4 }
+    renderCanvasInspector(evCtx, mountedInspector as unknown as HTMLElement, null, null)
+    assert.deepEqual(readStagePill(mountedInspector), ['active', true, true], 'mounted evidence inspector must resume live pulse when work resumes')
+  })
 })

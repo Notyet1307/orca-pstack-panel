@@ -516,16 +516,43 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const history = sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   const slices = visibleSlices(ctx.snapshot)
+  const judgment = resolveSliceReviewJudgment(slice)
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+  const stageSummary = formatSliceStageSummary(slice)
+  const readOnly = isReadOnlyMainSlice(slice)
+  const vTone = readOnly ? null : verifyBadgeTone(slice)
+  const rTone = readOnly ? null : reviewBadgeTone(slice)
+  const rPalette = readOnly ? null : resolveReviewBadgePalette(slice)
+  const sliceInCircuit = isSliceCircuitOpen(slice)
+  const roundItems = history.slice(0, 6).map((item) => {
+    const isCircuitRound = sliceInCircuit &&
+      item.kind === 'review' &&
+      item.desc.countsForBreaker &&
+      (slice.lastRound?.round === null || slice.lastRound?.round === undefined || item.round === null || item.round === slice.lastRound.round)
+    const roundPalette = resolveReviewDescPalette(item.desc, isCircuitRound)
+    return { item, roundPalette }
+  })
+  const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
+  const decisionTotal = Math.max(slice.decisions, decisionRows.length)
+  const nextStep = nextStepSuggestion(slice)
   const nextSig = JSON.stringify({
     key: slice.key,
+    label: slice.label,
     head: slice.head,
     tier: slice.tier,
     stage: slice.stage,
+    stagePalette,
+    stageSummary,
+    readOnly,
     verify: slice.verify,
     verifyHead: slice.verifyHead,
     verifySummary: slice.verifySummary,
+    vTone,
     crossReview: slice.crossReview,
     receiptHead: slice.receiptHead,
+    judgment,
+    rTone,
+    rPalette,
     failures: slice.failures,
     failuresLowerBound: slice.failuresLowerBound,
     unlocksUsed: slice.unlocksUsed,
@@ -540,9 +567,23 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     independentVerification: slice.independentVerification,
     diffScope: slice.diffScope,
     lastRound: slice.lastRound,
-    history: history.map((h) => [h.id, h.desc.code, h.desc.label, h.at]),
-    decisions: decisionRows,
-    decisionTotal: slice.decisions,
+    historyTotal: history.length,
+    rounds: roundItems.map(({ item, roundPalette }) => [
+      item.id,
+      item.kind,
+      item.round,
+      item.head,
+      item.at,
+      item.desc.code,
+      item.desc.label,
+      item.desc.tone,
+      item.desc.detail,
+      item.desc.isVoid,
+      roundPalette
+    ]),
+    decisions: latestDecisions.map(formatDecision),
+    decisionTotal,
+    nextStep,
     sliceKeys: slices.map((s) => [s.key, s.label]),
     canOpenCanvas: ctx.canOpenCanvas,
     availability: ctx.snapshot.availability
@@ -573,9 +614,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   inspectorEl.append(topbar)
 
   const card = element('section', undefined, 'inspector-card inspector-evidence-card')
-  const judgment = resolveSliceReviewJudgment(slice)
 
-  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
   const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
     ? 'blocked'
     : stagePalette === 'neutral' || stagePalette === 'submitted'
@@ -589,20 +628,18 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
+  const stageBadge = createStatusPill(stageSummary, `sb-badge is-${stagePalette}`, stagePalette)
   stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
   card.append(titleRow)
 
   const dl = element('dl', undefined, 'inspector-dl')
-  const readOnly = isReadOnlyMainSlice(slice)
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
   })
 
-  if (!readOnly) {
+  if (!readOnly && vTone && rTone && rPalette) {
     renderDetailRow(dl, '本地验证', (dd) => {
-      const vTone = verifyBadgeTone(slice)
       const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
       pill.dataset.tone = vTone
       pill.dataset.palette = vTone
@@ -611,8 +648,6 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     })
 
     renderDetailRow(dl, '独立终审', (dd) => {
-      const rTone = reviewBadgeTone(slice)
-      const rPalette = resolveReviewBadgePalette(slice)
       const pill = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)
       pill.dataset.tone = rTone
       pill.dataset.palette = rPalette
@@ -639,27 +674,21 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
 
   renderDetailRow(dl, '下一步', (dd) => {
-    dd.textContent = nextStepSuggestion(slice)
+    dd.textContent = nextStep
   })
 
   card.append(dl)
 
   const roundsSection = element('div', undefined, 'inspector-subblock')
   roundsSection.append(element('h3', `终审与解锁轮次（${history.length}）`, 'inspector-subheading'))
-  if (!history.length) {
+  if (!roundItems.length) {
     roundsSection.append(element('p', '当前工作树暂无终审轮次记录。', 'inspector-empty'))
   } else {
     const list = element('ul', undefined, 'inspector-round-list')
-    const sliceInCircuit = isSliceCircuitOpen(slice)
-    for (const item of history.slice(0, 6)) {
+    for (const { item, roundPalette } of roundItems) {
       const li = element('li', undefined, 'inspector-round-item')
       const head = element('div', undefined, 'inspector-round-head')
       const tag = item.kind === 'unlock' ? '熔断解锁' : item.round !== null ? `终审 R${item.round}` : '终审记录'
-      const isCircuitRound = sliceInCircuit &&
-        item.kind === 'review' &&
-        item.desc.countsForBreaker &&
-        (slice.lastRound?.round === null || slice.lastRound?.round === undefined || item.round === null || item.round === slice.lastRound.round)
-      const roundPalette = resolveReviewDescPalette(item.desc, isCircuitRound)
       const roundBadge = createStatusPill(item.desc.label, `sb-badge is-${roundPalette}`, roundPalette)
       roundBadge.dataset.tone = item.desc.tone
       roundBadge.dataset.palette = roundPalette
@@ -685,13 +714,11 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
   card.append(roundsSection)
 
-  const decisionTotal = Math.max(slice.decisions, decisionRows.length)
   const decisionsSection = element('div', undefined, 'inspector-subblock')
   decisionsSection.append(element('h3', `决策记录（${decisionTotal} 条）`, 'inspector-subheading'))
-  if (decisionRows.length > 0) {
+  if (latestDecisions.length > 0) {
     const list = element('ul', undefined, 'tsv-list')
-    const latest = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
-    for (const row of latest) {
+    for (const row of latestDecisions) {
       list.append(element('li', formatDecision(row)))
     }
     decisionsSection.append(list)
