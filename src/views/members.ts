@@ -31,10 +31,13 @@ import {
   visibleSlices
 } from './format.ts'
 import type { SemanticTone } from './format.ts'
+import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
+import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
 
 export type MembersMount = {
   root: HTMLElement
   searchInput: HTMLInputElement
+  searchField: SearchFieldHandle
   listHost: HTMLElement
 }
 
@@ -52,14 +55,19 @@ export function createMembersMount(ctx: SwarmViewContext): MembersMount {
     if (ctx.membersMount) renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
   })
   searchWrap.append(searchInput)
+  const searchField = enhanceGlassSearchField(searchWrap, searchInput, () => {
+    ctx.memberQuery = ''
+    if (ctx.membersMount) renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
+  })
   const listHost = element('div', undefined, 'members-host')
   root.append(searchWrap, listHost)
-  return { root, searchInput, listHost }
+  return { root, searchInput, searchField, listHost }
 }
 
 export function renderMembers(ctx: SwarmViewContext) {
   if (ctx.membersMount && ctx.contentEl.contains(ctx.membersMount.root)) {
     if (ctx.membersMount.searchInput.value !== ctx.memberQuery) ctx.membersMount.searchInput.value = ctx.memberQuery
+    ctx.membersMount.searchField.sync()
     renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     return
   }
@@ -157,14 +165,34 @@ function makeMemberRow(
   const rawSummary = lastPost?.body || task?.summary || `${sliceName(ctx.snapshot, member.slice)} · ${roleSubtitle}`
   info.append(element('p', clipPathLine(rawSummary, 140), 'member-summary'))
 
-  const actions = element('div', undefined, 'member-actions')
   const handoffLink = element('button', '查看交接', 'link-btn member-handoff-link')
   handoffLink.type = 'button'
   handoffLink.addEventListener('click', () => filterBtn.click())
-  actions.append(handoffLink)
+
+  const actionItems: GlassButtonGroupItem[] = [
+    {
+      button: handoffLink,
+      iconPath: 'M3 4.5 H13 V10.5 H7 L4 13 V10.5 H3 Z',
+      iconSize: 12
+    }
+  ]
 
   const focusBtn = makeJumpButton(ctx, member)
-  if (focusBtn) actions.append(focusBtn)
+  if (focusBtn) {
+    actionItems.push({
+      button: focusBtn,
+      iconPath: member.jump === 'terminal'
+        ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
+        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
+      iconSize: 12
+    })
+  }
+
+  const actions = createGlassButtonGroup({
+    ariaLabel: '成员操作',
+    className: 'member-actions',
+    items: actionItems
+  })
 
   info.append(actions)
   row.append(info)

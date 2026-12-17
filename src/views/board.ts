@@ -28,6 +28,8 @@ import {
   visibleSlices
 } from './format.ts'
 import type { BoardMemberFilter, SemanticTone } from './format.ts'
+import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
+import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
 
 type CachedPost = {
   el: HTMLElement
@@ -39,7 +41,9 @@ export type BoardMount = {
   situationHost: HTMLElement
   keyBtn: HTMLButtonElement
   allBtn: HTMLButtonElement
+  modeLens: SlidingLensHandle
   searchInput: HTMLInputElement
+  searchField: SearchFieldHandle
   filterBtn: HTMLButtonElement
   filterHost: HTMLElement
   newPostsBanner: HTMLButtonElement
@@ -401,6 +405,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
   allBtn.dataset.mode = 'all'
 
   modeGroup.append(keyBtn, allBtn)
+  const modeLens = attachSlidingGlassLens(modeGroup, '.seg-btn')
 
   const searchWrap = element('div', undefined, 'search-field')
   searchWrap.append(iconSvg('M11 11 L14 14 M7 11.5 A4.5 4.5 0 1 1 7 2.5 A4.5 4.5 0 0 1 7 11.5', 14))
@@ -410,6 +415,10 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
   searchInput.setAttribute('aria-label', '搜索交接记录')
   searchInput.value = ctx.boardQuery
   searchWrap.append(searchInput)
+  const searchField = enhanceGlassSearchField(searchWrap, searchInput, () => {
+    ctx.boardQuery = ''
+    updateBoardMount(ctx, mount)
+  })
 
   const filterBtn = element('button', undefined, 'icon-btn')
   filterBtn.type = 'button'
@@ -448,6 +457,7 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
   const cleanup = () => {
     if (cleanedUp) return
     cleanedUp = true
+    modeLens.disconnect()
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('scroll', onScroll)
     }
@@ -459,7 +469,9 @@ export function createBoardMount(ctx: SwarmViewContext): BoardMount {
     situationHost,
     keyBtn,
     allBtn,
+    modeLens,
     searchInput,
+    searchField,
     filterBtn,
     filterHost,
     newPostsBanner,
@@ -654,6 +666,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   updateSituationCard(ctx, mount)
 
   if (mount.searchInput.value !== ctx.boardQuery) mount.searchInput.value = ctx.boardQuery
+  mount.searchField.sync()
 
   const effectiveMode = activeFilters ? 'all' : ctx.boardHandoffMode
   mount.keyBtn.className = `seg-btn${effectiveMode === 'key' ? ' is-active' : ''}`
@@ -661,6 +674,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   mount.allBtn.textContent = `全部 ${allPosts.length} 条`
   mount.allBtn.className = `seg-btn${effectiveMode === 'all' ? ' is-active' : ''}`
   mount.allBtn.setAttribute('aria-pressed', String(effectiveMode === 'all'))
+  mount.modeLens.sync()
 
   updateFilterHost(ctx, mount, roster, memberLabels, allPosts)
 

@@ -18,6 +18,10 @@ async function setViewport(width, height) {
 }
 
 async function capture(name, width, height, scale) {
+  await page.evaluate(() => Promise.race([
+    Promise.allSettled(document.getAnimations().map((a) => a.finished)),
+    new Promise((resolve) => setTimeout(resolve, 350))
+  ]))
   const shot = await page.cdp('Page.captureScreenshot', {
     format: 'png',
     captureBeyondViewport: true,
@@ -269,6 +273,9 @@ for (const theme of ['light', 'dark']) {
       tab: b.getAttribute('data-tab'),
       selected: b.getAttribute('aria-selected')
     }))
+    const tabsNav = document.querySelector('.swarm-tabs')
+    const tabLens = tabsNav?.querySelector('.glass-sliding-lens')
+    const progressGroups = document.querySelectorAll('.progress-card-actions.glass-btn-group').length
     const mainRect = document.querySelector('#content')?.getBoundingClientRect()
     const inspEl = document.querySelector('#inspector')
     const inspRect = inspEl?.getBoundingClientRect()
@@ -291,6 +298,11 @@ for (const theme of ['light', 'dark']) {
     const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
     return {
       tabs,
+      tabLensReady: tabsNav?.getAttribute('data-lens-ready') === 'true',
+      tabLensPresent: Boolean(tabLens),
+      tabLensX: tabsNav?.style.getPropertyValue('--lens-x') ?? '',
+      tabLensW: parseFloat(tabsNav?.style.getPropertyValue('--lens-w') || '0'),
+      progressGroups,
       countProgress: document.querySelector('#count-progress')?.textContent?.trim() ?? '',
       hasBrandBee: Boolean(document.querySelector('#brand-bee, .bee-avatar, .graph-svg')),
       activeCards: document.querySelectorAll('.progress-tier-active .progress-card').length,
@@ -313,6 +325,9 @@ for (const theme of ['light', 'dark']) {
     ]),
     `canvas 3-tab structure mismatch (${theme}): ${JSON.stringify(wideAudit.tabs)}`
   )
+  assert(wideAudit.tabLensPresent && wideAudit.tabLensReady && wideAudit.tabLensW > 30,
+    `canvas tab sliding glass lens failed (${theme}): ${JSON.stringify(wideAudit)}`)
+  assert(wideAudit.progressGroups >= 1, `expected .progress-card-actions.glass-btn-group (${theme})`)
   assert(!wideAudit.hasBrandBee, `bees or graph-svg must not appear in DOM (${theme})`)
   assert(wideAudit.countProgress === '2' && wideAudit.activeCards === 1 && wideAudit.passedRows === 1 &&
     wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('已验审 90a43bc1') &&
@@ -376,6 +391,29 @@ for (const theme of ['light', 'dark']) {
   await page.click('#tab-board', { label: 'open Board tab' })
   await page.waitForSelector('.canvas-situation-card')
   await assertSearchPlaceholderContrast(`canvas-board-1440-${theme}`)
+  const boardGlassCheck = await page.evaluate(() => {
+    const tabsNav = document.querySelector('.swarm-tabs')
+    const seg = document.querySelector('.board-mode-seg')
+    const segLens = seg?.querySelector('.glass-sliding-lens')
+    const searchField = document.querySelector('.board-toolbar .search-field')
+    const filterBtn = document.querySelector('.board-toolbar .icon-btn')
+    const heights = [seg, searchField, filterBtn].map((el) => Math.round(el?.getBoundingClientRect().height ?? 0))
+    return {
+      tabLensXAfterBoard: parseFloat(tabsNav?.style.getPropertyValue('--lens-x') || '0'),
+      segLensPresent: Boolean(segLens),
+      segLensReady: seg?.getAttribute('data-lens-ready') === 'true',
+      segLensXKey: parseFloat(seg?.style.getPropertyValue('--lens-x') || '0'),
+      segLensWKey: parseFloat(seg?.style.getPropertyValue('--lens-w') || '0'),
+      heights,
+      heightDelta: Math.max(...heights) - Math.min(...heights)
+    }
+  })
+  assert(
+    boardGlassCheck.tabLensXAfterBoard > parseFloat(wideAudit.tabLensX || '0') &&
+      boardGlassCheck.segLensPresent && boardGlassCheck.segLensReady && boardGlassCheck.segLensWKey > 30 &&
+      boardGlassCheck.heights.every((h) => h >= 32) && boardGlassCheck.heightDelta <= 2,
+    `board Liquid Glass lens & toolbar height check failed (${theme}): ${JSON.stringify(boardGlassCheck)}`
+  )
   const keyPostCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
   assert(keyPostCount >= 2 && keyPostCount < 5, `expected key handoffs subset on board, got ${keyPostCount}`)
   await assertCleanLayout(`canvas-board-1440-${theme}`)
@@ -384,8 +422,10 @@ for (const theme of ['light', 'dark']) {
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'switch to all handoffs' })
   const allBoardChecks = await page.evaluate(() => {
     const posts = [...document.querySelectorAll('.board-post')]
+    const seg = document.querySelector('.board-mode-seg')
     return {
       count: posts.length,
+      segLensXAll: parseFloat(seg?.style.getPropertyValue('--lens-x') || '0'),
       firstId: posts[0]?.getAttribute('data-post-id'),
       lastId: posts.at(-1)?.getAttribute('data-post-id'),
       codePills: document.querySelectorAll('.inline-code').length,
@@ -395,10 +435,39 @@ for (const theme of ['light', 'dark']) {
     }
   })
   assert(
-    allBoardChecks.count === 5 && allBoardChecks.firstId === 'p-5' && allBoardChecks.lastId === 'p-1' &&
+    allBoardChecks.count === 5 && allBoardChecks.segLensXAll > boardGlassCheck.segLensXKey &&
+      allBoardChecks.firstId === 'p-5' && allBoardChecks.lastId === 'p-1' &&
       allBoardChecks.codePills >= 3 && allBoardChecks.hasRawXssText && allBoardChecks.hasTruncatedTag,
     `all-board newest-first checks failed (${theme}): ${JSON.stringify(allBoardChecks)}`
   )
+  if (theme === 'light') {
+    const searchClearAudit = await page.evaluate(() => {
+      const input = document.querySelector('.board-toolbar .search-input')
+      const clearBtn = document.querySelector('.board-toolbar .search-clear-btn')
+      const hiddenBefore = Boolean(clearBtn?.hidden)
+      input.focus()
+      input.value = '安全自检'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      const visibleAfterType = Boolean(clearBtn && !clearBtn.hidden)
+      const filteredCount = document.querySelectorAll('.board-post').length
+      clearBtn?.click()
+      return {
+        hiddenBefore,
+        visibleAfterType,
+        filteredCount,
+        valueAfterClear: input.value,
+        hiddenAfterClear: Boolean(clearBtn?.hidden),
+        restoredCount: document.querySelectorAll('.board-post').length,
+        focusKeptAfterClear: document.activeElement === input
+      }
+    })
+    assert(
+      searchClearAudit.hiddenBefore && searchClearAudit.visibleAfterType && searchClearAudit.filteredCount === 1 &&
+        searchClearAudit.valueAfterClear === '' && searchClearAudit.hiddenAfterClear &&
+        searchClearAudit.restoredCount === 5 && searchClearAudit.focusKeptAfterClear,
+      `board .search-clear-btn audit failed: ${JSON.stringify(searchClearAudit)}`
+    )
+  }
 
   await page.click('.inspector-task-row[data-task-id="task-1"]', { label: 'filter board by inspector task' })
   const taskFilterCheck = await page.evaluate(() => ({
@@ -622,13 +691,15 @@ for (const theme of ['light', 'dark']) {
       totalRows: document.querySelectorAll('.member-row').length,
       retiredRows: document.querySelectorAll('.member-row.is-retired').length,
       stateBadges: document.querySelectorAll('.member-row .member-state').length,
+      memberActionGroups: document.querySelectorAll('.member-actions.glass-btn-group').length,
       hasBees: document.querySelectorAll('.bee-avatar').length > 0
     }
   })
   assert(
     memberChecks.hasMainRoot && memberChecks.mainReadOnly && memberChecks.mainNoUnknownBadges &&
       memberChecks.childBranches === 2 && memberChecks.totalRows === 5 &&
-      memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5 && !memberChecks.hasBees,
+      memberChecks.retiredRows === 3 && memberChecks.stateBadges === 5 &&
+      memberChecks.memberActionGroups === 5 && !memberChecks.hasBees,
     `members hierarchy tree check failed (${theme}): ${JSON.stringify(memberChecks)}`
   )
   const canvasTransitions = await page.evaluate(() => {
@@ -864,6 +935,7 @@ for (const theme of ['light', 'dark']) {
       stripDisplay,
       inspDisplay,
       hasOpenCanvas: Boolean(openCanvasBtn && !openCanvasBtn.disabled),
+      hasHeaderActionGroup: Boolean(document.querySelector('.header-action-group.glass-btn-group')),
       unlockVisibleOnHome,
       progressCards: document.querySelectorAll('.progress-card').length,
       passedRows: document.querySelectorAll('.progress-row-passed').length,
@@ -880,7 +952,8 @@ for (const theme of ['light', 'dark']) {
   )
   assert(sidebarAudit.stripDisplay !== 'none' && sidebarAudit.inspDisplay === 'none',
     `280px sidebar must show situation strip and collapse inspector into drawer (${theme}): ${JSON.stringify(sidebarAudit)}`)
-  assert(sidebarAudit.hasOpenCanvas, `sidebar must expose enabled #open-canvas button (${theme})`)
+  assert(sidebarAudit.hasOpenCanvas && sidebarAudit.hasHeaderActionGroup,
+    `sidebar must expose enabled #open-canvas inside .header-action-group.glass-btn-group (${theme})`)
   assert(!sidebarAudit.unlockVisibleOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
   assert(sidebarAudit.progressCards >= 1 && sidebarAudit.passedRows >= 1,
     `sidebar progress ledger check failed (${theme}): ${JSON.stringify(sidebarAudit)}`)
