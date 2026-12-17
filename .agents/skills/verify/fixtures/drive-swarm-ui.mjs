@@ -111,6 +111,26 @@ function contrastRatio(rgb1, rgb2) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
 }
 
+async function assertSearchPlaceholderContrast(label) {
+  const sample = await page.evaluate(() => {
+    const field = document.querySelector('.search-field')
+    const input = field?.querySelector('.search-input')
+    if (!field || !input) return null
+    const placeholderStyle = getComputedStyle(input, '::placeholder')
+    return {
+      fieldBg: getComputedStyle(field).backgroundColor,
+      placeholderColor: placeholderStyle.color,
+      placeholderOpacity: Number(placeholderStyle.opacity)
+    }
+  })
+  assert(sample, `${label}: expected visible .search-field .search-input`)
+  assert(sample.placeholderOpacity === 1, `${label}: expected placeholder opacity 1, got ${sample.placeholderOpacity}`)
+  const bgRgb = await resolveColorRgba(sample.fieldBg, `${label} .search-field bg`)
+  const fgRgb = await resolveColorRgba(sample.placeholderColor, `${label} .search-input::placeholder color`)
+  const ratio = contrastRatio(fgRgb, bgRgb)
+  assert(ratio >= 4.5, `${label}: .search-input::placeholder contrast ${ratio.toFixed(2)} < 4.5 (${sample.placeholderColor} on ${sample.fieldBg})`)
+}
+
 async function auditWarmLightTheme(label, url, width, height, captureName, isSidebar = false) {
   await page.goto(url)
   const scale = await setViewport(width, height)
@@ -221,6 +241,7 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
   if (!neutral && isSidebar) {
     await page.click('#tab-board', { label: 'open sidebar board tab to audit neutral subtle chip' })
     await page.waitForSelector('.board-post .outcome-pill.is-neutral')
+    await assertSearchPlaceholderContrast(`${label}-board`)
     neutral = await page.evaluate(() => {
       const el = document.querySelector('.board-post .outcome-pill.is-neutral')
       return el ? { bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color } : null
@@ -354,6 +375,7 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('#tab-board', { label: 'open Board tab' })
   await page.waitForSelector('.canvas-situation-card')
+  await assertSearchPlaceholderContrast(`canvas-board-1440-${theme}`)
   const keyPostCount = await page.evaluate(() => document.querySelectorAll('.board-post').length)
   assert(keyPostCount >= 2 && keyPostCount < 5, `expected key handoffs subset on board, got ${keyPostCount}`)
   await assertCleanLayout(`canvas-board-1440-${theme}`)

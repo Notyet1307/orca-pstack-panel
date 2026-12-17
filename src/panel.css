@@ -1150,7 +1150,8 @@ body.swarm-canvas #content {
 }
 
 .search-input::placeholder {
-  color: var(--sw-fg-soft);
+  color: var(--sw-fg-muted);
+  opacity: 1;
 }
 
 .icon-btn {

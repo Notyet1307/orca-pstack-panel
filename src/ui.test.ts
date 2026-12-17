@@ -209,6 +209,9 @@ test('CSS theme tokens bind to Orca host variables across light/dark modes using
       else assert.match(value, /^color-mix\(in oklab,/, `${label} ${inherited} must use color-mix(in oklab, ...)`)
     }
   }
+
+  const placeholderBlock = css.match(/\.search-input::placeholder\s*\{([^}]+)\}/)?.[1] ?? ''
+  assert.match(placeholderBlock, /color:\s*var\(--sw-fg-muted\)/, '.search-input::placeholder must use --sw-fg-muted for >= 4.5:1 contrast on --sw-subtle')
 })
 
 test('HTML shell templates contain no unwhitelisted English labels', async () => {
