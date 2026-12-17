@@ -755,7 +755,7 @@ button:disabled, select:disabled { opacity: 0.48; cursor: not-allowed; }
   font-size: var(--fs-meta);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--sw-fg-soft);
+  color: var(--sw-fg-muted);
 }
 
 #feedback {
@@ -1414,7 +1414,26 @@ body.swarm-canvas #content {
   background: color-mix(in oklab, var(--sw-fg) 10%, transparent);
   color: var(--sw-fg-muted);
   flex-shrink: 0;
-  transition: background-color 0.14s ease-out, color 0.14s ease-out, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  opacity: 1;
+  transition: background-color 0.14s ease-out, color 0.14s ease-out, opacity 0.16s cubic-bezier(0.22, 1, 0.36, 1), transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@starting-style {
+  .search-clear-btn {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-clear-btn {
+    transform: scale(1);
+  }
+
+  @starting-style {
+    .search-clear-btn {
+      transform: scale(0.72);
+    }
+  }
 }
 
 @media (hover: hover) {
@@ -2470,6 +2489,10 @@ dialog dd {
   .unlock-offer:active:not(:disabled) {
     transform: scale(0.98);
   }
+
+  .search-clear-btn:active:not(:disabled) {
+    transform: scale(0.9);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2481,6 +2504,7 @@ dialog dd {
     transition: none;
   }
 
+  .search-clear-btn,
   dialog[open],
   dialog[open]::backdrop,
   .filter-panel,
@@ -3822,16 +3846,7 @@ dialog dd {
   }
 }
 
-@container canvas-shell (max-width: 270px) {
-  .canvas-inner {
-    --canvas-pad-x: 8px;
-    padding: 0 var(--canvas-pad-x) 18px;
-  }
-
-  .canvas-header {
-    padding: 8px var(--canvas-pad-x) 6px;
-  }
-
+@container canvas-shell (max-width: 310px) {
   .swarm-tabs {
     gap: 1px;
     padding: 2px;
@@ -3845,6 +3860,26 @@ dialog dd {
   .swarm-tabs button[role="tab"] {
     padding: 4px 4px;
     font-size: var(--fs-meta);
+    gap: 2px;
+  }
+}
+
+@container canvas-shell (max-width: 270px) {
+  .canvas-inner {
+    --canvas-pad-x: 8px;
+    padding: 0 var(--canvas-pad-x) 18px;
+  }
+
+  .canvas-header {
+    padding: 8px var(--canvas-pad-x) 6px;
+  }
+
+  .swarm-tabs {
+    gap: 0;
+  }
+
+  .swarm-tabs button[role="tab"] {
+    padding: 4px 2px;
     gap: 2px;
   }
 }

@@ -2472,5 +2472,8 @@ test('panel.css defines Liquid Glass tokens with light/dark parity, reduced-moti
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/)
   assert.match(css, /@media\s*\(forced-colors:\s*active\)/)
   assert.match(css, /@starting-style/)
+  assert.match(css, /\.search-clear-btn:active:not\(:disabled\)\s*\{[^}]*transform:\s*scale\(/)
+  const tabCountBlock = css.match(/\.tab-count\s*\{([^}]+)\}/)?.[1] ?? ''
+  assert.match(tabCountBlock, /color:\s*var\(--sw-fg-muted\)/, '.tab-count must use --sw-fg-muted for >= 4.5:1 contrast on --sw-glass-track')
   assert.doesNotMatch(css, /transition:\s*all\b/i, 'panel.css must name explicit transition properties, never transition: all')
 })
