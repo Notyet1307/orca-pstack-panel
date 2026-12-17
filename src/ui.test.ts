@@ -4073,7 +4073,7 @@ test('round-3 review regressions: lossless companion compaction preserves answer
 })
 
 test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, sequential fan-out A->[B,C], and co-prerequisite failures on the same child worktree', () => {
-  const base = Date.UTC(2026, 11, 17, 16, 0, 0)
+  const base = Date.UTC(2026, 11, 16, 10, 0, 0)
   const workspace = 'repo::/tmp/issue-20'
   const rawTasks = ([
     ['B', '单元测试', [] as string[]],
