@@ -154,7 +154,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
       ctx.snapshot.tasks.find((t) => taskFilter.ids.includes(t.id)) ??
       null)
     : null
-  const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster) : null
+  const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster, ctx.snapshot.slices) : null
   const filteredTaskPalette = filteredTaskBadge ? resolveTaskBadgePalette(filteredTaskBadge) : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
@@ -489,11 +489,11 @@ function postRenderSignature(
   ])
 }
 
-function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
+function renderSyntheticTrunk(snapshot: Snapshot, thread: BoardThread): HTMLElement {
   const trunk = element('div', undefined, 'board-thread-trunk')
   trunk.dataset.depth = '0'
   const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
-  const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice) : 'neutral'
+  const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : 'neutral'
   const head = element('div', undefined, 'board-trunk-head')
   const glyph = element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`)
   glyph.setAttribute('aria-hidden', 'true')
@@ -515,13 +515,13 @@ function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
   return trunk
 }
 
-function threadStructureSignature(thread: BoardThread): string {
+function threadStructureSignature(snapshot: Snapshot, thread: BoardThread): string {
   const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
   const trunkSig = thread.hasSyntheticTrunk
     ? [
         label,
         thread.slice ? (isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)) : null,
-        thread.slice ? resolveSliceStagePalette(thread.slice) : null,
+        thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : null,
         thread.taskTitle && thread.taskTitle !== label ? thread.taskTitle : null,
         thread.nodes.length
       ]
@@ -958,7 +958,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   const activeBlockedTaskIds = new Set<string>()
   const supersededTaskIds = new Set<string>()
   for (const task of ctx.snapshot.tasks) {
-    const kind = resolveEffectiveTaskState(task, ctx.snapshot.tasks, roster).kind
+    const kind = resolveEffectiveTaskState(task, ctx.snapshot.tasks, roster, ctx.snapshot.slices).kind
     if (kind === 'blocked') activeBlockedTaskIds.add(task.id)
     if (kind === 'superseded' || kind === 'archived-failed') supersededTaskIds.add(task.id)
   }
@@ -1016,7 +1016,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   const desiredThreads: HTMLElement[] = []
   for (const thread of threads) {
     visibleThreadKeys.add(thread.key)
-    const structureSig = threadStructureSignature(thread)
+    const structureSig = threadStructureSignature(ctx.snapshot, thread)
     const cachedThread = mount.threadCache.get(thread.key)
     if (cachedThread && cachedThread.structureSig === structureSig) {
       desiredThreads.push(cachedThread.el)
@@ -1030,7 +1030,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
 
     let childNodes: BoardThreadNode[]
     if (thread.hasSyntheticTrunk) {
-      section.append(renderSyntheticTrunk(thread))
+      section.append(renderSyntheticTrunk(ctx.snapshot, thread))
       childNodes = thread.nodes
     } else {
       if (thread.foldedPriorAttempts > 0) {

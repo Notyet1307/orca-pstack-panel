@@ -2444,6 +2444,23 @@ body.swarm-canvas .post-body-wrap.is-clamped::after {
   color: var(--sw-blue-fg);
 }
 
+.proof-meta {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--sw-fg-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.proof-sep {
+  color: var(--sw-border-strong);
+  font-size: var(--fs-meta);
+  user-select: none;
+}
+
 .progress-card-actions {
   justify-self: start;
   margin-top: 2px;

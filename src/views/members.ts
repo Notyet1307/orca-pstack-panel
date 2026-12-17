@@ -30,13 +30,14 @@ import {
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   ROLE_LABELS,
+  selectPrimaryProofSlot,
   sliceName,
   statusGlyphForPalette,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
-import type { SemanticTone } from './format.ts'
+import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
 import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
 
@@ -272,7 +273,7 @@ function renderMainRootCard(
   if (mainSlice) card.dataset.sliceKey = mainSlice.key
   card.dataset.treeRole = 'main-root'
 
-  const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice) : 'neutral'
+  const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice, ctx.snapshot) : 'neutral'
   const stageTone = paletteToSemanticTone(stagePalette)
   const attachedMain = allAttachedMain[0] ?? null
   const headTone: SemanticTone = attachedMain?.state === 'working'
@@ -397,7 +398,7 @@ function renderWorktreeCard(
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
   const isCircuit = isSliceCircuitOpen(slice)
   const verifiedPass = isSliceVerifiedPass(slice)
-  const stagePalette = resolveSliceStagePalette(slice)
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
 
   const head = element('div', undefined, 'worktree-card-head')
   const headMain = element('button', undefined, 'worktree-head-trigger')
@@ -424,44 +425,79 @@ function renderWorktreeCard(
       document.createTextNode(' · 只读协调')
     )
   } else {
-    if (verifiedPass) {
-      const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass mono')
-      passChip.dataset.palette = 'pass'
-      metaRow.append(passChip)
-    } else {
-      metaRow.append(element('span', slice.head ?? 'HEAD 未知', slice.head ? 'mono' : 'muted'))
-    }
     const vTone = verifyBadgeTone(slice)
     const rPalette = resolveReviewBadgePalette(slice)
-    const vBadge = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)
-    vBadge.dataset.palette = vTone
-    const rBadge = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)
-    rBadge.dataset.palette = rPalette
-    metaRow.append(
-      document.createTextNode(' · 验证 '),
-      vBadge,
-      document.createTextNode(' · 终审 '),
-      rBadge
-    )
+    type MetaSlot = {
+      id: string
+      palette: BadgePalette
+      prefix?: string
+      badgeText: string
+      plainText: string
+      isMono?: boolean
+      isPassChip?: boolean
+    }
+    const slots: MetaSlot[] = [
+      verifiedPass
+        ? {
+            id: 'head',
+            palette: 'pass',
+            badgeText: `✓ 已验审:${slice.head ?? 'HEAD'}`,
+            plainText: slice.head ?? 'HEAD 未知',
+            isMono: true,
+            isPassChip: true
+          }
+        : {
+            id: 'head',
+            palette: 'neutral',
+            badgeText: slice.head ?? 'HEAD 未知',
+            plainText: slice.head ?? 'HEAD 未知',
+            isMono: Boolean(slice.head)
+          },
+      {
+        id: 'verify',
+        palette: vTone,
+        prefix: '验证 ',
+        badgeText: ASSESSMENT_LABELS[slice.verify],
+        plainText: `验证 ${ASSESSMENT_LABELS[slice.verify]}`
+      },
+      {
+        id: 'review',
+        palette: rPalette,
+        prefix: '终审 ',
+        badgeText: judgment.badgeLabel,
+        plainText: `终审 ${judgment.badgeLabel}`
+      }
+    ]
     if (isCircuit) {
-      const circuitBadge = element('span', '已熔断', 'sb-badge is-circuit')
-      circuitBadge.dataset.palette = 'circuit'
-      metaRow.append(document.createTextNode(' · '), circuitBadge)
+      slots.push({ id: 'breaker', palette: 'circuit', badgeText: '已熔断', plainText: '已熔断' })
     } else if (slice.failures !== null && slice.failures > 0) {
-      const failBadge = element('span', `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'sb-badge is-warn')
-      failBadge.dataset.palette = 'warn'
-      metaRow.append(document.createTextNode(' · '), failBadge)
+      const text = `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`
+      slots.push({ id: 'breaker', palette: 'warn', badgeText: text, plainText: text })
     }
     if (hasCiReady) {
-      const ciPalette = verifiedPass ? 'pass' : 'warn'
-      const ciBadge = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `sb-badge is-${ciPalette}`)
-      ciBadge.dataset.palette = ciPalette
-      metaRow.append(document.createTextNode(' · '), ciBadge)
+      const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
+      const text = verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审'
+      slots.push({ id: 'delivery', palette: ciPalette, badgeText: text, plainText: text })
     } else if (hasPr) {
-      const prBadge = element('span', '已关联 PR', 'sb-badge is-neutral')
-      prBadge.dataset.palette = 'neutral'
-      metaRow.append(document.createTextNode(' · '), prBadge)
+      slots.push({ id: 'delivery', palette: 'neutral', badgeText: '已关联 PR', plainText: '已关联 PR' })
     }
+
+    const primaryId = selectPrimaryProofSlot(slots)
+    slots.forEach((slot, idx) => {
+      if (idx > 0) metaRow.append(document.createTextNode(' · '))
+      if (slot.id === primaryId) {
+        if (slot.prefix) metaRow.append(document.createTextNode(slot.prefix))
+        const pill = slot.isPassChip
+          ? element('span', slot.badgeText, 'proof-chip is-pass mono')
+          : createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
+        pill.dataset.palette = slot.palette
+        metaRow.append(pill)
+      } else if (slot.id === 'head') {
+        metaRow.append(element('span', slot.plainText, slot.isMono ? 'mono' : 'muted'))
+      } else {
+        metaRow.append(document.createTextNode(slot.plainText))
+      }
+    })
   }
 
   headMain.append(titleRow, metaRow)

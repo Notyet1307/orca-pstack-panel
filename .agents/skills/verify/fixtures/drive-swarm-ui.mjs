@@ -58,12 +58,36 @@ async function assertCleanLayout(label) {
       fontSizes: fontList,
       xssFired: Boolean(window.__xss),
       injectedImg: document.querySelectorAll('main img').length,
-      injectedScript: document.querySelectorAll('main script').length
+      injectedScript: document.querySelectorAll('main script').length,
+      multiColoredRows: [
+        '.progress-title-row',
+        '.progress-proof-bar',
+        '.progress-row-passed',
+        '.worktree-title-row',
+        '.worktree-meta-row',
+        '.member-top',
+        '.post-head',
+        '.inspector-task-row',
+        '.inspector-prior-row'
+      ].flatMap((rowSel) =>
+        [...document.querySelectorAll(rowSel)].flatMap((row) => {
+          const colored = [...row.querySelectorAll(
+            '.sb-badge.is-circuit, .sb-badge.is-danger, .sb-badge.is-warn, .sb-badge.is-active, .sb-badge.is-pass, ' +
+            '.proof-chip.is-circuit, .proof-chip.is-danger, .proof-chip.is-warn, .proof-chip.is-active, .proof-chip.is-pass, ' +
+            '.outcome-pill.is-circuit, .outcome-pill.is-danger, .outcome-pill.is-warn, .outcome-pill.is-active, .outcome-pill.is-pass, ' +
+            '.member-state.is-circuit, .member-state.is-danger, .member-state.is-warn, .member-state.is-active, .member-state.is-pass, .member-state.is-working, .member-state.is-blocked'
+          )]
+          return colored.length > 1
+            ? [{ rowSel, count: colored.length, labels: colored.map((el) => el.textContent?.trim() ?? '') }]
+            : []
+        })
+      )
     }
   })
   assert(!metrics.overflowX, `${label}: horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} (tabs ${metrics.tabsScrollWidth}/${metrics.tabsClientWidth})`)
   assert(!metrics.xssFired, `${label}: XSS fired`)
   assert(metrics.injectedImg === 0 && metrics.injectedScript === 0, `${label}: raw HTML injected`)
+  assert(metrics.multiColoredRows.length === 0, `${label}: single colored pill per row violated: ${JSON.stringify(metrics.multiColoredRows)}`)
   assert(metrics.fontSizes.length <= 6 && metrics.fontSizes.every((s) => s >= 11),
     `${label}: font size audit failed (${JSON.stringify(metrics.fontSizes)})`)
   report.checks.push({ label, ...metrics })
@@ -385,8 +409,8 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
 
   assert(tokens.semanticBadges.length >= 2, `${label}: expected >= 2 visible semantic badges`)
   const hasPass = tokens.semanticBadges.some((b) => b.cls.includes('is-pass'))
-  const hasDanger = tokens.semanticBadges.some((b) => b.cls.includes('is-danger'))
-  assert(hasPass && hasDanger, `${label}: expected both pass and danger semantic badges`)
+  const hasDanger = tokens.semanticBadges.some((b) => b.cls.includes('is-danger') || b.cls.includes('is-circuit'))
+  assert(hasPass && hasDanger, `${label}: expected both pass and danger/circuit semantic badges`)
   for (const badge of tokens.semanticBadges) {
     const bgRgb = await resolveColorRgba(badge.bg, `${label} semantic badge bg (${badge.text})`)
     const fgRgb = await resolveColorRgba(badge.fg, `${label} semantic badge fg (${badge.text})`)

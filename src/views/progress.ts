@@ -23,6 +23,7 @@ import {
   isSliceVerifiedPass,
   newestBoard,
   nextStepSuggestion,
+  paletteToSemanticTone,
   postReference,
   resolveEffectiveTaskState,
   resolveReviewBadgePalette,
@@ -30,13 +31,14 @@ import {
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   reviewBadgeTone,
+  selectPrimaryProofSlot,
   sliceStatus,
   statusGlyphForPalette,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
-import type { SemanticTone } from './format.ts'
+import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 
@@ -182,7 +184,7 @@ export function buildCausalChain(
   const raw: CausalChainItem[] = []
 
   for (const task of sliceTasks) {
-    const badge = resolveEffectiveTaskState(task, snapshot.tasks, roster)
+    const badge = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices)
     raw.push({
       id: `task:${task.id}`,
       kind: 'task',
@@ -405,11 +407,8 @@ export function buildCausalChain(
   return foldAdjacentCommits(raw)
 }
 
-function semanticToneOfSlice(slice: Slice): SemanticTone {
-  const status = sliceStatus(slice)
-  if (status.tone === 'blocked') return 'danger'
-  if (status.tone === 'idle') return 'neutral'
-  return status.tone
+function semanticToneOfSlice(slice: Slice, snapshot: Snapshot): SemanticTone {
+  return paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot))
 }
 
 function buildProgressSummary(
@@ -459,7 +458,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
     const tasks = snapshot.tasks.filter((t) => t.members.some((id) => nonMainKeys.has(id)))
-    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster).kind)
+    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'blocked'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'blocked')
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
@@ -509,7 +508,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       ? 'pass'
       : reportedOnly || tier === 'archived'
         ? 'neutral'
-        : semanticToneOfSlice(slice)
+        : semanticToneOfSlice(slice, snapshot)
 
     const activeJumpMember = members.find((m) => !m.retired && m.jump === 'terminal') ??
       members.find((m) => !m.retired && m.jump === 'workspace') ??
@@ -559,17 +558,6 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   const judgment = resolveSliceReviewJudgment(slice)
   const bar = element('div', undefined, 'progress-proof-bar mono')
 
-  if (verifiedPass) {
-    const passChip = element('span', `✓ 已验审:${slice.head ?? 'HEAD'}`, 'proof-chip is-pass')
-    passChip.dataset.tone = 'pass'
-    passChip.dataset.palette = 'pass'
-    bar.append(passChip)
-  } else {
-    const headChip = element('span', `HEAD ${slice.head ?? '未知'}`, 'proof-chip is-neutral')
-    headChip.dataset.palette = 'neutral'
-    bar.append(headChip)
-  }
-
   const vTone = verifyBadgeTone(slice)
   const verifyParts = slice.verifySummary
     ? [
@@ -578,42 +566,64 @@ function renderProofBar(item: ProgressItem): HTMLElement {
         ASSESSMENT_LABELS[slice.verify]
       ].filter(Boolean).join(' · ')
     : `验证 ${ASSESSMENT_LABELS[slice.verify]}`
-  const verifyChip = element('span', verifyParts, `proof-chip is-${vTone}`)
-  verifyChip.dataset.tone = vTone
-  verifyChip.dataset.palette = vTone
-  bar.append(verifyChip)
-
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
   const reviewTone = reviewBadgeTone(slice)
   const reviewPalette = resolveReviewBadgePalette(slice)
-  const reviewChip = createStatusPill(`终审 ${roundTag}${judgment.badgeLabel}`, `proof-chip is-${reviewPalette}`, reviewPalette)
-  reviewChip.dataset.tone = reviewTone
-  reviewChip.dataset.palette = reviewPalette
-  bar.append(reviewChip)
-
   const isCircuit = isSliceCircuitOpen(slice)
+
+  type ProofSlot = { id: string; text: string; palette: BadgePalette; tone: SemanticTone }
+  const slots: ProofSlot[] = [
+    verifiedPass
+      ? { id: 'head', text: `✓ 已验审:${slice.head ?? 'HEAD'}`, palette: 'pass', tone: 'pass' }
+      : { id: 'head', text: `HEAD ${slice.head ?? '未知'}`, palette: 'neutral', tone: 'neutral' },
+    { id: 'verify', text: verifyParts, palette: vTone, tone: vTone },
+    { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}`, palette: reviewPalette, tone: reviewTone }
+  ]
+
   if (isCircuit) {
-    const circuitChip = element('span', `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`, 'proof-chip is-circuit')
-    circuitChip.dataset.tone = 'danger'
-    circuitChip.dataset.palette = 'circuit'
-    bar.append(circuitChip)
+    slots.push({
+      id: 'breaker',
+      text: `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`,
+      palette: 'circuit',
+      tone: 'danger'
+    })
   } else if (slice.failures !== null && slice.failures > 0) {
-    const failChip = element('span', `失败 ${slice.failures}/${CIRCUIT_LIMIT}`, 'proof-chip is-warn')
-    failChip.dataset.tone = 'warn'
-    failChip.dataset.palette = 'warn'
-    bar.append(failChip)
+    slots.push({
+      id: 'breaker',
+      text: `失败 ${slice.failures}/${CIRCUIT_LIMIT}`,
+      palette: 'warn',
+      tone: 'warn'
+    })
   }
 
   if (item.hasCiReady) {
-    const ciPalette = verifiedPass ? 'pass' : 'warn'
-    const ciChip = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `proof-chip is-${ciPalette}`)
-    ciChip.dataset.palette = ciPalette
-    bar.append(ciChip)
+    const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
+    slots.push({
+      id: 'delivery',
+      text: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审',
+      palette: ciPalette,
+      tone: verifiedPass ? 'pass' : 'warn'
+    })
   } else if (item.hasPr) {
-    const prChip = element('span', 'PR 已关联', 'proof-chip is-neutral')
-    prChip.dataset.palette = 'neutral'
-    bar.append(prChip)
+    slots.push({ id: 'delivery', text: 'PR 已关联', palette: 'neutral', tone: 'neutral' })
   }
+
+  const primaryId = selectPrimaryProofSlot(slots)
+  slots.forEach((slot, idx) => {
+    if (idx > 0) {
+      const sep = element('span', '·', 'proof-sep')
+      sep.setAttribute('aria-hidden', 'true')
+      bar.append(sep)
+    }
+    if (slot.id === primaryId) {
+      const chip = createStatusPill(slot.text, `proof-chip is-${slot.palette}`, slot.palette)
+      chip.dataset.tone = slot.tone
+      chip.dataset.palette = slot.palette
+      bar.append(chip)
+    } else {
+      bar.append(element('span', slot.text, 'proof-meta'))
+    }
+  })
 
   return bar
 }
@@ -710,8 +720,8 @@ function renderExpandedCard(
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const stageTone = semanticToneOfSlice(slice)
-  const stagePalette = resolveSliceStagePalette(slice)
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+  const stageTone = paletteToSemanticTone(stagePalette)
   const glyphPalette = item.verifiedPass
     ? 'pass'
     : item.reportedOnly

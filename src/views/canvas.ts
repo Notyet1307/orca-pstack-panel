@@ -34,7 +34,6 @@ import {
   setStatusPillContent,
   sliceName,
   sliceReviewHistory,
-  sliceStatus,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
@@ -228,18 +227,22 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     host.append(element('p', '当前运行暂无可核对工作树。', 'inspector-empty'))
   } else {
     const card = element('div', undefined, 'inspector-card')
-    const info = sliceStatus(slice)
     const judgment = resolveSliceReviewJudgment(slice)
 
+    const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+    const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
+      ? 'blocked'
+      : stagePalette === 'neutral' || stagePalette === 'submitted'
+        ? 'idle'
+        : stagePalette
     const titleRow = element('div', undefined, 'inspector-slice-title-row')
     titleRow.append(
-      element('span', undefined, `thread-dot is-${info.tone}`),
+      element('span', undefined, `thread-dot is-${dotTone}`),
       element('strong', slice.label, 'inspector-slice-title')
     )
     if (slice.tier) {
       titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
     }
-    const stagePalette = resolveSliceStagePalette(slice)
     const stagePill = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
     stagePill.dataset.palette = stagePalette
     titleRow.append(stagePill)
@@ -370,7 +373,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
     for (const group of groups) {
       activeKeys.add(group.key)
       const latest = group.latest
-      const latestEffective = resolveEffectiveTaskState(latest, tasks, roster)
+      const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, ctx.snapshot.slices)
       const selected = sameFilterIds(ctx.boardTaskFilter?.ids, group.taskIds)
       const subText = dispatchSubline(ctx, group, rosterByKey)
       let entry = state.taskGroups.get(group.key)
@@ -570,18 +573,22 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   inspectorEl.append(topbar)
 
   const card = element('section', undefined, 'inspector-card inspector-evidence-card')
-  const info = sliceStatus(slice)
   const judgment = resolveSliceReviewJudgment(slice)
 
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+  const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
+    ? 'blocked'
+    : stagePalette === 'neutral' || stagePalette === 'submitted'
+      ? 'idle'
+      : stagePalette
   const titleRow = element('div', undefined, 'inspector-slice-title-row')
   titleRow.append(
-    element('span', undefined, `thread-dot is-${info.tone}`),
+    element('span', undefined, `thread-dot is-${dotTone}`),
     element('strong', slice.label, 'inspector-slice-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stagePalette = resolveSliceStagePalette(slice)
   const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
   stageBadge.dataset.palette = stagePalette
   titleRow.append(stageBadge)
