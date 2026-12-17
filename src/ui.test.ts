@@ -3312,7 +3312,7 @@ test('pickKeyHandoffs prunes healthy prior attempts, retains circuit triad + Q&A
 
   const plan = buildKeyHandoffPlan(snap)
   const keptIds = new Set(pickKeyHandoffs(snap).map((p) => p.id))
-  for (const id of ['p-t2-disp', 'p-r3-fail', 'p-unlock', 'p-r4-pass', 'p-ready', 'p-qa-disp', 'p-qa-q', 'p-qa-r', 'p-qa-done']) {
+  for (const id of ['p-t2-disp', 'p-t2-done', 'p-r3-fail', 'p-unlock', 'p-r4-pass', 'p-ready', 'p-qa-disp', 'p-qa-q', 'p-qa-r', 'p-qa-done']) {
     assert.ok(keptIds.has(id), `expected key handoff ${id} to be retained`)
   }
   for (const pruned of ['p-all-chat', 'p-t1-disp', 'p-t1-esc', 'p-t1-fail', 'p-r3-start', 'p-r4-start']) {
@@ -3321,9 +3321,14 @@ test('pickKeyHandoffs prunes healthy prior attempts, retains circuit triad + Q&A
   const triadThread = plan.threads.find((t) => t.key === 'slice:s-triad')!
   assert.equal(triadThread.hasSyntheticTrunk, false, 'promoted Attempt 2 root must prevent synthetic trunk')
   assert.equal(triadThread.foldedPriorAttempts, 1)
-  assert.ok(triadThread.nodes.length <= 5, `healthy triad thread must respect <= 5 node cap, got ${triadThread.nodes.length}`)
+  assert.equal(triadThread.nodes.length, 5, `healthy triad thread must merge companion event to stay at <= 5 nodes, got ${triadThread.nodes.length}`)
   assert.equal(triadThread.nodes[0]!.post.id, 'p-t2-disp')
   assert.equal(triadThread.nodes[0]!.depth, 0)
+  assert.ok(triadThread.nodes.some((n) => n.post.id === 'p-t2-done'), 'worker_done must remain visible in healthy triad thread')
+  assert.ok(
+    triadThread.nodes.find((n) => n.post.id === 'p-r3-fail')?.attachedPosts?.some((p) => p.id === 'p-unlock'),
+    'CIRCUIT_UNLOCK must attach onto R3 FAIL node to keep node count <= 5 without dropping details'
+  )
   const qaThread = plan.threads.find((t) => t.key === 'slice:s-qa')!
   assert.equal(qaThread.hasSyntheticTrunk, false)
   assert.ok(qaThread.nodes.length <= 5)
@@ -3336,15 +3341,22 @@ test('pickKeyHandoffs prunes healthy prior attempts, retains circuit triad + Q&A
   })
   const triadNoReady = triadWithoutReadyPlan.threads.find((t) => t.key === 'slice:s-triad')!
   assert.equal(triadNoReady.nodes.length, 5)
-  assert.ok(triadNoReady.nodes.some((n) => n.post.id === 'p-t2-done'), 'worker_done stays kept when within 5-node healthy cap')
+  assert.ok(triadNoReady.nodes.some((n) => n.post.id === 'p-t2-done'))
+  assert.ok(triadNoReady.nodes.some((n) => n.post.id === 'p-unlock'))
 
   withStubDocument(() => {
     const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
     const keyCtx = makeStubCtx(snap, { boardHandoffMode: 'key' })
     renderBoard(keyCtx)
+    const keyNodes = walk(keyCtx.contentEl as unknown as StubDomNode)
+    const triadSection = keyNodes.find((n) => n.dataset.threadKey === 'slice:s-triad')!
+    const triadPosts = walk(triadSection).filter((n) => n.className.includes('board-post'))
+    assert.equal(triadPosts.length, 5, 'rendered healthy triad thread must have strictly <= 5 board-post nodes')
     const keyText = keyCtx.contentEl.textContent ?? ''
     assert.match(keyText, /已折叠 1 次前序尝试/)
+    assert.match(keyText, /已完成/)
     assert.match(keyText, /↺ 已解除熔断/)
+    assert.match(keyText, /拆分边界/)
     assert.match(keyText, /CI 就绪/)
     assert.match(keyText, /提问·已答/)
 
@@ -3626,5 +3638,164 @@ test('review regressions: overlapping tasks stay unmerged, non-readonly main nev
     renderMemberLists(makeStubCtx(multiRowSnap), mHost as unknown as HTMLElement, normalizedRoster(multiRowSnap), [])
     assertMaxOneColoredPerRow(mHost, 'members')
     assert.equal(walk(mHost).filter((n) => n.className.includes('is-active')).length, 0, 'static slices must have zero .is-active elements in Members')
+
+    const nonReadOnlyMainSnap: Snapshot = {
+      ...multiRowSnap,
+      slices: [mkSlice({ key: 's-main', label: 'main', main: true, head: '11112222', tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass' })]
+    }
+    const mMainHost = new StubDomNode('div')
+    renderMemberLists(makeStubCtx(nonReadOnlyMainSnap), mMainHost as unknown as HTMLElement, normalizedRoster(nonReadOnlyMainSnap), [])
+    assertMaxOneColoredPerRow(mMainHost, 'non-readonly-main-members')
+  })
+})
+
+test('round-2 review regressions: single rescue only supersedes its own chain, healthy thread keeps worker_done body+detail within <=5 nodes, and waiting tasks stay motionless in inspector and board filter card', () => {
+  const base = Date.UTC(2026, 11, 17, 13, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const childSlice = mkSlice({ key: 's-child', label: 'issue-r2', head: 'abcd1234', tier: 'L2', stage: 1, verify: 'unknown', crossReview: 'unknown' })
+
+  const twoFailOneRescueSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 15_000,
+    slices: [mainSlice, childSlice],
+    roster: [
+      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: null, state: 'waiting', since: base, retired: false, jump: null },
+      { key: 'm-a', slice: 's-child', label: 'issue-r2', role: 'implementer', engine: 'antigravity', model: null, state: 'done', since: base + 1_000, retired: false, jump: null },
+      { key: 'm-b', slice: 's-child', label: 'issue-r2', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base + 2_000, retired: false, jump: null },
+      { key: 'm-c', slice: 's-child', label: 'issue-r2', role: 'implementer', engine: 'codex', model: null, state: 'working', since: base + 12_000, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-a', title: '并行失败 A', summary: 'A 失败', state: 'failed', members: ['m-a'], dependsOn: [], at: base + 1_000, completedAt: base + 10_000 },
+      { id: 't-b', title: '并行失败 B', summary: 'B 失败', state: 'failed', members: ['m-b'], dependsOn: [], at: base + 2_000, completedAt: base + 11_000 },
+      { id: 't-c', title: '接替 C', summary: '接替 B', state: 'running', members: ['m-c'], dependsOn: [], at: base + 12_000, completedAt: null }
+    ],
+    board: [
+      { ...postFields, id: 'p-a-disp', sequence: 1, at: base + 1_000, type: 'dispatch', subject: '派发 A', body: '启动 A', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-a', taskId: 't-a', dispatchId: 'da', outcome: null },
+      { ...postFields, id: 'p-a-fail', sequence: 2, at: base + 10_000, type: 'worker_done', subject: 'A 失败', body: 'A 报错退出', from: '@implementer', to: '@main', member: 'm-a', recipient: 'm-main', taskId: 't-a', dispatchId: 'da', outcome: 'failed' },
+      { ...postFields, id: 'p-b-disp', sequence: 3, at: base + 2_000, type: 'dispatch', subject: '派发 B', body: '启动 B', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-b', taskId: 't-b', dispatchId: 'db', outcome: null },
+      { ...postFields, id: 'p-b-fail', sequence: 4, at: base + 11_000, type: 'worker_done', subject: 'B 失败', body: 'B 报错退出', from: '@implementer', to: '@main', member: 'm-b', recipient: 'm-main', taskId: 't-b', dispatchId: 'db', outcome: 'failed' },
+      { ...postFields, id: 'p-c-disp', sequence: 5, at: base + 12_000, type: 'dispatch', subject: '派发 C', body: '接替 B', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-c', taskId: 't-c', dispatchId: 'dc', outcome: null }
+    ]
+  }
+
+  const r2Groups = buildDispatchGroups(twoFailOneRescueSnap)
+  assert.equal(r2Groups.length, 2)
+  assert.deepEqual(r2Groups[0]!.taskIds, ['t-a'])
+  assert.equal(r2Groups[0]!.badge.label, '受阻')
+  assert.equal(r2Groups[0]!.badge.palette, 'danger')
+  assert.equal(r2Groups[0]!.needsAttention, true)
+  assert.deepEqual(r2Groups[1]!.taskIds, ['t-b', 't-c'])
+  assert.equal(r2Groups[1]!.priorAttempts.length, 1)
+  assert.equal(r2Groups[1]!.priorAttempts[0]!.task.id, 't-b')
+  assert.equal(r2Groups[1]!.badge.palette, 'active')
+  assert.equal(
+    resolveEffectiveTaskState(twoFailOneRescueSnap.tasks[0]!, twoFailOneRescueSnap.tasks, twoFailOneRescueSnap.roster, twoFailOneRescueSnap.slices).kind,
+    'blocked'
+  )
+  assert.equal(
+    resolveEffectiveTaskState(twoFailOneRescueSnap.tasks[1]!, twoFailOneRescueSnap.tasks, twoFailOneRescueSnap.roster, twoFailOneRescueSnap.slices).kind,
+    'superseded'
+  )
+  assert.equal(formatDispatchHeaderCounter(r2Groups), '0 / 2 完成 · 1 需处理 · 含 1 次接替')
+  assert.equal(pickPrimarySituation(twoFailOneRescueSnap, base + 15_000).kind, 'blocked')
+  const r2KeyIds = new Set(pickKeyHandoffs(twoFailOneRescueSnap).map((p) => p.id))
+  assert.ok(r2KeyIds.has('p-a-fail'), 'unrescued failure A must stay visible in key handoffs')
+  assert.ok(r2KeyIds.has('p-c-disp'))
+
+  const healthyOrderSlice = mkSlice({ key: 's-ho', label: 'issue-ho', head: 'face4444', tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass', failures: 0 })
+  const healthyOrderSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 70_000,
+    slices: [mainSlice, healthyOrderSlice],
+    roster: [
+      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: null, state: 'waiting', since: base, retired: false, jump: null },
+      { key: 'm-ho', slice: 's-ho', label: 'issue-ho', role: 'implementer', engine: 'codex', model: null, state: 'done', since: base, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-ho', title: '健康全链路', summary: '', state: 'done', members: ['m-ho'], dependsOn: [], at: base, completedAt: base + 50_000 }
+    ],
+    board: [
+      { ...postFields, id: 'ho-disp', sequence: 1, at: base, type: 'dispatch', subject: '派发', body: '启动实现', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-ho', taskId: 't-ho', dispatchId: 'dho', outcome: null },
+      { ...postFields, id: 'ho-r3', kind: 'review', sequence: null, round: 3, sliceKey: 's-ho', head: 'face3333', at: base + 20_000, type: 'REJECTED', subject: 'R3 熔断', body: 'FAIL', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+      { ...postFields, id: 'ho-unlock', kind: 'unlock', sequence: null, round: null, sliceKey: 's-ho', head: 'face3333', at: base + 30_000, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: '重构状态划分', from: '@main', to: '@project', member: 'm-main', recipient: null, taskId: null, dispatchId: null, outcome: null },
+      { ...postFields, id: 'ho-r4', kind: 'review', sequence: null, round: 4, sliceKey: 's-ho', head: 'face4444', at: base + 40_000, type: 'VERIFIED', subject: 'R4 通过', body: 'PASS', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'PASS' },
+      { ...postFields, id: 'ho-done', sequence: 2, at: base + 50_000, truncated: true, type: 'worker_done', subject: '最终交卷', body: '完整交卷摘要：已完成全部测试与验单', from: '@implementer', to: '@main', member: 'm-ho', recipient: 'm-main', taskId: 't-ho', dispatchId: 'dho', outcome: 'succeeded' },
+      { ...postFields, id: 'ho-ready', sequence: 3, at: base + 60_000, type: 'handoff', subject: 'PR 就绪', body: '[ready] CI 全绿待合并', from: '@watch-pr', to: '@main', member: null, recipient: 'm-main', taskId: 't-ho', dispatchId: 'dho', outcome: null }
+    ]
+  }
+  const hoPlan = buildKeyHandoffPlan(healthyOrderSnap)
+  assert.equal(hoPlan.threads.length, 1)
+  assert.ok(hoPlan.threads[0]!.nodes.length <= 5, `healthy thread must stay <= 5 nodes, got ${hoPlan.threads[0]!.nodes.length}`)
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    let openedDetailId: string | null = null
+    const ctx = makeStubCtx(healthyOrderSnap, {
+      boardHandoffMode: 'key',
+      openPostDetail: (post) => { openedDetailId = post.id }
+    })
+    renderBoard(ctx)
+    const nodes = walk(ctx.contentEl as unknown as StubDomNode)
+    const postArticles = nodes.filter((n) => n.className.includes('board-post'))
+    assert.equal(postArticles.length, 5)
+    const text = ctx.contentEl.textContent ?? ''
+    assert.match(text, /完整交卷摘要：已完成全部测试与验单/, 'key mode must retain current worker_done body')
+    assert.match(text, /↺ 已解除熔断/, 'key mode must retain merged unlock summary')
+    assert.match(text, /重构状态划分/, 'key mode must retain merged unlock body')
+    const detailBtn = nodes.find((n) => n.tagName.toLowerCase() === 'button' && n.textContent === '已截断 · 查看完整内容')
+    assert.ok(detailBtn, 'truncated worker_done must retain detail entry in key mode')
+    detailBtn.click()
+    assert.equal(openedDetailId, 'ho-done')
+  })
+
+  const waitingBaseSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 20_000,
+    slices: [mainSlice, mkSlice({ key: 's-wait', label: 'issue-wait', head: '55556666', tier: 'L2', stage: 1, verify: 'unknown', crossReview: 'unknown' })],
+    roster: [
+      { key: 'm-main', slice: 's-main', label: 'main', role: 'main', engine: 'antigravity', model: null, state: 'waiting', since: base, retired: false, jump: null },
+      { key: 'm-wait', slice: 's-wait', label: 'issue-wait', role: 'implementer', engine: 'codex', model: null, state: 'waiting', since: base, retired: false, jump: null }
+    ],
+    tasks: [
+      { id: 't-wait', title: '等待确认边界', summary: '等待答复', state: 'waiting', members: ['m-wait'], dependsOn: [], at: base, completedAt: null }
+    ],
+    board: [
+      { ...postFields, id: 'w-disp', sequence: 1, at: base, type: 'dispatch', subject: '派发等待任务', body: '先确认', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-wait', taskId: 't-wait', dispatchId: 'dw', outcome: null }
+    ]
+  }
+  assert.deepEqual(taskStateBadge(waitingBaseSnap.tasks[0]!), { label: '等待中', tone: 'neutral', kind: 'waiting' })
+  assert.deepEqual(headerStatus(waitingBaseSnap), { text: '空闲', tone: 'neutral' })
+  const waitNoQGroups = buildDispatchGroups(waitingBaseSnap)
+  assert.equal(waitNoQGroups[0]!.badge.label, '等待中')
+  assert.equal(waitNoQGroups[0]!.badge.palette, 'neutral')
+
+  const waitingWithQSnap: Snapshot = {
+    ...waitingBaseSnap,
+    board: [
+      ...waitingBaseSnap.board,
+      { ...postFields, id: 'w-q', sequence: 2, at: base + 5_000, type: 'question', subject: '边界确认', body: '是否拆表？', from: '@implementer', to: '@main', member: 'm-wait', recipient: 'm-main', taskId: 't-wait', dispatchId: 'dw', outcome: null }
+    ]
+  }
+  const waitQGroups = buildDispatchGroups(waitingWithQSnap)
+  assert.equal(waitQGroups[0]!.badge.label, '待回复')
+  assert.equal(waitQGroups[0]!.badge.palette, 'warn')
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const inspectorNoQ = new StubDomNode('aside')
+    renderCanvasInspector(makeStubCtx(waitingBaseSnap), inspectorNoQ as unknown as HTMLElement, null, null)
+    assert.equal(walk(inspectorNoQ).filter((n) => n.className.includes('live-pulse-dot')).length, 0, 'waiting task without question must not pulse')
+
+    const boardCtx = makeStubCtx(waitingWithQSnap, {
+      boardTaskFilter: { ids: ['t-wait'], label: '等待确认边界' }
+    })
+    renderBoard(boardCtx)
+    const boardNodes = walk(boardCtx.contentEl as unknown as StubDomNode)
+    const filterCard = boardNodes.find((n) => n.dataset.situationKind === 'task-filter')!
+    const filterBadge = walk(filterCard).find((n) => n.className.includes('sb-badge'))!
+    assert.equal(filterBadge.textContent, '待回复')
+    assert.equal(filterBadge.dataset.palette, 'warn')
+    assert.equal(walk(filterCard).filter((n) => n.className.includes('live-pulse-dot')).length, 0, 'filtered waiting task banner must not pulse active')
   })
 })

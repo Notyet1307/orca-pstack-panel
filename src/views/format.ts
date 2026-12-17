@@ -279,6 +279,7 @@ export function assessmentTone(assessment: Assessment): SemanticTone {
 
 export type TaskStateKind =
   | 'pending'
+  | 'waiting'
   | 'active'
   | 'reported'
   | 'blocked'
@@ -291,7 +292,8 @@ export type TaskStateBadge = { label: string; tone: SemanticTone; kind: TaskStat
 export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskStateBadge {
   const state = task.state.trim().toLowerCase()
   if (/^(pending|queued)$/.test(state)) return { label: '待开始', tone: 'neutral', kind: 'pending' }
-  if (/^(running|working|in_progress|started|open|waiting)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
+  if (/^waiting$/.test(state)) return { label: '等待中', tone: 'neutral', kind: 'waiting' }
+  if (/^(running|working|in_progress|started|open)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
   if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已交卷', tone: 'neutral', kind: 'reported' }
   if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
   if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
@@ -388,6 +390,96 @@ function canFoldAttempt(
   return !dependsTransitivelyOnSucceeded(curr, prev.id, taskById)
 }
 
+type RawTaskChain = {
+  key: string
+  sliceKey: string | null
+  tasks: SwarmTask[]
+  firstIndex: number
+}
+
+function partitionTaskAttemptChains(
+  tasks: readonly SwarmTask[],
+  roster: readonly RosterMember[],
+  slices?: readonly Slice[]
+): { chains: RawTaskChain[]; priorTaskIds: Set<string> } {
+  if (!tasks.length) return { chains: [], priorTaskIds: new Set() }
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const sliceByKey = slices ? new Map(slices.map((s) => [s.key, s])) : undefined
+  const taskById = new Map(tasks.map((t) => [t.id, t]))
+  const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
+
+  const tasksBySlice = new Map<string, SwarmTask[]>()
+  const rawChains: RawTaskChain[] = []
+
+  for (const task of tasks) {
+    const sliceKey = resolveTaskChildSliceKey(task, rosterByKey, sliceByKey)
+    if (!sliceKey) {
+      rawChains.push({
+        key: `task:${task.id}`,
+        sliceKey: null,
+        tasks: [task],
+        firstIndex: originalOrder.get(task.id) ?? 0
+      })
+      continue
+    }
+    const list = tasksBySlice.get(sliceKey)
+    if (list) list.push(task)
+    else tasksBySlice.set(sliceKey, [task])
+  }
+
+  for (const [sliceKey, sliceTasks] of tasksBySlice) {
+    const sorted = [...sliceTasks].sort(
+      (a, b) =>
+        (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+        (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+        (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
+    )
+    const chains: SwarmTask[][] = []
+    for (const curr of sorted) {
+      let targetChain: SwarmTask[] | null = null
+      let fallbackChain: SwarmTask[] | null = null
+      for (let i = chains.length - 1; i >= 0; i -= 1) {
+        const candidate = chains[i]!
+        const tail = candidate.at(-1)!
+        if (!canFoldAttempt(tail, curr, taskById, originalOrder)) continue
+        if (taskStateBadge(tail).kind === 'blocked') {
+          targetChain = candidate
+          break
+        }
+        if (!fallbackChain) fallbackChain = candidate
+      }
+      const chosen = targetChain ?? fallbackChain
+      if (chosen) chosen.push(curr)
+      else chains.push([curr])
+    }
+    for (const chain of chains) {
+      const key = chains.length === 1 ? `slice:${sliceKey}` : `slice:${sliceKey}:${chain[0]!.id}`
+      const firstIndex = Math.min(...chain.map((t) => originalOrder.get(t.id) ?? 0))
+      rawChains.push({ key, sliceKey, tasks: chain, firstIndex })
+    }
+  }
+
+  rawChains.sort((a, b) => a.firstIndex - b.firstIndex)
+  const priorTaskIds = new Set<string>()
+  for (const chain of rawChains) {
+    for (let i = 0; i < chain.tasks.length - 1; i += 1) {
+      const attempt = chain.tasks[i]!
+      if (taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
+    }
+  }
+  return { chains: rawChains, priorTaskIds }
+}
+
+function areAllTaskMembersWaiting(
+  task: Pick<SwarmTask, 'members'>,
+  rosterByKey: ReadonlyMap<string, RosterMember>
+): boolean {
+  const members = task.members
+    .map((id) => rosterByKey.get(id))
+    .filter((m): m is RosterMember => Boolean(m))
+  return members.length > 0 && members.every((m) => !m.retired && m.state === 'waiting')
+}
+
 export function resolveEffectiveTaskState(
   task: SwarmTask,
   tasks: readonly SwarmTask[],
@@ -398,23 +490,13 @@ export function resolveEffectiveTaskState(
   if (base.kind !== 'blocked') return base
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const sliceByKey = slices ? new Map(slices.map((s) => [s.key, s])) : undefined
   const taskMembers = task.members
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
-  const childSlice = resolveTaskChildSliceKey(task, rosterByKey, sliceByKey)
+  const { priorTaskIds } = partitionTaskAttemptChains(tasks, roster, slices)
 
-  if (childSlice) {
-    const taskById = new Map(tasks.map((t) => [t.id, t]))
-    const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
-    const hasLaterAttempt = tasks.some((other) => {
-      if (other.id === task.id) return false
-      if (resolveTaskChildSliceKey(other, rosterByKey, sliceByKey) !== childSlice) return false
-      return canFoldAttempt(task, other, taskById, originalOrder)
-    })
-    if (hasLaterAttempt) {
-      return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
-    }
+  if (priorTaskIds.has(task.id)) {
+    return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
   }
 
   if (taskMembers.length > 0 && taskMembers.length === task.members.length && taskMembers.every((m) => m.retired)) {
@@ -1165,7 +1247,7 @@ export function hasSliceLiveRunEvidence(
   return snapshot.tasks.some((t) => {
     if (resolveTaskChildSliceKey(t, rosterByKey, sliceByKey) !== slice.key) return false
     const eff = resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices)
-    return eff.kind === 'active' && t.state.trim().toLowerCase() !== 'waiting'
+    return eff.kind === 'active' && !areAllTaskMembersWaiting(t, rosterByKey)
   })
 }
 
@@ -1553,7 +1635,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
   )
   const activeTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'active')
-  const runningTasks = activeTasks.filter((t) => t.state.trim().toLowerCase() !== 'waiting')
+  const waitingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'waiting')
+  const runningTasks = activeTasks.filter((t) => !areAllTaskMembersWaiting(t, rosterByKey))
   const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
   const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
   const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
@@ -1566,6 +1649,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     waitingMembers.length === 0 &&
     blockedMembers.length === 0 &&
     activeTasks.length === 0 &&
+    waitingTasks.length === 0 &&
     pendingTasks.length === 0 &&
     blockedTasks.length === 0 &&
     snapshot.alerts.length === 0 &&
@@ -1715,6 +1799,7 @@ export type BoardThreadNode = {
   post: BoardPost
   depth: BoardThreadDepth
   parentId: string | null
+  attachedPosts?: BoardPost[]
 }
 
 export type BoardThread = {
@@ -2284,8 +2369,6 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
   const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
-  const taskById = new Map(tasks.map((t) => [t.id, t]))
-  const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
 
   const canonicalThreads = buildBoardThreads(snapshot, newestBoard(snapshot), roster)
   const openQuestionIds = new Set(canonicalThreads.flatMap((t) => t.openQuestionIds))
@@ -2296,59 +2379,7 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     (p) => openQuestionIds.has(p.id) && /^escalation$/i.test(p.type)
   )
 
-  type RawGroup = { key: string; sliceKey: string | null; tasks: SwarmTask[]; firstIndex: number }
-  const tasksBySlice = new Map<string, SwarmTask[]>()
-  const rawGroups: RawGroup[] = []
-
-  for (const task of tasks) {
-    const sliceKey = resolveTaskChildSliceKey(task, rosterByKey, allSliceByKey)
-    if (!sliceKey) {
-      rawGroups.push({
-        key: `task:${task.id}`,
-        sliceKey: null,
-        tasks: [task],
-        firstIndex: originalOrder.get(task.id) ?? 0
-      })
-      continue
-    }
-    const list = tasksBySlice.get(sliceKey)
-    if (list) list.push(task)
-    else tasksBySlice.set(sliceKey, [task])
-  }
-
-  for (const [sliceKey, sliceTasks] of tasksBySlice) {
-    const sorted = [...sliceTasks].sort(
-      (a, b) =>
-        (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
-    )
-    const chains: SwarmTask[][] = []
-    for (const curr of sorted) {
-      let targetChain: SwarmTask[] | null = null
-      let fallbackChain: SwarmTask[] | null = null
-      for (let i = chains.length - 1; i >= 0; i -= 1) {
-        const candidate = chains[i]!
-        const tail = candidate.at(-1)!
-        if (!canFoldAttempt(tail, curr, taskById, originalOrder)) continue
-        if (taskStateBadge(tail).kind === 'blocked') {
-          targetChain = candidate
-          break
-        }
-        if (!fallbackChain) fallbackChain = candidate
-      }
-      const chosen = targetChain ?? fallbackChain
-      if (chosen) chosen.push(curr)
-      else chains.push([curr])
-    }
-    for (const chain of chains) {
-      const key = chains.length === 1 ? `slice:${sliceKey}` : `slice:${sliceKey}:${chain[0]!.id}`
-      const firstIndex = Math.min(...chain.map((t) => originalOrder.get(t.id) ?? 0))
-      rawGroups.push({ key, sliceKey, tasks: chain, firstIndex })
-    }
-  }
-
-  rawGroups.sort((a, b) => a.firstIndex - b.firstIndex)
+  const { chains: rawGroups } = partitionTaskAttemptChains(tasks, roster, snapshot.slices)
 
   return rawGroups.map((raw) => {
     const latest = raw.tasks.at(-1)!
@@ -2379,14 +2410,16 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
 
     const latestRaw = taskStateBadge(latest)
     const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, snapshot.slices)
-    const isWaitingState = latest.state.trim().toLowerCase() === 'waiting'
+    const allMembersWaiting = areAllTaskMembersWaiting(latest, rosterByKey)
     let executionBadge: DispatchBadge
     if (hasOpenEscalation && latestEffective.kind !== 'reported' && latestEffective.kind !== 'cancelled') {
       executionBadge = { label: '受阻', palette: 'danger', tone: 'danger', source: 'execution' }
-    } else if (latestEffective.kind === 'active' && !(isWaitingState && hasOpenQuestion)) {
+    } else if (latestEffective.kind === 'active' && !allMembersWaiting) {
       executionBadge = { label: '执行中', palette: 'active', tone: 'active', source: 'execution' }
     } else if (hasOpenQuestion) {
       executionBadge = { label: '待回复', palette: 'warn', tone: 'warn', source: 'execution' }
+    } else if (latestEffective.kind === 'waiting' || (latestEffective.kind === 'active' && allMembersWaiting)) {
+      executionBadge = { label: '等待中', palette: 'neutral', tone: 'neutral', source: 'execution' }
     } else if (latestEffective.kind === 'blocked') {
       executionBadge = { label: '受阻', palette: 'danger', tone: 'danger', source: 'execution' }
     } else if (latestEffective.kind === 'reported') {
@@ -2463,7 +2496,9 @@ export const BLOCKED_THREAD_NODE_CAP = 12
 
 export type KeyHandoffPlan = {
   posts: BoardPost[]
+  nodePosts: BoardPost[]
   threads: BoardThread[]
+  attachedByPostId: Map<string, BoardPost[]>
   foldedByThreadKey: Map<string, number>
   priorityByThreadKey: Map<string, number>
   hiddenThreadCount: number
@@ -2489,7 +2524,9 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
   const allPosts = newestBoard(snapshot)
   const emptyPlan: KeyHandoffPlan = {
     posts: [],
+    nodePosts: [],
     threads: [],
+    attachedByPostId: new Map(),
     foldedByThreadKey: new Map(),
     priorityByThreadKey: new Map(),
     hiddenThreadCount: 0,
@@ -2509,14 +2546,12 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
   for (const group of dispatchGroups) {
     for (const prior of group.priorAttempts) priorTaskIdsGlobal.add(prior.task.id)
   }
-  for (const [taskId, kind] of effectiveTaskKind) {
-    if (kind === 'superseded') priorTaskIdsGlobal.add(taskId)
-  }
 
   type ScoredThread = {
     thread: BoardThread
     priority: number
     keptIds: Set<string>
+    attachedByHostId: Map<string, BoardPost[]>
     foldedPriorAttempts: number
     latestAt: number
     latestSequence: number
@@ -2543,6 +2578,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         thread,
         priority: isBlockedSingle ? 0 : 2,
         keptIds: new Set([single.id]),
+        attachedByHostId: new Map(),
         foldedPriorAttempts: 0,
         latestAt: single.at,
         latestSequence: single.sequence ?? -1
@@ -2676,7 +2712,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
           .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
           .find((p) => isMainHandle(p.from) && /^(dispatch|assignment|worker_start)/i.test(p.type))?.id ?? null
       : null
-    const hasSettledReview = nodes.some(({ post }) => isSettledReviewPost(post))
+    const latestDoneIds: string[] = []
     const byTaskScope = new Map<string, BoardPost[]>()
     for (const { post } of currentInbox) {
       const scopeKey = post.taskId ?? post.dispatchId ?? '__thread__'
@@ -2694,8 +2730,8 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       const donePosts = chronological.filter((p) => /^worker_done$/i.test(p.type))
       const latestDone = donePosts.at(-1)
       if (latestDone) {
-        const doneSubsumed = !isBlocked && hasSettledReview && latestHandoff !== null
-        keep(latestDone.id, doneSubsumed ? 1 : 2)
+        keep(latestDone.id, 2)
+        latestDoneIds.push(latestDone.id)
       }
       if (isBlocked) {
         for (const p of chronological) {
@@ -2707,6 +2743,9 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       }
     }
 
+    const triadMerges: Array<{ triggerId: string | null; unlockId: string; afterId: string | null; latestRevId: string | null }> = []
+    let latestThreadReviewId: string | null = null
+    let latestThreadReviewAt = -Infinity
     const reviewsBySlice = new Map<string, BoardPost[]>()
     for (const { post } of nodes) {
       if (post.kind !== 'review' && post.kind !== 'unlock') continue
@@ -2721,7 +2760,13 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         (a, b) => a.at - b.at || (a.round ?? -1) - (b.round ?? -1) || a.id.localeCompare(b.id)
       )
       const latestRev = chronological.at(-1)
-      if (latestRev) keep(latestRev.id, 2)
+      if (latestRev) {
+        keep(latestRev.id, 2)
+        if (latestRev.at >= latestThreadReviewAt) {
+          latestThreadReviewAt = latestRev.at
+          latestThreadReviewId = latestRev.id
+        }
+      }
 
       const unlocks = chronological.filter(isUnlockPost)
       if (unlocks.length > 0) {
@@ -2735,6 +2780,12 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         if (triggerBefore) keep(triggerBefore.id, 2)
         const latestAfterUnlock = [...chronological.slice(unlockIdx + 1)].reverse().find((p) => p.kind === 'review')
         if (latestAfterUnlock) keep(latestAfterUnlock.id, 2)
+        triadMerges.push({
+          triggerId: triggerBefore?.id ?? null,
+          unlockId: latestUnlock.id,
+          afterId: latestAfterUnlock?.id ?? null,
+          latestRevId: latestRev?.id ?? null
+        })
       } else {
         const latestTrigger = [...chronological].reverse().find(isCircuitTriggerPost)
         if (latestTrigger) keep(latestTrigger.id, 2)
@@ -2774,6 +2825,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       }
     }
 
+    const attachedByHostId = new Map<string, BoardPost[]>()
     const cap = isBlocked ? BLOCKED_THREAD_NODE_CAP : HEALTHY_THREAD_NODE_CAP
     if (keptIds.size > cap) {
       const rootId = canonicalRootNode && keptIds.has(canonicalRootNode.post.id)
@@ -2785,7 +2837,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       const hasKeptChild = (id: string): boolean =>
         nodes.some((n) => n.parentId === id && keptIds.has(n.post.id))
 
-      for (const maxTier of [0, 1, 2, 3]) {
+      const trimUpToTier = (maxTier: 0 | 1 | 2 | 3) => {
         while (keptIds.size > cap) {
           const candidates = nodes
             .filter((n) =>
@@ -2816,13 +2868,67 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
             }
           }
         }
+      }
+
+      const attachCompanion = (hostId: string | null, companionId: string | null): boolean => {
+        if (!hostId || !companionId || hostId === companionId) return false
+        if (!keptIds.has(hostId) || !keptIds.has(companionId)) return false
+        if (companionId === rootId || hasKeptChild(companionId)) return false
+        const companionNode = nodeById.get(companionId)
+        if (!companionNode) return false
+        const carried = attachedByHostId.get(companionId) ?? []
+        attachedByHostId.delete(companionId)
+        const existing = attachedByHostId.get(hostId) ?? []
+        const merged = [...existing, companionNode.post, ...carried].sort(
+          (a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0) || a.id.localeCompare(b.id)
+        )
+        attachedByHostId.set(hostId, merged)
+        keptIds.delete(companionId)
+        return true
+      }
+
+      trimUpToTier(0)
+
+      if (keptIds.size > cap) {
+        for (const triad of triadMerges) {
+          if (keptIds.size <= cap) break
+          if (!attachCompanion(triad.triggerId, triad.unlockId)) {
+            attachCompanion(triad.afterId ?? triad.latestRevId, triad.unlockId)
+          }
+        }
+      }
+      if (keptIds.size > cap && latestHandoff) {
+        for (const h of handoffPosts) {
+          if (keptIds.size <= cap) break
+          if (h.id !== latestHandoff.id) attachCompanion(latestHandoff.id, h.id)
+        }
+      }
+      if (keptIds.size > cap && !isBlocked) {
+        const doneHost = (latestHandoff && keptIds.has(latestHandoff.id) ? latestHandoff.id : null) ??
+          (latestThreadReviewId && keptIds.has(latestThreadReviewId) ? latestThreadReviewId : null)
+        for (const doneId of latestDoneIds) {
+          if (keptIds.size <= cap) break
+          attachCompanion(doneHost, doneId)
+        }
+      }
+      if (keptIds.size > cap) {
+        for (const triad of triadMerges) {
+          if (keptIds.size <= cap) break
+          attachCompanion(triad.afterId ?? triad.latestRevId, triad.triggerId)
+        }
+      }
+      for (const maxTier of [1, 2, 3] as const) {
         if (keptIds.size <= cap) break
+        trimUpToTier(maxTier)
       }
     }
 
     if (keptIds.size === 0) continue
 
-    const keptList = nodes.filter((n) => keptIds.has(n.post.id)).map((n) => n.post)
+    const keptList = [
+      ...nodes.filter((n) => keptIds.has(n.post.id)).map((n) => n.post),
+      ...[...attachedByHostId.values()].flat()
+    ]
     const keptLatestAt = keptList.reduce((max, p) => Math.max(max, p.at), -Infinity)
     const keptLatestSeq = keptList.reduce((max, p) => Math.max(max, p.sequence ?? -1), -1)
 
@@ -2830,6 +2936,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
       thread,
       priority,
       keptIds,
+      attachedByHostId,
       foldedPriorAttempts: isBlocked ? 0 : prunedPriorTasks.size,
       latestAt: keptLatestAt,
       latestSequence: keptLatestSeq
@@ -2846,20 +2953,35 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
 
   const shown = scoredThreads.slice(0, KEY_THREAD_LIMIT)
   const hidden = scoredThreads.slice(KEY_THREAD_LIMIT)
-  const shownPostIds = new Set<string>()
+  const shownNodeIds = new Set<string>()
+  const shownAllIds = new Set<string>()
+  const attachedByPostId = new Map<string, BoardPost[]>()
   const foldedByThreadKey = new Map<string, number>()
   const priorityByThreadKey = new Map<string, number>()
 
   for (const item of shown) {
-    for (const id of item.keptIds) shownPostIds.add(id)
+    for (const id of item.keptIds) {
+      shownNodeIds.add(id)
+      shownAllIds.add(id)
+    }
+    for (const [hostId, list] of item.attachedByHostId) {
+      if (!shownNodeIds.has(hostId) || !list.length) continue
+      attachedByPostId.set(hostId, list)
+      for (const att of list) shownAllIds.add(att.id)
+    }
     if (item.foldedPriorAttempts > 0) foldedByThreadKey.set(item.thread.key, item.foldedPriorAttempts)
     priorityByThreadKey.set(item.thread.key, item.priority)
   }
 
-  const keptPosts = allPosts.filter((p) => shownPostIds.has(p.id))
-  const rebuiltThreads = buildBoardThreads(snapshot, keptPosts, roster).map((t) => ({
+  const nodePosts = allPosts.filter((p) => shownNodeIds.has(p.id))
+  const keptPosts = allPosts.filter((p) => shownAllIds.has(p.id))
+  const rebuiltThreads = buildBoardThreads(snapshot, nodePosts, roster).map((t) => ({
     ...t,
-    foldedPriorAttempts: foldedByThreadKey.get(t.key) ?? 0
+    foldedPriorAttempts: foldedByThreadKey.get(t.key) ?? 0,
+    nodes: t.nodes.map((node) => {
+      const attached = attachedByPostId.get(node.post.id)
+      return attached?.length ? { ...node, attachedPosts: attached } : node
+    })
   }))
   rebuiltThreads.sort(
     (a, b) =>
@@ -2871,7 +2993,9 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
 
   return {
     posts: keptPosts,
+    nodePosts,
     threads: rebuiltThreads,
+    attachedByPostId,
     foldedByThreadKey,
     priorityByThreadKey,
     hiddenThreadCount: hidden.length,

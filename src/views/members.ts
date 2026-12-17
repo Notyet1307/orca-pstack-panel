@@ -331,17 +331,23 @@ function renderMainRootCard(
     const judgment = resolveSliceReviewJudgment(mainSlice)
     const vTone = verifyBadgeTone(mainSlice)
     const rPalette = resolveReviewBadgePalette(mainSlice)
-    const vBadge = element('span', ASSESSMENT_LABELS[mainSlice.verify], `sb-badge is-${vTone}`)
-    vBadge.dataset.palette = vTone
-    const rBadge = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)
-    rBadge.dataset.palette = rPalette
+    const mainSlots: Array<{ id: string; palette: BadgePalette; prefix: string; badgeText: string; plainText: string }> = [
+      { id: 'verify', palette: vTone, prefix: '验证 ', badgeText: ASSESSMENT_LABELS[mainSlice.verify], plainText: `验证 ${ASSESSMENT_LABELS[mainSlice.verify]}` },
+      { id: 'review', palette: rPalette, prefix: '终审 ', badgeText: judgment.badgeLabel, plainText: `终审 ${judgment.badgeLabel}` }
+    ]
+    const primaryId = selectPrimaryProofSlot(mainSlots)
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
-    metaRow.append(
-      document.createTextNode('验证 '),
-      vBadge,
-      document.createTextNode(' · 终审 '),
-      rBadge
-    )
+    mainSlots.forEach((slot, idx) => {
+      if (idx > 0) metaRow.append(document.createTextNode(' · '))
+      if (slot.id === primaryId) {
+        metaRow.append(document.createTextNode(slot.prefix))
+        const pill = createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
+        pill.dataset.palette = slot.palette
+        metaRow.append(pill)
+      } else {
+        metaRow.append(document.createTextNode(slot.plainText))
+      }
+    })
   }
 
   headInfo.append(titleRow, metaRow)

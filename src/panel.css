@@ -1984,6 +1984,71 @@ body.swarm-canvas .post-body-wrap.is-clamped::after {
   line-height: 1.55;
 }
 
+.post-attached-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.post-attached-item {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-subtle);
+  min-width: 0;
+}
+
+.post-attached-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+}
+
+.post-attached-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--sw-border-strong);
+  background: var(--sw-surface);
+  color: var(--sw-fg);
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.post-attached-tag.is-submitted {
+  border-style: dashed;
+  background: color-mix(in oklab, var(--sw-fg) 2%, var(--sw-surface));
+}
+
+.post-attached-time {
+  margin-left: auto;
+}
+
+.post-attached-line,
+.post-attached-subject {
+  margin: 0;
+  font-size: var(--fs-sub);
+  line-height: 1.45;
+}
+
+.post-attached-subject {
+  font-weight: 600;
+}
+
+.post-attached-body {
+  display: grid;
+  gap: 3px;
+  font-size: var(--fs-sub);
+  line-height: 1.45;
+}
+
 .post-bullets {
   margin: 2px 0;
   padding-left: 18px;

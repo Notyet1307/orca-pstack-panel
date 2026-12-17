@@ -7,6 +7,7 @@ import {
   appendSourceTokens,
   BOARD_KINDS,
   buildBoardThreads,
+  buildDispatchGroups,
   buildKeyHandoffPlan,
   classifyPostKind,
   createStatusPill,
@@ -155,10 +156,35 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
       null)
     : null
   const filteredTaskBadge = filteredTask ? resolveEffectiveTaskState(filteredTask, ctx.snapshot.tasks, roster, ctx.snapshot.slices) : null
-  const filteredTaskPalette = filteredTaskBadge ? resolveTaskBadgePalette(filteredTaskBadge) : null
+  const dispatchGroups = filteredTask ? buildDispatchGroups(ctx.snapshot) : []
+  const matchedGroup = filteredTask
+    ? dispatchGroups.find((g) => g.latest.id === filteredTask.id) ?? null
+    : null
+  const matchedPrior = filteredTask && !matchedGroup
+    ? dispatchGroups.flatMap((g) => g.priorAttempts).find((p) => p.task.id === filteredTask.id) ?? null
+    : null
+  const bannerBadge = matchedGroup
+    ? {
+        label: matchedGroup.executionBadge.label,
+        tone: matchedGroup.executionBadge.tone,
+        palette: matchedGroup.executionBadge.palette
+      }
+    : matchedPrior
+      ? {
+          label: matchedPrior.badge.label,
+          tone: matchedPrior.badge.tone,
+          palette: matchedPrior.palette
+        }
+      : filteredTaskBadge
+        ? {
+            label: resolveTaskBadgePalette(filteredTaskBadge) === 'submitted' ? '◎ 已交卷' : filteredTaskBadge.label,
+            tone: filteredTaskBadge.tone,
+            palette: resolveTaskBadgePalette(filteredTaskBadge)
+          }
+        : null
   const primaryIsBlocking = situation.kind === 'circuit' || situation.kind === 'review-fail' ||
     situation.kind === 'verify-fail' || situation.kind === 'blocked'
-  const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked')
+  const showTaskBanner = Boolean(taskFilter && filteredTask && filteredTaskBadge?.kind !== 'blocked' && bannerBadge)
 
   const nextSig = JSON.stringify({
     showTaskBanner,
@@ -167,9 +193,9 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     taskTitle: filteredTask?.title ?? null,
     taskSummary: filteredTask?.summary ?? null,
     taskCompletedAt: filteredTask?.completedAt ?? null,
-    taskBadgeLabel: filteredTaskBadge?.label ?? null,
-    taskBadgeTone: filteredTaskBadge?.tone ?? null,
-    taskBadgePalette: filteredTaskPalette,
+    taskBadgeLabel: bannerBadge?.label ?? null,
+    taskBadgeTone: bannerBadge?.tone ?? null,
+    taskBadgePalette: bannerBadge?.palette ?? null,
     primaryIsBlocking,
     canOpenCanvas: ctx.canOpenCanvas,
     kind: situation.kind,
@@ -185,18 +211,16 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (mount.situationSig === nextSig && mount.situationHost.childNodes.length > 0) return
   mount.situationSig = nextSig
 
-  if (showTaskBanner && filteredTask && filteredTaskBadge && filteredTaskPalette) {
-    const badge = filteredTaskBadge
-    const card = element('section', undefined, `canvas-situation-card is-${badge.tone}`)
+  if (showTaskBanner && filteredTask && bannerBadge) {
+    const card = element('section', undefined, `canvas-situation-card is-${bannerBadge.tone}`)
     card.dataset.situationKind = 'task-filter'
-    card.dataset.tone = badge.tone
+    card.dataset.tone = bannerBadge.tone
 
     const main = element('div', undefined, 'canvas-situation-main')
     const headRow = element('div', undefined, 'canvas-situation-head')
-    const badgeLabel = filteredTaskPalette === 'submitted' ? '◎ 已交卷' : badge.label
-    const badgeEl = createStatusPill(badgeLabel, `sb-badge is-${filteredTaskPalette}`, filteredTaskPalette)
-    badgeEl.dataset.tone = badge.tone
-    badgeEl.dataset.palette = filteredTaskPalette
+    const badgeEl = createStatusPill(bannerBadge.label, `sb-badge is-${bannerBadge.palette}`, bannerBadge.palette)
+    badgeEl.dataset.tone = bannerBadge.tone
+    badgeEl.dataset.palette = bannerBadge.palette
     headRow.append(
       element('h2', `筛选派工 · ${filteredTask.title}`, 'canvas-situation-title'),
       badgeEl
@@ -368,6 +392,7 @@ function renderPostContent(
   roleChipInfo: { text: string; variant: RoleChipVariant } | null,
   postCtx: PostActionContext,
   supersededTaskIds: ReadonlySet<string>,
+  attachedPosts: readonly BoardPost[],
   onToggleExpand: () => void
 ) {
   article.replaceChildren()
@@ -449,6 +474,60 @@ function renderPostContent(
     right.append(postDetailControl(post, ctx.openPostDetail))
   }
 
+  if (attachedPosts.length > 0) {
+    const attachedList = element('div', undefined, 'post-attached-list')
+    for (const att of attachedPosts) {
+      const attItem = element('div', undefined, 'post-attached-item')
+      attItem.dataset.attachedPostId = att.id
+      const attPres = resolvePostPresentation(ctx.snapshot, att, postCtx, supersededTaskIds)
+      const attFrom = (att.member ? memberLabels.get(att.member) : null) ?? formatHandleLabel(att.from, att.member, roster)
+      const attTo = (att.recipient ? memberLabels.get(att.recipient) : null) ?? formatHandleLabel(att.to, att.recipient, roster)
+
+      const attHead = element('div', undefined, 'post-attached-head')
+      if (attPres.pill) {
+        const tagClass = attPres.pill.palette === 'submitted' ? 'post-attached-tag is-submitted' : 'post-attached-tag'
+        const tag = element('span', attPres.pill.label, tagClass)
+        tag.dataset.palette = attPres.pill.palette
+        attHead.append(tag)
+      }
+      attHead.append(
+        element('span', `${attFrom} → ${attTo}`, 'post-attached-route muted')
+      )
+      const attTime = element('span', undefined, 'post-attached-time muted')
+      const attRef = postReference(att)
+      if (attRef) {
+        if (attRef.startsWith('#')) attTime.append(element('span', attRef, 'mono'))
+        else attTime.append(document.createTextNode(attRef))
+        attTime.append(document.createTextNode(' · '))
+      }
+      attTime.append(element('span', formatClock(att.at), 'mono'))
+      attHead.append(attTime)
+      attItem.append(attHead)
+
+      if (attPres.reviewDesc) {
+        attItem.append(element('p', attPres.reviewDesc.detail, 'post-attached-line'))
+        if (att.body && !attPres.reviewDesc.detail.includes(att.body)) {
+          const attBodyWrap = element('div', undefined, 'post-attached-body')
+          appendFormattedText(attBodyWrap, att.body)
+          attItem.append(attBodyWrap)
+        }
+      } else {
+        const attBodyWrap = element('div', undefined, 'post-attached-body')
+        if (att.subject && att.body && att.subject !== att.type && !att.body.startsWith(att.subject)) {
+          attBodyWrap.append(element('p', att.subject, 'post-attached-subject'))
+        }
+        appendFormattedText(attBodyWrap, att.body || att.subject)
+        attItem.append(attBodyWrap)
+      }
+
+      if (att.truncated) {
+        attItem.append(postDetailControl(att, ctx.openPostDetail))
+      }
+      attachedList.append(attItem)
+    }
+    right.append(attachedList)
+  }
+
   article.append(right)
 }
 
@@ -461,6 +540,7 @@ function postRenderSignature(
   roleChipInfo: { text: string; variant: RoleChipVariant } | null,
   postCtx: PostActionContext,
   supersededTaskIds: ReadonlySet<string>,
+  attachedPosts: readonly BoardPost[],
   expanded: boolean
 ): string {
   const { reviewDesc, pill } = resolvePostPresentation(snapshot, post, postCtx, supersededTaskIds)
@@ -485,6 +565,18 @@ function postRenderSignature(
     fromLabel,
     toLabel,
     roleChipInfo ? [roleChipInfo.text, roleChipInfo.variant] : null,
+    attachedPosts.map((att) => {
+      const pres = resolvePostPresentation(snapshot, att, postCtx, supersededTaskIds)
+      return [
+        att.id,
+        att.at,
+        att.subject,
+        att.body,
+        att.truncated,
+        pres.reviewDesc?.detail ?? null,
+        pres.pill ? [pres.pill.label, pres.pill.palette] : null
+      ]
+    }),
     expanded
   ])
 }
@@ -837,7 +929,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   updateFilterHost(ctx, mount, roster, memberLabels, allPosts)
 
   const keyPlan = effectiveMode === 'key' ? buildKeyHandoffPlan(ctx.snapshot) : null
-  const basePosts = keyPlan ? keyPlan.posts : allPosts
+  const basePosts = keyPlan ? keyPlan.nodePosts : allPosts
   const needle = ctx.boardQuery.trim().toLowerCase()
   const filtered = basePosts.filter((post) => {
     if (ctx.boardTaskFilter && (!post.taskId || !ctx.boardTaskFilter.ids.includes(post.taskId))) return false
@@ -963,6 +1055,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     if (kind === 'superseded' || kind === 'archived-failed') supersededTaskIds.add(task.id)
   }
 
+  const visiblePostIdSet = new Set(visiblePosts.map((p) => p.id))
   const visibleIds = new Set<string>()
   const visibleThreadKeys = new Set<string>()
   const articleById = new Map<string, HTMLElement>()
@@ -978,6 +1071,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
       const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
       const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
       const roleChipInfo = roleChipForPost(post.from, post.member, roster)
+      const attachedPosts = (keyPlan?.attachedByPostId.get(post.id) ?? []).filter((att) => !visiblePostIdSet.has(att.id))
       const expanded = ctx.expandedPosts.has(post.id)
       const sig = postRenderSignature(
         ctx.snapshot,
@@ -988,6 +1082,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
         roleChipInfo,
         postCtx,
         supersededTaskIds,
+        attachedPosts,
         expanded
       )
       const cached = mount.postCache.get(post.id)
@@ -1006,6 +1101,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
         roleChipInfo,
         postCtx,
         supersededTaskIds,
+        attachedPosts,
         () => updateBoardMount(ctx, mount)
       )
       mount.postCache.set(post.id, { el: article, sig })
