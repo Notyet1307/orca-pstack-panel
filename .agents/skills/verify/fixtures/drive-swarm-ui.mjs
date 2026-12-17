@@ -165,9 +165,15 @@ async function assertTabCountContrast(label) {
   assert(unselectedRatio >= 4.5, `${label}: unselected .tab-count contrast ${unselectedRatio.toFixed(2)} < 4.5 (${sample.unselectedFg} on ${sample.trackBg})`)
 }
 
+async function assertBlueAtLeastGreenRgb(colorStr, label) {
+  const [r, g, b] = await resolveColorRgba(colorStr, label)
+  assert(b >= g, `${label}: expected ocean-cyan B >= G, got ${colorStr} -> rgb(${r}, ${g}, ${b})`)
+}
+
 async function assertSevenPaletteAudit(label) {
   const sample = await page.evaluate(() => {
     const palettes = ['pass', 'reported', 'review', 'active', 'warn', 'danger', 'circuit']
+    const roleVariants = ['main', 'implementer', 'reviewer', 'watch']
     const host = document.createElement('div')
     host.className = 'surface-card'
     host.style.position = 'fixed'
@@ -182,12 +188,15 @@ async function assertSevenPaletteAudit(label) {
       badges[palette] = el
     }
     const roles = {}
-    for (const variant of ['main', 'implementer', 'reviewer']) {
-      const el = document.createElement('span')
-      el.className = `role-chip role-${variant}`
-      el.textContent = variant
-      host.appendChild(el)
-      roles[variant] = el
+    for (const variant of roleVariants) {
+      for (const state of ['', ' is-active', ' is-danger']) {
+        const key = `${variant}${state}`
+        const el = document.createElement('span')
+        el.className = `role-chip role-${variant}${state}`
+        el.textContent = variant
+        host.appendChild(el)
+        roles[key] = el
+      }
     }
     document.body.appendChild(host)
     const paletteStyles = palettes.map((palette) => {
@@ -200,13 +209,16 @@ async function assertSevenPaletteAudit(label) {
         radius: parseFloat(cs.borderTopLeftRadius)
       }
     })
-    const roleStyles = ['main', 'implementer', 'reviewer'].map((variant) => {
-      const cs = getComputedStyle(roles[variant])
+    const roleStyles = roleVariants.map((variant) => {
+      const read = (key) => {
+        const cs = getComputedStyle(roles[key])
+        return { bg: cs.backgroundColor, fg: cs.color, border: cs.borderTopColor, radius: parseFloat(cs.borderTopLeftRadius) }
+      }
       return {
         variant,
-        bg: cs.backgroundColor,
-        fg: cs.color,
-        radius: parseFloat(cs.borderTopLeftRadius)
+        base: read(variant),
+        active: read(`${variant} is-active`),
+        danger: read(`${variant} is-danger`)
       }
     })
     host.remove()
@@ -223,18 +235,32 @@ async function assertSevenPaletteAudit(label) {
     if (item.palette === 'reported') {
       await assertNotGreenRgb(item.bg, `${label} 7-palette reported bg`)
       await assertNotGreenRgb(item.fg, `${label} 7-palette reported fg`)
+      await assertBlueAtLeastGreenRgb(item.bg, `${label} 7-palette reported bg`)
+      await assertBlueAtLeastGreenRgb(item.fg, `${label} 7-palette reported fg`)
     }
     const bgKey = bgRgb.slice(0, 3).join(',')
     assert(!seenBgs.has(bgKey), `${label}: 7-palette bg collision between ${item.palette} and ${seenBgs.get(bgKey)} (${bgKey})`)
     seenBgs.set(bgKey, item.palette)
   }
 
+  const seenRoleBgs = new Map()
   for (const role of sample.roleStyles) {
-    const bgRgb = await resolveColorRgba(role.bg, `${label} role-chip ${role.variant} bg`)
-    const fgRgb = await resolveColorRgba(role.fg, `${label} role-chip ${role.variant} fg`)
+    const bgRgb = await resolveColorRgba(role.base.bg, `${label} role-chip ${role.variant} bg`)
+    const fgRgb = await resolveColorRgba(role.base.fg, `${label} role-chip ${role.variant} fg`)
     const ratio = contrastRatio(fgRgb, bgRgb)
-    assert(ratio >= 4.5, `${label}: role-chip ${role.variant} contrast ${ratio.toFixed(2)} < 4.5 (${role.fg} on ${role.bg})`)
-    assert(role.radius >= 4 && role.radius <= 8, `${label}: role-chip ${role.variant} must stay squared (radius 4-8px), got ${role.radius}`)
+    assert(ratio >= 4.5, `${label}: role-chip ${role.variant} contrast ${ratio.toFixed(2)} < 4.5 (${role.base.fg} on ${role.base.bg})`)
+    assert(role.base.radius >= 4 && role.base.radius <= 8, `${label}: role-chip ${role.variant} must stay squared (radius 4-8px), got ${role.base.radius}`)
+    for (const [stateName, combo] of [['is-active', role.active], ['is-danger', role.danger]]) {
+      const comboBg = await resolveColorRgba(combo.bg, `${label} role-chip ${role.variant} ${stateName} bg`)
+      const comboFg = await resolveColorRgba(combo.fg, `${label} role-chip ${role.variant} ${stateName} fg`)
+      assert(
+        rgbEqual(comboBg, bgRgb) && rgbEqual(comboFg, fgRgb),
+        `${label}: role-chip ${role.variant} overridden by ${stateName} (${JSON.stringify({ base: role.base, combo })})`
+      )
+    }
+    const bgKey = bgRgb.slice(0, 3).join(',')
+    assert(!seenRoleBgs.has(bgKey), `${label}: role-chip bg collision between ${role.variant} and ${seenRoleBgs.get(bgKey)} (${bgKey})`)
+    seenRoleBgs.set(bgKey, role.variant)
   }
 }
 
@@ -365,6 +391,8 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     `${label}: neutral chip bg must differ from both body and card surfaces, got ${JSON.stringify(neutralBg)}`)
   await assertNotGreenRgb(neutral.bg, `${label} neutral chip bg`)
   await assertNotGreenRgb(neutral.fg, `${label} neutral chip fg`)
+  await assertBlueAtLeastGreenRgb(neutral.bg, `${label} reported chip bg`)
+  await assertBlueAtLeastGreenRgb(neutral.fg, `${label} reported chip fg`)
   const neutralContrast = contrastRatio(neutralFg, neutralBg)
   assert(neutralContrast >= 4.5, `${label}: neutral chip contrast ${neutralContrast.toFixed(2)} < 4.5`)
 }
@@ -450,6 +478,8 @@ for (const theme of ['light', 'dark']) {
     assert(badge.text === '已回报', `expected 已回报, got ${badge.text}`)
     await assertNotGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
     await assertNotGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.bg, `inspector reported badge bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.fg, `inspector reported badge fg (${theme})`)
   }
   await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
@@ -1254,6 +1284,8 @@ for (const theme of ['light', 'dark']) {
     assert(badge.text === '已回报', `expected 已回报 badge, got ${badge.text}`)
     await assertNotGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
     await assertNotGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.bg, `sidebar reported badge bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(badge.fg, `sidebar reported badge fg (${theme})`)
   }
 
   await page.press('body', 'Escape')
@@ -1328,6 +1360,8 @@ for (const theme of ['light', 'dark']) {
     assert(c.text === '成功', `expected 成功 on reported outcome pill, got ${c.text}`)
     await assertNotGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
     await assertNotGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
+    await assertBlueAtLeastGreenRgb(c.bg, `sidebar reported outcome bg (${theme})`)
+    await assertBlueAtLeastGreenRgb(c.fg, `sidebar reported outcome fg (${theme})`)
   }
   for (const c of sidebarBoardCheck.neutralOutcomes) {
     await assertNotGreenRgb(c.bg, `sidebar neutral outcome bg (${theme})`)

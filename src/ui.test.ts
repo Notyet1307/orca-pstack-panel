@@ -2588,6 +2588,117 @@ test('BadgePalette and RoleChipVariant helpers map all 7 semantic tiers and pres
   assert.match(css, /\.role-chip\.role-reviewer\s*\{/)
   assert.match(css, /\.role-chip\.role-main\s*\{/)
   assert.match(css, /\.role-chip\.role-implementer\s*\{/)
+  assert.match(css, /\.role-chip\.role-watch\s*\{/)
+  const activeRoleIdx = css.indexOf('.role-chip.is-active')
+  const dangerRoleIdx = css.indexOf('.role-chip.is-danger')
+  for (const sel of ['.role-chip.role-reviewer', '.role-chip.role-main', '.role-chip.role-implementer', '.role-chip.role-watch'] as const) {
+    const idx = css.indexOf(sel)
+    assert.ok(idx > activeRoleIdx && idx > dangerRoleIdx, `${sel} must follow .role-chip.is-active/.is-danger so role tints are never overridden`)
+  }
+})
+
+test('working and blocked members keep role-specific .role-chip classes while .member-state carries status', () => {
+  const now = Date.UTC(2026, 11, 16, 11, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })
+  const childSlice = mkSlice({ key: 's-1', label: 'issue-18', head: 'aaaa1111', tier: 'L2', stage: 1, runScope: 'current' })
+  const snap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: now,
+    slices: [mainSlice, childSlice],
+    members: [
+      { key: 'm-main', slice: 's-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, jump: 'terminal' }
+    ],
+    roster: [
+      { key: 'm-impl', slice: 's-1', label: 'issue-18', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'working', since: now, retired: false, jump: 'terminal' },
+      { key: 'm-rev', slice: 's-1', label: 'codex-rev', role: 'reviewer', engine: 'codex', model: 'gpt-6.3-astra', state: 'blocked', since: now + 1_000, retired: false, jump: 'terminal' },
+      { key: 'm-watch', slice: 's-1', label: 'pr-watch', role: 'watch-pr', engine: 'codex', model: 'gpt-6.3-astra', state: 'working', since: now + 2_000, retired: false, jump: null }
+    ]
+  }
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const hasClass = (node: StubDomNode, cls: string) => node.className.split(/\s+/).includes(cls)
+    const membersCtx = makeStubCtx(snap, { ui: initialUiState('members') })
+    renderMembers(membersCtx)
+    const memberRoleChips = walk(membersCtx.contentEl as unknown as StubDomNode).filter((n) => hasClass(n, 'role-chip'))
+    assert.ok(memberRoleChips.length >= 4)
+    for (const chip of memberRoleChips) {
+      assert.ok(!hasClass(chip, 'is-active') && !hasClass(chip, 'is-danger'),
+        `members .role-chip must not carry status override classes: ${chip.className}`)
+    }
+    const variants = new Set(memberRoleChips.map((c) => c.dataset.roleVariant))
+    assert.deepEqual([...variants].sort(), ['implementer', 'main', 'reviewer', 'watch'])
+
+    const progressCtx = makeStubCtx(snap, { ui: initialUiState('progress') })
+    renderProgress(progressCtx)
+    const progressRoleChips = walk(progressCtx.contentEl as unknown as StubDomNode).filter((n) => hasClass(n, 'role-chip'))
+    assert.equal(progressRoleChips.length, 3)
+    for (const chip of progressRoleChips) {
+      assert.ok(!hasClass(chip, 'is-active') && !hasClass(chip, 'is-danger'),
+        `progress .role-chip must not carry status override classes: ${chip.className}`)
+    }
+  })
+})
+
+test('buildBoardThreads attaches interleaved Q&A replies to their matching parent questions via snapshot.threads and recipient fallback', () => {
+  const base = Date.UTC(2026, 11, 16, 12, 0, 0)
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
+  const workSlice = mkSlice({ key: 's-work', label: 'issue-18', head: '12345678', tier: 'L2', stage: 2 })
+  const roster = [
+    { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: null, state: 'waiting' as const, since: base, retired: false, jump: null },
+    { key: 'm-impl', slice: 's-work', label: 'issue-18', role: 'implementer' as const, engine: 'antigravity', model: null, state: 'working' as const, since: base, retired: false, jump: null },
+    { key: 'm-rev', slice: 's-work', label: 'codex-rev', role: 'reviewer' as const, engine: 'codex', model: null, state: 'working' as const, since: base, retired: false, jump: null }
+  ]
+  const board: BoardPost[] = [
+    { ...postFields, id: 'p-disp', sequence: 1, at: base + 1_000, type: 'dispatch', subject: '派发', body: '启动', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-q1', sequence: 2, at: base + 2_000, type: 'question', subject: '执行者提问', body: '底色怎么混？', from: '@implementer', to: '@main', member: 'm-impl', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-q2', sequence: 3, at: base + 3_000, type: 'question', subject: '终审者提问', body: '边界范围？', from: '@reviewer', to: '@main', member: 'm-rev', recipient: 'm-main', taskId: 't-1', dispatchId: 'd-2', outcome: null },
+    { ...postFields, id: 'p-r1', sequence: 4, at: base + 4_000, type: 'reply', subject: '回复执行者', body: '保证 B >= G', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-r1b', sequence: 5, at: base + 4_500, type: 'reply', subject: '补充回复执行者', body: '同时覆盖暖色主题', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-impl', taskId: 't-1', dispatchId: 'd-1', outcome: null },
+    { ...postFields, id: 'p-r2', sequence: 6, at: base + 5_000, type: 'reply', subject: '回复终审者', body: '仅改视图层', from: '@main', to: '@reviewer', member: 'm-main', recipient: 'm-rev', taskId: 't-1', dispatchId: 'd-2', outcome: null }
+  ]
+  const withThreadsSnap: Snapshot = {
+    ...emptySnapshot(),
+    availability: 'ready',
+    at: base + 6_000,
+    slices: [mainSlice, workSlice],
+    roster,
+    threads: [
+      { id: 'th-q1', subject: '执行者提问', posts: ['p-q1', 'p-r1', 'p-r1b'] },
+      { id: 'th-q2', subject: '终审者提问', posts: ['p-q2', 'p-r2'] }
+    ],
+    board
+  }
+  const threaded = buildBoardThreads(withThreadsSnap, board, roster)
+  assert.equal(threaded.length, 1)
+  assert.deepEqual(
+    threaded[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['p-disp', 0], ['p-q1', 1], ['p-r1', 2], ['p-r1b', 2], ['p-q2', 1], ['p-r2', 2]]
+  )
+
+  withStubDocument(() => {
+    const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+    const ctx = makeStubCtx(withThreadsSnap, { boardHandoffMode: 'all' })
+    renderBoard(ctx)
+    const items = walk(ctx.contentEl as unknown as StubDomNode).filter((n) => n.className === 'board-tree-item')
+    assert.equal(items.length, 2)
+    assert.deepEqual(
+      walk(items[0]!).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth]),
+      [['p-q1', '1'], ['p-r1', '2'], ['p-r1b', '2']]
+    )
+    assert.deepEqual(
+      walk(items[1]!).filter((n) => n.className.includes('board-post')).map((n) => [n.dataset.postId, n.dataset.depth]),
+      [['p-q2', '1'], ['p-r2', '2']]
+    )
+  })
+
+  const noThreadsBoard = board.filter((p) => p.id !== 'p-r1b')
+  const noThreadsSnap: Snapshot = { ...withThreadsSnap, threads: [], board: noThreadsBoard }
+  const fallbackThreads = buildBoardThreads(noThreadsSnap, noThreadsBoard, roster)
+  assert.deepEqual(
+    fallbackThreads[0]!.nodes.map((n) => [n.post.id, n.depth]),
+    [['p-disp', 0], ['p-q1', 1], ['p-r1', 2], ['p-q2', 1], ['p-r2', 2]]
+  )
 })
 
 test('buildBoardThreads constructs 3-level causal handoff trees, synthetic trunks, and chronological ordering', () => {

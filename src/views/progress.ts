@@ -738,8 +738,7 @@ function renderExpandedCard(
     const chips = element('div', undefined, 'progress-role-chips')
     for (const member of activeMembers.slice(0, 3)) {
       const roleVariant = resolveRoleChipVariant(member.role, member)
-      const stateClass = member.state === 'working' ? ' is-active' : member.state === 'blocked' ? ' is-danger' : ''
-      const chip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}${stateClass}`)
+      const chip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}`)
       chip.dataset.roleVariant = roleVariant
       chips.append(chip)
     }

@@ -153,8 +153,7 @@ function makeMemberRow(
   statusPill.dataset.palette = statusPalette
 
   const roleVariant = resolveRoleChipVariant(member.role, member)
-  const roleStateClass = tone === 'active' ? ' is-active' : tone === 'danger' ? ' is-danger' : ''
-  const roleChip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}${roleStateClass}`)
+  const roleChip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}`)
   roleChip.dataset.roleVariant = roleVariant
   titleGroup.append(filterBtn, statusPill, roleChip)
 
@@ -310,11 +309,9 @@ function renderMainRootCard(
     if (mainSlice?.head) metaRow.append(document.createTextNode(' · '))
     if (attachedMain) {
       const status = memberStatusBadge(attachedMain)
-      const mainTone = memberSemanticTone(attachedMain)
       const mainStatePalette = resolveMemberStatePalette(status.tone)
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
-      const mainRoleStateClass = mainTone === 'active' ? ' is-active' : mainTone === 'danger' ? ' is-danger' : ''
-      const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}${mainRoleStateClass}`)
+      const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
       mainRoleChip.dataset.roleVariant = mainRoleVariant
       const mainStatusPill = element(
         'span',

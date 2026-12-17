@@ -132,6 +132,48 @@ function resolveChildSliceKey(
   return null
 }
 
+type ThreadBranch = {
+  parent: BoardPost
+  kind: 'question' | 'failed-review' | 'other'
+  sourceThreadId: string | null
+  askerMember: string | null
+  askerHandle: string
+  children: BoardPost[]
+}
+
+function matchReplyQuestionBranch(
+  post: BoardPost,
+  postThreadId: string | null,
+  branches: readonly ThreadBranch[],
+  openQuestions: readonly ThreadBranch[]
+): ThreadBranch | null {
+  const targetHandle = post.to.trim().toLowerCase()
+  const matchesAsker = (branch: ThreadBranch): boolean =>
+    Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember) ||
+    (Boolean(targetHandle) && targetHandle === branch.askerHandle)
+
+  if (postThreadId) {
+    const openInThread = openQuestions.filter((b) => b.sourceThreadId === postThreadId)
+    if (openInThread.length === 1) return openInThread[0]!
+    if (openInThread.length > 1) {
+      return openInThread.find(matchesAsker) ?? openInThread[0]!
+    }
+    const repliedInThread = branches.filter((b) => b.kind === 'question' && b.sourceThreadId === postThreadId)
+    if (repliedInThread.length === 1 && /^(reply)$/i.test(post.type)) {
+      return repliedInThread[0]!
+    }
+    if (repliedInThread.length > 1 && /^(reply)$/i.test(post.type)) {
+      const exact = repliedInThread.find(matchesAsker)
+      if (exact) return exact
+    }
+  }
+
+  if (openQuestions.length > 0) {
+    return openQuestions.find(matchesAsker) ?? openQuestions[0]!
+  }
+  return null
+}
+
 export function buildBoardThreads(
   snapshot: Snapshot,
   posts: readonly BoardPost[],
@@ -141,6 +183,12 @@ export function buildBoardThreads(
   const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+  const postSourceThreadId = new Map<string, string>()
+  for (const thread of snapshot.threads) {
+    for (const postId of thread.posts) {
+      if (!postSourceThreadId.has(postId)) postSourceThreadId.set(postId, thread.id)
+    }
+  }
 
   const groups = new Map<string, { sliceKey: string | null; posts: BoardPost[] }>()
   for (const post of posts) {
@@ -191,37 +239,74 @@ export function buildBoardThreads(
       }
     }
 
-    let openSubthread: 'question' | 'failed-review' | null = null
+    const branches: ThreadBranch[] = []
+    const openQuestions: ThreadBranch[] = []
+    let activeFailedReview: ThreadBranch | null = null
+
+    const pushBranch = (post: BoardPost, kind: ThreadBranch['kind']): ThreadBranch => {
+      const branch: ThreadBranch = {
+        parent: post,
+        kind,
+        sourceThreadId: postSourceThreadId.get(post.id) ?? null,
+        askerMember: post.member,
+        askerHandle: post.from.trim().toLowerCase(),
+        children: []
+      }
+      branches.push(branch)
+      return branch
+    }
+
     for (const post of childPosts) {
       if (post.kind === 'review') {
-        nodes.push({ post, depth: 1 })
         const desc = describeBoardReviewPost(snapshot, post)
         const failedOrVoid = Boolean(
           desc?.countsForBreaker ||
           desc?.isVoid ||
           post.outcome?.trim().toUpperCase() === 'FAIL'
         )
-        openSubthread = failedOrVoid ? 'failed-review' : null
+        const branch = pushBranch(post, failedOrVoid ? 'failed-review' : 'other')
+        activeFailedReview = failedOrVoid ? branch : null
       } else if (post.kind === 'unlock') {
-        const depth: BoardThreadDepth = openSubthread === 'failed-review' ? 2 : 1
-        nodes.push({ post, depth })
+        if (activeFailedReview) activeFailedReview.children.push(post)
+        else pushBranch(post, 'other')
       } else if (/^(question|ask|escalation)$/i.test(post.type)) {
-        nodes.push({ post, depth: 1 })
-        openSubthread = 'question'
+        const branch = pushBranch(post, 'question')
+        openQuestions.push(branch)
       } else if (isMainHandle(post.from)) {
-        if (openSubthread === 'question') {
-          nodes.push({ post, depth: 2 })
-          openSubthread = null
-        } else if (openSubthread === 'failed-review') {
-          nodes.push({ post, depth: 2 })
+        const matchedQuestion = matchReplyQuestionBranch(
+          post,
+          postSourceThreadId.get(post.id) ?? null,
+          branches,
+          openQuestions
+        )
+        if (matchedQuestion) {
+          matchedQuestion.children.push(post)
+          const idx = openQuestions.indexOf(matchedQuestion)
+          if (idx >= 0) openQuestions.splice(idx, 1)
+        } else if (activeFailedReview) {
+          activeFailedReview.children.push(post)
         } else {
-          nodes.push({ post, depth: 1 })
+          pushBranch(post, 'other')
         }
-      } else if (openSubthread === 'failed-review') {
-        nodes.push({ post, depth: 2 })
+      } else if (activeFailedReview) {
+        activeFailedReview.children.push(post)
       } else {
-        nodes.push({ post, depth: 1 })
-        openSubthread = null
+        pushBranch(post, 'other')
+        const fromLower = post.from.trim().toLowerCase()
+        for (let idx = openQuestions.length - 1; idx >= 0; idx -= 1) {
+          const q = openQuestions[idx]!
+          const sameWorker = post.member
+            ? q.askerMember === post.member
+            : !q.askerMember && q.askerHandle === fromLower
+          if (sameWorker) openQuestions.splice(idx, 1)
+        }
+      }
+    }
+
+    for (const branch of branches) {
+      nodes.push({ post: branch.parent, depth: 1 })
+      for (const child of branch.children) {
+        nodes.push({ post: child, depth: 2 })
       }
     }
 

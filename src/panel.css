@@ -36,8 +36,8 @@
   --sw-blue-border: color-mix(in oklab, var(--sw-blue) 30%, var(--sw-surface));
   --sw-blue-fg: #1e40af;
   --sw-cyan: #0e7490;
-  --sw-cyan-bg: color-mix(in oklab, var(--sw-cyan) 12%, var(--sw-surface));
-  --sw-cyan-border: color-mix(in oklab, var(--sw-cyan) 32%, var(--sw-surface));
+  --sw-cyan-bg: color-mix(in oklab, var(--sw-cyan) 8%, color-mix(in oklab, #e0f2fe 78%, var(--sw-surface)));
+  --sw-cyan-border: color-mix(in oklab, var(--sw-cyan) 32%, color-mix(in oklab, #e0f2fe 55%, var(--sw-surface)));
   --sw-cyan-fg: #164e63;
   --sw-violet: #7c3aed;
   --sw-violet-bg: color-mix(in oklab, var(--sw-violet) 11%, var(--sw-surface));
@@ -1392,6 +1392,18 @@ body.swarm-canvas #content {
   text-overflow: ellipsis;
 }
 
+.role-chip.is-active {
+  border-color: var(--sw-blue-border);
+  background: var(--sw-blue-bg);
+  color: var(--sw-blue-fg);
+}
+
+.role-chip.is-danger {
+  border-color: var(--sw-red-border);
+  background: var(--sw-red-bg);
+  color: var(--sw-red-fg);
+}
+
 .role-chip.role-reviewer {
   border-color: var(--sw-violet-border);
   background: color-mix(in oklab, var(--sw-violet) 7%, var(--sw-surface));
@@ -1413,19 +1425,7 @@ body.swarm-canvas #content {
 .role-chip.role-watch {
   border-color: color-mix(in oklab, var(--sw-cyan) 24%, var(--sw-border));
   background: color-mix(in oklab, var(--sw-cyan) 6%, var(--sw-surface));
-  color: var(--sw-fg-muted);
-}
-
-.role-chip.is-active {
-  border-color: var(--sw-blue-border);
-  background: var(--sw-blue-bg);
-  color: var(--sw-blue-fg);
-}
-
-.role-chip.is-danger {
-  border-color: var(--sw-red-border);
-  background: var(--sw-red-bg);
-  color: var(--sw-red-fg);
+  color: var(--sw-cyan-fg);
 }
 
 .search-bar-row {
