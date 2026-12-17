@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { parseMetrics, readEvidence } from './evidence.ts'
+import { circuitFailures, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
   attachedMainMembers,
   chronologicalBoard,
@@ -15,7 +16,8 @@ import {
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import type { BoardPost, PostDetail, Slice, Snapshot } from './protocol.ts'
+import type { BoardPost, PostDetail, RunScope, Slice, Snapshot } from './protocol.ts'
+import { swarmView } from './swarm.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
   buildBoardThreads,
@@ -2892,4 +2894,186 @@ test('buildBoardThreads constructs 3-level causal handoff trees, synthetic trunk
       .filter((n) => n.className.includes('board-thread') && n.tagName === 'section')[3]
     assert.equal(revSectionAfter, revSectionBefore, 'unchanged board-thread section must be reused in place')
   })
+})
+
+test('shared-worktree board synthetic trunk and review post descriptions isolate live slice state to visibleSlices(snapshot)', () => {
+  const ws = 'project::/repo/issue-18'
+  const runs: RunObservation[] = ['A', 'B'].map((id, i) => ({
+    id,
+    goal: `Run ${id}`,
+    at: Date.parse('2026-12-16T10:00:00Z') + i * 3_600_000,
+    coordinator: `boss${id}`,
+    exclusive: true,
+    foreignHandles: new Set<string>(),
+    waitingGate1: new Set<string>(),
+    taskWorkspaces: new Set([ws]),
+    tasks: [{ id: `task${id}`, title: i ? '修订功能' : '交付初版', status: i ? 'running' : 'succeeded' }],
+    members: [{
+      handles: [`worker${id}`],
+      workspace: ws,
+      run: id,
+      role: 'implementer',
+      dispatch: `dispatch${id}`,
+      task: `task${id}`,
+      session: null,
+      terminal: null,
+      since: Date.parse('2026-12-16T10:00:00Z') + i * 3_600_000,
+      engine: 'antigravity',
+      model: 'gemini-4-neon',
+      state: i ? 'working' : 'done'
+    }]
+  }))
+  const rows = [1, 2, 3].map((i) => ({
+    repo: '/repo/issue-18',
+    review_id: `aa11bb22cc3${i}`,
+    dispatch_id: `revB${i}`,
+    head: 'b'.repeat(40),
+    status: 'REJECTED',
+    verdict: 'FAIL',
+    tree_unchanged: true,
+    verified_at: Date.parse('2026-12-16T11:00:00Z') + 60_000 * i
+  }))
+  const metrics = parseMetrics({ text: rows.map((x) => JSON.stringify(x)).join('\n'), partial: false })
+  const failures = circuitFailures(metrics, '/repo/issue-18')
+  assert.equal(failures, 3)
+  const events = reviewEvents(metrics, '/repo/issue-18')
+  for (const row of rows) {
+    runs[1]!.members.push({
+      handles: [row.dispatch_id],
+      workspace: ws,
+      run: 'B',
+      role: 'reviewer',
+      dispatch: row.dispatch_id,
+      task: 'taskB',
+      session: null,
+      terminal: null,
+      since: row.verified_at,
+      engine: 'codex',
+      model: 'gpt-6.3-astra',
+      state: 'done'
+    })
+  }
+  const members: MemberObservation[] = runs.flatMap((r) => r.members)
+  const inbox = new Map([
+    ['A', [{
+      sequence: 1,
+      created_at: '2026-12-16T10:00:00Z',
+      from_handle: 'workerA',
+      to_handle: 'bossA',
+      type: 'worker_done',
+      subject: '初版已完成',
+      payload: { taskId: 'taskA', dispatchId: 'dispatchA', outcome: 'succeeded' }
+    }]]
+  ])
+
+  const makeSnap = (selectedId: 'A' | null): Snapshot => {
+    const runScope: RunScope = selectedId ? 'shared' : 'project'
+    const view = swarmView(
+      { state: 'available', members, runs, runCount: 2 },
+      selectedId,
+      new Map([[ws, { label: 'issue-18', path: '/repo/issue-18', runScope, events, jump: null }]]),
+      metrics,
+      inbox,
+      (x) => x,
+      true
+    )
+    const slice = mkSlice({
+      key: ws,
+      label: 'issue-18',
+      runScope,
+      failures,
+      lastRound: events.at(-1)!.details,
+      head: 'bbbbbbbb',
+      verify: 'pass',
+      crossReview: 'fail',
+      stage: 3
+    })
+    return {
+      ...emptySnapshot(),
+      ...view,
+      availability: 'ready',
+      slices: [slice],
+      alerts: selectedId ? [] : [{ slice: ws, kind: 'circuit' }],
+      externalAlerts: selectedId ? [{ slice: ws, kind: 'circuit', label: slice.label, reason: 'shared-worktree' }] : []
+    }
+  }
+
+  const runASnap = makeSnap('A')
+  const allRunsSnap = makeSnap(null)
+
+  const runAThreads = buildBoardThreads(runASnap, runASnap.board, normalizedRoster(runASnap))
+  assert.equal(runAThreads.length, 1)
+  assert.equal(runAThreads[0]!.sliceKey, ws)
+  assert.equal(runAThreads[0]!.sliceLabel, 'issue-18')
+  assert.equal(runAThreads[0]!.slice, null)
+  assert.equal(runAThreads[0]!.taskTitle, '交付初版')
+
+  const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+  const hasClass = (node: StubDomNode, cls: string) => node.className.split(/\s+/).includes(cls)
+
+  for (const mode of ['key', 'all'] as const) {
+    withStubDocument(() => {
+      const ctx = makeStubCtx(runASnap, { boardHandoffMode: mode })
+      renderBoard(ctx)
+      const feed = walk(ctx.contentEl as unknown as StubDomNode).find((n) => hasClass(n, 'board-feed'))!
+      const trunk = walk(feed).find((n) => hasClass(n, 'board-thread-trunk'))!
+      assert.match(feed.textContent, /初版已完成/)
+      assert.equal(walk(trunk).find((n) => hasClass(n, 'board-trunk-title'))?.textContent, 'issue-18')
+      assert.equal(walk(trunk).find((n) => hasClass(n, 'board-trunk-task'))?.textContent, '交付初版')
+      assert.ok(walk(trunk).some((n) => hasClass(n, 'status-glyph') && hasClass(n, 'is-neutral')))
+      assert.equal(walk(feed).filter((n) => hasClass(n, 'sb-badge')).length, 0)
+      assert.equal(walk(feed).filter((n) => n.dataset.palette === 'circuit').length, 0)
+      assert.doesNotMatch(feed.textContent, /已熔断/)
+
+      ctx.snapshot = allRunsSnap
+      renderBoard(ctx)
+      const allFeedNodes = walk(feed)
+      const trunkBadges = allFeedNodes.filter((n) => hasClass(n, 'sb-badge'))
+      assert.equal(trunkBadges.length, 1)
+      assert.equal(trunkBadges[0]!.textContent, '已熔断')
+      assert.equal(trunkBadges[0]!.dataset.palette, 'circuit')
+      assert.ok(allFeedNodes.filter((n) => n.dataset.palette === 'circuit').length >= 1)
+
+      ctx.snapshot = { ...runASnap, revision: runASnap.revision + 2 }
+      renderBoard(ctx)
+      assert.equal(walk(feed).filter((n) => hasClass(n, 'sb-badge')).length, 0)
+      assert.equal(walk(feed).filter((n) => n.dataset.palette === 'circuit').length, 0)
+    })
+  }
+
+  const foreignPassPost: BoardPost = {
+    ...postFields,
+    id: 'p-rev-shared',
+    kind: 'review',
+    round: 1,
+    sliceKey: ws,
+    head: 'aaaaaaaa',
+    at: Date.parse('2026-12-16T09:50:00Z'),
+    type: 'VERIFIED',
+    subject: '终审已通过',
+    body: 'PASS',
+    from: '@reviewer',
+    to: '@main',
+    member: null,
+    recipient: null,
+    taskId: null,
+    dispatchId: null,
+    outcome: 'PASS'
+  }
+  const sharedDualPassSlice = mkSlice({
+    key: ws,
+    label: 'issue-18',
+    runScope: 'shared',
+    head: 'aaaaaaaa',
+    verify: 'pass',
+    crossReview: 'pass',
+    stage: 5
+  })
+  const foreignLiveSnap: Snapshot = {
+    ...runASnap,
+    slices: [sharedDualPassSlice],
+    board: [foreignPassPost]
+  }
+  const isolatedDesc = describeBoardReviewPost(foreignLiveSnap, foreignPassPost)
+  assert.equal(isolatedDesc?.tone, 'neutral', 'shared/non-owned slice live dual-pass must not turn selected-run review post green')
 })

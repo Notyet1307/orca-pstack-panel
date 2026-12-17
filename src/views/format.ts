@@ -1020,7 +1020,7 @@ export function resolveSliceStagePalette(slice: Slice): BadgePalette {
 
 export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): ReviewStateDescription | null {
   if (post.kind !== 'review' && post.kind !== 'unlock') return null
-  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  const slice = post.sliceKey ? visibleSlices(snapshot).find((s) => s.key === post.sliceKey) ?? null : null
   const desc = describeReviewState({
     status: post.type,
     verdict: post.outcome,

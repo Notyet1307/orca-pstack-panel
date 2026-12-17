@@ -50,6 +50,7 @@ export type BoardThreadNode = {
 export type BoardThread = {
   key: string
   sliceKey: string | null
+  sliceLabel: string | null
   slice: Slice | null
   taskId: string | null
   taskTitle: string | null
@@ -221,7 +222,8 @@ export function buildBoardThreads(
   roster: readonly RosterMember[]
 ): BoardThread[] {
   if (!posts.length) return []
-  const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
+  const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
+  const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
   const postSourceThreadId = new Map<string, string>()
@@ -238,7 +240,7 @@ export function buildBoardThreads(
 
   const groups = new Map<string, { sliceKey: string | null; fullPosts: BoardPost[]; visiblePosts: BoardPost[] }>()
   for (const post of fullPostsById.values()) {
-    const { key, sliceKey } = resolveGroupInfo(post, sliceByKey, rosterByKey, taskById)
+    const { key, sliceKey } = resolveGroupInfo(post, allSliceByKey, rosterByKey, taskById)
     let group = groups.get(key)
     if (!group) {
       group = { sliceKey, fullPosts: [], visiblePosts: [] }
@@ -259,7 +261,8 @@ export function buildBoardThreads(
     )
     const latestAt = group.visiblePosts.reduce((max, post) => Math.max(max, post.at), -Infinity)
     const latestSequence = group.visiblePosts.reduce((max, post) => Math.max(max, post.sequence ?? -1), -1)
-    const slice = group.sliceKey ? sliceByKey.get(group.sliceKey) ?? null : null
+    const sliceLabel = group.sliceKey ? allSliceByKey.get(group.sliceKey)?.label ?? null : null
+    const slice = group.sliceKey ? ownedSliceByKey.get(group.sliceKey) ?? null : null
     const taskId = group.visiblePosts.find((p) => p.taskId)?.taskId ?? fullSorted.find((p) => p.taskId)?.taskId ?? null
     const taskTitle = taskId ? taskById.get(taskId)?.title ?? null : null
 
@@ -269,6 +272,7 @@ export function buildBoardThreads(
       threads.push({
         key,
         sliceKey: group.sliceKey,
+        sliceLabel,
         slice,
         taskId,
         taskTitle,
@@ -375,6 +379,7 @@ export function buildBoardThreads(
     threads.push({
       key,
       sliceKey: group.sliceKey,
+      sliceLabel,
       slice,
       taskId,
       taskTitle,
@@ -606,7 +611,7 @@ function isCircuitReviewPost(
   desc: ReturnType<typeof describeBoardReviewPost>
 ): boolean {
   if (!desc || post.kind !== 'review' || !desc.countsForBreaker) return false
-  const slice = post.sliceKey ? snapshot.slices.find((s) => s.key === post.sliceKey) ?? null : null
+  const slice = post.sliceKey ? visibleSlices(snapshot).find((s) => s.key === post.sliceKey) ?? null : null
   if (!slice || !isSliceCircuitOpen(slice)) return false
   if (slice.lastRound?.round !== null && slice.lastRound?.round !== undefined && post.round !== null && post.round !== slice.lastRound.round) {
     return false
@@ -773,7 +778,7 @@ function postRenderSignature(
 function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
   const trunk = element('div', undefined, 'board-thread-trunk')
   trunk.dataset.depth = '0'
-  const label = thread.slice?.label ?? thread.taskTitle ?? '交接线程'
+  const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
   const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice) : 'neutral'
   const stageTone = paletteToSemanticTone(stagePalette)
   const head = element('div', undefined, 'board-trunk-head')
@@ -787,7 +792,7 @@ function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
     head.append(badge)
   }
   trunk.append(head)
-  if (thread.slice && thread.taskTitle && thread.taskTitle !== thread.slice.label) {
+  if (thread.taskTitle && thread.taskTitle !== label) {
     trunk.append(element('span', thread.taskTitle, 'board-trunk-task'))
   }
   trunk.append(element('span', `${thread.nodes.length} 条`, 'board-trunk-count'))
@@ -795,12 +800,13 @@ function renderSyntheticTrunk(thread: BoardThread): HTMLElement {
 }
 
 function threadStructureSignature(thread: BoardThread): string {
+  const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
   const trunkSig = thread.hasSyntheticTrunk
     ? [
-        thread.slice?.label ?? thread.taskTitle ?? '交接线程',
+        label,
         thread.slice ? (isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)) : null,
         thread.slice ? resolveSliceStagePalette(thread.slice) : null,
-        thread.slice && thread.taskTitle && thread.taskTitle !== thread.slice.label ? thread.taskTitle : null,
+        thread.taskTitle && thread.taskTitle !== label ? thread.taskTitle : null,
         thread.nodes.length
       ]
     : null
