@@ -1295,9 +1295,9 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
       round: staleRound,
       at: lastRound?.at ?? null,
       sourceHead: slice.head,
-      sourceLabel: '旧 HEAD 需重验',
+      sourceLabel: outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验',
       pendingKind: 'stale-head',
-      cardTitle: `旧 HEAD 需重验 · ${slice.label}`,
+      cardTitle: `${outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验'} · ${slice.label}`,
       cardBody
     }
   }
@@ -1436,7 +1436,8 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
   if (slice.verify === 'stale' || judgment.kind === 'stale') {
-    return { label: '旧 HEAD', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
+    const label = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind' ? '基线已过期' : '旧 HEAD'
+    return { label, tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
   }
   if (judgment.kind === 'unverified-pass') {
     return { label: '待核验', tone: 'warn', done: Math.min(total - 1, Math.max(3, slice.stage ?? 3)), total }
@@ -1444,12 +1445,14 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (judgment.kind === 'settled-void') {
     return { label: '本轮作废', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
+  if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
+    return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
+  }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: '审核中', tone: isSliceVerifiedPass(slice) ? 'pass' : 'idle', done: 4, total }
   if (slice.stage === 3) {
     if (judgment.kind === 'pass') {
-      const verifiedPass = slice.verify === 'pass'
-      return { label: '终审已通过', tone: verifiedPass ? 'pass' : 'idle', done: 4, total }
+      return { label: '终审已通过', tone: isSliceVerifiedPass(slice) ? 'pass' : 'idle', done: 4, total }
     }
     if (judgment.kind === 'in-progress') {
       return { label: '终审中', tone: 'active', done: 3, total }
@@ -1635,7 +1638,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       const verifyEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && e.kind === 'verify-fail')
       const body = slice.verify === 'invalid'
         ? `当前 HEAD ${head} 的验证回执格式或字段不一致，需重新验证。`
-        : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
+        : slice.verifySummary?.name
+          ? `${slice.verifySummary.name} 未通过，请修复后重新验证。`
+          : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
       const sourceLine = [
         '本地验证',
         slice.verifyHead ?? head,
@@ -1657,17 +1662,17 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
     if (top.kind === 'stale-head') {
       const judgment = resolveSliceReviewJudgment(slice)
+      const outdatedBase = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind'
       const useJudgment = judgment.pendingKind === 'stale-head' &&
-        (judgment.kind === 'settled-void' || slice.verify !== 'stale')
-      const title = useJudgment && judgment.cardTitle
-        ? judgment.cardTitle
-        : `旧 HEAD 需重验 · ${slice.label}`
-      const body = useJudgment && judgment.cardBody
-        ? judgment.cardBody
+        (judgment.kind === 'settled-void' || slice.verify !== 'stale' || outdatedBase)
+      const reason = outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验'
+      const title = useJudgment && judgment.cardTitle ? judgment.cardTitle : `${reason} · ${slice.label}`
+      const body = useJudgment && judgment.cardBody ? judgment.cardBody
+        : outdatedBase ? '请基于当前目标重新运行验证。'
         : `当前 HEAD ${head}，验单指向旧 HEAD ${slice.verifyHead ?? '未知'}，需重新验证。`
       const at = judgment.at ?? slice.lastRound?.at ?? refPost?.at ?? snapshot.at
       const sourceLine = [
-        useJudgment ? judgment.sourceLabel : '旧 HEAD 需重验',
+        useJudgment ? judgment.sourceLabel : reason,
         judgment.sourceHead ?? head,
         at !== null ? formatClock(at, now) : null
       ].filter(Boolean).join(' · ')
@@ -2413,7 +2418,7 @@ function resolveAuthoritativeTrack(
       return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
     if (ownedSlice.verify === 'stale' || judgment.kind === 'stale') {
-      return { label: '旧 HEAD', palette: 'warn', tone: 'warn', source: 'authoritative' }
+      return { label: sliceStatus(ownedSlice).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (
       judgment.kind === 'settled-void' ||
@@ -2426,6 +2431,9 @@ function resolveAuthoritativeTrack(
     if (judgment.kind === 'in-progress') {
       const label = judgment.round !== null ? `终审中 R${judgment.round}` : '终审中'
       return { label, palette: 'active', tone: 'active', source: 'authoritative' }
+    }
+    if (judgment.kind === 'pass' && ownedSlice.deliveryGaps.length) {
+      return { label: '有交付缺口', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (isSliceVerifiedPass(ownedSlice) && hasCiReady) {
       return { label: '✓ CI 就绪·待放行', palette: 'pass', tone: 'pass', source: 'authoritative' }
@@ -2813,9 +2821,9 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 
 export function formatSliceStageSummary(slice: Slice): string {
   if (isReadOnlyMainSlice(slice)) return '只读协调'
-  const judgment = resolveSliceReviewJudgment(slice)
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
-  if (slice.verify === 'pass' && judgment.kind === 'pass') {
+  if (slice.crossReview === 'pass' && slice.deliveryGaps.length) return '有交付缺口'
+  if (isSliceVerifiedPass(slice)) {
     if (slice.stage === 5) return isLightweight ? '待合并收口' : '待 Gate 2 放行'
     if (slice.stage === 4) return 'PR 与 CI 监听'
     return '验审已通过'

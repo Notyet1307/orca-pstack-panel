@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { auditFiles, canonicalDirectory, gitHash, json, readFile } from './local.ts'
+import { auditFiles, canonicalDirectory, gitHash, gitRef, json, readFile } from './local.ts'
 import type { ReadApplicability } from './kit.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
 import type { Assessment, BoardPost, Decision, EvidenceSummary, Health, ReportRef, ReviewRound, Snapshot, TimelineEvent, Tier, VerifyCheck, IndependentExecution, IndependentResult } from './protocol.ts'
@@ -384,18 +384,26 @@ function reviewExcerpts(receipt: Record<string, unknown>, metric: Record<string,
   }
 }
 
-function deliveryGaps(app: Record<string, unknown>, receipt: Record<string, unknown>, independent: EvidenceSummary['independentVerification']) {
+function deliveryGaps(
+  app: Record<string, unknown>, receipt: Record<string, unknown>,
+  independent: EvidenceSummary['independentVerification'], receiptsPassed: boolean
+) {
   const gaps: string[] = []
   if (receipt.explore === true) gaps.push('探索轮次无法交付')
-  if (independent?.execution && (independent.execution !== 'EXECUTED' || independent.result !== 'PASS')) {
-    gaps.push(`独立验证 ${independent.execution} / ${independent.result}`)
+  const { execution, result = 'NOT_RUN' } = independent ?? {}
+  const missingIndependentPass = execution && (execution !== 'EXECUTED' || result !== 'PASS')
+  if (missingIndependentPass) gaps.push(`独立验证 ${execution} / ${result}`)
+  if (receiptsPassed && Array.isArray(app.delivery_gaps)) {
+    const upstream = app.delivery_gaps.filter((value): value is string => typeof value === 'string' &&
+      !/^(REMOTE_BASE_UNVERIFIED:|BASE_BEHIND:|Missing required (?:cross-review|verification) receipt)/.test(value))
+    for (const gap of upstream.slice(0, 8)) {
+      if (gap.startsWith('EXPLORE_MODE_NOT_DELIVERABLE:')) gaps.push('探索轮次无法交付')
+      else if (/^L[23] delivery requires independent execution/.test(gap)) {
+        if (!missingIndependentPass) gaps.push('交付需有独立验证实跑通过的回执')
+      } else gaps.push(redact(gap, 240))
+    }
   }
-  if (Array.isArray(app.delivery_gaps)) {
-    const upstream = app.delivery_gaps.filter((value): value is string =>
-      typeof value === 'string' && !value.startsWith('REMOTE_BASE_UNVERIFIED:'))
-    gaps.push(...upstream.slice(0, 8).map((value) => redact(value, 240)).filter(Boolean))
-  }
-  return [...new Set(gaps)]
+  return [...new Set(gaps.filter(Boolean))]
 }
 
 function reviewReceipt(
@@ -437,6 +445,14 @@ type EvidenceOptions = {
   readApplicability: ReadApplicability
   signal: AbortSignal
   gitFingerprint?: string
+  commonGit?: string
+}
+
+function declaredBaselineRefs(common: string | undefined, hints: unknown[]) {
+  if (!common) return []
+  const refs = hints.flatMap((hint) => gitHash(hint) || typeof hint !== 'string'
+    ? [] : hint.startsWith('refs/') ? [hint] : [`refs/heads/${hint}`, `refs/remotes/${hint}`])
+  return [...new Set(refs.filter(gitRef).map((ref) => join(common, ref)))]
 }
 
 export async function readEvidence(root: string, slice: string, head: string | null, metrics: Metrics, options?: EvidenceOptions) {
@@ -456,6 +472,10 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const verificationReceipt = json(verifyFile?.text)
   const receipt = json(receiptFile?.text)
   const verifyDigest = fileDigest(verifyFile)
+  const commonGit = options?.commonGit
+  const baselineRefs = declaredBaselineRefs(commonGit, [
+    json(contextFile?.text).base_branch, verificationReceipt.explicit_base_ref, receipt.explicit_base_ref
+  ])
   const matches = files.filter((name) => /^cross-review-pre-[a-f\d]{12}-[a-f\d]{12}\.json$/.test(name))
   const preFiles = await Promise.all(matches.map((name) => readFile(root, join(audit, name))))
   const rounds = matches.flatMap((name, index) => {
@@ -465,8 +485,9 @@ export async function readEvidence(root: string, slice: string, head: string | n
   let app: Record<string, unknown> = {}
   let changed = false
   if (head && options && (!hasActive || activeFile) && (verifyFile || receiptFile || hasActive)) {
+    const baselineInputs = commonGit ? await Promise.all(baselineRefs.map((path) => readFile(commonGit, path, 4096))) : []
     const fingerprint = createHash('sha256').update(JSON.stringify([
-      options.gitFingerprint, hasActive, matches, [verifyFile, receiptFile, activeFile, contextFile, ...preFiles]
+      options.gitFingerprint, hasActive, matches, [verifyFile, receiptFile, activeFile, contextFile, ...preFiles, ...baselineInputs]
         .map(fileDigest)
     ])).digest('hex')
     const result = await options.readApplicability({
@@ -496,12 +517,13 @@ export async function readEvidence(root: string, slice: string, head: string | n
   }
   const latest = rounds.at(-1)
   const active = json(activeFile?.text)
-  const unsettled = ['STARTING', 'RUNNING', 'UNKNOWN'].includes(String(active.state))
+  const unsettled = ['STARTING', 'RUNNING', 'UNKNOWN', 'FINISHED'].includes(String(active.state))
   const settledStates = ['VERIFIED', 'REJECTED', 'CANCELLED', 'FAILED_START', 'SUPERSEDED']
-  const newerActive = hasActive && active.state === 'FINISHED'
+  const newerActive = (active.state === 'VERIFIED' || active.state === 'REJECTED') &&
+    reviewId(receipt.review_id) && active.review_id !== receipt.review_id && !diagnostic(active)
   const malformedActive = hasActive && (!reviewId(active.review_id) || !gitHash(active.head) ||
-    typeof active.report_path !== 'string' || (!unsettled && !newerActive && !settledStates.includes(String(active.state))))
-  const movedAnchor = receipt.head === head && gitHash(receipt.verified_via_tree_of) ? receipt.verified_via_tree_of : null
+    typeof active.report_path !== 'string' || (!unsettled && !settledStates.includes(String(active.state))))
+  const movedAnchor = gitHash(receipt.verified_via_tree_of) ? receipt.verified_via_tree_of : null
   const anchor = movedAnchor ?? receipt.head
   const reviewBinding = receiptBinding(receipt, receipt.head, receipt.git_tree, head, app.cross_review, ancestor)
   const bound = reviewBinding === 'pass' ? rounds.find((round) => round.id === receipt.review_id && round.head === anchor) : null
@@ -513,8 +535,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const reviewIntegrity = reviewReceipt(receipt, bound?.pre ?? {}, verifyDigest, report, reviewBinding)
   let crossReview: Assessment = newerPre ? 'pending' : reviewIntegrity
   if (crossReview === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null)) {
-    const signedReuse = movedAnchor && verify === 'pending' && verifyBinding === 'pending' && app.verify === undefined &&
-      verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
+    const signedReuse = movedAnchor && receipt.head === head && verify === 'pending' &&
+      verifyBinding === 'pending' && app.verify === undefined && verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
       verification(verificationReceipt, checks, 'pass') === 'pass'
     crossReview = (verify === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
       : verify === 'pending' || verify === 'stale' ? verify : 'invalid'
@@ -522,7 +544,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
   if (latestCurrent && crossReview === 'unknown') crossReview = report?.verdict === 'fail' ? 'fail' : report?.verdict === 'invalid' ? 'invalid' : 'pending'
   if (!latestCurrent && latest && crossReview === 'unknown') crossReview = 'stale'
   if (malformedActive || (receiptFile && !Object.keys(receipt).length)) crossReview = 'invalid'
-  else if ((unsettled || newerActive || newerPre || changed) && reviewBinding !== 'invalid' && reviewBinding !== 'stale') crossReview = 'pending'
+  else if ((unsettled || newerActive || newerPre || changed) && reviewBinding !== 'invalid' &&
+      ancestor !== 'base_behind' && app.cross_review !== 'baseline_stale') crossReview = 'pending'
   const reviewReusedFrom = crossReview === 'pass' && bound && bound.head !== head ? bound.head.slice(0, 8) : null
 
   const roundById = new Map<string, number>()
@@ -536,7 +559,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const excerpts = reviewIntegrity === 'pass' && (receipt.tier === 'L2' || receipt.tier === 'L3') && bound && report && latestCurrent === bound
     ? reviewExcerpts(receipt, verifiedMetric ?? {}, report)
     : { implicitDecisions: [], notCovered: [], independentVerification: null, diffScope: null }
-  const summary = checks[0]
+  const summary = checks.find((check) => check.status === 'FAIL') ?? checks.find((check) => check.status === 'RUNNING') ?? checks[0]
   const baselineStatus: EvidenceSummary['baselineStatus'] = ancestor === 'base_behind' ? 'base_behind'
     : app.verify === 'baseline_stale' || app.cross_review === 'baseline_stale' ? 'baseline_stale'
     : ancestor === 'remote_unverified' ? 'remote_unverified' : null
@@ -598,7 +621,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     ...excerpts,
     verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
     verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus,
-    deliveryGaps: deliveryGaps(app, receipt, excerpts.independentVerification),
+    deliveryGaps: deliveryGaps(app, receipt, excerpts.independentVerification, verify === 'pass' && crossReview === 'pass'),
+    baselineRefs,
     blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
     reportRef: head && latestCurrent && latestReportFile && (latestCurrent.head === head || crossReview === 'pass')
       ? { reviewId: latestCurrent.id, head, ...(latestCurrent.head === head ? {} : { anchorHead: latestCurrent.head }) }

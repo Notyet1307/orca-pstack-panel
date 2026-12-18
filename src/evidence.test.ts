@@ -446,6 +446,13 @@ test('applicability binds amended receipts, baseline, active rounds and named ch
   assert.equal(signed.verify, 'pending')
   assert.equal(signed.crossReview, 'pass')
   assert.equal(signed.reportRef?.anchorHead, anchor)
+  const third = 'e'.repeat(40)
+  const amendedAgain = await readEvidence(root, 'tree', third, metrics, {
+    mainHead: anchor, signal: new AbortController().signal,
+    readApplicability: async () => ({ ...app, product_head: third })
+  })
+  assert.equal(amendedAgain.crossReview, 'pass')
+  assert.equal(amendedAgain.reportRef?.anchorHead, anchor)
   const stale = await read({ ...app, verify: 'baseline_stale', cross_review: 'baseline_stale' })
   assert.equal(stale.verify, 'stale')
   assert.equal(stale.crossReview, 'stale')
@@ -468,14 +475,27 @@ test('applicability binds amended receipts, baseline, active rounds and named ch
     await writeFile(activePath, JSON.stringify({ review_id: '0123456789ab', head: anchor, state, report_path: reportPath }))
     assert.equal((await readExact()).crossReview, 'pending', state)
   }
+  for (const state of ['REJECTED', 'VERIFIED']) {
+    await writeFile(activePath, JSON.stringify({ review_id: '0123456789ab', head: anchor, state, report_path: reportPath }))
+    assert.equal((await readEvidence(root, 'tree', anchor, metrics)).crossReview, 'pending', state)
+  }
   await writeFile(activePath, '{')
   assert.equal((await readExact()).crossReview, 'invalid')
+  await rm(join(audit, 'cross-review-receipt.json'))
+  await writeFile(activePath, JSON.stringify({ review_id: review, head: anchor, state: 'RUNNING', report_path: reportPath }))
+  const running = await readExact({ ...exact, cross_review: 'missing',
+    delivery_gaps: ['Missing required cross-review receipt', 'REMOTE_BASE_UNVERIFIED: offline fixture'] })
+  assert.equal(running.crossReview, 'pending')
+  assert.deepEqual(running.deliveryGaps, [])
   await rm(activePath)
+  await writeReview(receipt)
 
   for (const [status, exit_code, assessment] of [['FAIL', 1, 'fail'], ['RUNNING', null, 'pending']] as const) {
     await writeVerify({ ...verifyReceipt, status: 'FAIL', checks: [doctor, { ...drive, status, exit_code }] })
     const evidence = await readExact()
     assert.equal(evidence.verify, assessment)
+    assert.equal(evidence.verifySummary?.name, 'drive')
+    assert.equal(evidence.verifySummary?.exitCode, exit_code)
     assert.deepEqual(evidence.verifyChecks.map(({ name, status }) => [name, status]), [['doctor', 'PASS'], ['drive', status]])
   }
   await writeVerify(verifyReceipt)
@@ -548,4 +568,34 @@ test('the applicability reader runs the trusted local kit with no network Git tr
   code = 0
   assert.equal((await read({ ...inputs, fingerprint: 'v3' }, signal))?.verify, 'tree_reused')
   assert.equal(calls, 5)
+}))
+
+test('a declared stacked baseline ref invalidates applicability without moving main or the candidate', () => fixture(async (root) => {
+  const commonGit = join(root, '.git')
+  const ref = join(commonGit, 'refs/heads/release/train')
+  const audit = join(root, '.audit')
+  await Promise.all([mkdir(join(commonGit, 'refs/heads/release'), { recursive: true }), mkdir(audit)])
+  await Promise.all([
+    writeFile(ref, head),
+    writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ base_branch: 'refs/heads/release/train' })),
+    writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+      product_head: head, generator: 'orca-kit verify', status: 'PASS', verified_at: verifiedAt,
+      checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+    }))
+  ])
+  const fingerprints: string[] = []
+  const options = {
+    mainHead: head, commonGit, signal: new AbortController().signal,
+    async readApplicability({ fingerprint }: { fingerprint: string }) {
+      fingerprints.push(fingerprint)
+      return { schema_version: 1, product_head: head, verify: fingerprints.length === 1 ? 'exact_head' : 'baseline_stale' }
+    }
+  }
+  const read = () => readEvidence(root, 'tree', head, parseMetrics({ text: '', partial: false }), options)
+  const before = await read()
+  assert.equal(before.verify, 'pass')
+  assert.deepEqual(before.baselineRefs, [ref])
+  await writeFile(ref, previous)
+  assert.equal((await read()).verify, 'stale')
+  assert.notEqual(fingerprints[0], fingerprints[1])
 }))

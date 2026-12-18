@@ -257,7 +257,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
         const vTone = verifyBadgeTone(slice)
         const pill = renderStatusBadge({ label: ASSESSMENT_LABELS[slice.verify], palette: vTone, tone: vTone })
         dd.append(pill)
-        if (slice.verify === 'stale' && slice.verifyHead) {
+        if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
           dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
         }
       })

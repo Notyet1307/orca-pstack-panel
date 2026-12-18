@@ -45,7 +45,16 @@ const applicabilityCases = [
 ]
 for (const [scenario, verifyStatus, expected] of applicabilityCases) {
   await load(scenario)
-  await page.click('[data-action="strip-inspect-evidence"]')
+  if (scenario === 'delivery-gap') {
+    await page.waitForSelector('.progress-card[data-slice-key="slice-a"]')
+    const ledger = await page.evaluate(() => {
+      const card = document.querySelector('.progress-card[data-slice-key="slice-a"]')
+      return { text: card?.textContent ?? '', tier: card?.dataset.progressTier, tone: card?.dataset.tone }
+    })
+    assert(ledger.tier === 'active' && ledger.tone === 'warn' && ledger.text.includes('ENV_BLOCKED') &&
+      !ledger.text.includes('已验审') && !ledger.text.includes('验审已通过'), 'pre-PR delivery gap stays active and warns')
+    await page.click('.progress-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
+  } else await page.click('[data-action="strip-inspect-evidence"]')
   await page.waitForSelector('.inspector-evidence-card')
   const card = await text('.inspector-evidence-card')
   assert(card.includes('doctor · PASS') && card.includes('drive · ' + verifyStatus) &&

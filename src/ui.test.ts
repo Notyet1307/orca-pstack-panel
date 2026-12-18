@@ -4884,3 +4884,37 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
     unlock: { action: 'continue', reason: '核对后继续收敛', unlockNumber: 1, forceHuman: false }
   }).detail, /继续当前方案.*已用额度 1 \/ 2.*核对后继续收敛/)
 }))
+
+test('a pre-PR slice with a delivery gap stays active and warns in both the ledger and dispatch track', () => {
+  for (const [tier, gap] of [['L2', '独立验证 ENV_BLOCKED / NOT_RUN'], ['L3', '探索轮次无法交付']] as const) {
+    for (const stage of [3, 4]) {
+      const slice: Slice = { ...redlineSlice, tier, stage, verify: 'pass', crossReview: 'pass', deliveryGaps: [gap] }
+      const snapshot = redlineSnapshot({
+        slices: [slice],
+        tasks: [redlineTask('task', 'succeeded', { completedAt: redlineTime + 5_000 })],
+        board: [redlineDispatch]
+      })
+      assert.equal(sliceStatus(slice).tone, 'warn')
+      assert.equal(resolveSliceStagePalette(slice, snapshot), 'warn')
+      assert.match(formatSliceStageSummary(slice), /交付缺口/)
+      const ledger = buildProgressLedger(snapshot)
+      assert.equal(ledger.passed.length, 0)
+      assert.equal(ledger.active[0]?.tone, 'warn')
+      assert.equal(buildDispatchGroups(snapshot)[0]?.authoritativeBadge?.palette, 'warn')
+    }
+  }
+})
+
+test('the failed named check appears on the progress card and its causal chain', () => {
+  const head = redlineSlice.head
+  const doctor = { name: 'doctor', status: 'PASS' as const, exitCode: 0, durationMs: 42, head }
+  const drive = { name: 'drive', status: 'FAIL' as const, exitCode: 1, durationMs: 60, head }
+  const slice: Slice = { ...redlineSlice, stage: 2, verify: 'fail', verifyChecks: [doctor, drive], verifySummary: doctor }
+  const snapshot = redlineSnapshot({
+    slices: [slice],
+    timeline: [{ slice: slice.key, head, kind: 'verify-fail', at: redlineTime, round: null }]
+  })
+  const item = buildProgressLedger(snapshot).active[0]
+  assert.match(item?.summaryLine ?? '', /drive · 退出码 1/)
+  assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /drive · 退出码 1/)
+})

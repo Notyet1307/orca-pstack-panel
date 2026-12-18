@@ -33,10 +33,14 @@ type Request = {
   hasReview: boolean
 }
 type Row = Record<string, unknown>
-export type ReadApplicability = (request: Request, signal: AbortSignal) => Promise<Row | null>
+export type ReadApplicability = ((request: Request, signal: AbortSignal) => Promise<Row | null>) & {
+  invalidate?: () => void
+}
+
+type CachedApplicability = { key: string; value: Promise<Row | null>; expiresAt: number }
 
 export function createApplicabilityReader(home: string, execute: KitProcess = execFile): ReadApplicability {
-  const cache = new Map<string, { key: string; value: Promise<Row | null> }>()
+  const cache = new Map<string, CachedApplicability>()
 
   async function check(request: Request, signal: AbortSignal) {
     const { root, head, hasVerify, hasReview } = request
@@ -66,21 +70,28 @@ export function createApplicabilityReader(home: string, execute: KitProcess = ex
     })
   }
 
-  return (request, signal) => {
+  const read: ReadApplicability = (request, signal) => {
     const { root, head, mainHead, fingerprint } = request
     if (signal.aborted || !isAbsolute(root) || !gitHash(head) || !gitHash(mainHead)) return Promise.resolve(null)
     const key = JSON.stringify([head, mainHead, fingerprint])
     const cached = cache.get(root)
-    if (cached?.key === key) return cached.value
+    if (cached?.key === key && cached.expiresAt > Date.now()) return cached.value
     const value = check(request, signal).catch(() => null).then((result) => {
-      if (!result && cache.get(root)?.value === value) cache.delete(root)
+      if (cache.get(root) !== entry) return result
+      if (!result) cache.delete(root)
+      else if (result.verify === 'diagnostic_dirty' || result.cross_review === 'diagnostic_dirty') {
+        entry.expiresAt = Date.now() + 60_000
+      }
       return result
     })
-    cache.set(root, { key, value })
+    const entry: CachedApplicability = { key, value, expiresAt: Infinity }
+    cache.set(root, entry)
     if (cache.size > 100) {
       const oldest = cache.keys().next().value
       if (oldest) cache.delete(oldest)
     }
     return value
   }
+  read.invalidate = () => cache.clear()
+  return read
 }

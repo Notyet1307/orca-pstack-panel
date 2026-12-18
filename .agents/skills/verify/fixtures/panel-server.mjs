@@ -176,12 +176,13 @@ switch (scenario) {
       reportRef: { head:'90a43bc1'.repeat(5), anchorHead:'11335577'.repeat(5), reviewId:'aa11bb22cc33' }
     })
     if (gap) Object.assign(passed, {
-      tier:'L2',
+      tier:'L2', stage:3,
       independentVerification:{ kind:'env-blocked', summary:'浏览器环境不可用。', execution:'ENV_BLOCKED', result:'NOT_RUN' },
       deliveryGaps:['独立验证 ENV_BLOCKED / NOT_RUN']
     })
     snapshot.slices = [passed]
-    snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
+    snapshot.alerts = gap ? [] : [{slice:'slice-a',kind:'gate2'}]
+    if (gap) snapshot.timeline = snapshot.timeline.filter((event) => event.slice === 'slice-a' && event.kind !== 'pr' && event.kind !== 'ci-ready')
     if (scenario === 'reuse') snapshot.board.push({
       ...postDefaults, id:'p-reused', kind:'review', sliceKey:'slice-a', head:'11335577', round:1,
       at:base+46_000, type:'VERIFIED', outcome:'PASS', subject:'终审核验通过', body:'终审原轮次',

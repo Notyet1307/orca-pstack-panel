@@ -273,6 +273,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   }
 
   function reset() {
+    sources.readApplicability?.invalidate?.()
     unlock?.invalidate()
     unlockTargets.clear()
     controller.abort()
@@ -332,6 +333,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         : project ? 'ready' : candidate ? 'non-pstack' : 'no-project'
     }
     if (project?.id !== selectedId) {
+      sources.readApplicability?.invalidate?.()
       unlock?.invalidate()
       unlockTargets.clear()
       jumps = new Map()
@@ -415,8 +417,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const checkout = root ? await gitCheckout(mainRoot, root) : null
           const first = checkout ? await readHead(checkout) : null
           const head = first?.head ?? null
-          const options = !tree.isMainWorktree && root !== mainRoot && mainHead && sources.readApplicability
-            ? { mainHead, gitFingerprint, signal, readApplicability: sources.readApplicability } : undefined
+          const options = checkout && !tree.isMainWorktree && root !== mainRoot && mainHead && sources.readApplicability
+            ? { mainHead, gitFingerprint, commonGit: checkout.common, signal, readApplicability: sources.readApplicability } : undefined
           const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
           const last = checkout ? await readHead(checkout) : null
           const consistent = head !== null && head === last?.head
@@ -482,6 +484,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (root && checkout) {
             const audit = join(root, '.audit')
             rowTargets.push({ root, path: audit, audit: true }, { root, path: audit })
+            for (const path of evidence?.baselineRefs ?? []) rowTargets.push({ root: checkout.common, path })
           }
           const reflog = checkout ? await readFile(checkout.common, join(checkout.dir, 'logs/HEAD'), 256 * 1024, true) : null
           const timeline = [...commits(reflog?.text ?? '', key),
@@ -681,6 +684,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   }
 
   function run(generation: number, force: boolean) {
+    if (force) sources.readApplicability?.invalidate?.()
     const signal = controller.signal
     return refresh(generation, force, signal).catch(() => {
       if (stopping || signal.aborted || generation !== serial) return

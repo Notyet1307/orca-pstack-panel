@@ -292,14 +292,15 @@ export function buildCausalChain(
       return
     }
     if (ev.kind === 'verify-pass' || ev.kind === 'verify-fail') {
-      const summaryMatches = slice.verifySummary && (!ev.head || !slice.verifySummary.head || slice.verifySummary.head === ev.head)
-      const summaryParts = summaryMatches && slice.verifySummary
-        ? [
-            slice.verifySummary.name,
-            slice.verifySummary.exitCode !== null ? `退出码 ${slice.verifySummary.exitCode}` : null,
-            slice.verifySummary.durationMs !== null ? `${slice.verifySummary.durationMs}ms` : null
-          ].filter(Boolean).join(' · ')
-        : null
+      const matchesHead = (head: string | null) => !ev.head || !head || head === ev.head ||
+        (ev.head === slice.head && head === slice.verifyReusedFrom)
+      const status = ev.kind === 'verify-fail' ? 'FAIL' : 'PASS'
+      const checks = slice.verifyChecks.filter((check) => check.status === status && matchesHead(check.head))
+      const summaries = checks.length ? checks
+        : slice.verifySummary && matchesHead(slice.verifySummary.head) ? [slice.verifySummary] : []
+      const summaryParts = summaries.map(({ name, exitCode, durationMs }) => [
+        name, exitCode !== null ? `退出码 ${exitCode}` : null, durationMs !== null ? `${durationMs}ms` : null
+      ].filter(Boolean).join(' · ')).filter(Boolean).join(' / ')
       const isCurrentPass = ev.kind === 'verify-pass' && bothPass && (!ev.head || ev.head === slice.head)
       raw.push({
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
@@ -429,7 +430,9 @@ function buildProgressSummary(
   ) {
     return clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 120)
   }
-  const latestWithDetail = chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
+  const failedCheck = slice.verify === 'fail'
+    ? chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head) : null
+  const latestWithDetail = failedCheck ?? chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
   if (latestWithDetail) {
     return clipPathLine(latestWithDetail.blockingExcerpt || latestWithDetail.detail || latestWithDetail.title, 120)
   }
@@ -580,7 +583,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
 
-  if (slice.deliveryGaps.length) {
+  if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
     slots.push({ id: 'gaps', text: `交付缺口 ${clipPathLine(slice.deliveryGaps[0], 80)}`, palette: 'warn', tone: 'warn' })
   }
 

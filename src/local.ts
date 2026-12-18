@@ -207,7 +207,7 @@ export function gitHash(value: unknown): value is string {
   return typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
 }
 
-function gitRef(value: string): boolean {
+export function gitRef(value: string): boolean {
   return /^refs\/(?:[\w.-]+\/)+[\w.-]+$/.test(value) && !value.includes('..') &&
     value.split('/').every((part) => !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'))
 }
