@@ -98,19 +98,33 @@ const mkSlice = (overrides: Partial<Slice> = {}): Slice => ({
   decisions: 0, report: null, unlockable: false, ...overrides
 })
 
-test('AGENTS.md uses the shared dispatch contract within 2200 UTF-8 bytes', async () => {
-  const contract = await readFile(new URL('../AGENTS.md', import.meta.url))
-  assert.ok(contract.byteLength <= 2200, `AGENTS.md is ${contract.byteLength} bytes`)
-  const text = contract.toString('utf8')
-  assert.match(text, /^# Orca Pstack Panel 契约（Orca \+ pstack）$/m)
-  assert.match(text, /默认自动走 Orca\+pstack/)
-  assert.match(text, /\borca-kit dispatch\b/)
-  assert.match(text, /主检出协调者[^\n]+orca-coordinator\.md[^\n]+pstack-models\.md/)
-  assert.match(text, /子 Worktree Worker[^\n]+orca-worker\.md/)
-  assert.match(text, /orca-kit verify --check-name doctor -- bash scripts\/verify\.sh/)
-  assert.match(text, /orca-kit verify --check-name drive -- node scripts\/verify-drive\.mjs/)
-  assert.doesNotMatch(text, /worker-start/)
-  assert.doesNotMatch(text, /\b(?:gemini|gpt|claude|deepseek|grok)-[\w.-]+/i)
+test('AGENTS.md requires the dispatch and verification commands and forbids bare routing', async () => {
+  const contract = await readFile(new URL('../AGENTS.md', import.meta.url), 'utf8')
+  const required = [
+    /\borca-kit dispatch(?= |`|$)/,
+    /\borca-kit verify --check-name doctor -- bash scripts\/verify\.sh(?= |`|$)/,
+    /\borca-kit verify --check-name drive -- node scripts\/verify-drive\.mjs(?= |`|$)/
+  ]
+  const assertContract = (text: string) => {
+    const commands = text.replace(/\s+/g, ' ')
+    for (const command of required) assert.match(commands, command)
+    assert.doesNotMatch(text, /\bworker-start\b/)
+    assert.doesNotMatch(text, /\b(?:gemini|gpt|claude|deepseek|grok)-[\w.-]+/i)
+  }
+
+  assertContract(contract)
+  assertContract(contract.replaceAll('，', '，\n  ').replace(' --check-name doctor -- ', '\n  --check-name doctor\n  -- '))
+  assertContract(contract.replace(/^# .+$/m, '# 交付约定').replace(/\n\n[^\n]+\n\n/, '\n\n按本仓流程交付。\n\n'))
+  const longer = contract + '\n' + '交付约定。'.repeat(200)
+  assert.ok(Buffer.byteLength(longer) > 2500)
+  assertContract(longer)
+
+  for (const command of required) {
+    assert.throws(() => assertContract(contract.replace(command, '')), { name: 'AssertionError' }, command.source)
+  }
+  for (const forbidden of ['worker-start', 'gpt-6.2-sol', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high', 'deepseek-v3', 'grok-4']) {
+    assert.throws(() => assertContract(`${contract}\n- \`${forbidden}\`\n`), { name: 'AssertionError' }, forbidden)
+  }
 })
 
 test('exhaustive BFS proves tab switching and unlock dialog lock invariants', () => {
@@ -4932,3 +4946,45 @@ test('the failed named check appears on the progress card and its causal chain',
   assert.match(item?.summaryLine ?? '', /drive · 退出码 1/)
   assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /drive · 退出码 1/)
 })
+
+test('verification gaps stay visible while the completed check remains PASS', () => withStubDocument(() => {
+  const head = redlineSlice.head
+  const doctor = { name: 'doctor', status: 'PASS' as const, exitCode: 0, durationMs: 42, head }
+  const slice: Slice = {
+    ...redlineSlice, stage: 2, verify: 'fail', crossReview: 'unknown', verifyChecks: [doctor], verifySummary: doctor,
+    deliveryGaps: ['缺失检查 · drive', '过期检查 · unit', 'Asset hash mismatch']
+  }
+  const snapshot = redlineSnapshot({
+    slices: [slice], timeline: [{ slice: slice.key, head, kind: 'verify-fail', at: redlineTime, round: null }]
+  })
+  const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+  for (const gap of slice.deliveryGaps) assert.ok(inspector.textContent.includes(gap))
+  assert.match(inspector.textContent, /doctor · PASS · 退出码 0/)
+  assert.doesNotMatch(inspector.textContent, /证据已齐备/)
+
+  renderProgress(ctx)
+  const proof = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))?.textContent ?? ''
+  assert.match(proof, /验证 未通过 · doctor PASS/)
+  for (const gap of slice.deliveryGaps) assert.ok(proof.includes(gap))
+  assert.equal(pickPrimarySituation(snapshot)?.body, '缺失检查 · drive')
+  const item = buildProgressLedger(snapshot).active[0]
+  assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /缺失检查 · drive/)
+  assert.equal(isSliceVerifiedPass(slice), false)
+}))
+
+test('active review and pending verification keep their proof badges', () => withStubDocument(() => {
+  for (const [verify, label] of [['pass', '终审 R2 终审中'], ['pending', '验证 待核验']] as const) {
+    const slice: Slice = {
+      ...redlineSlice, stage: 3, verify, crossReview: 'pending', deliveryGaps: ['缺失检查 · unit'],
+      lastRound: { round: 2, head: redlineSlice.head, status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: redlineTime }
+    }
+    const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }))
+    renderProgress(ctx)
+    const proof = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))
+    assert.ok(proof)
+    const badge = redlineNodes(proof).find((node) => redlineHasClass(node, 'proof-chip'))
+    assert.equal(badge?.textContent, label)
+  }
+}))

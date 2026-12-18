@@ -1,6 +1,47 @@
 import { randomBytes } from 'node:crypto'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
+
+async function checkGapFixtures() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pstack-drive-')))
+  try {
+    const audit = join(root, '.audit')
+    await mkdir(audit)
+    const head = '90a43bc1'.repeat(5)
+    const stale = { name: 'drive', stale_head: '11335577'.repeat(5), exit_code: 0 }
+    const cases = [
+      ['check-missing', { missing_checks: ['drive'] }, ["MISSING_CHECKS=['drive']"]],
+      ['check-stale', { stale_checks: [stale] }, [
+        `STALE_CHECKS=[{'name': 'drive', 'stale_head': '${stale.stale_head}', 'exit_code': 0}]`,
+        "Verification receipt status must be PASS (got 'FAIL')",
+        'Stale cross-review receipt: recorded candidate HEAD/tree does not match the target HEAD',
+        'Cross-review receipt verify_receipt_sha256 mismatch (rerun review after verifying)'
+      ]],
+      ['check-pr-gap', { status: 'PASS' }, ['MISSING_CHECKS=drive', 'Asset hash mismatch for /private/fixture']]
+    ]
+    const fixtures = {}
+    for (const [name, fields, delivery_gaps] of cases) {
+      await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+        generator: 'orca-kit verify', product_head: head, verified_at: new Date().toISOString(), status: 'FAIL',
+        checks: [{ name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }], ...fields
+      }))
+      const { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline } = await readEvidence(
+        root, 'slice-a', head, parseMetrics({ text: '', partial: false }), {
+          mainHead: head, signal: new AbortController().signal,
+          readApplicability: async () => ({ schema_version: 1, product_head: head, verify: 'exact_head', delivery_gaps })
+        }
+      )
+      fixtures[name] = { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline }
+    }
+    return fixtures
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
 
 async function entry(name) {
   const result = await Bun.build({ entrypoints: [`src/${name}.ts`], target: 'browser', format: 'esm', write: false })
@@ -11,7 +52,7 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas] = await Promise.all([entry('panel'), entry('swarm-canvas')])
+const [panel, canvas, checkGaps] = await Promise.all([entry('panel'), entry('swarm-canvas'), checkGapFixtures()])
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
 const themeParam = new URL(location).searchParams.get('theme')
@@ -155,6 +196,15 @@ switch (scenario) {
     snapshot.slices = [passed]
     snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
     break
+  case 'check-missing':
+  case 'check-stale':
+  case 'check-pr-gap': {
+    const { timeline, ...verification } = ${JSON.stringify(checkGaps)}[scenario]
+    snapshot.slices = [{ ...passed, ...ordinary, stage:2, ...verification }]
+    snapshot.timeline = timeline
+    noAlert()
+    break
+  }
   case 'reuse':
   case 'delivery-gap':
   case 'multi-failure':

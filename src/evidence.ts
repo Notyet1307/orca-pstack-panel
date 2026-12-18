@@ -221,12 +221,29 @@ function receiptBinding(
   return state === undefined && gitHash(tree) ? 'pending' : 'stale'
 }
 
-function verification(receipt: Record<string, unknown>, checks: VerifyCheck[], binding: Assessment): Assessment {
+function isCheckName(name: unknown): name is string {
+  return typeof name === 'string' && /^[a-z0-9][a-z0-9_.-]{0,127}$/.test(name)
+}
+
+function checkNames(value: unknown, stale = false): string[] | null {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) return null
+  const names: unknown[] = stale ? value.map((item) => asRecord(item).name) : value
+  return names.every(isCheckName) ? names : null
+}
+
+function verification(
+  receipt: Record<string, unknown>, checks: VerifyCheck[], binding: Assessment,
+  missing: string[] | null, stale: string[] | null
+): Assessment {
   if (binding !== 'pass') return binding
   if (receipt.generator !== 'orca-kit verify' || timestamp(receipt.verified_at) === null || !checks.length ||
-      !Array.isArray(receipt.checks) || checks.length !== receipt.checks.length) return 'invalid'
+      !Array.isArray(receipt.checks) || checks.length !== receipt.checks.length || !missing || !stale) return 'invalid'
+  const hasGaps = missing.length > 0 || stale.length > 0
+  if (hasGaps && receipt.status !== 'FAIL') return 'invalid'
   if (checks.some((check) => check.status === 'FAIL')) return 'fail'
   if (checks.some((check) => check.status === 'RUNNING')) return 'pending'
+  if (hasGaps) return 'fail'
   return receipt.status === 'PASS' ? 'pass' : 'invalid'
 }
 
@@ -384,24 +401,66 @@ function reviewExcerpts(receipt: Record<string, unknown>, metric: Record<string,
   }
 }
 
+function upstreamCheckNames(kind: string, value: string): string[] {
+  if (kind === 'STALE_CHECKS' && value.startsWith('[{') && value.endsWith('}]')) {
+    return [...value.matchAll(/[{,]\s*['"]name['"]:\s*(['"])([^'"]+)\1\s*(?=[,}])/g)]
+      .map((match) => match[2]).filter(isCheckName)
+  }
+  const quoted = value.startsWith('[') && value.endsWith(']')
+  return (quoted ? value.slice(1, -1) : value).split(',').map((name) => {
+    const token = name.trim()
+    return quoted ? token.match(/^(['"])([^'"]+)\1$/)?.[2] : token
+  }).filter(isCheckName)
+}
+
+function verificationGaps(missing: string[] | null, stale: string[] | null, runs: unknown, upstream: unknown) {
+  const missingNames = new Set(missing)
+  const staleNames = new Set(stale)
+  const other: string[] = []
+  for (const gap of Array.isArray(upstream) ? upstream : []) {
+    if (typeof gap !== 'string' ||
+        /^(REMOTE_BASE_UNVERIFIED:|BASE_BEHIND:|Missing required (?:cross-review|verification) receipt)/.test(gap)) continue
+    const match = gap.match(/^(MISSING_CHECKS|STALE_CHECKS)=(.*)$/)
+    const names = match ? upstreamCheckNames(match[1], match[2]) : []
+    if (match && names.length) {
+      const target = match[1] === 'MISSING_CHECKS' ? missingNames : staleNames
+      for (const name of names) target.add(name)
+    } else other.push(gap)
+  }
+  const checks: string[] = []
+  for (const name of staleNames) missingNames.delete(name)
+  for (const { name, status } of recordList(runs)) {
+    if (isCheckName(name) && (status === 'FAIL' || status === 'RUNNING')) missingNames.delete(name)
+  }
+  for (const [label, names] of [['缺失检查', missingNames], ['过期检查', staleNames]] as const) {
+    if (names.size) checks.push(`${label} · ${[...new Set([...names].map((name) => redact(name, 128)))].join('、')}`)
+  }
+  return { checks, other }
+}
+
 function deliveryGaps(
-  app: Record<string, unknown>, receipt: Record<string, unknown>,
-  independent: EvidenceSummary['independentVerification'], receiptsPassed: boolean
+  checkGaps: ReturnType<typeof verificationGaps>, receipt: Record<string, unknown>,
+  independent: EvidenceSummary['independentVerification'], receiptsPassed: boolean, reviewErrors: unknown
 ) {
-  const gaps: string[] = []
+  const gaps = [...checkGaps.checks]
   if (receipt.explore === true) gaps.push('探索轮次无法交付')
   const { execution, result = 'NOT_RUN' } = independent ?? {}
   const missingIndependentPass = execution && (execution !== 'EXECUTED' || result !== 'PASS')
   if (missingIndependentPass) gaps.push(`独立验证 ${execution} / ${result}`)
-  if (receiptsPassed && Array.isArray(app.delivery_gaps)) {
-    const upstream = app.delivery_gaps.filter((value): value is string => typeof value === 'string' &&
-      !/^(REMOTE_BASE_UNVERIFIED:|BASE_BEHIND:|Missing required (?:cross-review|verification) receipt)/.test(value))
-    for (const gap of upstream.slice(0, 8)) {
-      if (gap.startsWith('EXPLORE_MODE_NOT_DELIVERABLE:')) gaps.push('探索轮次无法交付')
-      else if (/^L[23] delivery requires independent execution/.test(gap)) {
-        if (!missingIndependentPass) gaps.push('交付需有独立验证实跑通过的回执')
-      } else gaps.push(redact(gap, 240))
-    }
+  const hasCheckGaps = checkGaps.checks.length > 0
+  const reviewGaps = new Set(Array.isArray(reviewErrors) ? reviewErrors : [])
+  const other = checkGaps.other.filter((gap) => {
+    if (hasCheckGaps && (gap === "Verification receipt status must be PASS (got 'FAIL')" ||
+        /^Verification (?:check\[\d+\] must have a command,|receipt checks must be a nonempty list$)/.test(gap))) return false
+    if (receiptsPassed) return true
+    return hasCheckGaps && !reviewGaps.has(gap) &&
+      !/^(?:(?:Stale |Cannot read |L3 )?Cross-review (?:receipt|pairing)|Pending (?:newer )?unverified cross-review round|Verification and cross-review receipts)\b/i.test(gap)
+  })
+  for (const gap of other.slice(0, 8)) {
+    if (gap.startsWith('EXPLORE_MODE_NOT_DELIVERABLE:')) gaps.push('探索轮次无法交付')
+    else if (/^L[23] delivery requires independent execution/.test(gap)) {
+      if (!missingIndependentPass) gaps.push('交付需有独立验证实跑通过的回执')
+    } else gaps.push(redact(gap, 240))
   }
   return [...new Set(gaps.filter(Boolean))]
 }
@@ -506,8 +565,13 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const ancestor = app.ancestor_status
   const verifyBinding = receiptBinding(verificationReceipt, verificationReceipt.product_head,
     verificationReceipt.product_tree, head, app.verify, ancestor)
-  const verify = verifyFile && !Object.keys(verificationReceipt).length ? 'invalid'
-    : changed && verifyBinding === 'pass' ? 'pending' : verification(verificationReceipt, checks, verifyBinding)
+  const missing = checkNames(verificationReceipt.missing_checks)
+  const stale = checkNames(verificationReceipt.stale_checks, true)
+  const receiptStatus = verifyFile && !Object.keys(verificationReceipt).length ? 'invalid'
+    : changed && verifyBinding === 'pass' ? 'pending' : verification(verificationReceipt, checks, verifyBinding, missing, stale)
+  const checkGaps = verifyBinding === 'pass' && !changed && receiptStatus !== 'invalid'
+    ? verificationGaps(missing, stale, verificationReceipt.checks, app.delivery_gaps) : { checks: [], other: [] }
+  const verify = receiptStatus === 'pass' && checkGaps.checks.length ? 'fail' : receiptStatus
   const verifyReusedFrom = verify === 'pass' && app.verify === 'tree_reused' && gitHash(verificationReceipt.product_head)
     && verificationReceipt.product_head !== head ? verificationReceipt.product_head.slice(0, 8) : null
   const timeline: TimelineEvent[] = []
@@ -540,11 +604,11 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const reviewIntegrity = reviewReceipt(receipt, bound?.pre ?? {}, verifyDigest, report, reviewBinding)
   let receiptAssessment = reviewIntegrity
   if (receiptAssessment === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null)) {
-    const signedReuse = movedAnchor && receipt.head === head && verify === 'pending' && verifyBinding === 'pending' &&
+    const signedReuse = movedAnchor && receipt.head === head && receiptStatus === 'pending' && verifyBinding === 'pending' &&
       app.verify === undefined && verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
-      verification(verificationReceipt, checks, 'pass') === 'pass'
-    receiptAssessment = (verify === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
-      : verify === 'pending' || verify === 'stale' ? verify : 'invalid'
+      verification(verificationReceipt, checks, 'pass', missing, stale) === 'pass'
+    receiptAssessment = (receiptStatus === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
+      : receiptStatus === 'pending' || receiptStatus === 'stale' ? receiptStatus : 'invalid'
   }
 
   const held = activePending || newerPre || changed
@@ -635,7 +699,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     ...excerpts,
     verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
     verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus,
-    deliveryGaps: deliveryGaps(app, receipt, excerpts.independentVerification, verify === 'pass' && crossReview === 'pass'),
+    deliveryGaps: deliveryGaps(checkGaps, receipt, excerpts.independentVerification,
+      receiptStatus === 'pass' && crossReview === 'pass', app.cross_review_errors),
     baselineRefs,
     blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
     reportRef: head && latestCurrent && latestReportFile && (latestCurrent.head === head || crossReview === 'pass')

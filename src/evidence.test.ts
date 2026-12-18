@@ -523,6 +523,96 @@ test('applicability binds amended receipts, baseline, active rounds and named ch
   }
 }))
 
+test('bound verification distinguishes check gaps from malformed receipts and merges pr-check gaps', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const path = join(audit, 'verify-receipt.json')
+  const base = {
+    product_head: head, generator: 'orca-kit verify', verified_at: verifiedAt, status: 'FAIL',
+    checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+  }
+  const stale = { name: 'drive', stale_head: previous, exit_code: 0 }
+  const app = { schema_version: 1, product_head: head, verify: 'exact_head', cross_review: 'missing' }
+  const metrics = parseMetrics({ text: '', partial: false })
+  const read = (delivery_gaps: string[] = [], verify = app.verify, cross_review_errors: string[] = []) =>
+    readEvidence(root, 'tree', head, metrics, {
+      mainHead: head, signal: new AbortController().signal,
+      readApplicability: async () => ({ ...app, verify, delivery_gaps, cross_review_errors })
+    })
+  const write = (fields: object) => writeFile(path, JSON.stringify({ ...base, ...fields }))
+
+  for (const [fields, label] of [
+    [{ missing_checks: ['drive'] }, '缺失检查 · drive'],
+    [{ stale_checks: [stale] }, '过期检查 · drive']
+  ] as const) {
+    await write(fields)
+    const evidence = await read()
+    assert.equal(evidence.verify, 'fail')
+    assert.deepEqual(evidence.deliveryGaps, [label])
+    assert.deepEqual(evidence.verifyChecks.map(({ name, status }) => [name, status]), [['doctor', 'PASS']])
+    assert.deepEqual(evidence.timeline.map(({ kind }) => kind), ['verify-fail'])
+    await write({ ...fields, status: 'PASS' })
+    const forged = await read(['MISSING_CHECKS=drive'])
+    assert.equal(forged.verify, 'invalid')
+    assert.deepEqual(forged.deliveryGaps, [])
+  }
+  for (const fields of [
+    { missing_checks: 'drive' }, { missing_checks: [3] }, { missing_checks: [' '] },
+    { stale_checks: stale }, { stale_checks: [{}] }, { stale_checks: [{ name: '' }] }
+  ]) {
+    await write(fields)
+    assert.equal((await read()).verify, 'invalid', JSON.stringify(fields))
+  }
+
+  const reviewGaps = [
+    'Stale cross-review receipt: recorded candidate HEAD/tree does not match the target HEAD',
+    'Pending newer unverified cross-review round (review_id=aabbccddeeff)',
+    'Cross-review receipt verify_receipt_sha256 mismatch (rerun review after verifying)'
+  ]
+  const attributed = 'Review authorization changed'
+  const checkErrors = [
+    "Verification receipt status must be PASS (got 'FAIL')",
+    'Verification check[1] must have a command, exit_code=0 and status=PASS'
+  ]
+  const upstream = [
+    'MISSING_CHECKS=drive,unit',
+    "MISSING_CHECKS=['drive', 'unit']",
+    `STALE_CHECKS=[{'name': 'drive', 'stale_head': '${previous}', 'exit_code': 0}]`,
+    ...checkErrors, ...reviewGaps, attributed,
+    'REMOTE_BASE_UNVERIFIED: offline fixture', 'BASE_BEHIND: old base',
+    'Missing required cross-review receipt', 'Missing required verification receipt',
+    'extra gap /private/example', 'extra gap /private/other'
+  ]
+  const expected = ['缺失检查 · unit', '过期检查 · drive', 'extra gap [本机路径]']
+  await write({ missing_checks: ['drive', 'unit'], stale_checks: [stale] })
+  assert.deepEqual((await read(upstream, app.verify, [attributed])).deliveryGaps, expected)
+  assert.deepEqual((await read(upstream, 'baseline_stale')).deliveryGaps, [])
+  const changed = await readEvidence(root, 'tree', head, metrics, {
+    mainHead: head, signal: new AbortController().signal,
+    readApplicability: async () => {
+      await write({ status: 'PASS' })
+      return { ...app, delivery_gaps: upstream }
+    }
+  })
+  assert.equal(changed.verify, 'pending')
+  assert.deepEqual(changed.deliveryGaps, [])
+
+  const legacy = await read(upstream, app.verify, [attributed])
+  assert.equal(legacy.verify, 'fail')
+  assert.deepEqual(legacy.deliveryGaps, expected)
+  assert.deepEqual((await read(reviewGaps)).deliveryGaps, [])
+  assert.equal((await read()).verify, 'pass')
+
+  for (const [status, exit_code, assessment] of [['FAIL', 1, 'fail'], ['RUNNING', null, 'pending']] as const) {
+    await write({ checks: [...base.checks, { name: 'drive', status, exit_code }], missing_checks: ['drive'] })
+    const activeCheck = await read(['MISSING_CHECKS=drive', ...checkErrors])
+    assert.equal(activeCheck.verify, assessment)
+    assert.deepEqual(activeCheck.deliveryGaps, [])
+  }
+  await write({ checks: [{ name: 'doctor', status: 'FAIL', exit_code: 1 }] })
+  assert.deepEqual((await read(checkErrors)).deliveryGaps, [])
+}))
+
 test('the applicability reader runs the trusted local kit with no network Git transports and caches by inputs', () => fixture(async (home) => {
   const bin = join(home, 'ops/orca-pstack-kit/bin')
   const installed = join(home, '.local/bin')
@@ -549,13 +639,15 @@ test('the applicability reader runs the trusted local kit with no network Git tr
     assert.equal(options.env?.SSH_AUTH_SOCK, undefined)
     callback(code ? Object.assign(new Error('pr-check returned gaps'), { code }) : null, JSON.stringify({
       applicability: { schema_version: 1, product_head: head, verify: 'tree_reused' },
-      delivery_gaps: ['gap']
+      delivery_gaps: ['MISSING_CHECKS=drive', 'Review authorization changed'],
+      checks: { cross_review_receipt: { errors: ['Review authorization changed'] } }
     }), '')
   })
   const { signal } = new AbortController()
   const inputs = { root, head, mainHead: head, fingerprint: 'v1', hasVerify: true, hasReview: true }
   const first = await Promise.all([read(inputs, signal), read(inputs, signal)])
-  assert.deepEqual(first[0]?.delivery_gaps, ['gap'])
+  assert.deepEqual(first[0]?.delivery_gaps, ['MISSING_CHECKS=drive', 'Review authorization changed'])
+  assert.deepEqual(first[0]?.cross_review_errors, ['Review authorization changed'])
   assert.deepEqual(first[0], first[1])
   assert.equal(calls, 1)
   code = 2
