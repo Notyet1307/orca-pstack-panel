@@ -1,5 +1,4 @@
-const task = SPACE === null ? await taskSpace('Pstack evidence proof') : await taskSpace(SPACE)
-const page = (await task.pages())[0] ?? await task.newPage()
+const { writeFile } = await import('node:fs/promises')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
 const setViewport = async (width, height) => {
   const apply = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
@@ -10,7 +9,7 @@ const setViewport = async (width, height) => {
   if (Math.abs(scale - 1) > 0.01) await apply(scale)
 }
 const load = async (scenario, canvas = false) => {
-  await page.goto(URL + (canvas ? 'canvas' : '') + '?scenario=' + scenario)
+  await navigate(URL + (canvas ? 'canvas' : '') + '?scenario=' + scenario)
   await setViewport(canvas ? 1280 : 280, 760)
   await page.waitForFunction(() => !document.querySelector('#refresh').disabled && Boolean(document.querySelector('#content').textContent))
 }
@@ -84,4 +83,6 @@ for (const [scenario, expected] of scenarios) {
   }
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
-console.log({taskSpaceId:task.spaceId, scenarios:[...scenarios.keys()], evidence, unlock, detailListItems:detail.list})
+const report = { taskSpaceId: task.spaceId, scenarios: [...scenarios.keys()], evidence, unlock, detailListItems: detail.list }
+await writeFile(OUTPUT + '/evidence-ui.json', JSON.stringify(report, null, 2) + '\n')
+console.log(`Evidence UI passed ${scenarios.size} scenarios`)

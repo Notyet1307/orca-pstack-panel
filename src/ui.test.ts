@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -83,6 +82,7 @@ import {
 import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handoffs.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
+import { gotoFixture } from '../.agents/skills/verify/fixtures/fixture-page.mjs'
 
 const postFields = {
   kind: 'inbox' as const, truncated: false, reasonCode: null, round: null, sliceKey: null, head: null, tamperKind: null, unlock: null
@@ -102,7 +102,13 @@ test('AGENTS.md uses the shared dispatch contract within 2200 UTF-8 bytes', asyn
   const contract = await readFile(new URL('../AGENTS.md', import.meta.url))
   assert.ok(contract.byteLength <= 2200, `AGENTS.md is ${contract.byteLength} bytes`)
   const text = contract.toString('utf8')
+  assert.match(text, /^# Orca Pstack Panel 契约（Orca \+ pstack）$/m)
+  assert.match(text, /默认自动走 Orca\+pstack/)
   assert.match(text, /\borca-kit dispatch\b/)
+  assert.match(text, /主检出协调者[^\n]+orca-coordinator\.md[^\n]+pstack-models\.md/)
+  assert.match(text, /子 Worktree Worker[^\n]+orca-worker\.md/)
+  assert.match(text, /orca-kit verify --check-name doctor -- bash scripts\/verify\.sh/)
+  assert.match(text, /orca-kit verify --check-name drive -- node scripts\/verify-drive\.mjs/)
   assert.doesNotMatch(text, /worker-start/)
   assert.doesNotMatch(text, /\b(?:gemini|gpt|claude|deepseek|grok)-[\w.-]+/i)
 })
@@ -161,14 +167,51 @@ test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks 
   }
 })
 
+function endOfPair(code: string, start: number, open: string, close: string): number {
+  let depth = 0
+  for (let i = start; i < code.length; i += 1) {
+    if (code[i] === open) depth += 1
+    if (code[i] === close) {
+      depth -= 1
+      if (depth === 0) return i + 1
+    }
+  }
+  return -1
+}
+
+function badgeOwnerRanges(source: string): Array<{ start: number; end: number }> {
+  const nonCode = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/g
+  const code = source.replace(nonCode, (text) => text.replace(/[^\n]/g, ' '))
+  const ranges: Array<{ start: number; end: number }> = []
+  const kinds = /\bexport\s+const\s+StatusBadgeKind\s*=\s*\{/.exec(code)
+  if (kinds) {
+    const end = endOfPair(code, kinds.index + kinds[0].length - 1, '{', '}')
+    const values = source.slice(kinds.index + kinds[0].length, end - 1)
+    if (end >= 0 && /^\s*(?:\w+\s*:\s*(?:'[\w-]+'|"[\w-]+")\s*(?:,\s*|$))*$/.test(values)) {
+      ranges.push({ start: kinds.index, end })
+    }
+  }
+
+  const renderer = /\bexport\s+function\s+renderStatusBadge\s*\(/.exec(code)
+  if (renderer) {
+    const paramsEnd = endOfPair(code, renderer.index + renderer[0].length - 1, '(', ')')
+    const signatureEnd = /^\s*(?::\s*(?:HTMLSpanElement|\(\s*HTMLSpanElement\s*\))\s*)?\{/.exec(code.slice(paramsEnd))
+    if (paramsEnd >= 0 && signatureEnd) {
+      const start = paramsEnd + signatureEnd[0].length - 1
+      const end = endOfPair(code, start, '{', '}')
+      if (end >= 0) ranges.push({ start, end })
+    }
+  }
+  return ranges
+}
+
 function findBypassedBadgeConstructions(filePath: string, sourceText: string) {
   const legacy = /^(?:createStatusPill|setStatusPillContent)$/
   const tokens = /\b(?:sb-badge|outcome-pill|proof-chip|member-state|live-pulse-dot|pill-label|createStatusPill|setStatusPillContent)\b/g
-  const declarations = /^export (?:const StatusBadgeKind = \{|type StatusBadgeOptions = \{|function renderStatusBadge\(options: StatusBadgeOptions\): HTMLSpanElement \{)[\s\S]*?^\}|^export type StatusBadgeKind = [^\n]+/gm
-  const allowed = filePath === 'src/views/format.ts' ? [...sourceText.matchAll(declarations)] : []
+  const allowed = filePath === 'src/views/format.ts' ? badgeOwnerRanges(sourceText) : []
   return [...sourceText.matchAll(tokens)]
-    .filter((match) => legacy.test(match[0]) || !allowed.some((range) =>
-      match.index >= range.index && match.index < range.index + range[0].length
+    .filter((match) => legacy.test(match[0]) || !allowed.some(({ start, end }) =>
+      match.index >= start && match.index < end
     ))
     .map((match) => ({ line: sourceText.slice(0, match.index).split('\n').length, token: match[0] }))
 }
@@ -189,41 +232,75 @@ test('runtime badges and pulse dots are owned by renderStatusBadge', async () =>
     'Keep DOM rendering out of src/views/key-handoffs.ts')
 })
 
-test('badge source guard catches each historical bypass shape', () => {
-  const snippets = [
-    "element('span', label, `sb-badge is-${vTone}`)",
-    "element('span', label, 'proof-chip is-pass mono')",
-    'createStatusPill(text, `sb-badge is-${palette}`, palette)',
-    'state.badgeEl.className = `sb-badge is-${stripBadgePalette}`'
-  ]
-  for (const snippet of snippets) {
-    assert.ok(findBypassedBadgeConstructions('src/views/canvas.ts', snippet).length, snippet)
-    const appended = `export function renderStatusBadge(options: StatusBadgeOptions): HTMLSpanElement {\n  return pill\n}\n${snippet}`
-    assert.ok(findBypassedBadgeConstructions('src/views/format.ts', appended).length, snippet)
+test('badge ownership survives renderer signature and body formatting', () => {
+  const body = "{\n  const brace = '}'\n  if (!brace) { throw new Error('missing brace') }\n  return element('span', brace, 'pill-label')\n}"
+  for (const signature of [
+    '(props: StatusBadgeOptions):\n  HTMLSpanElement',
+    '(\n  { label, palette }: { label: string; palette: BadgePalette },\n): (\n  HTMLSpanElement\n)'
+  ]) {
+    const source = `export function renderStatusBadge${signature} ${body}`
+    assert.deepEqual(findBypassedBadgeConstructions('src/views/format.ts', source), [])
+    assert.deepEqual(findBypassedBadgeConstructions('src/views/nested/other.ts', source).map(({ token }) => token), ['pill-label'])
   }
 })
 
-test('badge source guard catches scattered constructions from c1015f1', (t) => {
-  const cwd = new URL('../', import.meta.url)
-  const historicalCommit = 'c1015f1'
-  const probe = spawnSync('git', ['cat-file', '-e', `${historicalCommit}^{commit}`], { cwd, encoding: 'utf8' })
-  if (probe.error) throw probe.error
-  if (probe.status !== 0) {
-    assert.equal(execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd, encoding: 'utf8' }).trim(), 'true',
-      `${historicalCommit} must be available in a full checkout`)
-    t.skip(`${historicalCommit} is absent from this shallow clone`)
-    return
+test('badge source guard catches bypasses after the renderer and in other runtime files', () => {
+  const snippets = [
+    "element('span', label, `sb-badge is-${vTone}`)",
+    "element('span', label, 'outcome-pill')",
+    "element('span', label, 'proof-chip is-pass mono')",
+    "element('span', label, 'member-state')",
+    "element('span', label, 'live-pulse-dot')",
+    "element('span', label, 'pill-label')",
+    'createStatusPill(text, className, palette)',
+    'setStatusPillContent(pill, text, palette)'
+  ]
+  const renderer = "export function renderStatusBadge(\n  props: StatusBadgeOptions\n): HTMLSpanElement { return element('span', props.label, 'pill-label') }"
+  for (const snippet of snippets) {
+    for (const bypass of [snippet, `function bypass() { ${snippet} }`]) {
+      assert.equal(findBypassedBadgeConstructions('src/views/nested/other.ts', bypass).length, 1, bypass)
+      const violations = findBypassedBadgeConstructions('src/views/format.ts', `${renderer}\n${bypass}`)
+      assert.equal(violations.length, 1, bypass)
+      assert.equal(violations[0]?.line, 4, bypass)
+    }
   }
+})
 
-  let sites = 0
-  for (const name of ['board', 'canvas', 'members', 'progress']) {
-    const filePath = `src/views/${name}.ts`
-    const source = execFileSync('git', ['show', `${historicalCommit}:${filePath}`], { cwd, encoding: 'utf8' })
+test('badge source guard catches all 43 historical lines from bf5686d', async () => {
+  const fixtures: Record<string, Record<number, string>> = JSON.parse(
+    await readFile(new URL('fixtures/badges-bf5686d.json', import.meta.url), 'utf8')
+  )
+  const counts: Record<string, number> = {}
+  for (const [filePath, excerpts] of Object.entries(fixtures)) {
+    const originalLines = Object.keys(excerpts).map(Number)
+    const source = Array.from({ length: Math.max(...originalLines) }, (_, i) => excerpts[i + 1] ?? '').join('\n')
     const lines = new Set(findBypassedBadgeConstructions(filePath, source).map(({ line }) => line))
-    assert.ok(lines.size > 0, `renderStatusBadge guard missed ${historicalCommit}:${filePath}`)
-    sites += lines.size
+    assert.deepEqual([...lines], originalLines, filePath)
+    counts[filePath] = lines.size
   }
-  assert.ok(sites >= 30, `renderStatusBadge guard caught only ${sites} historical sites`)
+  assert.deepEqual(counts, {
+    'src/views/format.ts': 5,
+    'src/views/board.ts': 4,
+    'src/views/canvas.ts': 16,
+    'src/views/members.ts': 12,
+    'src/views/progress.ts': 6
+  })
+})
+
+test('browser fixture navigation rejects stale nonces and unexpected origins', async () => {
+  const origin = 'http://127.0.0.1:43210'
+  const nonce = 'current'
+  const observed = { origin, nonce }
+  const page = {
+    goto: async (url: string) => assert.equal(url, origin + '/canvas'),
+    evaluate: async () => ({ ...observed })
+  }
+  await gotoFixture(page, origin + '/canvas', origin, nonce)
+  observed.nonce = 'previous'
+  await assert.rejects(gotoFixture(page, origin + '/canvas', origin, nonce), /fixture nonce/i)
+  observed.nonce = nonce
+  observed.origin = 'http://127.0.0.1:43211'
+  await assert.rejects(gotoFixture(page, origin + '/canvas', origin, nonce), /fixture origin/i)
 })
 
 test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral states green', async () => {

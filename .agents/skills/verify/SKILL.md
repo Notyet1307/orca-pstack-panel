@@ -15,7 +15,11 @@ Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstac
 
 ## Drive
 
-Follow [the feature map](features/README.md). Serve the synthetic fixture via `bun .agents/skills/verify/fixtures/panel-server.mjs` and drive `fixtures/drive-swarm-ui.mjs` (1440 px wide canvas across `交付进展`, `交接记录`, `成员与工作树` in `light`/`dark` + 240–480 px narrow sidebar), `fixtures/drive-evidence.mjs`, and `fixtures/drive-unlock.mjs` (narrow unlock dialog cancel/confirm proof) in `ego-browser nodejs`. Always close the temporary browser space and Bun server after capturing. For live desktop checks, capture 280 px panels with `orca plugin shot local.pstack-panel --panel pstack-panel --width 280 --theme dark --out .audit/panel-dark.png --json` (and `light`) plus `--status-bar`.
+From the repo root, run `node scripts/verify-drive.mjs` with Bun and ego-browser on PATH. The launcher starts a fresh Bun server on a random loopback port and creates a fresh Ego task space. Every fixture navigation checks the page's origin and run nonce before any UI assertions. The launcher runs Swarm UI, evidence, and unlock journeys in order and cleans up the server and space on exit.
+
+On a clean commit, run `orca-kit verify --check-name doctor -- bash scripts/verify.sh` and `orca-kit verify --check-name drive -- node scripts/verify-drive.mjs` to record both surfaces. Reviewers can run the Drive command directly. Each invocation writes its PNG and JSON evidence to a new `.audit/drive-run-*` directory.
+
+Follow [the feature map](features/README.md). For live desktop checks, capture 280 px panels with `orca plugin shot local.pstack-panel --panel pstack-panel --width 280 --theme dark --out .audit/panel-dark.png --json` (and `light`) plus `--status-bar`.
 
 ## Evidence
 
@@ -23,4 +27,4 @@ Keep JSON and PNG output in `.audit/`. Check fixture tests for old HEAD, unrelat
 
 ## Cleanup
 
-Run `orca plugin dev unload "$stage" --json` and remove the staging directory created by this run. Close any temporary `ego-browser` task space and Bun fixture server. Keep `.audit/` captures.
+After a live desktop check, run `orca plugin dev unload "$stage" --json` and remove the staging directory created by this run. Keep `.audit/` captures.

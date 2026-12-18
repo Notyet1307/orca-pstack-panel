@@ -1,11 +1,8 @@
-const task = SPACE === null ? await taskSpace('Pstack narrow synthetic unlock proof') : await taskSpace(SPACE)
-const page = (await task.pages())[0] ?? await task.newPage()
 const { writeFile } = await import('node:fs/promises')
 const assert = (value, message) => { if (!value) throw new Error(message) }
 const evidence = []
-console.log({ taskSpaceId: task.spaceId })
 for (const theme of ['light', 'dark']) {
-  await page.goto(URL + '?theme=' + theme)
+  await navigate(URL + '?theme=' + theme)
   const viewport = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
     width: Math.round(280 * scale), height: Math.round(760 * scale), deviceScaleFactor: 1, mobile: false
   })
@@ -55,4 +52,4 @@ for (const theme of ['light', 'dark']) {
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(OUTPUT + '/unlock-mock-ui.json', JSON.stringify(evidence, null, 2) + '\n')
-console.log(evidence)
+console.log(`Unlock UI passed in ${evidence.length} themes`)
