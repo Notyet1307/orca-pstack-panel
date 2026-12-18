@@ -1,10 +1,10 @@
 # Orca Pstack Panel 契约（Orca + pstack）
 
-## 读取路由
-按需读 `AGENTS.md`、Issue/内联 Spec、相邻代码/测试，及全局 [模型表](~/.agents/pstack-models.md) 与 [交付剧本](~/.agents/playbooks/orca-delivery.md)（仅特化时仓内覆写）。
+## 默认启用
+本仓任务**默认自动走 Orca+pstack**（无需再提，除非 `[Explore]`/豁免）：先读 [模型表](~/.agents/pstack-models.md) 与 [交付剧本](~/.agents/playbooks/orca-delivery.md) 定级，再读 Spec/代码。
 
 ## Orca 隔离与闭环
-- **`main` 只读**：主检出 `main` 只读；Gate 1 后按 `~/.agents/pstack-models.md` 选引擎与模型（`antigravity` 禁 `--effort`）派 `orca orchestration worker-start --worktree new-child`，并 `orca worktree set --worktree "path:<path>" --issue <N> --json`。
+- **`main` 只读**：主检出 `main` 只读；Gate 1 后统一经 `orca-kit dispatch --repo . --kind <kind> --title "<简洁中文标题>" [--issue <N>] --spec-file <f>` 建中文 Run、按模型表路由并关联 Issue（禁手拼绕过拆片门禁）。
 - **内联 Gate 1 / Explore**：Worktree 交付即内联 Spec+Gate 1；`[Explore]` 禁 `push`/PR/改 `main`。
 1. **架构定级**：`poteto-mode`+`/pstack-architect`；计费/鉴权/迁移/状态机/跨层 API=`L3`（`/pstack-blast-radius`、`.audit/<slug>.tsv`、`/pstack-statechart`），余 `L1/L2`。
 2. **CI/Day-1**：缺测试 CI 补 `.github/workflows/ci.yml`；首个用户入口且无 `.agents/skills/verify*` 跑 `/pstack-create-verification-skill`+`orca-kit verify-map`。

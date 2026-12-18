@@ -16,7 +16,7 @@ import {
 } from './graph-state.ts'
 import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import type { BoardPost, PostDetail, RunScope, Slice, Snapshot } from './protocol.ts'
+import type { BoardPost, PostDetail, RosterMember, RunScope, Slice, Snapshot, SwarmTask } from './protocol.ts'
 import { swarmView } from './swarm.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
@@ -89,6 +89,15 @@ const mkSlice = (overrides: Partial<Slice> = {}): Slice => ({
   ...sliceFields, key: 's-1', label: 'issue-4b', main: false, head: 'abcdef01', tier: 'L2', stage: 2,
   implementation: 1, review: null, failures: 0, verify: 'unknown', crossReview: 'unknown',
   decisions: 0, report: null, unlockable: false, ...overrides
+})
+
+test('AGENTS.md uses the shared dispatch contract within 2200 UTF-8 bytes', async () => {
+  const contract = await readFile(new URL('../AGENTS.md', import.meta.url))
+  assert.ok(contract.byteLength <= 2200, `AGENTS.md is ${contract.byteLength} bytes`)
+  const text = contract.toString('utf8')
+  assert.match(text, /\borca-kit dispatch\b/)
+  assert.doesNotMatch(text, /worker-start/)
+  assert.doesNotMatch(text, /\b(?:gemini|gpt|claude|deepseek|grok)-[\w.-]+/i)
 })
 
 test('exhaustive BFS proves tab switching and unlock dialog lock invariants', () => {
@@ -4231,3 +4240,386 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
   assert.deepEqual(rescuedCoPrereqGroups.map((g) => g.taskIds), [['cp-b1', 'cp-b2'], ['cp-c'], ['cp-d']])
   assert.equal(rescuedCoPrereqGroups[0]!.priorAttempts.length, 1)
 })
+
+const redlineTime = Date.UTC(2026, 0, 15)
+const redlineSlice = mkSlice({ key: 'child', label: 'issue-fixture', stage: 1 })
+const redlineMain = mkSlice({ key: 'main', label: 'main', main: true, tier: null, stage: null })
+
+function redlineMember(slice: Slice, key: string, state: RosterMember['state'], role: RosterMember['role'] = 'implementer'): RosterMember {
+  return { key, slice: slice.key, label: slice.label, role, state, engine: 'codex', model: null, since: redlineTime, retired: false, jump: null }
+}
+
+function redlineTask(id: string, state: string, overrides: Partial<SwarmTask> = {}): SwarmTask {
+  return { id, state, title: `派工 ${id}`, summary: '', members: ['worker'], dependsOn: [], at: redlineTime, completedAt: null, ...overrides }
+}
+
+function redlinePost(id: string, type: string, body: string, sequence: number, overrides: Partial<BoardPost> = {}): BoardPost {
+  return {
+    ...postFields, id, type, subject: '', body, sequence, at: redlineTime + sequence * 1_000,
+    from: '@implementer', to: '@main', member: 'worker', recipient: 'coord',
+    taskId: 'task', dispatchId: 'dispatch-task', outcome: null, ...overrides
+  }
+}
+
+const redlineToWorker = { from: '@main', to: '@implementer', member: 'coord', recipient: 'worker' }
+const redlineDispatch = redlinePost('dispatch', 'dispatch', '开始实现交付', 1, redlineToWorker)
+
+function redlineSnapshot(overrides: Partial<Snapshot>): Snapshot {
+  return {
+    ...emptySnapshot(), availability: 'ready', at: redlineTime + 100_000,
+    slices: [redlineMain, redlineSlice],
+    roster: [redlineMember(redlineMain, 'coord', 'waiting', 'main'), redlineMember(redlineSlice, 'worker', 'done')],
+    ...overrides
+  }
+}
+
+function redlineNodes(root: HTMLElement | StubDomNode): StubDomNode[] {
+  const node = root as unknown as StubDomNode
+  return [node, ...node.childNodes.flatMap(redlineNodes)]
+}
+
+function redlineHasClass(node: StubDomNode, name: string): boolean {
+  return node.className.split(/\s+/).includes(name)
+}
+
+function redlineVisiblePost(root: HTMLElement | StubDomNode, id: string): StubDomNode | undefined {
+  const nodes = redlineNodes(root)
+  return nodes.find((node) => redlineHasClass(node, 'board-post') && node.dataset.postId === id) ??
+    nodes.filter((node) => redlineHasClass(node, 'post-attached-list'))
+      .flatMap(redlineNodes).find((node) => node.dataset.attachedPostId === id)
+}
+
+test('redline invariant (a) key handoffs cap healthy threads and preserve mandatory content and detail', () => withStubDocument(() => {
+  const question = redlinePost('question', 'question', '是否保留虚线边框？', 2)
+  const reply = redlinePost('reply', 'reply', '请保留虚线边框', 3, redlineToWorker)
+  const reviewFields = {
+    kind: 'review' as const, member: null, recipient: null, taskId: null, dispatchId: null,
+    sequence: null, from: '@reviewer', sliceKey: redlineSlice.key
+  }
+  const r1 = redlinePost('r1', 'VERIFIED', 'PASS', 8, {
+    ...reviewFields, round: 1, head: redlineSlice.head, outcome: 'PASS'
+  })
+  const rejected = redlinePost('r3', 'REJECTED', '验单断言失败', 5, {
+    ...reviewFields, round: 3, head: 'abcd0003', outcome: 'FAIL', reasonCode: 'FAIL'
+  })
+  const unlock = redlinePost('unlock', 'CIRCUIT_UNLOCK', '补齐断言后重跑验审', 6, {
+    ...reviewFields, kind: 'unlock', from: '@main', member: 'coord', head: rejected.head
+  })
+  const r4 = { ...r1, id: 'r4', round: 4 }
+  const done = redlinePost('done', 'worker_done', '交卷摘要：单测与验单通过', 9, {
+    outcome: 'succeeded', truncated: true
+  })
+  const ready = redlinePost('ready', 'handoff', '[ready] CI 已通过', 10, { from: '@watch-pr', member: null })
+  const verified = {
+    ...redlineSlice, stage: 3, verify: 'pass', crossReview: 'pass',
+    verifyHead: redlineSlice.head, receiptHead: redlineSlice.head, review: 1
+  } satisfies Slice
+
+  for (const { board, slice, verdict, hasUnlock } of [
+    { board: [redlineDispatch, question, reply, r1, done], slice: verified, verdict: 'r1', hasUnlock: false },
+    { board: [redlineDispatch, question, reply, r1, done, ready], slice: { ...verified, stage: 5 }, verdict: 'r1', hasUnlock: false },
+    { board: [redlineDispatch, question, reply, rejected, unlock, r4, done, ready], slice: { ...verified, stage: 5, review: 4, unlocksUsed: 1 }, verdict: 'r4', hasUnlock: true }
+  ]) {
+    const snapshot = redlineSnapshot({
+      slices: [redlineMain, slice],
+      tasks: [redlineTask('task', 'succeeded', { completedAt: done.at })],
+      threads: [{ id: 'qa', subject: question.body, posts: [question.id, reply.id] }],
+      board
+    })
+    const opened: string[] = []
+    const ctx = makeStubCtx(snapshot, { boardHandoffMode: 'key', async openPostDetail(post) { opened.push(post.id) } })
+    renderBoard(ctx)
+    const threads = redlineNodes(ctx.contentEl).filter((node) => redlineHasClass(node, 'board-thread'))
+    const label = `${board.length}-event lifecycle`
+    assert.equal(threads.length, 1, label)
+    const thread = threads[0]!
+    const posts = redlineNodes(thread).filter((node) => redlineHasClass(node, 'board-post'))
+    assert.ok(posts.length <= 5, `${label} rendered ${posts.length} board posts`)
+
+    const expected: Array<[string, ...string[]]> = [
+      ['dispatch', '派发', redlineDispatch.body],
+      ['question', '提问·已答', question.body],
+      ['reply', '回复', reply.body],
+      [verdict, verdict.toUpperCase(), '已通过'],
+      ['done', '已交卷', done.body]
+    ]
+    if (board.includes(ready)) expected.push(['ready', 'CI 就绪', ready.body])
+    if (hasUnlock) expected.push(['unlock', '↺ 已解除熔断', unlock.body])
+    for (const [id, ...fragments] of expected) {
+      const post = redlineVisiblePost(thread, id)
+      assert.ok(post, `${label} dropped ${id}`)
+      for (const fragment of fragments) {
+        assert.ok(post.textContent.includes(fragment), `${label} dropped ${id} content: ${fragment}`)
+      }
+    }
+    const detail = redlineNodes(redlineVisiblePost(thread, done.id)!).find((node) =>
+      node.tagName.toLowerCase() === 'button' && node.textContent === '已截断 · 查看完整内容')
+    assert.ok(detail, `${label} dropped the submission detail button`)
+    detail.click()
+    assert.deepEqual(opened, ['done'], label)
+  }
+
+  const escalation = redlinePost('escalation', 'escalation', '执行环境不可用', 3, { outcome: 'blocked' })
+  const failure = redlinePost('failure', 'worker_done', '构建进程超时退出', 9, { outcome: 'failed' })
+  for (const [post, state, label] of [
+    [question, 'waiting', '待回复'],
+    [escalation, 'running', '受阻上报'],
+    [failure, 'failed', '失败'],
+    [{ ...rejected, head: redlineSlice.head, at: done.at }, 'done', '未通过']
+  ] as const) {
+    const isReview = post.kind === 'review'
+    const snapshot = redlineSnapshot({
+      slices: [redlineMain, isReview ? { ...redlineSlice, stage: 3, crossReview: 'fail', failures: 1, review: 3 } : redlineSlice],
+      tasks: [redlineTask('task', state, { completedAt: state === 'failed' || isReview ? post.at : null })],
+      board: [redlineDispatch, ...(isReview ? [r1] : []), post]
+    })
+    const ctx = makeStubCtx(snapshot, { boardHandoffMode: 'key' })
+    renderBoard(ctx)
+    const visible = redlineVisiblePost(ctx.contentEl, post.id)
+    assert.ok(visible, `key handoffs dropped ${post.type}`)
+    assert.ok(visible.textContent.includes(post.body), `key handoffs dropped ${post.type} body`)
+    assert.ok(visible.textContent.includes(label), `key handoffs dropped ${post.type} verdict or status`)
+  }
+}))
+
+test('redline invariant (b) each rendered row has at most one colored status badge and role chips stay neutral', () => withStubDocument(() => {
+  const passed = mkSlice({ key: 'passed', label: '双验工作树', stage: 5, verify: 'pass', crossReview: 'pass' })
+  const circuit = mkSlice({ key: 'circuit', label: '熔断工作树', stage: 3, verify: 'pass', crossReview: 'fail', failures: 3 })
+  const verifiedOnly = mkSlice({ key: 'verify', label: '仅验单工作树', stage: 3, verify: 'pass', crossReview: 'unknown' })
+  const main = mkSlice({ key: 'main', label: 'main', main: true, stage: 3, verify: 'pass', crossReview: 'pass' })
+  const slices = [main, redlineSlice, passed, circuit, verifiedOnly]
+  const snapshot = redlineSnapshot({
+    slices,
+    roster: [
+      redlineMember(main, 'coord', 'waiting', 'main'),
+      redlineMember(redlineSlice, 'worker', 'working'),
+      redlineMember(circuit, 'reviewer', 'blocked', 'reviewer')
+    ],
+    tasks: [redlineTask('task', 'running')],
+    board: [redlineDispatch, redlinePost('question', 'question', '确认交付范围', 2)],
+    timeline: [{ slice: passed.key, at: redlineTime + 10_000, kind: 'ci-ready', head: passed.head, round: null }]
+  })
+  const colorClasses = ['is-circuit', 'is-danger', 'is-warn', 'is-active', 'is-pass', 'is-working', 'is-blocked']
+  const badgeClasses = ['sb-badge', 'proof-chip', 'outcome-pill', 'member-state', 'role-chip']
+  const isColored = (node: StubDomNode) => colorClasses.some((name) => redlineHasClass(node, name))
+  const checkRows = (root: HTMLElement | StubDomNode, view: string, rowClasses: string[]) => {
+    const nodes = redlineNodes(root)
+    for (const rowClass of rowClasses) {
+      const rows = nodes.filter((node) => redlineHasClass(node, rowClass))
+      assert.ok(rows.length, `${view} did not render .${rowClass}`)
+      for (const row of rows) {
+        const colored = redlineNodes(row).filter((node) =>
+          isColored(node) && badgeClasses.some((name) => redlineHasClass(node, name)))
+        assert.ok(colored.length <= 1, `${view} .${rowClass} has colored badges: ${colored.map((node) => node.textContent).join(', ')}`)
+      }
+    }
+    for (const chip of nodes.filter((node) => redlineHasClass(node, 'role-chip'))) {
+      assert.ok(!isColored(chip), `${view} role chip has status colors: ${chip.className}`)
+    }
+  }
+
+  const progress = makeStubCtx(snapshot)
+  renderProgress(progress)
+  checkRows(progress.contentEl, 'Progress', ['progress-title-row', 'progress-proof-bar', 'progress-row-passed'])
+
+  const members = makeStubCtx(snapshot)
+  renderMembers(members)
+  checkRows(members.contentEl, 'Members', ['worktree-title-row', 'worktree-meta-row', 'member-row'])
+  const lists = new StubDomNode('div')
+  renderMemberLists(members, lists as unknown as HTMLElement, normalizedRoster(snapshot), snapshot.board)
+  checkRows(lists, 'Member lists', ['worktree-title-row', 'worktree-meta-row', 'member-row'])
+
+  const board = makeStubCtx(snapshot)
+  renderBoard(board)
+  checkRows(board.contentEl, 'Board', ['post-head'])
+
+  for (const slice of slices) {
+    const ctx = makeStubCtx({ ...snapshot, slices: [slice] }, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    checkRows(inspector, `Evidence inspector for ${slice.label}`, ['inspector-slice-title-row'])
+    const strip = new StubDomNode('div')
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    checkRows(strip, `Situation strip for ${slice.label}`, ['situation-strip'])
+  }
+  const dispatchInspector = new StubDomNode('aside')
+  renderCanvasInspector(makeStubCtx(snapshot), dispatchInspector as unknown as HTMLElement, null, null)
+  checkRows(dispatchInspector, 'Dispatch inspector', ['inspector-slice-title-row', 'inspector-task-row'])
+}))
+
+test('redline invariant (c) idle, static and waiting views show zero live motion including after a mounted transition', () => withStubDocument(() => {
+  const working = redlineSnapshot({
+    revision: 1,
+    roster: [redlineMember(redlineSlice, 'worker', 'working')],
+    tasks: [redlineTask('task', 'running')],
+    board: [redlineDispatch]
+  })
+  const waiting: Snapshot = {
+    ...working, revision: 2,
+    roster: [redlineMember(redlineSlice, 'worker', 'waiting')],
+    tasks: [redlineTask('task', 'waiting')]
+  }
+  const waitingWithQuestion: Snapshot = {
+    ...waiting, revision: 3,
+    board: [...waiting.board, redlinePost('question', 'question', '能继续交付吗？', 2)]
+  }
+  const done: Snapshot = {
+    ...working, revision: 4,
+    roster: [redlineMember(redlineSlice, 'worker', 'done')],
+    tasks: [redlineTask('task', 'succeeded', { completedAt: redlineTime + 10_000 })]
+  }
+  const assertStill = (root: HTMLElement | StubDomNode, view: string) => {
+    const nodes = redlineNodes(root)
+    assert.equal(nodes.filter((node) => redlineHasClass(node, 'live-pulse-dot')).length, 0, `${view} has live pulse dots`)
+    const active = nodes.filter((node) =>
+      (redlineHasClass(node, 'is-active') || redlineHasClass(node, 'is-working')) &&
+      !redlineHasClass(node, 'seg-btn') && !redlineHasClass(node, 'icon-btn'))
+    assert.deepEqual(active.map((node) => node.className), [], `${view} has active status classes`)
+  }
+
+  const idle = redlineSnapshot({ roster: [] })
+  const staticReview = redlineSnapshot({ slices: [{ ...redlineSlice, stage: 3, verify: 'pass' }], roster: [] })
+  for (const [label, snapshot] of [
+    ['idle stage 1', idle], ['static stage 3', staticReview],
+    ['waiting', waiting], ['waiting with question', waitingWithQuestion]
+  ] as const) {
+    const progress = makeStubCtx(snapshot)
+    renderProgress(progress)
+    assertStill(progress.contentEl, `${label} Progress`)
+    const members = makeStubCtx(snapshot)
+    renderMembers(members)
+    assertStill(members.contentEl, `${label} Members`)
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(makeStubCtx(snapshot), inspector as unknown as HTMLElement, null, null)
+    assertStill(inspector, `${label} inspector`)
+    const strip = new StubDomNode('div')
+    renderSituationStrip(makeStubCtx(snapshot), strip as unknown as HTMLElement)
+    assertStill(strip, `${label} Situation Strip`)
+    const board = makeStubCtx(snapshot, { boardTaskFilter: snapshot.tasks.length ? { ids: ['task'], label: '派工 task' } : null })
+    renderBoard(board)
+    if (snapshot.tasks.length) {
+      const banner = redlineNodes(board.contentEl).find((node) => node.dataset.situationKind === 'task-filter')
+      assert.ok(banner, `${label} did not render the task filter banner`)
+      assert.match(banner.textContent, snapshot === waiting ? /等待中/ : /待回复/)
+    }
+    assertStill(board.contentEl, `${label} Board`)
+  }
+
+  const mounted = new StubDomNode('aside')
+  const ctx = makeStubCtx(working, { inspectorMode: 'evidence', inspectorSliceKey: redlineSlice.key })
+  renderCanvasInspector(ctx, mounted as unknown as HTMLElement, null, null)
+  assert.ok(redlineNodes(mounted).some((node) => redlineHasClass(node, 'live-pulse-dot')), 'working evidence must pulse')
+  for (const [label, snapshot] of [['waiting', waiting], ['waiting with question', waitingWithQuestion], ['done', done]] as const) {
+    ctx.snapshot = snapshot
+    renderCanvasInspector(ctx, mounted as unknown as HTMLElement, null, null)
+    assertStill(mounted, `mounted evidence inspector after ${label}`)
+  }
+}))
+
+test('redline invariant (d) one rescue preserves a parallel failure and DAG prerequisites stay independent', () => withStubDocument(() => {
+  const snapshot = redlineSnapshot({
+    roster: ['A', 'B', 'C'].map((id) => redlineMember(redlineSlice, id, id === 'C' ? 'working' : 'done')),
+    tasks: [
+      redlineTask('A', 'failed', { members: ['A'], at: redlineTime + 1_000, completedAt: redlineTime + 10_000 }),
+      redlineTask('B', 'failed', { members: ['B'], at: redlineTime + 2_000, completedAt: redlineTime + 11_000 }),
+      redlineTask('C', 'running', { members: ['C'], at: redlineTime + 12_000, summary: '接替 B' })
+    ],
+    board: [
+      ...([['A', 1], ['B', 2], ['C', 12]] as const).map(([id, sequence]) => redlinePost(`dispatch-${id}`, 'dispatch', `启动 ${id}`, sequence, {
+        ...redlineToWorker, recipient: id, taskId: id, dispatchId: `d-${id}`
+      })),
+      ...['A', 'B'].map((id, idx) => redlinePost(`failed-${id}`, 'worker_done', `${id} 报错退出`, 10 + idx, {
+        member: id, taskId: id, dispatchId: `d-${id}`, outcome: 'failed'
+      }))
+    ]
+  })
+  const groups = buildDispatchGroups(snapshot)
+  assert.deepEqual(groups.map((group) => group.taskIds), [['A'], ['B', 'C']])
+  const failed = groups[0]!
+  assert.equal(failed.badge.label, '受阻')
+  assert.equal(failed.badge.palette, 'danger')
+  assert.equal(failed.needsAttention, true)
+  assert.ok(pickKeyHandoffs(snapshot).some((post) => post.id === 'failed-A'))
+
+  const board = makeStubCtx(snapshot, { boardHandoffMode: 'key' })
+  renderBoard(board)
+  const failedPost = redlineVisiblePost(board.contentEl, 'failed-A')
+  assert.ok(failedPost, 'key handoffs must show unrescued A')
+  assert.match(failedPost.textContent, /A 报错退出/)
+  assert.ok(redlineNodes(failedPost).some((node) => node.dataset.palette === 'danger'), 'unrescued A must keep its failure color')
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(makeStubCtx(snapshot), inspector as unknown as HTMLElement, null, null)
+  const failedRow = redlineNodes(inspector).find((node) => node.dataset.taskId === 'A')
+  assert.ok(failedRow, 'unrescued A must keep its own dispatch row')
+  assert.match(failedRow.textContent, /受阻/)
+
+  for (const plan of [
+    [{ id: 'B', deps: [] as string[] }, { id: 'C', deps: [] }, { id: 'D', deps: ['B', 'C'] }],
+    [{ id: 'A', deps: [] as string[] }, { id: 'B', deps: ['A'] }, { id: 'C', deps: ['A'] }]
+  ]) {
+    const workspace = 'repo::/tmp/child'
+    const tasks = plan.map(({ id, deps }, index) => ({
+      id, deps, title: `派工 ${id}`, status: index === 2 ? 'running' : 'succeeded',
+      created_at: redlineTime + index * 20_000,
+      completed_at: index === 2 ? null : redlineTime + index * 20_000 + 10_000
+    }))
+    const members: MemberObservation[] = tasks.map(({ id, status }) => ({
+      workspace, dispatch: `d-${id}`, run: 'dag', task: id, handles: [id],
+      session: null, terminal: null, role: 'implementer', state: status === 'running' ? 'working' : 'done',
+      since: redlineTime, engine: 'codex', model: null
+    }))
+    const run: RunObservation = {
+      id: 'dag', goal: '依赖派工', at: redlineTime, coordinator: 'coord', exclusive: true,
+      foreignHandles: new Set(), waitingGate1: new Set(), taskWorkspaces: new Set([workspace]), tasks, members
+    }
+    const view = swarmView(
+      { state: 'available', runs: [run], runCount: 1, members }, run.id,
+      new Map([[workspace, { label: redlineSlice.label, path: null, runScope: 'current', jump: null }]]),
+      parseMetrics({ text: '', partial: false }), new Map(), (key) => key, true
+    )
+    assert.deepEqual(view.tasks.map((task) => task.dependsOn), plan.map(({ deps }) => deps.map((id) => `task:dag:${id}`)))
+    const dagGroups = buildDispatchGroups(redlineSnapshot({
+      ...view, slices: [{ ...redlineSlice, key: workspace, runScope: 'current' }]
+    }))
+    assert.equal(dagGroups.length, 3, `DAG ${plan.map(({ id, deps }) => `${id} depends on [${deps.join(', ')}]`).join(', ')}`)
+    assert.deepEqual(new Set(dagGroups.map((group) => group.latest.id)), new Set(view.tasks.map((task) => task.id)))
+    for (const group of dagGroups) {
+      assert.deepEqual(group.taskIds, [group.latest.id])
+      assert.equal(group.priorAttempts.length, 0)
+    }
+  }
+}))
+
+test('redline invariant (e) ordinary status updates leave unanswered questions, asks and escalations open', () => withStubDocument(() => {
+  const cases = [
+    { type: 'question', label: '待回复', palette: 'warn' },
+    { type: 'ask', label: '待回复', palette: 'warn' },
+    { type: 'escalation', label: '受阻上报', palette: 'danger' }
+  ]
+  for (const state of ['running', 'waiting']) {
+    for (const { type, label, palette } of cases) {
+      const open = redlinePost(type, type, '仍需主控确认资源', 2, { outcome: type === 'escalation' ? 'blocked' : null })
+      const status = redlinePost('status', 'status', '已记录目前进度', 3)
+      const snapshot = redlineSnapshot({
+        tasks: [redlineTask('task', state)],
+        roster: [redlineMember(redlineMain, 'coord', 'waiting', 'main'), redlineMember(redlineSlice, 'worker', state === 'running' ? 'working' : 'waiting')],
+        board: [redlineDispatch, open, status]
+      })
+      const scenario = `${state} ${type} followed by status`
+      const threads = buildBoardThreads(snapshot, snapshot.board, normalizedRoster(snapshot))
+      assert.deepEqual(threads.flatMap((thread) => thread.openQuestionIds), [open.id], scenario)
+      assert.ok(pickKeyHandoffs(snapshot).some((post) => post.id === open.id), scenario)
+      for (const boardHandoffMode of ['all', 'key'] as const) {
+        const ctx = makeStubCtx(snapshot, { boardHandoffMode })
+        renderBoard(ctx)
+        const post = redlineVisiblePost(ctx.contentEl, open.id)
+        assert.ok(post, `${scenario} in ${boardHandoffMode} mode`)
+        const badge = redlineNodes(post).find((node) =>
+          redlineHasClass(node, 'outcome-pill') || redlineHasClass(node, 'post-attached-tag'))
+        assert.equal(badge?.textContent, label, scenario)
+        assert.equal(badge?.dataset.palette, palette, scenario)
+        assert.doesNotMatch(post.textContent, /提问·已答|受阻上报·已处理/, scenario)
+      }
+    }
+  }
+}))
