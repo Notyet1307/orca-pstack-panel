@@ -1242,6 +1242,10 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
     return { ev, slice, snapshot }
   }
 
+  const writeActivity = (state: string) => writeFile(join(audit, 'cross-review-active.json'), JSON.stringify({
+    review_id: reviewId, head, state, report_path: reportPath, started_at: createdAt
+  }))
+  await writeActivity('RUNNING')
   const step1 = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 1_000)
   assert.equal(step1.ev.crossReview, 'pending')
   assert.equal(step1.ev.lastRound?.status, 'STARTED')
@@ -1282,6 +1286,12 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.doesNotMatch(views2.handoffText, /等待终审结论|终审进行中/)
   assert.match(views2.handoffText, /终审派发/)
 
+  await writeActivity('FINISHED')
+  const finished = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 30_000)
+  assert.equal(resolveSliceReviewJudgment(finished.slice).kind, 'unsettled-fail')
+  assert.equal(finished.ev.failures, 0)
+
+  await writeActivity('REJECTED')
   const rejectedMetric = { ...startedMetric, verified_at: settledAt, status: 'REJECTED', verdict: 'FAIL' }
   const rejectedPost: BoardPost = {
     ...startedPost,
@@ -4879,6 +4889,10 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
     status: 'VERIFIED', verdict: 'PASS', head: 'bbbb2222', currentHead: slice.head,
     currentAssessment: 'pass', reusedFrom: 'bbbb2222'
   }).tone, 'pass')
+  assert.match(describeReviewState({
+    status: 'VERIFIED', verdict: 'PASS', head: 'cccc2222', currentHead: slice.head,
+    currentAssessment: 'pass', reusedFrom: 'bbbb2222', receiptHead: 'cccc2222'
+  }).detail, /同树复用终审 · bbbb2222/)
   assert.match(describeReviewState({
     status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
     unlock: { action: 'continue', reason: '核对后继续收敛', unlockNumber: 1, forceHuman: false }

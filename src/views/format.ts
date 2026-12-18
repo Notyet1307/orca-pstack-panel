@@ -708,6 +708,7 @@ export type ReviewStateInput = {
   currentHead?: string | null
   currentAssessment?: Assessment | null
   reusedFrom?: string | null
+  receiptHead?: string | null
   stale?: boolean
   tamperKind?: string | null
   unlock?: CircuitReset | null
@@ -860,6 +861,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
         input.currentAssessment === 'stale' ||
         Boolean(input.currentHead && input.head && input.head !== input.currentHead)
       if (stale) {
+        if (input.head && input.head === input.currentHead) return '当前提交的终审回执已过期，需重新核对基线和证据'
         return input.head
           ? `旧提交 ${input.head} 曾通过终审，当前 HEAD 需重新终审`
           : '旧提交曾通过终审，当前 HEAD 需重新终审'
@@ -924,8 +926,8 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
     }
   }
   const isInvalidPass = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'invalid'
-  const reused = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'pass' && input.head &&
-    input.head === input.reusedFrom
+  const reused = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'pass' && input.reusedFrom &&
+    input.head && (input.head === input.reusedFrom || input.head === input.receiptHead)
   const isStalePass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !reused &&
     (input.stale === true || input.currentAssessment === 'stale' || Boolean(input.currentHead && input.head && input.head !== input.currentHead))
   const isUnverifiedCurrentPass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !isStalePass &&
@@ -1410,6 +1412,7 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
     currentHead: slice?.head ?? null,
     currentAssessment: slice?.crossReview ?? null,
     reusedFrom: slice?.reviewReusedFrom ?? null,
+    receiptHead: slice?.receiptHead ?? null,
     tamperKind: post.tamperKind,
     unlock: post.unlock,
     unlockLimit: slice?.unlockLimit ?? null,
@@ -2912,6 +2915,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         currentHead: slice.head,
         currentAssessment: slice.crossReview,
         reusedFrom: slice.reviewReusedFrom,
+        receiptHead: slice.receiptHead,
         tamperKind: post.tamperKind,
         unlock: post.unlock,
         unlockLimit: slice.unlockLimit,

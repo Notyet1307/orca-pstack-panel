@@ -519,42 +519,53 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const active = json(activeFile?.text)
   const unsettled = ['STARTING', 'RUNNING', 'UNKNOWN', 'FINISHED'].includes(String(active.state))
   const settledStates = ['VERIFIED', 'REJECTED', 'CANCELLED', 'FAILED_START', 'SUPERSEDED']
-  const newerActive = (active.state === 'VERIFIED' || active.state === 'REJECTED') &&
-    reviewId(receipt.review_id) && active.review_id !== receipt.review_id && !diagnostic(active)
   const malformedActive = hasActive && (!reviewId(active.review_id) || !gitHash(active.head) ||
     typeof active.report_path !== 'string' || (!unsettled && !settledStates.includes(String(active.state))))
+  const activePending = unsettled || (reviewId(receipt.review_id) && !diagnostic(active) &&
+    (active.state === 'REJECTED' || (active.state === 'VERIFIED' && active.review_id !== receipt.review_id)))
+
   const movedAnchor = gitHash(receipt.verified_via_tree_of) ? receipt.verified_via_tree_of : null
   const anchor = movedAnchor ?? receipt.head
   const reviewBinding = receiptBinding(receipt, receipt.head, receipt.git_tree, head, app.cross_review, ancestor)
   const bound = reviewBinding === 'pass' ? rounds.find((round) => round.id === receipt.review_id && round.head === anchor) : null
   const newerPre = bound && latest && latest.id !== bound.id && latest.at >= bound.at && !diagnostic(latest.pre) &&
     !settledStates.includes(String(latest.pre.state))
-  const latestCurrent = newerPre || !bound ? (latest?.head === head ? latest : null) : bound
-  const latestReportFile = latestCurrent ? await readFile(root, latestCurrent.path) : null
+  const current = latest?.head === head ? latest : null
+  const activeMatches = current && active.review_id === current.id && active.head === current.head && active.report_path === current.path
+  const latestCurrent = activePending ? (activeMatches ? current : null) : newerPre ? current : bound ?? current
+  const latestReportFile = latestCurrent && !changed && !malformedActive ? await readFile(root, latestCurrent.path) : null
   const report = latestReportFile ? reportSummary(latestReportFile.text) : null
+  const reportAssessment: Assessment = report?.verdict === 'fail' ? 'fail'
+    : report?.verdict === 'invalid' && (!unsettled || active.state === 'FINISHED') ? 'invalid' : 'pending'
   const reviewIntegrity = reviewReceipt(receipt, bound?.pre ?? {}, verifyDigest, report, reviewBinding)
-  let crossReview: Assessment = newerPre ? 'pending' : reviewIntegrity
-  if (crossReview === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null)) {
-    const signedReuse = movedAnchor && receipt.head === head && verify === 'pending' &&
-      verifyBinding === 'pending' && app.verify === undefined && verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
+  let receiptAssessment = reviewIntegrity
+  if (receiptAssessment === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null)) {
+    const signedReuse = movedAnchor && receipt.head === head && verify === 'pending' && verifyBinding === 'pending' &&
+      app.verify === undefined && verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
       verification(verificationReceipt, checks, 'pass') === 'pass'
-    crossReview = (verify === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
+    receiptAssessment = (verify === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
       : verify === 'pending' || verify === 'stale' ? verify : 'invalid'
   }
-  if (latestCurrent && crossReview === 'unknown') crossReview = report?.verdict === 'fail' ? 'fail' : report?.verdict === 'invalid' ? 'invalid' : 'pending'
-  if (!latestCurrent && latest && crossReview === 'unknown') crossReview = 'stale'
-  if (malformedActive || (receiptFile && !Object.keys(receipt).length)) crossReview = 'invalid'
-  else if ((unsettled || newerActive || newerPre || changed) && reviewBinding !== 'invalid' &&
-      ancestor !== 'base_behind' && app.cross_review !== 'baseline_stale') crossReview = 'pending'
+
+  const held = activePending || newerPre || changed
+  const staleBaseline = ancestor === 'base_behind' || app.cross_review === 'baseline_stale'
+  const invalidEvidence = malformedActive || reviewBinding === 'invalid' || (receiptFile && !Object.keys(receipt).length)
+  let crossReview: Assessment
+  if (invalidEvidence) crossReview = 'invalid'
+  else if (staleBaseline && reviewBinding === 'stale') crossReview = 'stale'
+  else if (!receiptFile && latestCurrent && !changed) crossReview = reportAssessment
+  else if (held) crossReview = 'pending'
+  else crossReview = receiptAssessment === 'unknown' && latest ? 'stale' : receiptAssessment
   const reviewReusedFrom = crossReview === 'pass' && bound && bound.head !== head ? bound.head.slice(0, 8) : null
 
   const roundById = new Map<string, number>()
   const scopedMetrics = metrics.rows.filter((row) => row.repo === root)
-  const latestMetrics = latestCurrent ? scopedMetrics.filter((row) =>
-    (row.head === head || row.head === latestCurrent.head) && row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
-  const settledMetric = latestMetrics.find((row) => row.review_id === latestCurrent?.id && row.status !== 'STARTED')
-  if (crossReview === 'pending' && !unsettled && !newerActive && !newerPre && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
-  const verifiedMetric = latestMetrics.find((row) => row.review_id === receipt.review_id && row.status === 'VERIFIED' &&
+  const latestMetrics = latestCurrent ? scopedMetrics.filter((row) => row.review_id === latestCurrent.id &&
+    (row.head === head || row.head === latestCurrent.head || (latestCurrent === bound && row.head === receipt.head)) &&
+    row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
+  const settledMetric = latestMetrics.find((row) => row.status !== 'STARTED')
+  if (crossReview === 'pending' && !held && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
+  const verifiedMetric = latestMetrics.find((row) => row.status === 'VERIFIED' &&
     row.verdict === 'PASS' && row.tree_unchanged === true)
   const excerpts = reviewIntegrity === 'pass' && (receipt.tier === 'L2' || receipt.tier === 'L3') && bound && report && latestCurrent === bound
     ? reviewExcerpts(receipt, verifiedMetric ?? {}, report)
@@ -576,8 +587,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     if (!event.id) continue
     const entry = roundsById.get(event.id)
     const row = metrics.rows[event.index]
-    if (!entry || (entry.head !== row.head && !(entry === bound && row.head === head && event.effect === 'pass')) ||
-        row.tier !== entry.tier || event.at < entry.at) continue
+    const verifiedBinding = entry === bound && event.effect === 'pass' && (row.head === head || row.head === receipt.head)
+    if (!entry || (entry.head !== row.head && !verifiedBinding) || row.tier !== entry.tier || event.at < entry.at) continue
     if (event.effect === 'fail' || event.effect === 'pass') {
       settled.set(entry.id, {
         slice, at: event.at, kind: event.effect === 'pass' ? 'review-pass' : 'review-fail',
@@ -594,13 +605,16 @@ export async function readEvidence(root: string, slice: string, head: string | n
     settled.delete(latestCurrent.id)
   }
   timeline.push(...settled.values())
-  const latestEvent = events.reduce<ReviewRound | null>((last, event) =>
-    event.effect !== 'reset' && (last?.at ?? -1) <= event.at ? event.details : last, null)
-  let lastRound: ReviewRound | null = latestEvent
-  if (latest && (latestEvent?.at ?? -1) < latest.at) {
+  const activeStart = activePending && !malformedActive && reviewId(active.review_id) && gitHash(active.head)
+    ? { id: active.review_id, head: active.head, at: latestCurrent?.at ?? timestamp(active.started_at) } : null
+  const visibleStart = activeStart ?? latest
+  let lastRound = events.reduce<ReviewRound | null>((last, event) =>
+    event.effect !== 'reset' && (!activeStart || event.id === activeStart.id) &&
+      (last?.at ?? -1) <= event.at ? event.details : last, null)
+  if (visibleStart && (!lastRound || (lastRound.at ?? -1) < (visibleStart.at ?? -1))) {
     lastRound = {
-      round: roundById.get(latest.id) ?? null, head: latest.short.slice(0, 8), status: 'STARTED',
-      verdict: 'PENDING', reasonCode: null, at: latest.at
+      round: roundById.get(visibleStart.id) ?? null, head: visibleStart.head.slice(0, 8), status: 'STARTED',
+      verdict: 'PENDING', reasonCode: null, at: visibleStart.at
     }
   }
   const receiptAt = timestamp(receipt.verified_at)

@@ -447,12 +447,16 @@ test('applicability binds amended receipts, baseline, active rounds and named ch
   assert.equal(signed.crossReview, 'pass')
   assert.equal(signed.reportRef?.anchorHead, anchor)
   const third = 'e'.repeat(40)
-  const amendedAgain = await readEvidence(root, 'tree', third, metrics, {
+  const intermediateMetrics = parseMetrics({ text: JSON.stringify({
+    ...receipt, head: candidate, status: 'VERIFIED', prod_added: 7, prod_files: 2
+  }), partial: false })
+  const amendedAgain = await readEvidence(root, 'tree', third, intermediateMetrics, {
     mainHead: anchor, signal: new AbortController().signal,
     readApplicability: async () => ({ ...app, product_head: third })
   })
   assert.equal(amendedAgain.crossReview, 'pass')
   assert.equal(amendedAgain.reportRef?.anchorHead, anchor)
+  assert.deepEqual(amendedAgain.diffScope, { added: 7, files: 2 })
   const stale = await read({ ...app, verify: 'baseline_stale', cross_review: 'baseline_stale' })
   assert.equal(stale.verify, 'stale')
   assert.equal(stale.crossReview, 'stale')
@@ -598,4 +602,47 @@ test('a declared stacked baseline ref invalidates applicability without moving m
   await writeFile(ref, previous)
   assert.equal((await read()).verify, 'stale')
   assert.notEqual(fingerprints[0], fingerprints[1])
+}))
+
+test('an active round suppresses older reports while keeping conclusions from its own report', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  const suffix = `${head.slice(0, 12)}-${review}`
+  const reportPath = join(audit, `cross-review-report-${suffix}.md`)
+  const active = { review_id: review, head, report_path: reportPath, started_at: verifiedAt }
+  const activePath = join(audit, 'cross-review-active.json')
+  const writeActive = (state: string, identity = active) => writeFile(activePath, JSON.stringify({ ...identity, state }))
+  const read = (metrics = parseMetrics({ text: '', partial: false })) => readEvidence(root, 'tree', head, metrics, {
+    mainHead: previous, signal: new AbortController().signal,
+    readApplicability: async () => ({ schema_version: 1, product_head: head, cross_review: 'missing' })
+  })
+  const failText = '## BLOCKING\n- 当前轮次发现阻塞项。\nCROSS_REVIEW_VERDICT: FAIL\n'
+  await mkdir(audit)
+  await writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify({
+    ...active, repo: root, author_agent: 'codex', reviewer_agent: 'antigravity', tier: 'L3', created_at: verifiedAt
+  }))
+  for (const [state, reportText, expected] of [
+    ['RUNNING', failText, 'fail'],
+    ['FINISHED', failText, 'fail'],
+    ['RUNNING', '报告编写中', 'pending'],
+    ['FINISHED', '报告缺少结论', 'invalid'],
+    ['FINISHED', 'CROSS_REVIEW_VERDICT: PASS\n', 'pending']
+  ]) {
+    await Promise.all([writeActive(state), writeFile(reportPath, reportText)])
+    const evidence = await read()
+    assert.equal(evidence.crossReview, expected, state + ' ' + reportText)
+    assert.equal(evidence.failures, 0)
+    assert.equal(evidence.reportRef?.reviewId, review)
+  }
+  await writeFile(reportPath, failText)
+  await writeActive('STARTING', { ...active, review_id: '0123456789ab' })
+  const rejected = parseMetrics({ text: JSON.stringify({
+    ...active, repo: root, tier: 'L3', status: 'REJECTED', verdict: 'FAIL', verified_at: Date.now()
+  }), partial: false })
+  const next = await read(rejected)
+  assert.equal(next.crossReview, 'pending')
+  assert.equal(next.report, null)
+  assert.equal(next.reportRef, null)
+  assert.deepEqual(next.blockingFindings, [])
+  assert.equal(next.lastRound?.status, 'STARTED')
+  assert.equal(next.failures, 1)
 }))
