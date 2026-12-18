@@ -166,7 +166,7 @@ export async function auditFiles(root: string): Promise<string[]> {
 }
 
 function auditName(name: string) {
-  return /^(?:verify-receipt\.json|cross-review-receipt\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
+  return /^(?:verify-receipt\.json|cross-review-(?:active|receipt)\.json|dispatch-context\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
 }
 
 export async function attachWatchers(targets: WatchTarget[], change: () => void, signal: AbortSignal) {
@@ -207,7 +207,7 @@ export function gitHash(value: unknown): value is string {
   return typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
 }
 
-function gitRef(value: string): boolean {
+export function gitRef(value: string): boolean {
   return /^refs\/(?:[\w.-]+\/)+[\w.-]+$/.test(value) && !value.includes('..') &&
     value.split('/').every((part) => !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'))
 }

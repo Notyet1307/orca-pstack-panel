@@ -130,16 +130,25 @@ export function formatDecision(row: Decision): string {
 }
 
 export function renderVerifySummary(container: HTMLElement, slice: Slice) {
-  const summary = slice.verifySummary
-  if (summary) {
-    const { name, exitCode, durationMs, head } = summary
-    const match = !head || !slice.head ? null : head === slice.head ? `匹配 HEAD ${head}` : `旧 HEAD ${head}`
-    const line = [name, exitCode === null ? null : `退出码 ${exitCode}`,
+  const checks = slice.verifyChecks.length ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
+  for (const check of checks) {
+    const { name, exitCode, durationMs, head } = check
+    const match = !head || !slice.head || head === slice.verifyReusedFrom ? null
+      : head === slice.head ? `匹配 HEAD ${head}` : `旧 HEAD ${head}`
+    const line = [name, 'status' in check ? check.status : null, exitCode === null ? null : `退出码 ${exitCode}`,
       durationMs === null ? null : `耗时 ${durationMs} ms`, match].filter(Boolean).join(' · ')
     if (line) container.append(element('p', line, 'evidence-note'))
-  } else if (slice.verify === 'stale' && slice.verifyHead) {
+  }
+  if (slice.verifyReusedFrom) container.append(element('p', `同树复用验证 · ${slice.verifyReusedFrom}`, 'evidence-note'))
+  if (!checks.length && slice.verify === 'stale' && slice.verifyHead) {
     container.append(element('p', `旧 HEAD ${slice.verifyHead}`, 'evidence-note'))
   }
+  const baseline = {
+    remote_unverified: '本地基线已核对（远端待联网确认）',
+    base_behind: '候选提交落后于目标基线，需更新后重新验审',
+    baseline_stale: '回执冻结基线已过期，需重新验审'
+  }
+  if (slice.baselineStatus) container.append(element('p', baseline[slice.baselineStatus], 'evidence-note'))
 }
 
 function reviewerExcerpt(snapshot: Snapshot, slice: Slice): string | null {
@@ -169,13 +178,17 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
     for (const entry of entries) ul.append(element('li', entry))
     container.append(ul)
   }
-  if (slice.crossReview === 'pass' && slice.tier === 'L3') {
+  if (slice.reviewReusedFrom) container.append(element('p', `同树复用终审 · ${slice.reviewReusedFrom}`, 'evidence-note'))
+  if (slice.deliveryGaps.length) list('交付缺口', slice.deliveryGaps)
+  if (slice.crossReview === 'pass' && (slice.tier === 'L2' || slice.tier === 'L3')) {
     if (slice.implicitDecisions.length) list('隐含决策', slice.implicitDecisions)
     if (slice.notCovered.length) list('未覆盖项', slice.notCovered)
     const independent = slice.independentVerification
     if (independent) {
-      const kind = { executed: '已执行', 'env-blocked': '环境受阻', unknown: '执行状态未知' }[independent.kind]
-      container.append(element('p', ['独立验证', kind, independent.summary].filter(Boolean).join(' · '), 'evidence-note'))
+      const execution = independent.execution ? {
+        EXECUTED: '已执行', ENV_BLOCKED: '环境受阻', STATIC_ONLY: '仅静态检查', UNREPORTED: '未报告执行'
+      }[independent.execution] : { executed: '已执行', 'env-blocked': '环境受阻', unknown: '执行状态未知' }[independent.kind]
+      container.append(element('p', ['独立验证', execution, independent.result, independent.summary].filter(Boolean).join(' · '), 'evidence-note'))
     }
     if (slice.diffScope) {
       container.append(element('p', `生产改动 · 新增 ${slice.diffScope.added} 行 · ${slice.diffScope.files} 个文件`, 'evidence-note'))
@@ -694,6 +707,8 @@ export type ReviewStateInput = {
   head?: string | null
   currentHead?: string | null
   currentAssessment?: Assessment | null
+  reusedFrom?: string | null
+  receiptHead?: string | null
   stale?: boolean
   tamperKind?: string | null
   unlock?: CircuitReset | null
@@ -735,7 +750,8 @@ function formatUnlockDetail(input: ReviewStateInput, fallback: string): string {
     : unlock.unlockNumber !== null
       ? `已用额度 ${unlock.unlockNumber} / ${limit}`
       : null
-  const parts = [quota, unlock.reason ? `理由：${unlock.reason}` : unlock.action ? `操作：${unlock.action}` : null].filter(Boolean)
+  const action = unlock.action === 'premise-reset' ? '重置前提' : unlock.action === 'continue' ? '继续当前方案' : unlock.action
+  const parts = [action ? `动作：${action}` : null, quota, unlock.reason ? `理由：${unlock.reason}` : null].filter(Boolean)
   return parts.length ? parts.join(' · ') : fallback
 }
 
@@ -845,6 +861,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
         input.currentAssessment === 'stale' ||
         Boolean(input.currentHead && input.head && input.head !== input.currentHead)
       if (stale) {
+        if (input.head && input.head === input.currentHead) return '当前提交的终审回执已过期，需重新核对基线和证据'
         return input.head
           ? `旧提交 ${input.head} 曾通过终审，当前 HEAD 需重新终审`
           : '旧提交曾通过终审，当前 HEAD 需重新终审'
@@ -909,14 +926,17 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
     }
   }
   const isInvalidPass = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'invalid'
-  const isStalePass = entry.code === 'VERIFIED/PASS' && !isInvalidPass &&
+  const reused = entry.code === 'VERIFIED/PASS' && input.currentAssessment === 'pass' && input.reusedFrom &&
+    input.head && (input.head === input.reusedFrom || input.head === input.receiptHead)
+  const isStalePass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !reused &&
     (input.stale === true || input.currentAssessment === 'stale' || Boolean(input.currentHead && input.head && input.head !== input.currentHead))
   const isUnverifiedCurrentPass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !isStalePass &&
     input.currentAssessment !== undefined && input.currentAssessment !== null && input.currentAssessment !== 'pass'
+  const staleLabel = input.head && input.head === input.currentHead ? '终审回执已过期' : '旧 HEAD 曾通过'
   return {
     code: entry.code,
-    label: isInvalidPass ? '终审回执已失效' : isStalePass ? '旧 HEAD 曾通过' : entry.label,
-    detail: entry.detail(input),
+    label: isInvalidPass ? '终审回执已失效' : isStalePass ? staleLabel : entry.label,
+    detail: reused ? `同树复用终审 · ${input.reusedFrom}` : entry.detail(input),
     tone: isInvalidPass ? 'danger' : isStalePass || isUnverifiedCurrentPass ? 'warn' : entry.tone,
     countsForBreaker: entry.countsForBreaker,
     isVoid: entry.isVoid
@@ -1081,12 +1101,13 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
   }
 
   if (slice.crossReview === 'pass') {
-    const label = '终审已通过'
-    const detail = '当前 HEAD 已通过独立跨家族终审核验'
+    const hasGaps = slice.deliveryGaps.length > 0
+    const label = hasGaps ? '终审代码结论通过' : '终审已通过'
+    const detail = hasGaps ? '仍有交付缺口待处理' : '当前 HEAD 已通过独立跨家族终审核验'
     return {
       kind: 'pass',
-      tone: 'pass',
-      badgeLabel: ASSESSMENT_LABELS.pass,
+      tone: hasGaps ? 'warn' : 'pass',
+      badgeLabel: hasGaps ? '有交付缺口' : ASSESSMENT_LABELS.pass,
       label,
       detail,
       note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
@@ -1258,11 +1279,12 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
     const hadPassReceipt = Boolean(slice.receiptHead) ||
       (lastRound?.status.trim().toUpperCase() === 'VERIFIED' && lastRound?.verdict?.trim().toUpperCase() === 'PASS')
     const staleRound = lastRound && (!slice.head || !lastRound.head || lastRound.head !== slice.head) ? lastRound.round : null
-    const label = hadPassReceipt ? '旧 HEAD 曾通过' : '旧 HEAD 终审记录'
-    const detail = hadPassReceipt
+    const outdatedBase = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
+    const label = outdatedBase ? '终审基线已过期' : hadPassReceipt ? '旧 HEAD 曾通过' : '旧 HEAD 终审记录'
+    const detail = outdatedBase ? '目标基线已变化，需重新验证和终审' : hadPassReceipt
       ? (oldHead ? `旧提交 ${oldHead} 曾通过终审，当前 HEAD 需重新终审` : '旧提交曾通过终审，当前 HEAD 需重新终审')
       : (oldHead ? `最近终审记录停留在旧提交 ${oldHead}，当前 HEAD 尚未发起终审` : '最近终审记录属于旧提交，当前 HEAD 尚未发起终审')
-    const cardBody = hadPassReceipt
+    const cardBody = outdatedBase ? `当前 HEAD ${head}，${detail}。` : hadPassReceipt
       ? `当前 HEAD ${head}，终审回执指向旧 HEAD ${oldHead ?? '未知'}，需重新终审。`
       : `当前 HEAD ${head}，最近终审停留在旧 HEAD ${oldHead ?? '未知'}，需验证后重新终审。`
     return {
@@ -1275,9 +1297,9 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
       round: staleRound,
       at: lastRound?.at ?? null,
       sourceHead: slice.head,
-      sourceLabel: '旧 HEAD 需重验',
+      sourceLabel: outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验',
       pendingKind: 'stale-head',
-      cardTitle: `旧 HEAD 需重验 · ${slice.label}`,
+      cardTitle: `${outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验'} · ${slice.label}`,
       cardBody
     }
   }
@@ -1303,7 +1325,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
 }
 
 export function isSliceVerifiedPass(slice: Slice): boolean {
-  return slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+  return !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
 }
 
 export function verifyBadgeTone(slice: Slice): SemanticTone {
@@ -1389,6 +1411,8 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
     head: post.head,
     currentHead: slice?.head ?? null,
     currentAssessment: slice?.crossReview ?? null,
+    reusedFrom: slice?.reviewReusedFrom ?? null,
+    receiptHead: slice?.receiptHead ?? null,
     tamperKind: post.tamperKind,
     unlock: post.unlock,
     unlockLimit: slice?.unlockLimit ?? null,
@@ -1415,7 +1439,8 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
   if (slice.verify === 'stale' || judgment.kind === 'stale') {
-    return { label: '旧 HEAD', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
+    const label = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind' ? '基线已过期' : '旧 HEAD'
+    return { label, tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
   }
   if (judgment.kind === 'unverified-pass') {
     return { label: '待核验', tone: 'warn', done: Math.min(total - 1, Math.max(3, slice.stage ?? 3)), total }
@@ -1423,12 +1448,14 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (judgment.kind === 'settled-void') {
     return { label: '本轮作废', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
+  if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
+    return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
+  }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: '审核中', tone: isSliceVerifiedPass(slice) ? 'pass' : 'idle', done: 4, total }
   if (slice.stage === 3) {
     if (judgment.kind === 'pass') {
-      const verifiedPass = slice.verify === 'pass'
-      return { label: '终审已通过', tone: verifiedPass ? 'pass' : 'idle', done: 4, total }
+      return { label: '终审已通过', tone: isSliceVerifiedPass(slice) ? 'pass' : 'idle', done: 4, total }
     }
     if (judgment.kind === 'in-progress') {
       return { label: '终审中', tone: 'active', done: 3, total }
@@ -1614,7 +1641,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       const verifyEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && e.kind === 'verify-fail')
       const body = slice.verify === 'invalid'
         ? `当前 HEAD ${head} 的验证回执格式或字段不一致，需重新验证。`
-        : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
+        : slice.verifySummary?.name
+          ? `${slice.verifySummary.name} 未通过，请修复后重新验证。`
+          : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
       const sourceLine = [
         '本地验证',
         slice.verifyHead ?? head,
@@ -1636,17 +1665,17 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
     if (top.kind === 'stale-head') {
       const judgment = resolveSliceReviewJudgment(slice)
+      const outdatedBase = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind'
       const useJudgment = judgment.pendingKind === 'stale-head' &&
-        (judgment.kind === 'settled-void' || slice.verify !== 'stale')
-      const title = useJudgment && judgment.cardTitle
-        ? judgment.cardTitle
-        : `旧 HEAD 需重验 · ${slice.label}`
-      const body = useJudgment && judgment.cardBody
-        ? judgment.cardBody
+        (judgment.kind === 'settled-void' || slice.verify !== 'stale' || outdatedBase)
+      const reason = outdatedBase ? '目标基线已变化' : '旧 HEAD 需重验'
+      const title = useJudgment && judgment.cardTitle ? judgment.cardTitle : `${reason} · ${slice.label}`
+      const body = useJudgment && judgment.cardBody ? judgment.cardBody
+        : outdatedBase ? '请基于当前目标重新运行验证。'
         : `当前 HEAD ${head}，验单指向旧 HEAD ${slice.verifyHead ?? '未知'}，需重新验证。`
       const at = judgment.at ?? slice.lastRound?.at ?? refPost?.at ?? snapshot.at
       const sourceLine = [
-        useJudgment ? judgment.sourceLabel : '旧 HEAD 需重验',
+        useJudgment ? judgment.sourceLabel : reason,
         judgment.sourceHead ?? head,
         at !== null ? formatClock(at, now) : null
       ].filter(Boolean).join(' · ')
@@ -1680,13 +1709,14 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     const ciEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && (e.kind === 'ci-ready' || e.kind === 'pr'))
-    const bothPass = slice.verify === 'pass' && slice.crossReview === 'pass'
+    const bothPass = isSliceVerifiedPass(slice)
     return {
       kind: 'gate2',
       tone: 'warn',
       title: `待 Gate 2 · ${slice.label}`,
-      body: bothPass
-        ? '验证与独立终审均已通过当前 HEAD，等待人工确认放行。'
+      body: slice.deliveryGaps.length ? '请核对证据中的交付缺口并完成复核。'
+        : bothPass && slice.baselineStatus === 'remote_unverified' ? '本地基线已核对，放行前需联网确认远端基线。'
+        : bothPass ? '验证与独立终审均已通过当前 HEAD，等待人工确认放行。'
         : '已进入 Gate 2 阶段，请核对当前 HEAD 的验证与终审回执。',
       sourceLine: [
         'Gate 2',
@@ -2391,7 +2421,7 @@ function resolveAuthoritativeTrack(
       return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
     if (ownedSlice.verify === 'stale' || judgment.kind === 'stale') {
-      return { label: '旧 HEAD', palette: 'warn', tone: 'warn', source: 'authoritative' }
+      return { label: sliceStatus(ownedSlice).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (
       judgment.kind === 'settled-void' ||
@@ -2404,6 +2434,9 @@ function resolveAuthoritativeTrack(
     if (judgment.kind === 'in-progress') {
       const label = judgment.round !== null ? `终审中 R${judgment.round}` : '终审中'
       return { label, palette: 'active', tone: 'active', source: 'authoritative' }
+    }
+    if (judgment.kind === 'pass' && ownedSlice.deliveryGaps.length) {
+      return { label: '有交付缺口', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (isSliceVerifiedPass(ownedSlice) && hasCiReady) {
       return { label: '✓ CI 就绪·待放行', palette: 'pass', tone: 'pass', source: 'authoritative' }
@@ -2632,9 +2665,10 @@ export function nextStepSuggestion(slice: Slice): string {
   if (judgment.kind === 'settled-void') {
     return '当前终审轮次已作废（不计入熔断），请核对作废原因并基于当前 HEAD 重新发起独立终审。'
   }
-  if (slice.verify === 'stale') {
-    return '当前 HEAD 晚于验单提交，请重新运行本地验证更新验单。'
-  }
+  if (slice.baselineStatus === 'base_behind') return '更新到目标基线后重新验证并发起独立终审。'
+  if (slice.baselineStatus === 'baseline_stale') return '目标基线已变化，请重新运行验证和独立终审。'
+  if (slice.verify === 'stale') return '请在当前 HEAD 重新运行本地验证更新验单。'
+  if (slice.verify === 'pending') return '等待验证完成或复核当前 HEAD 的验单适用性。'
   if (judgment.kind === 'unverified-pass') {
     return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
   }
@@ -2649,12 +2683,18 @@ export function nextStepSuggestion(slice: Slice): string {
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
   }
+  if (slice.deliveryGaps.length && slice.verify === 'pass' && judgment.kind === 'pass') {
+    return '请补齐交付缺口后复核放行条件。'
+  }
   if (slice.stage === 5) {
-    return slice.verify === 'pass' && judgment.kind === 'pass'
+    if (isSliceVerifiedPass(slice) && slice.baselineStatus === 'remote_unverified') {
+      return '放行前联网确认远端基线并复核交付门禁。'
+    }
+    return isSliceVerifiedPass(slice)
       ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
-  if (slice.verify === 'pass' && judgment.kind === 'pass') {
+  if (isSliceVerifiedPass(slice)) {
     return '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
   }
   if (slice.verify === 'pass' && judgment.kind === 'not-started') {
@@ -2784,9 +2824,9 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 
 export function formatSliceStageSummary(slice: Slice): string {
   if (isReadOnlyMainSlice(slice)) return '只读协调'
-  const judgment = resolveSliceReviewJudgment(slice)
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
-  if (slice.verify === 'pass' && judgment.kind === 'pass') {
+  if (slice.crossReview === 'pass' && slice.deliveryGaps.length) return '有交付缺口'
+  if (isSliceVerifiedPass(slice)) {
     if (slice.stage === 5) return isLightweight ? '待合并收口' : '待 Gate 2 放行'
     if (slice.stage === 4) return 'PR 与 CI 监听'
     return '验审已通过'
@@ -2874,6 +2914,8 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         head: post.head,
         currentHead: slice.head,
         currentAssessment: slice.crossReview,
+        reusedFrom: slice.reviewReusedFrom,
+        receiptHead: slice.receiptHead,
         tamperKind: post.tamperKind,
         unlock: post.unlock,
         unlockLimit: slice.unlockLimit,

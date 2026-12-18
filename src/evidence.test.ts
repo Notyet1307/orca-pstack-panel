@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { boundReportPath, circuitFailures, healthStatus, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
-import { attachWatchers, cliArguments, cliEnvironment, gitCheckout, ignoreReposPath, isPstackProject, readFile, readHead, readIgnoredProjects } from './local.ts'
+import { createApplicabilityReader } from './kit.ts'
+import { attachWatchers, auditFiles, cliArguments, cliEnvironment, gitCheckout, ignoreReposPath, isPstackProject, readFile, readHead, readIgnoredProjects } from './local.ts'
 
 const head = 'a'.repeat(40)
 const previous = 'b'.repeat(40)
@@ -58,27 +59,44 @@ test('linked worktree HEAD follows loose, packed and detached refs and rejects f
   assert.equal(await gitCheckout(project, tree), null)
 }))
 
-test('watching the parent notices audit creation and atomic receipt replacement and releases on abort', () => fixture(async (root) => {
+test('watching the parent notices audit creation and atomic receipt replacement and releases on abort', { concurrency: false }, () => fixture(async (root) => {
   const audit = join(root, '.audit')
   const controller = new AbortController()
   try {
     let changes = 0
-    const watchAudit = () => attachWatchers([{ root, path: audit }, { root, path: audit, audit: true }],
-      () => { changes += 1 }, controller.signal)
-    await watchAudit()
+    const mount = async (directory: string) => {
+      const ready = join(directory, '.watch-ready')
+      await attachWatchers([{ root, path: audit }, { root, path: audit, audit: true }, { root, path: ready }],
+        () => { changes += 1 }, controller.signal)
+      const start = changes
+      for (let i = 0; i < 200 && changes === start; i++) {
+        await writeFile(ready, String(i))
+        await delay(10)
+      }
+      assert.ok(changes > start, 'watcher did not mount')
+      await delay(50)
+    }
+    await mount(root)
+    const beforeCreation = changes
     await mkdir(audit)
-    for (let i = 0; i < 200 && changes === 0; i++) await delay(10)
-    assert.ok(changes > 0, 'watch did not observe .audit creation')
-    await watchAudit()
+    for (let i = 0; i < 200 && changes === beforeCreation; i++) await delay(10)
+    assert.ok(changes > beforeCreation, 'watch did not observe .audit creation')
+    await mount(audit)
     const start = changes
     await writeFile(join(audit, '.pending'), '{}')
-    await rename(join(audit, '.pending'), join(audit, 'verify-receipt.json'))
+    await rename(join(audit, '.pending'), join(audit, 'cross-review-active.json'))
     for (let i = 0; i < 200 && changes === start; i++) await delay(10)
-    assert.ok(changes > start, 'watch did not observe receipt replacement')
+    assert.ok(changes > start, 'watch did not observe activity replacement')
+    assert.ok((await auditFiles(root)).includes('cross-review-active.json'))
+    await delay(30)
+    const beforeUpdate = changes
+    await writeFile(join(audit, 'cross-review-active.json'), '{"state":"RUNNING"}')
+    for (let i = 0; i < 200 && changes === beforeUpdate; i++) await delay(10)
+    assert.ok(changes > beforeUpdate, 'watch did not observe the in-place activity update')
     controller.abort()
     await delay(30)
     const stopped = changes
-    await rm(join(audit, 'verify-receipt.json'))
+    await rm(join(audit, 'cross-review-active.json'))
     await delay(30)
     assert.equal(changes, stopped)
   } finally {
@@ -370,4 +388,261 @@ test('every review outcome matches kit streak resets, discarded rounds and unloc
     assert.equal(slice.failuresLowerBound, 1)
     assert.equal(slice.unlocksUsed, null)
   }
+}))
+
+test('applicability binds amended receipts, baseline, active rounds and named checks', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const anchor = head
+  const candidate = previous
+  const tree = 'c'.repeat(40)
+  const suffix = anchor.slice(0, 12) + '-' + review
+  const reportPath = join(audit, `cross-review-report-${suffix}.md`)
+  const activePath = join(audit, 'cross-review-active.json')
+  const doctor = { name: 'doctor', status: 'PASS', exit_code: 0 }
+  const drive = { name: 'drive', status: 'PASS', exit_code: 0 }
+  const verifyReceipt = { product_head: anchor, product_tree: tree, generator: 'orca-kit verify',
+    status: 'PASS', verified_at: verifiedAt, checks: [doctor, drive] }
+  const verifyBytes = JSON.stringify(verifyReceipt)
+  const pre = { review_id: review, repo: root, head: anchor, git_tree: tree, created_at: verifiedAt, tier: 'L3',
+    author_agent: 'codex', reviewer_agent: 'antigravity', report_path: reportPath, tree_sha256: 'd'.repeat(64),
+    verify_receipt_sha256: createHash('sha256').update(verifyBytes).digest('hex') }
+  const receipt = { ...pre, verified_at: verifiedAt, verdict: 'PASS', tree_unchanged: true,
+    independent_execution: 'EXECUTED', independent_result: 'PASS' }
+  const writeVerify = (data: object) => writeFile(join(audit, 'verify-receipt.json'), JSON.stringify(data))
+  const writeReview = (data: object) => writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify(data))
+  const app = { schema_version: 1, product_head: candidate, product_tree: tree,
+    verify: 'tree_reused', cross_review: 'tree_reused', ancestor_status: 'remote_unverified',
+    delivery_gaps: ['REMOTE_BASE_UNVERIFIED: restore access to the target remote and rerun pr-check'] }
+  const metrics = parseMetrics({ text: '', partial: false })
+  const read = (applicability = app) => readEvidence(root, 'tree', candidate, metrics, {
+    mainHead: anchor, signal: new AbortController().signal, readApplicability: async () => applicability
+  })
+  await Promise.all([
+    writeVerify(verifyReceipt), writeReview(receipt),
+    writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify(pre)),
+    writeFile(reportPath, 'IMPLICIT_DECISIONS: bounded\nNOT_COVERED_BY_TESTS: remote\nCROSS_REVIEW_VERDICT: PASS\n')
+  ])
+  const noApp = await readEvidence(root, 'tree', candidate, metrics)
+  assert.equal(noApp.verify, 'pending')
+  assert.equal(noApp.crossReview, 'pending')
+  const wrongHead = await read({ ...app, product_head: anchor })
+  assert.equal(wrongHead.verify, 'pending')
+  assert.equal(wrongHead.crossReview, 'pending')
+  const reused = await read()
+  assert.equal(reused.verify, 'pass')
+  assert.equal(reused.crossReview, 'pass')
+  assert.deepEqual(reused.verifyChecks.map(({ name, status }) => [name, status]), [['doctor', 'PASS'], ['drive', 'PASS']])
+  assert.equal(reused.verifyReusedFrom, anchor.slice(0, 8))
+  assert.equal(reused.reviewReusedFrom, anchor.slice(0, 8))
+  assert.ok(reused.reportRef)
+  assert.equal(await boundReportPath(root, reused.reportRef), `.audit/cross-review-report-${suffix}.md`)
+  assert.deepEqual(reused.deliveryGaps, [])
+  assert.equal(reused.baselineStatus, 'remote_unverified')
+
+  await writeReview({ ...receipt, head: candidate, verified_via_tree_of: anchor })
+  assert.equal((await read({ ...app, cross_review: 'exact_head' })).crossReview, 'pass')
+  const signed = await readEvidence(root, 'tree', candidate, metrics)
+  assert.equal(signed.verify, 'pending')
+  assert.equal(signed.crossReview, 'pass')
+  assert.equal(signed.reportRef?.anchorHead, anchor)
+  const third = 'e'.repeat(40)
+  const intermediateMetrics = parseMetrics({ text: JSON.stringify({
+    ...receipt, head: candidate, status: 'VERIFIED', prod_added: 7, prod_files: 2
+  }), partial: false })
+  const amendedAgain = await readEvidence(root, 'tree', third, intermediateMetrics, {
+    mainHead: anchor, signal: new AbortController().signal,
+    readApplicability: async () => ({ ...app, product_head: third })
+  })
+  assert.equal(amendedAgain.crossReview, 'pass')
+  assert.equal(amendedAgain.reportRef?.anchorHead, anchor)
+  assert.deepEqual(amendedAgain.diffScope, { added: 7, files: 2 })
+  const stale = await read({ ...app, verify: 'baseline_stale', cross_review: 'baseline_stale' })
+  assert.equal(stale.verify, 'stale')
+  assert.equal(stale.crossReview, 'stale')
+  const behind = await read({ ...app, ancestor_status: 'base_behind' })
+  assert.equal(behind.verify, 'stale')
+  assert.equal(behind.crossReview, 'stale')
+  const exact = { ...app, product_head: anchor, verify: 'exact_head', cross_review: 'exact_head' }
+  const readExact = (applicability = exact) => readEvidence(root, 'tree', anchor, metrics, {
+    mainHead: anchor, signal: new AbortController().signal, readApplicability: async () => applicability
+  })
+  await writeReview(receipt)
+  assert.equal((await readExact({ ...exact, ancestor_status: 'base_behind' })).crossReview, 'stale')
+  await writeReview({ ...receipt, allow_dirty: true })
+  assert.equal((await readExact()).crossReview, 'invalid')
+  await writeReview(receipt)
+  await writeVerify({ ...verifyReceipt, diagnostic_only: true })
+  assert.equal((await readExact()).verify, 'invalid')
+  await writeVerify(verifyReceipt)
+  for (const state of ['STARTING', 'RUNNING', 'UNKNOWN', 'FINISHED']) {
+    await writeFile(activePath, JSON.stringify({ review_id: '0123456789ab', head: anchor, state, report_path: reportPath }))
+    assert.equal((await readExact()).crossReview, 'pending', state)
+  }
+  for (const state of ['REJECTED', 'VERIFIED']) {
+    await writeFile(activePath, JSON.stringify({ review_id: '0123456789ab', head: anchor, state, report_path: reportPath }))
+    assert.equal((await readEvidence(root, 'tree', anchor, metrics)).crossReview, 'pending', state)
+  }
+  await writeFile(activePath, '{')
+  assert.equal((await readExact()).crossReview, 'invalid')
+  await rm(join(audit, 'cross-review-receipt.json'))
+  await writeFile(activePath, JSON.stringify({ review_id: review, head: anchor, state: 'RUNNING', report_path: reportPath }))
+  const running = await readExact({ ...exact, cross_review: 'missing',
+    delivery_gaps: ['Missing required cross-review receipt', 'REMOTE_BASE_UNVERIFIED: offline fixture'] })
+  assert.equal(running.crossReview, 'pending')
+  assert.deepEqual(running.deliveryGaps, [])
+  await rm(activePath)
+  await writeReview(receipt)
+
+  for (const [status, exit_code, assessment] of [['FAIL', 1, 'fail'], ['RUNNING', null, 'pending']] as const) {
+    await writeVerify({ ...verifyReceipt, status: 'FAIL', checks: [doctor, { ...drive, status, exit_code }] })
+    const evidence = await readExact()
+    assert.equal(evidence.verify, assessment)
+    assert.equal(evidence.verifySummary?.name, 'drive')
+    assert.equal(evidence.verifySummary?.exitCode, exit_code)
+    assert.deepEqual(evidence.verifyChecks.map(({ name, status }) => [name, status]), [['doctor', 'PASS'], ['drive', status]])
+  }
+  await writeVerify(verifyReceipt)
+  for (const tier of ['L2', 'L3']) {
+    await writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify({ ...pre, tier }))
+    for (const [independent_execution, independent_result] of [
+      ['ENV_BLOCKED', 'NOT_RUN'], ['STATIC_ONLY', 'NOT_RUN'], ['UNREPORTED', 'NOT_RUN'],
+      ['EXECUTED', 'INCONCLUSIVE'], ['EXECUTED', 'FAIL']
+    ]) {
+      await writeReview({ ...receipt, tier, independent_execution, independent_result, prod_added: 3, prod_files: 1 })
+      const evidence = await readExact({ ...exact, delivery_gaps: ['extra gap /private/example'] })
+      assert.equal(evidence.crossReview, 'pass')
+      assert.equal(evidence.independentVerification?.execution, independent_execution)
+      assert.equal(evidence.independentVerification?.result, independent_result)
+      assert.deepEqual(evidence.diffScope, { added: 3, files: 1 })
+      assert.ok(evidence.deliveryGaps.some((gap) => gap.includes(independent_execution)))
+      assert.ok(evidence.deliveryGaps.includes('extra gap [本机路径]'))
+    }
+    await writeReview({ ...receipt, tier, explore: true })
+    assert.ok((await readExact()).deliveryGaps.some((gap) => gap.includes('探索')))
+  }
+}))
+
+test('the applicability reader runs the trusted local kit with no network Git transports and caches by inputs', () => fixture(async (home) => {
+  const bin = join(home, 'ops/orca-pstack-kit/bin')
+  const installed = join(home, '.local/bin')
+  const executable = join(bin, 'orca-kit')
+  const root = join(home, 'repo')
+  await Promise.all([mkdir(bin, { recursive: true }), mkdir(installed, { recursive: true }), mkdir(root)])
+  await writeFile(executable, 'test fixture')
+  await chmod(executable, 0o755)
+  await symlink(executable, join(installed, 'orca-kit'))
+  let calls = 0
+  let code = 1
+  const read = createApplicabilityReader(home, (file, args, options, callback) => {
+    calls += 1
+    assert.equal(file, '/usr/bin/sandbox-exec')
+    assert.deepEqual(args, ['-p', '(version 1) (allow default) (deny network*)', executable, 'pr-check', '--repo', root, '--head', head,
+      '--frozen-manifest', join(root, '.audit/verify-receipt.json'),
+      '--cross-review-receipt', join(root, '.audit/cross-review-receipt.json'),
+      '--require-manifest', '--require-pass', '--require-cross-review'])
+    assert.equal(options.shell, false)
+    assert.equal(options.cwd, root)
+    assert.equal(options.env?.GIT_ALLOW_PROTOCOL, 'file')
+    assert.equal(options.env?.GIT_OPTIONAL_LOCKS, '0')
+    assert.equal(options.env?.GH_TOKEN, undefined)
+    assert.equal(options.env?.SSH_AUTH_SOCK, undefined)
+    callback(code ? Object.assign(new Error('pr-check returned gaps'), { code }) : null, JSON.stringify({
+      applicability: { schema_version: 1, product_head: head, verify: 'tree_reused' },
+      delivery_gaps: ['gap']
+    }), '')
+  })
+  const { signal } = new AbortController()
+  const inputs = { root, head, mainHead: head, fingerprint: 'v1', hasVerify: true, hasReview: true }
+  const first = await Promise.all([read(inputs, signal), read(inputs, signal)])
+  assert.deepEqual(first[0]?.delivery_gaps, ['gap'])
+  assert.deepEqual(first[0], first[1])
+  assert.equal(calls, 1)
+  code = 2
+  assert.equal((await read({ ...inputs, mainHead: previous }, signal))?.verify, 'tree_reused')
+  assert.equal(calls, 2)
+  assert.equal((await read({ ...inputs, fingerprint: 'v2' }, signal))?.product_head, head)
+  assert.equal(calls, 3)
+  await chmod(executable, 0o775)
+  assert.equal(await read({ ...inputs, fingerprint: 'v3' }, signal), null)
+  assert.equal(calls, 3)
+  await chmod(executable, 0o755)
+  code = 124
+  assert.equal(await read({ ...inputs, fingerprint: 'v3' }, signal), null)
+  code = 0
+  assert.equal((await read({ ...inputs, fingerprint: 'v3' }, signal))?.verify, 'tree_reused')
+  assert.equal(calls, 5)
+}))
+
+test('a declared stacked baseline ref invalidates applicability without moving main or the candidate', () => fixture(async (root) => {
+  const commonGit = join(root, '.git')
+  const ref = join(commonGit, 'refs/heads/release/train')
+  const audit = join(root, '.audit')
+  await Promise.all([mkdir(join(commonGit, 'refs/heads/release'), { recursive: true }), mkdir(audit)])
+  await Promise.all([
+    writeFile(ref, head),
+    writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ base_branch: 'refs/heads/release/train' })),
+    writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+      product_head: head, generator: 'orca-kit verify', status: 'PASS', verified_at: verifiedAt,
+      checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+    }))
+  ])
+  const fingerprints: string[] = []
+  const options = {
+    mainHead: head, commonGit, signal: new AbortController().signal,
+    async readApplicability({ fingerprint }: { fingerprint: string }) {
+      fingerprints.push(fingerprint)
+      return { schema_version: 1, product_head: head, verify: fingerprints.length === 1 ? 'exact_head' : 'baseline_stale' }
+    }
+  }
+  const read = () => readEvidence(root, 'tree', head, parseMetrics({ text: '', partial: false }), options)
+  const before = await read()
+  assert.equal(before.verify, 'pass')
+  assert.deepEqual(before.baselineRefs, [ref])
+  await writeFile(ref, previous)
+  assert.equal((await read()).verify, 'stale')
+  assert.notEqual(fingerprints[0], fingerprints[1])
+}))
+
+test('an active round suppresses older reports while keeping conclusions from its own report', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  const suffix = `${head.slice(0, 12)}-${review}`
+  const reportPath = join(audit, `cross-review-report-${suffix}.md`)
+  const active = { review_id: review, head, report_path: reportPath, started_at: verifiedAt }
+  const activePath = join(audit, 'cross-review-active.json')
+  const writeActive = (state: string, identity = active) => writeFile(activePath, JSON.stringify({ ...identity, state }))
+  const read = (metrics = parseMetrics({ text: '', partial: false })) => readEvidence(root, 'tree', head, metrics, {
+    mainHead: previous, signal: new AbortController().signal,
+    readApplicability: async () => ({ schema_version: 1, product_head: head, cross_review: 'missing' })
+  })
+  const failText = '## BLOCKING\n- 当前轮次发现阻塞项。\nCROSS_REVIEW_VERDICT: FAIL\n'
+  await mkdir(audit)
+  await writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify({
+    ...active, repo: root, author_agent: 'codex', reviewer_agent: 'antigravity', tier: 'L3', created_at: verifiedAt
+  }))
+  for (const [state, reportText, expected] of [
+    ['RUNNING', failText, 'fail'],
+    ['FINISHED', failText, 'fail'],
+    ['RUNNING', '报告编写中', 'pending'],
+    ['FINISHED', '报告缺少结论', 'invalid'],
+    ['FINISHED', 'CROSS_REVIEW_VERDICT: PASS\n', 'pending']
+  ]) {
+    await Promise.all([writeActive(state), writeFile(reportPath, reportText)])
+    const evidence = await read()
+    assert.equal(evidence.crossReview, expected, state + ' ' + reportText)
+    assert.equal(evidence.failures, 0)
+    assert.equal(evidence.reportRef?.reviewId, review)
+  }
+  await writeFile(reportPath, failText)
+  await writeActive('STARTING', { ...active, review_id: '0123456789ab' })
+  const rejected = parseMetrics({ text: JSON.stringify({
+    ...active, repo: root, tier: 'L3', status: 'REJECTED', verdict: 'FAIL', verified_at: Date.now()
+  }), partial: false })
+  const next = await read(rejected)
+  assert.equal(next.crossReview, 'pending')
+  assert.equal(next.report, null)
+  assert.equal(next.reportRef, null)
+  assert.deepEqual(next.blockingFindings, [])
+  assert.equal(next.lastRound?.status, 'STARTED')
+  assert.equal(next.failures, 1)
 }))

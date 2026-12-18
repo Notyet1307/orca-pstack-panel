@@ -932,6 +932,7 @@ class StubDomNode {
   replaceChildren(...children: StubDomNode[]) {
     for (const existing of this.childNodes) existing.parentNode = null
     this.childNodes = []
+    this.ownText = ''
     this.append(...children)
   }
 
@@ -1241,6 +1242,10 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
     return { ev, slice, snapshot }
   }
 
+  const writeActivity = (state: string) => writeFile(join(audit, 'cross-review-active.json'), JSON.stringify({
+    review_id: reviewId, head, state, report_path: reportPath, started_at: createdAt
+  }))
+  await writeActivity('RUNNING')
   const step1 = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 1_000)
   assert.equal(step1.ev.crossReview, 'pending')
   assert.equal(step1.ev.lastRound?.status, 'STARTED')
@@ -1281,6 +1286,12 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.doesNotMatch(views2.handoffText, /等待终审结论|终审进行中/)
   assert.match(views2.handoffText, /终审派发/)
 
+  await writeActivity('FINISHED')
+  const finished = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 30_000)
+  assert.equal(resolveSliceReviewJudgment(finished.slice).kind, 'unsettled-fail')
+  assert.equal(finished.ev.failures, 0)
+
+  await writeActivity('REJECTED')
   const rejectedMetric = { ...startedMetric, verified_at: settledAt, status: 'REJECTED', verdict: 'FAIL' }
   const rejectedPost: BoardPost = {
     ...startedPost,
@@ -4849,3 +4860,75 @@ test('redline invariant (e) ordinary status updates leave unanswered questions, 
     }
   }
 }))
+
+test('a mounted evidence inspector updates the named checks and withdraws readiness when independent execution is missing', () => withStubDocument(() => {
+  const slice: Slice = {
+    ...redlineSlice, tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass', head: 'aaaa2222',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 42 }]
+  }
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }), { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const mounted = new StubDomNode('aside')
+  const inspector = mounted as unknown as HTMLElement
+  renderCanvasInspector(ctx, inspector, null, null)
+  assert.match(mounted.textContent, /证据已齐备/)
+  const gap: Slice = { ...slice,
+    verifyChecks: [...slice.verifyChecks, { name: 'drive', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 60 }],
+    independentVerification: { kind: 'env-blocked', summary: '', execution: 'ENV_BLOCKED', result: 'NOT_RUN' },
+    deliveryGaps: ['独立验证 ENV_BLOCKED / NOT_RUN']
+  }
+  ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [gap] }
+  renderCanvasInspector(ctx, inspector, null, null)
+  assert.match(mounted.textContent, /drive · PASS/)
+  assert.match(mounted.textContent, /交付缺口.*ENV_BLOCKED/)
+  assert.doesNotMatch(mounted.textContent, /证据已齐备/)
+  assert.equal(isSliceVerifiedPass(gap), false)
+  renderProgress(ctx)
+  assert.match(ctx.contentEl.textContent ?? '', /交付缺口/)
+  assert.doesNotMatch(ctx.contentEl.textContent ?? '', /✓ 已验审/)
+  assert.equal(describeReviewState({
+    status: 'VERIFIED', verdict: 'PASS', head: 'bbbb2222', currentHead: slice.head,
+    currentAssessment: 'pass', reusedFrom: 'bbbb2222'
+  }).tone, 'pass')
+  assert.match(describeReviewState({
+    status: 'VERIFIED', verdict: 'PASS', head: 'cccc2222', currentHead: slice.head,
+    currentAssessment: 'pass', reusedFrom: 'bbbb2222', receiptHead: 'cccc2222'
+  }).detail, /同树复用终审 · bbbb2222/)
+  assert.match(describeReviewState({
+    status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+    unlock: { action: 'continue', reason: '核对后继续收敛', unlockNumber: 1, forceHuman: false }
+  }).detail, /继续当前方案.*已用额度 1 \/ 2.*核对后继续收敛/)
+}))
+
+test('a pre-PR slice with a delivery gap stays active and warns in both the ledger and dispatch track', () => {
+  for (const [tier, gap] of [['L2', '独立验证 ENV_BLOCKED / NOT_RUN'], ['L3', '探索轮次无法交付']] as const) {
+    for (const stage of [3, 4]) {
+      const slice: Slice = { ...redlineSlice, tier, stage, verify: 'pass', crossReview: 'pass', deliveryGaps: [gap] }
+      const snapshot = redlineSnapshot({
+        slices: [slice],
+        tasks: [redlineTask('task', 'succeeded', { completedAt: redlineTime + 5_000 })],
+        board: [redlineDispatch]
+      })
+      assert.equal(sliceStatus(slice).tone, 'warn')
+      assert.equal(resolveSliceStagePalette(slice, snapshot), 'warn')
+      assert.match(formatSliceStageSummary(slice), /交付缺口/)
+      const ledger = buildProgressLedger(snapshot)
+      assert.equal(ledger.passed.length, 0)
+      assert.equal(ledger.active[0]?.tone, 'warn')
+      assert.equal(buildDispatchGroups(snapshot)[0]?.authoritativeBadge?.palette, 'warn')
+    }
+  }
+})
+
+test('the failed named check appears on the progress card and its causal chain', () => {
+  const head = redlineSlice.head
+  const doctor = { name: 'doctor', status: 'PASS' as const, exitCode: 0, durationMs: 42, head }
+  const drive = { name: 'drive', status: 'FAIL' as const, exitCode: 1, durationMs: 60, head }
+  const slice: Slice = { ...redlineSlice, stage: 2, verify: 'fail', verifyChecks: [doctor, drive], verifySummary: doctor }
+  const snapshot = redlineSnapshot({
+    slices: [slice],
+    timeline: [{ slice: slice.key, head, kind: 'verify-fail', at: redlineTime, round: null }]
+  })
+  const item = buildProgressLedger(snapshot).active[0]
+  assert.match(item?.summaryLine ?? '', /drive · 退出码 1/)
+  assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /drive · 退出码 1/)
+})

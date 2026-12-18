@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process'
-import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { circuitFailures, countUnlocks, parseMetrics } from './evidence.ts'
+import { trustedKit } from './kit.ts'
+import type { KitProcess } from './kit.ts'
 import { canonicalDirectory, cliEnvironment, gitHash, json, readFile, within } from './local.ts'
-import { CIRCUIT_LIMIT, isSwarmSurface, unlockReason } from './protocol.ts'
+import { CIRCUIT_LIMIT, isSwarmSurface, isUnlockAction, unlockReason } from './protocol.ts'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import type { UnlockResult } from './protocol.ts'
+import type { UnlockAction, UnlockResult } from './protocol.ts'
 
 const LIFETIME_MS = 60_000
 const METRICS_LIMIT = 2 * 1024 * 1024
@@ -25,11 +26,9 @@ export type UnlockTarget = {
   head: string
 }
 type Outcome = 'acknowledged' | 'refused' | 'unknown'
-type Process = (file: string, args: string[], options: ExecFileOptionsWithStringEncoding,
-  callback: (error: ExecFileException | null, stdout: string, stderr: string) => void) => unknown
 export type UnlockRunner = {
   ready(): Promise<boolean>
-  run(target: UnlockTarget, reason: string): Promise<Outcome>
+  run(target: UnlockTarget, reason: string, action: UnlockAction): Promise<Outcome>
 }
 
 export function coordinatorProcess(env: NodeJS.ProcessEnv): boolean {
@@ -40,31 +39,20 @@ export function coordinatorProcess(env: NodeJS.ProcessEnv): boolean {
     !env.ORCA_REVIEW_MAX_CIRCUIT_UNLOCKS?.trim()
 }
 
-export function createUnlockRunner(home: string, environment = process.env, execute: Process = execFile): UnlockRunner {
-  const executable = join(home, 'ops/orca-pstack-kit/bin/orca-kit')
-  const installed = join(home, '.local/bin/orca-kit')
+export function createUnlockRunner(home: string, environment = process.env, execute: KitProcess = execFile): UnlockRunner {
   return {
     async ready() {
-      if (!coordinatorProcess(environment)) return false
-      try {
-        if (await realpath(installed) !== executable || await realpath(executable) !== executable) return false
-        const paths = [executable, dirname(executable), dirname(dirname(executable)), join(home, 'ops')]
-        const stats = await Promise.all(paths.map((path) => lstat(path)))
-        const uid = process.getuid?.()
-        return stats[0].isFile() && (stats[0].mode & 0o100) !== 0 &&
-          stats.slice(1).every((item) => item.isDirectory()) &&
-          stats.every((item) => (item.uid === uid || item.uid === 0) && (item.mode & 0o022) === 0)
-      } catch {
-        return false
-      }
+      return coordinatorProcess(environment) && !!await trustedKit(home)
     },
-    run(target, reason) {
+    async run(target, reason, action = 'premise-reset') {
       if (!coordinatorProcess(environment) || !isAbsolute(target.primary) || !isAbsolute(target.root) ||
-          within(target.root, target.primary) || !gitHash(target.head) || unlockReason(reason) !== reason) {
-        return Promise.resolve('refused')
+          within(target.root, target.primary) || !gitHash(target.head) || unlockReason(reason) !== reason || !isUnlockAction(action)) {
+        return 'refused'
       }
+      const executable = await trustedKit(home)
+      if (!executable) return 'refused'
       return new Promise((resolve) => {
-        execute(executable, ['review', 'unlock', '--repo', target.root, '--reason', reason], {
+        execute(executable, ['review', 'unlock', '--repo', target.root, '--action', action, '--reason', reason], {
           cwd: target.primary, env: cliEnvironment(home), shell: false, timeout: 15_000,
           maxBuffer: 128 * 1024, encoding: 'utf8'
         }, (error, stdout, stderr) => {
@@ -179,12 +167,12 @@ type Inputs = {
   now?: () => number
 }
 
-function unlocked(before: Row[], after: Row[], target: UnlockTarget, reason: string): boolean {
+function unlocked(before: Row[], after: Row[], target: UnlockTarget, reason: string, action: UnlockAction): boolean {
   if (after.length <= before.length || digest(after.slice(0, before.length)) !== digest(before)) return false
   const appended = after.slice(before.length).filter((row) => row.status === 'CIRCUIT_UNLOCK')
   return appended.length === 1 && appended[0].head === target.head && appended[0].verdict === 'RESET' &&
     appended[0].tree_unchanged === true && appended[0].force_human === false &&
-    appended[0].reason === reason && appended[0].action === 'premise-reset'
+    appended[0].reason === reason && appended[0].action === action
 }
 
 export function registerUnlock(orca: OrcaWorkerApi, input: Inputs) {
@@ -237,8 +225,11 @@ export function registerUnlock(orca: OrcaWorkerApi, input: Inputs) {
       return 'stale'
     }),
     orca.panels.handle('swarm.unlock.confirm', async (value, context): Promise<UnlockResult> => {
-      if (!caller(context) || !value || Object.keys(value).length !== 3 ||
-          value.confirmed !== true || typeof value.token !== 'string') return 'invalid'
+      if (!caller(context) || !value || !Object.hasOwn(value, 'token') || !Object.hasOwn(value, 'reason') ||
+          !Object.hasOwn(value, 'confirmed') || value.confirmed !== true || typeof value.token !== 'string' ||
+          Object.keys(value).some((key) => !['token', 'reason', 'confirmed', 'action'].includes(key))) return 'invalid'
+      const action = Object.hasOwn(value, 'action') ? value.action : 'premise-reset'
+      if (!isUnlockAction(action)) return 'invalid'
       if (busy) return 'busy'
       if (!pending || pending.owner !== context.panel.id || pending.token !== value.token) return 'stale'
       const { deadline, target, evidence } = pending
@@ -257,12 +248,12 @@ export function registerUnlock(orca: OrcaWorkerApi, input: Inputs) {
         }
         if (!checked || checked.head !== evidence.head || checked.audit !== evidence.audit ||
             checked.metrics.digest !== evidence.metrics.digest || now() >= deadline || !caller(context) || at !== generation) return 'stale'
-        const outcome = await input.run(target, reason).catch((): Outcome => 'unknown')
+        const outcome = await input.run(target, reason, action).catch((): Outcome => 'unknown')
         const after = await input.observe(target).catch(() => null)
         input.refresh()
         if (outcome === 'refused') return 'refused'
         return outcome === 'acknowledged' && after?.head === target.head && after.metrics?.failures === 0 &&
-          unlocked(checked.metrics.rows, after.metrics.rows, target, reason) ? 'done' : 'uncertain'
+          unlocked(checked.metrics.rows, after.metrics.rows, target, reason, action) ? 'done' : 'uncertain'
       } finally {
         busy = false
       }

@@ -1,5 +1,5 @@
 import { element } from './frame.ts'
-import { CIRCUIT_LIMIT, unlockQuotaAvailable, unlockReason } from './protocol.ts'
+import { CIRCUIT_LIMIT, isUnlockAction, unlockQuotaAvailable, unlockReason } from './protocol.ts'
 import type { Slice, Snapshot, UnlockChallenge } from './protocol.ts'
 import { formatUnlockQuota, unlockFailureSummary } from './views/format.ts'
 
@@ -11,6 +11,7 @@ export function unlockConfirmation(
 ) {
   const unlockDialog = document.querySelector<HTMLDialogElement>('#unlock-dialog')!
   const unlockTarget = document.querySelector<HTMLDListElement>('#unlock-target')!
+  const action = document.querySelector<HTMLSelectElement>('#unlock-action')!
   const reason = document.querySelector<HTMLInputElement>('#unlock-reason')!
   const check = document.querySelector<HTMLInputElement>('#unlock-check')!
   const confirm = document.querySelector<HTMLButtonElement>('#unlock-confirm')!
@@ -30,6 +31,7 @@ export function unlockConfirmation(
     requested = null
     if (expires) clearTimeout(expires)
     reason.value = ''
+    action.value = 'premise-reset'
     check.checked = false
     unlockTarget.replaceChildren()
     if (unlockDialog.open) unlockDialog.close()
@@ -93,6 +95,7 @@ export function unlockConfirmation(
     ]) {
       unlockTarget.append(element('dt', label), element('dd', text, label === 'HEAD' ? 'mono' : undefined))
     }
+    action.disabled = false
     reason.disabled = false
     check.disabled = false
     cancel.disabled = false
@@ -116,17 +119,19 @@ export function unlockConfirmation(
   confirm.addEventListener('click', async (event) => {
     if (!event.isTrusted || !challenge || submitting || !check.checked || !eligible(current(), challenge.key)) return
     const decision = unlockReason(reason.value)
-    if (!decision) return
+    const selected = action.value
+    if (!decision || !isUnlockAction(selected)) return
     const { token } = challenge
     submitting = true
     onDialogState?.('submitting')
     reason.value = ''
+    action.disabled = true
     reason.disabled = true
     check.disabled = true
     cancel.disabled = true
     updateConfirmation()
     try {
-      const result = await orca.plugin.request('swarm.unlock.confirm', { token, reason: decision, confirmed: true })
+      const result = await orca.plugin.request('swarm.unlock.confirm', { token, reason: decision, action: selected, confirmed: true })
       status(result === 'done' ? '已核实解除熔断。' : result === 'uncertain' ?
         '已重新核验指标，解锁结果仍未确认。请查看本机审计记录。' :
         result === 'refused' ? 'orca-kit 拒绝解锁，请检查额度和当前证据。' : '解锁条件已变化，确认已失效。')

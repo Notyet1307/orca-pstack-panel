@@ -2909,6 +2909,7 @@ dialog dd {
   overflow-wrap: anywhere;
 }
 
+#unlock-action,
 #unlock-reason {
   width: 100%;
   min-height: 34px;

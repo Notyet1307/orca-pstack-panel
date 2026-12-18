@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -7,6 +8,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
 import { activateWorker } from './worker.ts'
 import { readEvidence } from './evidence.ts'
+import { createApplicabilityReader } from './kit.ts'
 import { attachedMainMembers, normalizedRoster } from './graph-state.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
 import { ignoreReposPath } from './local.ts'
@@ -399,12 +401,31 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       'structworker_review ' + '甲'.repeat(3000)
     ].join('\n')
     const longSubject = '仅有标题的审查交接。'.repeat(30)
+    const bin = join(home, 'ops/orca-pstack-kit/bin')
+    const installed = join(home, '.local/bin')
+    const executable = join(bin, 'orca-kit')
+    await Promise.all([mkdir(bin, { recursive: true }), mkdir(installed, { recursive: true })])
+    await writeFile(executable, 'fixture')
+    await chmod(executable, 0o755)
+    await symlink(executable, join(installed, 'orca-kit'))
+    let applicabilityReads = 0
+    let dirty = false
+    const readApplicability = createApplicabilityReader(home, (_file, args, options, callback) => {
+      applicabilityReads += 1
+      assert.equal(options.cwd, child)
+      const state = dirty ? 'diagnostic_dirty' : 'tree_reused'
+      callback(null, JSON.stringify({
+        applicability: { schema_version: 1, product_head: args[args.indexOf('--head') + 1],
+          verify: state, cross_review: state, ancestor_status: 'remote_unverified' }
+      }), '')
+    })
     let inboxReads = 0
     let inboxAvailable = true
     const worker = await mountWorker({
       default: (api) => {
         stopWorker = activateWorker(api, {
           home, watch: async () => {},
+          readApplicability,
           cli: async (query) => {
             if (query.kind === 'trees') return reply([{ ...cliWorktree(main), displayName: 'main', isMainWorktree: true }, branchTree])
             if (query.kind === 'workers') return {
@@ -513,10 +534,47 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       await symlink(prePath, reportPath)
       assert.deepEqual(await worker.request('swarm.openReport', open, caller), { opened: false })
       await rm(reportPath)
-      await writeFile(reportPath, 'CROSS_REVIEW_VERDICT: FAIL\n')
+      const amendedHead = 'b'.repeat(40)
+      const tree = 'e'.repeat(40)
+      const verify = JSON.stringify({
+        product_head: head, product_tree: tree, verified_at: now, status: 'PASS', generator: 'orca-kit verify',
+        checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }, { name: 'drive', status: 'PASS', exit_code: 0 }]
+      })
+      const bound = { ...JSON.parse(pre), git_tree: tree, tree_sha256: 'd'.repeat(64),
+        verify_receipt_sha256: createHash('sha256').update(verify).digest('hex') }
+      await Promise.all([
+        writeFile(join(gitdir, 'HEAD'), amendedHead),
+        writeFile(prePath, JSON.stringify(bound)),
+        writeFile(join(audit, 'verify-receipt.json'), verify),
+        writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify({
+          ...bound, verified_at: now, tree_unchanged: true, verdict: 'PASS',
+          independent_execution: 'EXECUTED', independent_result: 'PASS'
+        })),
+        writeFile(reportPath, 'IMPLICIT_DECISIONS: bounded\nNOT_COVERED_BY_TESTS: remote\nCROSS_REVIEW_VERDICT: PASS\n')
+      ])
+      const afterAmend = await worker.request('swarm.refresh', undefined, caller)
+      const reused = afterAmend.slices.find(({ key }) => key === slice.key)!
+      assert.equal(reused.verify, 'pass')
+      assert.equal(reused.crossReview, 'pass')
+      assert.equal(reused.reportRef?.anchorHead, head)
+      assert.equal(applicabilityReads, 1)
+      const openReused = { key: slice.key, revision: afterAmend.revision }
+      assert.deepEqual(await worker.request('swarm.openReport', openReused, caller), { opened: true })
+      dirty = true
+      const dirtyView = await worker.request('swarm.refresh', undefined, caller)
+      const dirtySlice = dirtyView.slices.find(({ key }) => key === slice.key)
+      assert.equal(dirtySlice?.verify, 'invalid')
+      assert.equal(dirtySlice?.crossReview, 'invalid')
+      dirty = false
+      const cleanView = await worker.request('swarm.refresh', undefined, caller)
+      const cleanSlice = cleanView.slices.find(({ key }) => key === slice.key)
+      assert.equal(cleanSlice?.verify, 'pass')
+      assert.equal(cleanSlice?.crossReview, 'pass')
+      assert.equal(applicabilityReads, 3)
       await writeFile(join(alpha, 'AGENTS.md'), 'ordinary project')
-      assert.deepEqual(await worker.request('swarm.openReport', open, caller), { opened: false })
-      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: branch.id, path: '.audit/' + reportName }])
+      assert.deepEqual(await worker.request('swarm.openReport', { key: slice.key, revision: cleanView.revision }, caller), { opened: false })
+      assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 2 }, () =>
+        ({ workspaceId: branch.id, path: '.audit/' + reportName })))
     } finally {
       await worker.deactivate()
     }

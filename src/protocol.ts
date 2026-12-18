@@ -26,10 +26,23 @@ export type ReviewRound = {
 }
 export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
 export type VerifySummary = { name: string | null; exitCode: number | null; durationMs: number | null; head: string | null }
-export type IndependentVerification = { kind: 'executed' | 'env-blocked' | 'unknown'; summary: string }
-export type ReportRef = { reviewId: string; head: string }
+export type VerifyCheck = VerifySummary & { status: 'PASS' | 'FAIL' | 'RUNNING' }
+export type IndependentExecution = 'EXECUTED' | 'ENV_BLOCKED' | 'STATIC_ONLY' | 'UNREPORTED'
+export type IndependentResult = 'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'NOT_RUN'
+export type IndependentVerification = {
+  kind: 'executed' | 'env-blocked' | 'unknown'
+  summary: string
+  execution?: IndependentExecution
+  result?: IndependentResult
+}
+export type ReportRef = { reviewId: string; head: string; anchorHead?: string }
 export type EvidenceSummary = {
   verifySummary: VerifySummary | null
+  verifyChecks: VerifyCheck[]
+  verifyReusedFrom: string | null
+  reviewReusedFrom: string | null
+  baselineStatus: 'remote_unverified' | 'base_behind' | 'baseline_stale' | null
+  deliveryGaps: string[]
   implicitDecisions: string[]
   notCovered: string[]
   independentVerification: IndependentVerification | null
@@ -150,6 +163,8 @@ export type PostDetail =
 export type CanvasIntent = { sliceKey?: string | null; taskId?: string | null; tab?: 'progress' | 'board' | 'members' | null; detail?: boolean }
 export type CanvasNavigation = { intent: CanvasIntent; stream: string; project: string; revision: number; expiresAt: number }
 export const CANVAS_INTENT_TTL = 15_000
+export type UnlockAction = 'premise-reset' | 'continue'
+export const isUnlockAction = (value: unknown): value is UnlockAction => value === 'premise-reset' || value === 'continue'
 export type UnlockResult = 'armed' | 'cancelled' | 'stale' | 'busy' | 'invalid' | 'refused' | 'uncertain' | 'done'
 export type UnlockChallenge = { token: string; key: string; project: string; worktree: string; head: string; expiresAt: number }
 
@@ -171,7 +186,7 @@ declare module 'orca' {
     'swarm.post.detail': { input: { revision: number; postId: string }; output: PostDetail }
     'swarm.focus': { input: FocusInput; output: FocusResult }
     'swarm.unlock.prepare': { input: FocusInput; output: UnlockResult }
-    'swarm.unlock.confirm': { input: { token: string; reason: string; confirmed: true }; output: UnlockResult }
+    'swarm.unlock.confirm': { input: { token: string; reason: string; action?: UnlockAction; confirmed: true }; output: UnlockResult }
     'swarm.unlock.cancel': { input: { token: string }; output: UnlockResult }
   }
   interface PluginPanelEvents {
@@ -206,7 +221,8 @@ export function emptySwarm(): SwarmView {
 
 export function emptyEvidence(): EvidenceSummary {
   return {
-    verifySummary: null, implicitDecisions: [], notCovered: [], independentVerification: null,
+    verifySummary: null, verifyChecks: [], verifyReusedFrom: null, reviewReusedFrom: null,
+    baselineStatus: null, deliveryGaps: [], implicitDecisions: [], notCovered: [], independentVerification: null,
     diffScope: null, blockingFindings: [], reportRef: null, reviewMessageId: null
   }
 }

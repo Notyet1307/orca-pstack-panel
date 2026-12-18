@@ -10,7 +10,7 @@ Open `Pstack Swarm` from the right activity bar or open the full-width canvas. I
 
 ## Driving it with Orca
 
-Run `bash scripts/verify.sh` to exercise worker evidence parsing (`src/evidence.test.ts`, `src/worker.test.ts`) and UI state/safety tests (`src/ui.test.ts`). Run `node scripts/verify-drive.mjs` for rendered evidence scenarios, including quota and report visibility, sidebar-to-canvas navigation, and complete handoff text.
+Run `bash scripts/verify.sh` to exercise worker evidence parsing (`src/evidence.test.ts`, `src/worker.test.ts`) and UI state/safety tests (`src/ui.test.ts`). Run `node scripts/verify-drive.mjs` for rendered evidence scenarios, including same-tree receipt reuse and original report opening, failed and running named checks, independent execution gaps, quota, sidebar-to-canvas navigation, and complete handoff text.
 
 ## Gotchas
 

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
+import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { auditFiles, gitHash, json, readFile } from './local.ts'
+import { auditFiles, canonicalDirectory, gitHash, gitRef, json, readFile } from './local.ts'
+import type { ReadApplicability } from './kit.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { Assessment, BoardPost, Decision, EvidenceSummary, Health, ReportRef, ReviewRound, Snapshot, TimelineEvent, Tier, VerifySummary } from './protocol.ts'
+import type { Assessment, BoardPost, Decision, EvidenceSummary, Health, ReportRef, ReviewRound, Snapshot, TimelineEvent, Tier, VerifyCheck, IndependentExecution, IndependentResult } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 
 export function parseTier(value: unknown): Tier | null {
@@ -185,31 +187,47 @@ function decisionsFrom(text: string, slice: string): Decision[] {
   })
 }
 
-function verification(receipt: Record<string, unknown>, head: string | null): Assessment {
-  if (Object.keys(receipt).length === 0) return 'unknown'
-  if (!gitHash(receipt.product_head)) return 'invalid'
-  if (receipt.product_head !== head) return 'stale'
-  const checks = recordList(receipt.checks)
-  if (receipt.generator !== 'orca-kit verify' || timestamp(receipt.verified_at) === null || !checks.length ||
-      checks.some((check) => !Number.isInteger(check.exit_code) ||
-        (check.exit_code === 0 ? check.status !== 'PASS' : check.status !== 'FAIL'))) return 'invalid'
-  const passed = checks.every((check) => check.exit_code === 0)
-  return passed && receipt.status === 'PASS' ? 'pass' : !passed && receipt.status === 'FAIL' ? 'fail' : 'invalid'
-}
-
 function count(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
-function verifySummary(receipt: Record<string, unknown>): VerifySummary | null {
-  const head = receipt.product_head
-  if (!gitHash(head) || !['pass', 'fail'].includes(verification(receipt, head))) return null
-  const check = recordList(receipt.checks)[0]
-  return {
-    name: redact(check.name, 96) || null,
-    exitCode: typeof check.exit_code === 'number' && Number.isSafeInteger(check.exit_code) ? check.exit_code : null,
-    durationMs: count(check.duration_ms), head: head.slice(0, 8)
-  }
+function verifyChecks(receipt: Record<string, unknown>): VerifyCheck[] {
+  return recordList(receipt.checks).flatMap((check) => {
+    const { status, exit_code } = check
+    if (status === 'RUNNING' ? exit_code !== null
+      : !Number.isSafeInteger(exit_code) || status !== (exit_code === 0 ? 'PASS' : 'FAIL')) return []
+    if (status !== 'PASS' && status !== 'FAIL' && status !== 'RUNNING') return []
+    const head = check.product_head ?? receipt.product_head
+    return [{
+      name: redact(check.name, 96) || null, status, exitCode: typeof exit_code === 'number' ? exit_code : null,
+      durationMs: count(check.duration_ms), head: gitHash(head) ? head.slice(0, 8) : null
+    }]
+  })
+}
+
+function diagnostic(row: Record<string, unknown>) {
+  return row.diagnostic_only === true || row.allow_dirty === true
+}
+
+function receiptBinding(
+  row: Record<string, unknown>, recordedHead: unknown, tree: unknown, head: string | null,
+  state: unknown, ancestor: unknown
+): Assessment {
+  if (!Object.keys(row).length) return 'unknown'
+  if (diagnostic(row) || state === 'diagnostic_dirty' || !gitHash(recordedHead)) return 'invalid'
+  if (ancestor === 'base_behind' || state === 'baseline_stale' || state === 'head_mismatch') return 'stale'
+  if (state === 'pending_unverified' || (ancestor === 'unverifiable' && gitHash(tree))) return 'pending'
+  if (recordedHead === head || state === 'tree_reused') return 'pass'
+  return state === undefined && gitHash(tree) ? 'pending' : 'stale'
+}
+
+function verification(receipt: Record<string, unknown>, checks: VerifyCheck[], binding: Assessment): Assessment {
+  if (binding !== 'pass') return binding
+  if (receipt.generator !== 'orca-kit verify' || timestamp(receipt.verified_at) === null || !checks.length ||
+      !Array.isArray(receipt.checks) || checks.length !== receipt.checks.length) return 'invalid'
+  if (checks.some((check) => check.status === 'FAIL')) return 'fail'
+  if (checks.some((check) => check.status === 'RUNNING')) return 'pending'
+  return receipt.status === 'PASS' ? 'pass' : 'invalid'
 }
 
 function* reportLines(text: string) {
@@ -313,10 +331,11 @@ function boundPre(root: string, name: string, pre: Record<string, unknown>) {
 }
 
 export async function boundReportPath(root: string, ref: ReportRef): Promise<string | null> {
-  if (!gitHash(ref.head) || !reviewId(ref.reviewId)) return null
-  const name = 'cross-review-pre-' + ref.head.slice(0, 12) + '-' + ref.reviewId + '.json'
+  const anchor = ref.anchorHead ?? ref.head
+  if (!gitHash(ref.head) || !gitHash(anchor) || !reviewId(ref.reviewId)) return null
+  const name = 'cross-review-pre-' + anchor.slice(0, 12) + '-' + ref.reviewId + '.json'
   const pre = boundPre(root, name, json((await readFile(root, join(root, '.audit', name)))?.text))
-  if (pre?.head !== ref.head || !await readFile(root, pre.path)) return null
+  if (pre?.head !== anchor || !await readFile(root, pre.path)) return null
   return pre.relativePath
 }
 
@@ -345,27 +364,60 @@ function reviewExcerpts(receipt: Record<string, unknown>, metric: Record<string,
     const files = count(source.prod_files)
     return added === null || files === null ? null : { added, files }
   }
+  const legacy = field('independent_verification', independentVerification)
+  let independent = legacy
+  if (Object.hasOwn(receipt, 'independent_execution') || Object.hasOwn(receipt, 'independent_result')) {
+    const execution = receipt.independent_execution as IndependentExecution
+    const result = receipt.independent_result as IndependentResult
+    independent = {
+      kind: execution === 'EXECUTED' ? 'executed' : execution === 'ENV_BLOCKED' ? 'env-blocked' : 'unknown',
+      summary: legacy?.summary ?? '',
+      execution: ['EXECUTED', 'ENV_BLOCKED', 'STATIC_ONLY', 'UNREPORTED'].includes(execution) ? execution : 'UNREPORTED',
+      result: ['PASS', 'FAIL', 'INCONCLUSIVE', 'NOT_RUN'].includes(result) ? result : 'NOT_RUN'
+    }
+  }
   return {
-    implicitDecisions: field('implicit_decisions', auditExcerpts) ?? [],
-    notCovered: field('not_covered_by_tests', auditExcerpts) ?? [],
-    independentVerification: field('independent_verification', independentVerification),
+    implicitDecisions: receipt.tier === 'L3' ? field('implicit_decisions', auditExcerpts) ?? [] : [],
+    notCovered: receipt.tier === 'L3' ? field('not_covered_by_tests', auditExcerpts) ?? [] : [],
+    independentVerification: independent,
     diffScope: measure(metric) ?? measure(receipt) ?? measure(asRecord(receipt.diff_scope))
   }
 }
 
+function deliveryGaps(
+  app: Record<string, unknown>, receipt: Record<string, unknown>,
+  independent: EvidenceSummary['independentVerification'], receiptsPassed: boolean
+) {
+  const gaps: string[] = []
+  if (receipt.explore === true) gaps.push('探索轮次无法交付')
+  const { execution, result = 'NOT_RUN' } = independent ?? {}
+  const missingIndependentPass = execution && (execution !== 'EXECUTED' || result !== 'PASS')
+  if (missingIndependentPass) gaps.push(`独立验证 ${execution} / ${result}`)
+  if (receiptsPassed && Array.isArray(app.delivery_gaps)) {
+    const upstream = app.delivery_gaps.filter((value): value is string => typeof value === 'string' &&
+      !/^(REMOTE_BASE_UNVERIFIED:|BASE_BEHIND:|Missing required (?:cross-review|verification) receipt)/.test(value))
+    for (const gap of upstream.slice(0, 8)) {
+      if (gap.startsWith('EXPLORE_MODE_NOT_DELIVERABLE:')) gaps.push('探索轮次无法交付')
+      else if (/^L[23] delivery requires independent execution/.test(gap)) {
+        if (!missingIndependentPass) gaps.push('交付需有独立验证实跑通过的回执')
+      } else gaps.push(redact(gap, 240))
+    }
+  }
+  return [...new Set(gaps.filter(Boolean))]
+}
+
 function reviewReceipt(
-  receipt: Record<string, unknown>, pre: Record<string, unknown>, head: string | null, verifyDigest: string | null,
-  report: ReturnType<typeof reportSummary> | null
+  receipt: Record<string, unknown>, pre: Record<string, unknown>, verifyDigest: string | null,
+  report: ReturnType<typeof reportSummary> | null, binding: Assessment
 ): Assessment {
-  if (Object.keys(receipt).length === 0) return 'unknown'
-  if (!gitHash(receipt.head)) return 'invalid'
-  if (receipt.head !== head) return 'stale'
-  if (!reviewId(receipt.review_id) || receipt.review_id !== pre.review_id || !report ||
+  if (binding !== 'pass') return binding
+  if (diagnostic(pre) || !reviewId(receipt.review_id) || receipt.review_id !== pre.review_id || !report ||
       receipt.report_path !== pre.report_path || receipt.verdict !== 'PASS' ||
       receipt.tree_unchanged !== true || (timestamp(receipt.verified_at) ?? -1) < (timestamp(pre.created_at) ?? 0) ||
       receipt.author_agent !== pre.author_agent || receipt.reviewer_agent !== pre.reviewer_agent ||
       receipt.author_agent === receipt.reviewer_agent || receipt.tier !== pre.tier ||
       !/^[a-f\d]{64}$/.test(String(receipt.tree_sha256)) || receipt.tree_sha256 !== pre.tree_sha256 ||
+      (receipt.git_tree !== undefined && (!gitHash(receipt.git_tree) || receipt.git_tree !== pre.git_tree)) ||
       receipt.verify_receipt_sha256 !== pre.verify_receipt_sha256 ||
       (receipt.verify_receipt_sha256 != null && receipt.verify_receipt_sha256 !== verifyDigest) ||
       report.verdict !== 'pass' ||
@@ -380,51 +432,148 @@ function preDispatchId(pre: Record<string, unknown>): string | null {
   return typeof id === 'string' && id ? id : null
 }
 
-export async function readEvidence(root: string, slice: string, head: string | null, metrics: Metrics) {
+function fileDigest(file: Awaited<ReturnType<typeof readFile>>) {
+  return file && createHash('sha256').update(file.bytes).digest('hex')
+}
+
+async function activePresent(audit: string, path: string) {
+  return await canonicalDirectory(audit) === audit && await lstat(path).then(() => true, () => false)
+}
+
+type EvidenceOptions = {
+  mainHead: string
+  readApplicability: ReadApplicability
+  signal: AbortSignal
+  gitFingerprint?: string
+  commonGit?: string
+}
+
+function declaredBaselineRefs(common: string | undefined, hints: unknown[]) {
+  if (!common) return []
+  const refs = hints.flatMap((hint) => gitHash(hint) || typeof hint !== 'string'
+    ? [] : hint.startsWith('refs/') ? [hint] : [`refs/heads/${hint}`, `refs/remotes/${hint}`])
+  return [...new Set(refs.filter(gitRef).map((ref) => join(common, ref)))]
+}
+
+export async function readEvidence(root: string, slice: string, head: string | null, metrics: Metrics, options?: EvidenceOptions) {
   const audit = join(root, '.audit')
+  const activePath = join(audit, 'cross-review-active.json')
   const files = await auditFiles(root)
-  const [verifyFile, receiptFile] = await Promise.all([
-    readFile(root, join(audit, 'verify-receipt.json')),
-    readFile(root, join(audit, 'cross-review-receipt.json'))
+  const verifyPath = join(audit, 'verify-receipt.json')
+  const receiptPath = join(audit, 'cross-review-receipt.json')
+  const [verifyFile, receiptFile, initialActive, contextFile] = await Promise.all([
+    readFile(root, verifyPath),
+    readFile(root, receiptPath),
+    readFile(root, activePath),
+    options ? readFile(root, join(audit, 'dispatch-context.json')) : null
   ])
+  let activeFile = initialActive
+  let hasActive = !!activeFile || files.includes('cross-review-active.json') || await activePresent(audit, activePath)
   const verificationReceipt = json(verifyFile?.text)
   const receipt = json(receiptFile?.text)
-  const verify = verifyFile && !Object.keys(verificationReceipt).length ? 'invalid' : verification(verificationReceipt, head)
-  const verifyDigest = verifyFile ? createHash('sha256').update(verifyFile.bytes).digest('hex') : null
+  const verifyDigest = fileDigest(verifyFile)
+  const commonGit = options?.commonGit
+  const baselineRefs = declaredBaselineRefs(commonGit, [
+    json(contextFile?.text).base_branch, verificationReceipt.explicit_base_ref, receipt.explicit_base_ref
+  ])
   const matches = files.filter((name) => /^cross-review-pre-[a-f\d]{12}-[a-f\d]{12}\.json$/.test(name))
-  const rounds = []
-  for (const name of matches) {
-    const round = boundPre(root, name, json((await readFile(root, join(audit, name)))?.text))
-    if (round) rounds.push(round)
+  const preFiles = await Promise.all(matches.map((name) => readFile(root, join(audit, name))))
+  const rounds = matches.flatMap((name, index) => {
+    const round = boundPre(root, name, json(preFiles[index]?.text))
+    return round ? [round] : []
+  }).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  let app: Record<string, unknown> = {}
+  let changed = false
+  if (head && options && (!hasActive || activeFile) && (verifyFile || receiptFile || hasActive)) {
+    const baselineInputs = commonGit ? await Promise.all(baselineRefs.map((path) => readFile(commonGit, path, 4096))) : []
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      options.gitFingerprint, hasActive, matches, [verifyFile, receiptFile, activeFile, contextFile, ...preFiles, ...baselineInputs]
+        .map(fileDigest)
+    ])).digest('hex')
+    const result = await options.readApplicability({
+      root, head, mainHead: options.mainHead, fingerprint, hasVerify: !!verifyFile, hasReview: !!receiptFile
+    }, options.signal).catch(() => null)
+    const [afterVerify, afterReview, afterActive] = await Promise.all([
+      readFile(root, verifyPath), readFile(root, receiptPath), readFile(root, activePath)
+    ])
+    activeFile = afterActive
+    hasActive = !!activeFile || await activePresent(audit, activePath)
+    changed = fileDigest(afterVerify) !== verifyDigest || fileDigest(afterReview) !== fileDigest(receiptFile) ||
+      fileDigest(afterActive) !== fileDigest(initialActive)
+    if (!changed && result?.schema_version === 1 && result.product_head === head) app = result
   }
-  rounds.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  const checks = verifyChecks(verificationReceipt)
+  const ancestor = app.ancestor_status
+  const verifyBinding = receiptBinding(verificationReceipt, verificationReceipt.product_head,
+    verificationReceipt.product_tree, head, app.verify, ancestor)
+  const verify = verifyFile && !Object.keys(verificationReceipt).length ? 'invalid'
+    : changed && verifyBinding === 'pass' ? 'pending' : verification(verificationReceipt, checks, verifyBinding)
+  const verifyReusedFrom = verify === 'pass' && app.verify === 'tree_reused' && gitHash(verificationReceipt.product_head)
+    && verificationReceipt.product_head !== head ? verificationReceipt.product_head.slice(0, 8) : null
   const timeline: TimelineEvent[] = []
   const verifyAt = timestamp(verificationReceipt.verified_at)
   if (verifyAt !== null && head && (verify === 'pass' || verify === 'fail')) {
     timeline.push({ slice, at: verifyAt, kind: verify === 'pass' ? 'verify-pass' : 'verify-fail', head: head.slice(0, 8), round: null })
   }
   const latest = rounds.at(-1)
-  const latestCurrent = latest?.head === head ? latest : null
-  const latestReportFile = latestCurrent ? await readFile(root, latestCurrent.path) : null
+  const active = json(activeFile?.text)
+  const unsettled = ['STARTING', 'RUNNING', 'UNKNOWN', 'FINISHED'].includes(String(active.state))
+  const settledStates = ['VERIFIED', 'REJECTED', 'CANCELLED', 'FAILED_START', 'SUPERSEDED']
+  const malformedActive = hasActive && (!reviewId(active.review_id) || !gitHash(active.head) ||
+    typeof active.report_path !== 'string' || (!unsettled && !settledStates.includes(String(active.state))))
+  const activePending = unsettled || (reviewId(receipt.review_id) && !diagnostic(active) &&
+    (active.state === 'REJECTED' || (active.state === 'VERIFIED' && active.review_id !== receipt.review_id)))
+
+  const movedAnchor = gitHash(receipt.verified_via_tree_of) ? receipt.verified_via_tree_of : null
+  const anchor = movedAnchor ?? receipt.head
+  const reviewBinding = receiptBinding(receipt, receipt.head, receipt.git_tree, head, app.cross_review, ancestor)
+  const bound = reviewBinding === 'pass' ? rounds.find((round) => round.id === receipt.review_id && round.head === anchor) : null
+  const newerPre = bound && latest && latest.id !== bound.id && latest.at >= bound.at && !diagnostic(latest.pre) &&
+    !settledStates.includes(String(latest.pre.state))
+  const current = latest?.head === head ? latest : null
+  const activeMatches = current && active.review_id === current.id && active.head === current.head && active.report_path === current.path
+  const latestCurrent = activePending ? (activeMatches ? current : null) : newerPre ? current : bound ?? current
+  const latestReportFile = latestCurrent && !changed && !malformedActive ? await readFile(root, latestCurrent.path) : null
   const report = latestReportFile ? reportSummary(latestReportFile.text) : null
-  let crossReview = reviewReceipt(receipt, latestCurrent?.pre ?? {}, head, verifyDigest, report)
-  if (crossReview === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null) &&
-      (verify !== 'pass' || receipt.verify_receipt_sha256 !== verifyDigest)) crossReview = 'invalid'
-  if (latestCurrent && crossReview === 'unknown') crossReview = report?.verdict === 'fail' ? 'fail' : report?.verdict === 'invalid' ? 'invalid' : 'pending'
-  if (!latestCurrent && latest && crossReview === 'unknown') crossReview = 'stale'
-  if (receiptFile && Object.keys(receipt).length === 0) crossReview = 'invalid'
+  const reportAssessment: Assessment = report?.verdict === 'fail' ? 'fail'
+    : report?.verdict === 'invalid' && (!unsettled || active.state === 'FINISHED') ? 'invalid' : 'pending'
+  const reviewIntegrity = reviewReceipt(receipt, bound?.pre ?? {}, verifyDigest, report, reviewBinding)
+  let receiptAssessment = reviewIntegrity
+  if (receiptAssessment === 'pass' && (verifyFile || receipt.verify_receipt_sha256 != null)) {
+    const signedReuse = movedAnchor && receipt.head === head && verify === 'pending' && verifyBinding === 'pending' &&
+      app.verify === undefined && verificationReceipt.product_tree === receipt.git_tree && gitHash(receipt.git_tree) &&
+      verification(verificationReceipt, checks, 'pass') === 'pass'
+    receiptAssessment = (verify === 'pass' || signedReuse) && receipt.verify_receipt_sha256 === verifyDigest ? 'pass'
+      : verify === 'pending' || verify === 'stale' ? verify : 'invalid'
+  }
+
+  const held = activePending || newerPre || changed
+  const staleBaseline = ancestor === 'base_behind' || app.cross_review === 'baseline_stale'
+  const invalidEvidence = malformedActive || reviewBinding === 'invalid' || (receiptFile && !Object.keys(receipt).length)
+  let crossReview: Assessment
+  if (invalidEvidence) crossReview = 'invalid'
+  else if (staleBaseline && reviewBinding === 'stale') crossReview = 'stale'
+  else if (!receiptFile && latestCurrent && !changed) crossReview = reportAssessment
+  else if (held) crossReview = 'pending'
+  else crossReview = receiptAssessment === 'unknown' && latest ? 'stale' : receiptAssessment
+  const reviewReusedFrom = crossReview === 'pass' && bound && bound.head !== head ? bound.head.slice(0, 8) : null
 
   const roundById = new Map<string, number>()
   const scopedMetrics = metrics.rows.filter((row) => row.repo === root)
-  const latestMetrics = latestCurrent ? scopedMetrics.filter((row) =>
-    row.head === head && row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
-  const settledMetric = latestMetrics.find((row) => row.review_id === latestCurrent?.id && row.status !== 'STARTED')
-  if (crossReview === 'pending' && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
-  const verifiedMetric = latestMetrics.find((row) => row.review_id === receipt.review_id && row.status === 'VERIFIED' &&
+  const latestMetrics = latestCurrent ? scopedMetrics.filter((row) => row.review_id === latestCurrent.id &&
+    (row.head === head || row.head === latestCurrent.head || (latestCurrent === bound && row.head === receipt.head)) &&
+    row.tier === latestCurrent.tier && (timestamp(row.verified_at) ?? -1) >= latestCurrent.at).reverse() : []
+  const settledMetric = latestMetrics.find((row) => row.status !== 'STARTED')
+  if (crossReview === 'pending' && !held && settledMetric?.status === 'REJECTED' && settledMetric.verdict === 'FAIL') crossReview = 'fail'
+  const verifiedMetric = latestMetrics.find((row) => row.status === 'VERIFIED' &&
     row.verdict === 'PASS' && row.tree_unchanged === true)
-  const excerpts = crossReview === 'pass' && latestCurrent?.tier === 'L3' && report
+  const excerpts = reviewIntegrity === 'pass' && (receipt.tier === 'L2' || receipt.tier === 'L3') && bound && report && latestCurrent === bound
     ? reviewExcerpts(receipt, verifiedMetric ?? {}, report)
     : { implicitDecisions: [], notCovered: [], independentVerification: null, diffScope: null }
+  const summary = checks.find((check) => check.status === 'FAIL') ?? checks.find((check) => check.status === 'RUNNING') ?? checks[0]
+  const baselineStatus: EvidenceSummary['baselineStatus'] = ancestor === 'base_behind' ? 'base_behind'
+    : app.verify === 'baseline_stale' || app.cross_review === 'baseline_stale' ? 'baseline_stale'
+    : ancestor === 'remote_unverified' ? 'remote_unverified' : null
   for (const entry of rounds) {
     const round = metrics.state === 'available' ? countFailures(scopedMetrics.filter((row) =>
       row.review_id !== entry.id && (timestamp(row.verified_at) ?? Infinity) <= entry.at), false) + 1 : null
@@ -438,7 +587,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     if (!event.id) continue
     const entry = roundsById.get(event.id)
     const row = metrics.rows[event.index]
-    if (!entry || entry.head !== row.head || row.tier !== entry.tier || event.at < entry.at) continue
+    const verifiedBinding = entry === bound && event.effect === 'pass' && (row.head === head || row.head === receipt.head)
+    if (!entry || (entry.head !== row.head && !verifiedBinding) || row.tier !== entry.tier || event.at < entry.at) continue
     if (event.effect === 'fail' || event.effect === 'pass') {
       settled.set(entry.id, {
         slice, at: event.at, kind: event.effect === 'pass' ? 'review-pass' : 'review-fail',
@@ -449,25 +599,28 @@ export async function readEvidence(root: string, slice: string, head: string | n
   if (latestCurrent && crossReview === 'pass') {
     const at = timestamp(receipt.verified_at)
     if (at !== null && at >= latestCurrent.at) settled.set(latestCurrent.id, {
-      slice, at, kind: 'review-pass', head: latestCurrent.short.slice(0, 8), round: roundById.get(latestCurrent.id) ?? null
+      slice, at, kind: 'review-pass', head: head?.slice(0, 8) ?? null, round: roundById.get(latestCurrent.id) ?? null
     })
   } else if (crossReview === 'invalid' && latestCurrent) {
     settled.delete(latestCurrent.id)
   }
   timeline.push(...settled.values())
-  const latestEvent = events.reduce<ReviewRound | null>((last, event) =>
-    event.effect !== 'reset' && (last?.at ?? -1) <= event.at ? event.details : last, null)
-  let lastRound: ReviewRound | null = latestEvent
-  if (latest && (latestEvent?.at ?? -1) < latest.at) {
+  const activeStart = activePending && !malformedActive && reviewId(active.review_id) && gitHash(active.head)
+    ? { id: active.review_id, head: active.head, at: latestCurrent?.at ?? timestamp(active.started_at) } : null
+  const visibleStart = activeStart ?? latest
+  let lastRound = events.reduce<ReviewRound | null>((last, event) =>
+    event.effect !== 'reset' && (!activeStart || event.id === activeStart.id) &&
+      (last?.at ?? -1) <= event.at ? event.details : last, null)
+  if (visibleStart && (!lastRound || (lastRound.at ?? -1) < (visibleStart.at ?? -1))) {
     lastRound = {
-      round: roundById.get(latest.id) ?? null, head: latest.short.slice(0, 8), status: 'STARTED',
-      verdict: 'PENDING', reasonCode: null, at: latest.at
+      round: roundById.get(visibleStart.id) ?? null, head: visibleStart.head.slice(0, 8), status: 'STARTED',
+      verdict: 'PENDING', reasonCode: null, at: visibleStart.at
     }
   }
   const receiptAt = timestamp(receipt.verified_at)
   if (crossReview === 'pass' && latestCurrent && receiptAt !== null && receiptAt >= (lastRound?.at ?? -1)) {
     lastRound = {
-      round: roundById.get(latestCurrent.id) ?? null, head: latestCurrent.short.slice(0, 8), status: 'VERIFIED',
+      round: roundById.get(latestCurrent.id) ?? null, head: head?.slice(0, 8) ?? null, status: 'VERIFIED',
       verdict: 'PASS', reasonCode: null, at: receiptAt
     }
   }
@@ -480,11 +633,16 @@ export async function readEvidence(root: string, slice: string, head: string | n
   }
   return {
     ...excerpts,
-    verifySummary: verifySummary(verificationReceipt),
+    verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
+    verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus,
+    deliveryGaps: deliveryGaps(app, receipt, excerpts.independentVerification, verify === 'pass' && crossReview === 'pass'),
+    baselineRefs,
     blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
-    reportRef: latestCurrent && latestReportFile ? { reviewId: latestCurrent.id, head: latestCurrent.head } : null,
+    reportRef: head && latestCurrent && latestReportFile && (latestCurrent.head === head || crossReview === 'pass')
+      ? { reviewId: latestCurrent.id, head, ...(latestCurrent.head === head ? {} : { anchorHead: latestCurrent.head }) }
+      : null,
     latestReview: latestCurrent && { at: latestCurrent.at, dispatch: preDispatchId(latestCurrent.pre) },
-    tier: latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
+    tier: latestCurrent?.tier ?? latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     failures: circuitFailures(metrics, root), verify, crossReview, timeline, decisions,
     lastRound, events,
     receiptHead: receipt.verdict === 'PASS' && receipt.tree_unchanged === true && gitHash(receipt.head)

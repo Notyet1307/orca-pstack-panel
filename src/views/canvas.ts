@@ -257,7 +257,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
         const vTone = verifyBadgeTone(slice)
         const pill = renderStatusBadge({ label: ASSESSMENT_LABELS[slice.verify], palette: vTone, tone: vTone })
         dd.append(pill)
-        if (slice.verify === 'stale' && slice.verifyHead) {
+        if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
           dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
         }
       })
@@ -541,6 +541,11 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     verify: slice.verify,
     verifyHead: slice.verifyHead,
     verifySummary: slice.verifySummary,
+    verifyChecks: slice.verifyChecks,
+    verifyReusedFrom: slice.verifyReusedFrom,
+    reviewReusedFrom: slice.reviewReusedFrom,
+    baselineStatus: slice.baselineStatus,
+    deliveryGaps: slice.deliveryGaps,
     vTone,
     crossReview: slice.crossReview,
     receiptHead: slice.receiptHead,

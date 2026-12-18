@@ -37,6 +37,37 @@ const passed = await text('.inspector-evidence-card')
 assert(passed.includes('隐含决策沿用当前工作树归属。') && passed.includes('未覆盖项其他宿主机') &&
   passed.includes('独立验证 · 已执行'), 'structured L3 pass evidence')
 
+const applicabilityCases = [
+  ['reuse', 'PASS', ['同树复用验证 · 11335577', '同树复用终审 · 11335577', '本地基线已核对（远端待联网确认）']],
+  ['delivery-gap', 'PASS', ['交付缺口', 'ENV_BLOCKED / NOT_RUN', '浏览器环境不可用。', '生产改动 · 新增 32 行']],
+  ['multi-failure', 'FAIL', ['退出码 1']],
+  ['multi-running', 'RUNNING', []]
+]
+for (const [scenario, verifyStatus, expected] of applicabilityCases) {
+  await load(scenario)
+  if (scenario === 'delivery-gap') {
+    await page.waitForSelector('.progress-card[data-slice-key="slice-a"]')
+    const ledger = await page.evaluate(() => {
+      const card = document.querySelector('.progress-card[data-slice-key="slice-a"]')
+      return { text: card?.textContent ?? '', tier: card?.dataset.progressTier, tone: card?.dataset.tone }
+    })
+    assert(ledger.tier === 'active' && ledger.tone === 'warn' && ledger.text.includes('ENV_BLOCKED') &&
+      !ledger.text.includes('已验审') && !ledger.text.includes('验审已通过'), 'pre-PR delivery gap stays active and warns')
+    await page.click('.progress-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
+  } else await page.click('[data-action="strip-inspect-evidence"]')
+  await page.waitForSelector('.inspector-evidence-card')
+  const card = await text('.inspector-evidence-card')
+  assert(card.includes('doctor · PASS') && card.includes('drive · ' + verifyStatus) &&
+    expected.every((part) => card.includes(part)), scenario + ' evidence details')
+  if (scenario === 'reuse') {
+    assert(!card.includes('旧 HEAD 曾通过'), 'the original round is applicable after amend')
+    await page.click('.inspector-evidence-actions button:text-is("打开终审报告")')
+    assert(await page.evaluate(() => window.proof.reports === 1), 'the original report opens after amend')
+  } else {
+    assert(!card.includes('证据已齐备') && !card.includes('✓ 已验审'), scenario + ' cannot appear ready')
+  }
+}
+
 await load('long')
 await page.click('[data-action="strip-inspect-evidence"]')
 await page.waitForSelector('[data-action="inspector-back"]')
@@ -83,6 +114,6 @@ for (const [scenario, expected] of scenarios) {
   }
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
-const report = { taskSpaceId: task.spaceId, scenarios: [...scenarios.keys()], evidence, unlock, detailListItems: detail.list }
+const report = { taskSpaceId: task.spaceId, scenarios: [...scenarios.keys()], evidence, unlock, detailListItems: detail.list, applicability: applicabilityCases.map(([name]) => name) }
 await writeFile(OUTPUT + '/evidence-ui.json', JSON.stringify(report, null, 2) + '\n')
-console.log(`Evidence UI passed ${scenarios.size} scenarios`)
+console.log(`Evidence UI passed ${scenarios.size + applicabilityCases.length} scenarios`)
