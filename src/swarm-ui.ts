@@ -5,6 +5,7 @@ import type { SwarmSurfaceId } from './views/surface.ts'
 
 export {
   assessmentTone,
+  BLOCKED_THREAD_NODE_CAP,
   buildBoardThreads,
   buildDispatchGroups,
   buildKeyHandoffPlan,
@@ -20,11 +21,13 @@ export {
   formatRoleEngineChip,
   formatSliceStageSummary,
   hasSliceLiveRunEvidence,
+  HEALTHY_THREAD_NODE_CAP,
   headerStatus,
   isReadOnlyMainSlice,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isUnattachedMainMember,
+  KEY_THREAD_LIMIT,
   memberSortRank,
   memberStatusBadge,
   newestBoard,
@@ -35,6 +38,7 @@ export {
   postMatchesMemberFilter,
   postReference,
   preferNonMainSlice,
+  renderStatusBadge,
   resolveEffectiveTaskState,
   resolveMemberStatePalette,
   resolveOutcomePalette,
@@ -50,6 +54,7 @@ export {
   selectPrimaryProofSlot,
   sliceReviewHistory,
   sliceStatus,
+  StatusBadgeKind,
   taskStateBadge,
   verifyBadgeTone
 } from './views/format.ts'
@@ -73,6 +78,7 @@ export type {
   SliceReviewEntry,
   SliceReviewJudgment,
   SliceReviewJudgmentKind,
+  StatusBadgeOptions,
   TaskStateBadge,
   TaskStateKind
 } from './views/format.ts'

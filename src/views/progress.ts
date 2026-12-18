@@ -6,7 +6,6 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ASSESSMENT_LABELS,
   clipPathLine,
-  createStatusPill,
   describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
@@ -25,6 +24,7 @@ import {
   nextStepSuggestion,
   paletteToSemanticTone,
   postReference,
+  renderStatusBadge,
   resolveEffectiveTaskState,
   resolveReviewBadgePalette,
   resolveRoleChipVariant,
@@ -34,6 +34,7 @@ import {
   selectPrimaryProofSlot,
   sliceStatus,
   statusGlyphForPalette,
+  StatusBadgeKind,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
@@ -616,10 +617,9 @@ function renderProofBar(item: ProgressItem): HTMLElement {
       bar.append(sep)
     }
     if (slot.id === primaryId) {
-      const chip = createStatusPill(slot.text, `proof-chip is-${slot.palette}`, slot.palette)
-      chip.dataset.tone = slot.tone
-      chip.dataset.palette = slot.palette
-      bar.append(chip)
+      bar.append(renderStatusBadge({
+        kind: StatusBadgeKind.proof, label: slot.text, palette: slot.palette, tone: slot.tone
+      }))
     } else {
       bar.append(element('span', slot.text, 'proof-meta'))
     }
@@ -733,9 +733,7 @@ function renderExpandedCard(
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
-  stageBadge.dataset.tone = stageTone
-  stageBadge.dataset.palette = stagePalette
+  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice), palette: stagePalette, tone: stageTone })
   titleRow.append(stageBadge)
 
   const headRight = element('div', undefined, 'progress-head-right')
@@ -881,12 +879,10 @@ function renderCalmPassedRow(
   const right = element('span', undefined, 'progress-row-right')
   if (item.hasCiReady) {
     const ciPalette = verifiedPass ? 'pass' : 'warn'
-    const ciBadge = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `sb-badge is-${ciPalette}`)
-    ciBadge.dataset.palette = ciPalette
+    const ciBadge = renderStatusBadge({ label: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', palette: ciPalette })
     right.append(ciBadge)
   } else if (item.hasPr) {
-    const prBadge = element('span', 'PR', 'sb-badge is-neutral')
-    prBadge.dataset.palette = 'neutral'
+    const prBadge = renderStatusBadge({ label: 'PR', palette: 'neutral' })
     right.append(prBadge)
   }
   const chevron = element('span', undefined, 'chevron')
@@ -909,8 +905,7 @@ function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLEl
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const roBadge = element('span', '只读协调', 'sb-badge is-neutral')
-  roBadge.dataset.palette = 'neutral'
+  const roBadge = renderStatusBadge({ label: '只读协调', palette: 'neutral' })
   titleRow.append(
     element('span', '○', 'status-glyph is-neutral'),
     element('strong', mainSlice.label, 'progress-title'),

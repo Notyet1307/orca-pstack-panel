@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -20,6 +21,7 @@ import type { BoardPost, PostDetail, RosterMember, RunScope, Slice, Snapshot, Sw
 import { swarmView } from './swarm.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
+  BLOCKED_THREAD_NODE_CAP,
   buildBoardThreads,
   buildCausalChain,
   buildDispatchGroups,
@@ -34,6 +36,7 @@ import {
   formatHandleLabel,
   formatOutcome,
   formatSliceStageSummary,
+  HEALTHY_THREAD_NODE_CAP,
   hasSliceLiveRunEvidence,
   headerStatus,
   isReadOnlyMainSlice,
@@ -41,6 +44,7 @@ import {
   isUnattachedMainMember,
   memberSortRank,
   memberStatusBadge,
+  newestBoard,
   nextStepSuggestion,
   paletteToSemanticTone,
   pickKeyHandoffs,
@@ -48,6 +52,7 @@ import {
   postMatchesMemberFilter,
   postReference,
   preferNonMainSlice,
+  renderStatusBadge,
   resolveEffectiveTaskState,
   resolveMemberStatePalette,
   resolveOutcomePalette,
@@ -61,6 +66,7 @@ import {
   reviewBadgeTone,
   sliceReviewHistory,
   sliceStatus,
+  StatusBadgeKind,
   taskStateBadge,
   verifyBadgeTone
 } from './swarm-ui.ts'
@@ -74,6 +80,7 @@ import {
   createGlassButtonGroup,
   enhanceGlassSearchField
 } from './views/glass.ts'
+import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handoffs.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
 
@@ -152,6 +159,71 @@ test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks 
       assert.fail(`Unexpected external URL ${match[0]} in src/${name}`)
     }
   }
+})
+
+function findBypassedBadgeConstructions(filePath: string, sourceText: string) {
+  const legacy = /^(?:createStatusPill|setStatusPillContent)$/
+  const tokens = /\b(?:sb-badge|outcome-pill|proof-chip|member-state|live-pulse-dot|pill-label|createStatusPill|setStatusPillContent)\b/g
+  const declarations = /^export (?:const StatusBadgeKind = \{|type StatusBadgeOptions = \{|function renderStatusBadge\(options: StatusBadgeOptions\): HTMLSpanElement \{)[\s\S]*?^\}|^export type StatusBadgeKind = [^\n]+/gm
+  const allowed = filePath === 'src/views/format.ts' ? [...sourceText.matchAll(declarations)] : []
+  return [...sourceText.matchAll(tokens)]
+    .filter((match) => legacy.test(match[0]) || !allowed.some((range) =>
+      match.index >= range.index && match.index < range.index + range[0].length
+    ))
+    .map((match) => ({ line: sourceText.slice(0, match.index).split('\n').length, token: match[0] }))
+}
+
+test('runtime badges and pulse dots are owned by renderStatusBadge', async () => {
+  const dir = new URL('.', import.meta.url)
+  const entries = (await readdir(dir, { recursive: true })).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
+  const violations = (await Promise.all(entries.map(async (name) => {
+    const filePath = `src/${name}`
+    const source = await readFile(new URL(name, dir), 'utf8')
+    return findBypassedBadgeConstructions(filePath, source)
+      .map(({ line, token }) => `${filePath}:${line} uses ${token}`)
+  }))).flat()
+  assert.deepEqual(violations, [], 'Use renderStatusBadge for each row badge and its pulse dot')
+
+  const planner = await readFile(new URL('views/key-handoffs.ts', dir), 'utf8')
+  assert.doesNotMatch(planner, /\b(?:document|HTMLElement\w*|frame\.ts|renderStatusBadge)\b/,
+    'Keep DOM rendering out of src/views/key-handoffs.ts')
+})
+
+test('badge source guard catches each historical bypass shape', () => {
+  const snippets = [
+    "element('span', label, `sb-badge is-${vTone}`)",
+    "element('span', label, 'proof-chip is-pass mono')",
+    'createStatusPill(text, `sb-badge is-${palette}`, palette)',
+    'state.badgeEl.className = `sb-badge is-${stripBadgePalette}`'
+  ]
+  for (const snippet of snippets) {
+    assert.ok(findBypassedBadgeConstructions('src/views/canvas.ts', snippet).length, snippet)
+    const appended = `export function renderStatusBadge(options: StatusBadgeOptions): HTMLSpanElement {\n  return pill\n}\n${snippet}`
+    assert.ok(findBypassedBadgeConstructions('src/views/format.ts', appended).length, snippet)
+  }
+})
+
+test('badge source guard catches scattered constructions from c1015f1', (t) => {
+  const cwd = new URL('../', import.meta.url)
+  const historicalCommit = 'c1015f1'
+  const probe = spawnSync('git', ['cat-file', '-e', `${historicalCommit}^{commit}`], { cwd, encoding: 'utf8' })
+  if (probe.error) throw probe.error
+  if (probe.status !== 0) {
+    assert.equal(execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd, encoding: 'utf8' }).trim(), 'true',
+      `${historicalCommit} must be available in a full checkout`)
+    t.skip(`${historicalCommit} is absent from this shallow clone`)
+    return
+  }
+
+  let sites = 0
+  for (const name of ['board', 'canvas', 'members', 'progress']) {
+    const filePath = `src/views/${name}.ts`
+    const source = execFileSync('git', ['show', `${historicalCommit}:${filePath}`], { cwd, encoding: 'utf8' })
+    const lines = new Set(findBypassedBadgeConstructions(filePath, source).map(({ line }) => line))
+    assert.ok(lines.size > 0, `renderStatusBadge guard missed ${historicalCommit}:${filePath}`)
+    sites += lines.size
+  }
+  assert.ok(sites >= 30, `renderStatusBadge guard caught only ${sites} historical sites`)
 })
 
 test('CSS font tokens use 5 discrete sizes >= 11px and never style done/neutral states green', async () => {
@@ -860,6 +932,32 @@ async function withStubDocumentAsync<T>(run: (body: StubDomNode) => Promise<T>):
     else Reflect.deleteProperty(globalThis, 'document')
   }
 }
+
+test('renderStatusBadge updates the same badge and ties the pulse to its palette', () => withStubDocument(() => {
+  const badge = renderStatusBadge({
+    kind: StatusBadgeKind.member, label: '执行中', palette: 'active', tone: 'active', memberState: 'working'
+  })
+  const node = badge as unknown as StubDomNode
+  assert.equal(badge.className, 'member-state is-working is-active')
+  assert.deepEqual({ ...badge.dataset }, { palette: 'active', tone: 'active', memberState: 'working' })
+  assert.deepEqual(node.childNodes.map((child) => child.className), ['live-pulse-dot', 'pill-label'])
+  assert.equal(node.childNodes[0]?.attributes['aria-hidden'], 'true')
+  assert.equal(node.childNodes[1]?.textContent, '执行中')
+
+  assert.equal(renderStatusBadge({
+    kind: StatusBadgeKind.proof, label: '已验审', palette: 'pass', mono: true, target: badge
+  }), badge)
+  assert.equal(badge.className, 'proof-chip is-pass mono')
+  assert.deepEqual({ ...badge.dataset }, { palette: 'pass' })
+  assert.equal(node.childNodes.length, 0)
+  assert.equal(badge.textContent, '已验审')
+
+  renderStatusBadge({ label: '复核中', palette: 'active', tone: 'warn', target: badge })
+  assert.equal(badge.className, 'sb-badge is-active')
+  assert.deepEqual(node.childNodes.map((child) => child.className), ['live-pulse-dot', 'pill-label'])
+  renderStatusBadge({ label: '待回复', palette: 'warn', tone: 'active', target: badge })
+  assert.equal(node.childNodes.length, 0)
+}))
 
 function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = {}): SwarmViewContext {
   const content = new StubDomNode('main')
@@ -3175,6 +3273,7 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
 
     const priorRow = nodes.find((n) => n.className.includes('inspector-prior-row') && n.dataset.taskId === 't-1')!
     assert.ok(priorRow, 'prior attempt row must be clickable')
+    assert.equal(walk(priorRow).find((n) => n.className === 'sb-badge is-neutral')?.textContent, '前序失败')
     priorRow.click()
     assert.deepEqual(ctx.boardTaskFilter, { ids: ['t-1'], label: '首次尝试' })
   })
@@ -3809,7 +3908,7 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
   })
 })
 
-test('round-3 review regressions: lossless companion compaction preserves answered Q&A across 5-event, 6-event, and 8-event rescued lifecycles within <=5 nodes without eviction overshoot', () => {
+test('round-3 review regressions: lossless companion compaction preserves answered Q&A across 5-event, 6-event, and 8-event rescued lifecycles within <=5 nodes without eviction overshoot', async (t) => {
   const base = Date.UTC(2026, 11, 17, 15, 0, 0)
   const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
   const qaSlicePreReady = mkSlice({
@@ -3954,6 +4053,41 @@ test('round-3 review regressions: lossless companion compaction preserves answer
     slices: [mainSlice, { ...qaSlicePreReady, stage: 5, review: 4, unlocksUsed: 1 }],
     board: [pDispatch, pQuestion, pReply, pR3Fail, pUnlock, pR4Pass, pDone, pReady]
   }
+
+  function compactFixture(snapshot: Snapshot) {
+    const thread = buildBoardThreads(snapshot, newestBoard(snapshot), roster)[0]
+    assert.ok(thread)
+    return compactKeyThreadStage1(thread, {
+      snapshot,
+      roster,
+      dispatchGroups: buildDispatchGroups(snapshot),
+      effectiveTaskKind: new Map(snapshot.tasks.map((task) =>
+        [task.id, resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind]
+      )),
+      priorTaskIds: new Set(),
+      situationPostId: pickPrimarySituation(snapshot, snapshot.at ?? 0).postId
+    })
+  }
+
+  for (const snapshot of [snap6, snap8]) {
+    await t.test(`Stage 1 keeps every candidate in the ${snapshot.board.length}-event lifecycle`, () => {
+      const stage = compactFixture(snapshot)
+      const attached = [...stage.attachedByHostId.values()].flat()
+      assert.equal(stage.initialCandidateCount, snapshot.board.length)
+      assert.equal(stage.cap, HEALTHY_THREAD_NODE_CAP)
+      assert.ok(stage.keptIds.size <= HEALTHY_THREAD_NODE_CAP)
+      assert.equal(stage.keptIds.size + attached.length, stage.initialCandidateCount)
+      assert.deepEqual(
+        [...stage.keptIds, ...attached.map((post) => post.id)].sort(),
+        snapshot.board.map((post) => post.id).sort()
+      )
+      for (const hostId of stage.attachedByHostId.keys()) assert.ok(stage.keptIds.has(hostId))
+      const evicted = evictKeyThreadStage2(stage)
+      assert.deepEqual(evicted.keptIds, stage.keptIds)
+      assert.deepEqual(evicted.attachedByHostId, stage.attachedByHostId)
+    })
+  }
+
   const plan8 = buildKeyHandoffPlan(snap8)
   assert.equal(plan8.threads.length, 1)
   assert.equal(plan8.threads[0]!.hasSyntheticTrunk, false)
@@ -4010,11 +4144,26 @@ test('round-3 review regressions: lossless companion compaction preserves answer
       outcome: null
     }))
   ]
-  const openOverflowPlan = buildKeyHandoffPlan({
+  const openOverflowSnapshot = {
     ...snap5,
     tasks: [{ ...tasks[0]!, state: 'waiting', completedAt: null }],
     board: openOverflowBoard
+  }
+  await t.test('Stage 2 evicts only enough unmergeable leaves to reach the blocked cap', () => {
+    const stage = compactFixture(openOverflowSnapshot)
+    assert.equal(stage.cap, BLOCKED_THREAD_NODE_CAP)
+    assert.equal(stage.keptIds.size, openOverflowBoard.length)
+    assert.equal(stage.initialCandidateCount, openOverflowBoard.length)
+    assert.equal(stage.attachedByHostId.size, 0)
+    const evicted = evictKeyThreadStage2(stage)
+    assert.equal(evicted.keptIds.size, BLOCKED_THREAD_NODE_CAP)
+    assert.deepEqual(
+      [...evicted.keptIds].sort(),
+      [pDispatch.id, ...openOverflowBoard.slice(3).map((post) => post.id)].sort()
+    )
+    assert.equal(stage.keptIds.size, openOverflowBoard.length)
   })
+  const openOverflowPlan = buildKeyHandoffPlan(openOverflowSnapshot)
   assert.equal(openOverflowPlan.threads[0]!.nodes.length, 12, 'single-victim trimUpToTier must stop at exact cap without overshooting')
 
   const stage1Slice = mkSlice({

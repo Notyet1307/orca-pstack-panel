@@ -8,9 +8,7 @@ import {
   BOARD_KINDS,
   buildBoardThreads,
   buildDispatchGroups,
-  buildKeyHandoffPlan,
   classifyPostKind,
-  createStatusPill,
   describeBoardReviewPost,
   disambiguateMemberLabels,
   formatClock,
@@ -26,6 +24,7 @@ import {
   postMatchesMemberFilter,
   postReference,
   reconcileKeyedChildren,
+  renderStatusBadge,
   resolveEffectiveTaskState,
   resolveOutcomePalette,
   resolvePostActionPill,
@@ -35,6 +34,7 @@ import {
   resolveSliceStagePalette,
   resolveTaskBadgePalette,
   ROLE_CHIP_LABELS,
+  StatusBadgeKind,
   statusGlyphForPalette,
   visibleSlices
 } from './format.ts'
@@ -50,6 +50,7 @@ import type {
 } from './format.ts'
 import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
+import { buildKeyHandoffPlan } from './key-handoffs.ts'
 
 export { buildBoardThreads } from './format.ts'
 export type { BoardThread, BoardThreadDepth, BoardThreadNode } from './format.ts'
@@ -226,9 +227,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
 
     const main = element('div', undefined, 'canvas-situation-main')
     const headRow = element('div', undefined, 'canvas-situation-head')
-    const badgeEl = createStatusPill(bannerBadge.label, `sb-badge is-${bannerBadge.palette}`, bannerBadge.palette)
-    badgeEl.dataset.tone = bannerBadge.tone
-    badgeEl.dataset.palette = bannerBadge.palette
+    const badgeEl = renderStatusBadge(bannerBadge)
     headRow.append(
       element('h2', `筛选派工 · ${filteredTask.title}`, 'canvas-situation-title'),
       badgeEl
@@ -426,10 +425,7 @@ function renderPostContent(
   }
 
   if (pill) {
-    const pillEl = createStatusPill(pill.label, `outcome-pill is-${pill.palette}`, pill.palette)
-    pillEl.dataset.tone = pill.tone
-    pillEl.dataset.palette = pill.palette
-    route.append(pillEl)
+    route.append(renderStatusBadge({ ...pill, kind: StatusBadgeKind.outcome }))
   }
 
   const timeWrap = element('span', undefined, 'post-time muted')
@@ -595,8 +591,7 @@ function renderSyntheticTrunk(snapshot: Snapshot, thread: BoardThread): HTMLElem
   head.append(glyph, element('strong', label, 'board-trunk-title'))
   if (thread.slice) {
     const stageLabel = isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice)
-    const badge = createStatusPill(stageLabel, `sb-badge is-${stagePalette}`, stagePalette)
-    badge.dataset.palette = stagePalette
+    const badge = renderStatusBadge({ label: stageLabel, palette: stagePalette })
     head.append(badge)
   }
   trunk.append(head)
