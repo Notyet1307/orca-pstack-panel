@@ -363,6 +363,7 @@ export function buildCausalChain(
       head: slice.lastRound.head,
       currentHead: slice.head,
       currentAssessment: slice.crossReview,
+      reusedFrom: slice.reviewReusedFrom,
       unlockLimit: slice.unlockLimit
     })
     const isFail = desc.countsForBreaker || slice.lastRound.verdict?.toUpperCase() === 'FAIL'
@@ -560,13 +561,11 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   const bar = element('div', undefined, 'progress-proof-bar mono')
 
   const vTone = verifyBadgeTone(slice)
-  const verifyParts = slice.verifySummary
-    ? [
-        slice.verifySummary.name || '验证',
-        slice.verifySummary.exitCode !== null ? `exit ${slice.verifySummary.exitCode}` : null,
-        ASSESSMENT_LABELS[slice.verify]
-      ].filter(Boolean).join(' · ')
-    : `验证 ${ASSESSMENT_LABELS[slice.verify]}`
+  const checks = slice.verifyChecks.length
+    ? slice.verifyChecks.map(({ name, status }) => `${name ?? '验证'} ${status}`).join(' · ')
+    : slice.verifySummary?.name
+  const verifyParts = [`验证 ${ASSESSMENT_LABELS[slice.verify]}`, checks,
+    slice.verifyReusedFrom ? `同树复用 ${slice.verifyReusedFrom}` : null].filter(Boolean).join(' · ')
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
   const reviewTone = reviewBadgeTone(slice)
   const reviewPalette = resolveReviewBadgePalette(slice)
@@ -578,8 +577,12 @@ function renderProofBar(item: ProgressItem): HTMLElement {
       ? { id: 'head', text: `✓ 已验审:${slice.head ?? 'HEAD'}`, palette: 'pass', tone: 'pass' }
       : { id: 'head', text: `HEAD ${slice.head ?? '未知'}`, palette: 'neutral', tone: 'neutral' },
     { id: 'verify', text: verifyParts, palette: vTone, tone: vTone },
-    { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}`, palette: reviewPalette, tone: reviewTone }
+    { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
+
+  if (slice.deliveryGaps.length) {
+    slots.push({ id: 'gaps', text: `交付缺口 ${clipPathLine(slice.deliveryGaps[0], 80)}`, palette: 'warn', tone: 'warn' })
+  }
 
   if (isCircuit) {
     slots.push({
@@ -868,6 +871,7 @@ function renderCalmPassedRow(
   const name = element('strong', slice.label, 'progress-row-label')
   const statusText = verifiedPass
     ? `· 已验审 ${slice.head ?? ''}`.trim()
+    : slice.deliveryGaps.length ? '· 有交付缺口'
     : item.hasReportedEvidence
       ? (isGoverned ? '· 已交卷（待验审）' : '· 已交卷')
       : item.tier === 'archived'

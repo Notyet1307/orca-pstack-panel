@@ -2,6 +2,8 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
+import { createApplicabilityReader } from './kit.ts'
+import type { ReadApplicability } from './kit.ts'
 import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
 import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, MODELS, readCli, readFile, readHead, readIgnoredProjects, within } from './local.ts'
 import type { ReadCli, WatchTarget } from './local.ts'
@@ -26,6 +28,7 @@ type Sources = {
   home: string
   watch: typeof attachWatchers
   evidence?: typeof readEvidence
+  readApplicability?: ReadApplicability
   unlock?: UnlockRunner
 }
 
@@ -396,6 +399,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (current()) inboxCache.set(id, { at: Date.now(), rows })
           return [id, rows] as const
         }))
+        const mainCheckout = await gitCheckout(mainRoot, mainRoot)
+        const mainHead = mainCheckout ? (await readHead(mainCheckout)).head : null
+        const gitInputs = mainCheckout ? ['packed-refs', 'config', 'refs/remotes/origin/HEAD',
+          'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/remotes/upstream/main']
+          .map((path) => ({ root: mainCheckout.common, path: join(mainCheckout.common, path) })) : []
+        if (sources.readApplicability) targets.push(...gitInputs)
+        const gitFingerprint = sources.readApplicability ? createHmac('sha256', secret)
+          .update(JSON.stringify(await Promise.all(gitInputs.map(async ({ root, path }) =>
+            (await readFile(root, path))?.text ?? null)))).digest('hex') : undefined
         const rows = await Promise.all(list.trees.map(async (tree, index) => {
           const key = opaque(tree.id)
           const root = await canonicalDirectory(tree.path)
@@ -403,7 +415,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const checkout = root ? await gitCheckout(mainRoot, root) : null
           const first = checkout ? await readHead(checkout) : null
           const head = first?.head ?? null
-          const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics) : null
+          const options = !tree.isMainWorktree && root !== mainRoot && mainHead && sources.readApplicability
+            ? { mainHead, gitFingerprint, signal, readApplicability: sources.readApplicability } : undefined
+          const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
           const last = checkout ? await readHead(checkout) : null
           const consistent = head !== null && head === last?.head
           const membersOfTree = orchestration.members.filter((member) => member.workspace === tree.id)
@@ -431,6 +445,11 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
           if (consistent && evidence) {
             slice.verifySummary = evidence.verifySummary
+            slice.verifyChecks = evidence.verifyChecks
+            slice.verifyReusedFrom = evidence.verifyReusedFrom
+            slice.reviewReusedFrom = evidence.reviewReusedFrom
+            slice.baselineStatus = evidence.baselineStatus
+            slice.deliveryGaps = evidence.deliveryGaps
             slice.implicitDecisions = evidence.implicitDecisions
             slice.notCovered = evidence.notCovered
             slice.independentVerification = evidence.independentVerification
@@ -555,6 +574,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }))
         const inbox = new Map((await inboxRead).flatMap(([id, rows]) => rows ? [[id, rows] as const] : []))
         if (!current() || !await checkAdmission()) return
+        if (sources.readApplicability && mainCheckout && (await readHead(mainCheckout)).head !== mainHead) {
+          if (current()) schedule(false)
+          return
+        }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources)
         Object.assign(next, view)
@@ -720,7 +743,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         return { opened: false }
       }
       const path = await boundReportPath(target.root, target.ref)
-      if (!path || !fresh()) return { opened: false }
+      if (!path || (await readHead(checkout)).head !== target.ref.head || !fresh()) return { opened: false }
       return await orca.host.call('editor.open', { workspaceId: target.workspaceId, path }, { signal })
     } catch {
       return { opened: false }
@@ -940,7 +963,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
 let stop: (() => void) | undefined
 
 export default function activate(orca: OrcaWorkerApi) {
-  stop = activateWorker(orca, { cli: readCli, home: HOME, watch: attachWatchers, unlock: createUnlockRunner(HOME) })
+  stop = activateWorker(orca, {
+    cli: readCli, home: HOME, watch: attachWatchers, readApplicability: createApplicabilityReader(HOME),
+    unlock: createUnlockRunner(HOME)
+  })
 }
 
 export function deactivate() {

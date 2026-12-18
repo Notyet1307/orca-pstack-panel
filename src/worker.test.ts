@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -399,12 +400,18 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       'structworker_review ' + '甲'.repeat(3000)
     ].join('\n')
     const longSubject = '仅有标题的审查交接。'.repeat(30)
+    const applicabilityReads: { root: string; head: string; mainHead: string }[] = []
     let inboxReads = 0
     let inboxAvailable = true
     const worker = await mountWorker({
       default: (api) => {
         stopWorker = activateWorker(api, {
           home, watch: async () => {},
+          async readApplicability(request) {
+            applicabilityReads.push({ root: request.root, head: request.head, mainHead: request.mainHead })
+            return { schema_version: 1, product_head: request.head, verify: 'tree_reused',
+              cross_review: 'tree_reused', ancestor_status: 'remote_unverified' }
+          },
           cli: async (query) => {
             if (query.kind === 'trees') return reply([{ ...cliWorktree(main), displayName: 'main', isMainWorktree: true }, branchTree])
             if (query.kind === 'workers') return {
@@ -513,10 +520,36 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       await symlink(prePath, reportPath)
       assert.deepEqual(await worker.request('swarm.openReport', open, caller), { opened: false })
       await rm(reportPath)
-      await writeFile(reportPath, 'CROSS_REVIEW_VERDICT: FAIL\n')
+      const amendedHead = 'b'.repeat(40)
+      const tree = 'e'.repeat(40)
+      const verify = JSON.stringify({
+        product_head: head, product_tree: tree, verified_at: now, status: 'PASS', generator: 'orca-kit verify',
+        checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }, { name: 'drive', status: 'PASS', exit_code: 0 }]
+      })
+      const bound = { ...JSON.parse(pre), git_tree: tree, tree_sha256: 'd'.repeat(64),
+        verify_receipt_sha256: createHash('sha256').update(verify).digest('hex') }
+      await Promise.all([
+        writeFile(join(gitdir, 'HEAD'), amendedHead),
+        writeFile(prePath, JSON.stringify(bound)),
+        writeFile(join(audit, 'verify-receipt.json'), verify),
+        writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify({
+          ...bound, verified_at: now, tree_unchanged: true, verdict: 'PASS',
+          independent_execution: 'EXECUTED', independent_result: 'PASS'
+        })),
+        writeFile(reportPath, 'IMPLICIT_DECISIONS: bounded\nNOT_COVERED_BY_TESTS: remote\nCROSS_REVIEW_VERDICT: PASS\n')
+      ])
+      const afterAmend = await worker.request('swarm.refresh', undefined, caller)
+      const reused = afterAmend.slices.find(({ key }) => key === slice.key)!
+      assert.equal(reused.verify, 'pass')
+      assert.equal(reused.crossReview, 'pass')
+      assert.equal(reused.reportRef?.anchorHead, head)
+      assert.deepEqual(applicabilityReads, [{ root: child, head: amendedHead, mainHead: head }])
+      const openReused = { key: slice.key, revision: afterAmend.revision }
+      assert.deepEqual(await worker.request('swarm.openReport', openReused, caller), { opened: true })
       await writeFile(join(alpha, 'AGENTS.md'), 'ordinary project')
-      assert.deepEqual(await worker.request('swarm.openReport', open, caller), { opened: false })
-      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: branch.id, path: '.audit/' + reportName }])
+      assert.deepEqual(await worker.request('swarm.openReport', openReused, caller), { opened: false })
+      assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 2 }, () =>
+        ({ workspaceId: branch.id, path: '.audit/' + reportName })))
     } finally {
       await worker.deactivate()
     }

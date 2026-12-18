@@ -932,6 +932,7 @@ class StubDomNode {
   replaceChildren(...children: StubDomNode[]) {
     for (const existing of this.childNodes) existing.parentNode = null
     this.childNodes = []
+    this.ownText = ''
     this.append(...children)
   }
 
@@ -4848,4 +4849,38 @@ test('redline invariant (e) ordinary status updates leave unanswered questions, 
       }
     }
   }
+}))
+
+test('a mounted evidence inspector updates the named checks and withdraws readiness when independent execution is missing', () => withStubDocument(() => {
+  const slice: Slice = {
+    ...redlineSlice, tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass', head: 'aaaa2222',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 42 }]
+  }
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }), { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const mounted = new StubDomNode('aside')
+  const inspector = mounted as unknown as HTMLElement
+  renderCanvasInspector(ctx, inspector, null, null)
+  assert.match(mounted.textContent, /证据已齐备/)
+  const gap: Slice = { ...slice,
+    verifyChecks: [...slice.verifyChecks, { name: 'drive', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 60 }],
+    independentVerification: { kind: 'env-blocked', summary: '', execution: 'ENV_BLOCKED', result: 'NOT_RUN' },
+    deliveryGaps: ['独立验证 ENV_BLOCKED / NOT_RUN']
+  }
+  ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [gap] }
+  renderCanvasInspector(ctx, inspector, null, null)
+  assert.match(mounted.textContent, /drive · PASS/)
+  assert.match(mounted.textContent, /交付缺口.*ENV_BLOCKED/)
+  assert.doesNotMatch(mounted.textContent, /证据已齐备/)
+  assert.equal(isSliceVerifiedPass(gap), false)
+  renderProgress(ctx)
+  assert.match(ctx.contentEl.textContent ?? '', /交付缺口/)
+  assert.doesNotMatch(ctx.contentEl.textContent ?? '', /✓ 已验审/)
+  assert.equal(describeReviewState({
+    status: 'VERIFIED', verdict: 'PASS', head: 'bbbb2222', currentHead: slice.head,
+    currentAssessment: 'pass', reusedFrom: 'bbbb2222'
+  }).tone, 'pass')
+  assert.match(describeReviewState({
+    status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+    unlock: { action: 'continue', reason: '核对后继续收敛', unlockNumber: 1, forceHuman: false }
+  }).detail, /继续当前方案.*已用额度 1 \/ 2.*核对后继续收敛/)
 }))

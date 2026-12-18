@@ -108,9 +108,9 @@ test('the only child command uses the verified external checkout, exact argv and
     cb(null, `CROSS_REVIEW_UNLOCKED repo=${root} head=${HEAD} prior_failures=3 unlocks_used=1/2\n`, '')
   })
   assert.equal(await runner.ready(), true)
-  assert.equal(await runner.run(target, REASON), 'acknowledged')
+  assert.equal(await runner.run(target, REASON, 'continue'), 'acknowledged')
   assert.deepEqual(calls, [{
-    file: kit, args: ['review', 'unlock', '--repo', root, '--reason', REASON], argsLength: 6,
+    file: kit, args: ['review', 'unlock', '--repo', root, '--action', 'continue', '--reason', REASON], argsLength: 8,
     env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }, cwd: primary, shell: false
   }])
   assert.equal(await runner.run({ ...target, primary: root }, REASON), 'refused')
@@ -137,6 +137,8 @@ test('one owner receives the nonce and confirm consumes it before any asynchrono
   let calls = 0
   let refresh = 0
   let possible = true
+  let recordedAction = 'premise-reset'
+  const actions: string[] = []
   const guard = registerUnlock(h.api, {
     get: (key, revision) => key === 'card' && revision === 8 ? target : undefined,
     async read() {
@@ -146,11 +148,12 @@ test('one owner receives the nonce and confirm consumes it before any asynchrono
     async observe() {
       return { head: HEAD, metrics: await unlockMetrics(home, metrics, root) }
     },
-    async run(received, reason) {
+    async run(received, reason, action) {
+      actions.push(action)
       calls += 1
       assert.deepEqual(received, target)
       assert.equal(reason, REASON)
-      await appendFile(metrics, JSON.stringify(resetRow(received, reason)) + '\n')
+      await appendFile(metrics, JSON.stringify({ ...resetRow(received, reason), action: recordedAction }) + '\n')
       return 'acknowledged'
     },
     refresh: () => { refresh += 1 },
@@ -201,6 +204,21 @@ test('one owner receives the nonce and confirm consumes it before any asynchrono
     assert.equal(await send(token), 'stale')
     assert.equal(calls, 1)
     assert.equal(refresh, 1)
+    assert.deepEqual(actions, ['premise-reset'])
+    readBlocked = null
+    const confirmAction = (action: string) => h.request('swarm.unlock.confirm', {
+      token: h.challenge().token, reason: REASON, confirmed: true, action
+    })
+    const before = active.rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
+    await writeFile(metrics, before)
+    assert.equal(await prepare(), 'armed')
+    assert.equal(await confirmAction('human-override'), 'invalid')
+    assert.equal(await confirmAction('continue'), 'uncertain')
+    await writeFile(metrics, before)
+    assert.equal(await prepare(), 'armed')
+    recordedAction = 'continue'
+    assert.equal(await confirmAction('continue'), 'done')
+    assert.deepEqual(actions, ['premise-reset', 'continue', 'continue'])
     assert.ok(!JSON.stringify(h.events).includes(REASON))
   } finally { guard.dispose() }
 }))

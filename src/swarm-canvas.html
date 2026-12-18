@@ -49,6 +49,12 @@
     <h2 id="unlock-heading">确认解除熔断</h2>
     <dl id="unlock-target"></dl>
     <p id="unlock-risk">这会重置连续终审失败计数并消耗一次解锁额度。终审仍需重新发起。</p>
+    <label for="unlock-action">解锁动作</label>
+    <select id="unlock-action">
+      <option value="premise-reset">重置前提（默认）</option>
+      <option value="continue">继续当前方案（例外）</option>
+    </select>
+    <p class="meta muted">继续当前方案仅记录有理由的继续收敛例外。已退出的执行会话需另行启动。</p>
     <label for="unlock-reason">解锁理由</label>
     <input id="unlock-reason" type="text" maxlength="512" autocomplete="off" required autofocus>
     <p class="meta muted">至少填写 8 个字符。系统会在本机审计记录中保存理由。</p>

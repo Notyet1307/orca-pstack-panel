@@ -28,7 +28,8 @@ const head = '1e2f3a4b'.repeat(5)
 const base = Date.now() - 54_000
 const postDefaults = {kind:'inbox',truncated:false,reasonCode:null,round:null,sliceKey:null,head:null,tamperKind:null,unlock:null}
 const evidenceDefaults = {
-  verifySummary:null, implicitDecisions:[], notCovered:[], independentVerification:null,
+  verifySummary:null, verifyChecks:[], verifyReusedFrom:null, reviewReusedFrom:null, baselineStatus:null, deliveryGaps:[],
+  implicitDecisions:[], notCovered:[], independentVerification:null,
   diffScope:null, blockingFindings:[], reportRef:null, reviewMessageId:null
 }
 const snapshot = {
@@ -154,6 +155,40 @@ switch (scenario) {
     snapshot.slices = [passed]
     snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
     break
+  case 'reuse':
+  case 'delivery-gap':
+  case 'multi-failure':
+  case 'multi-running': {
+    const failing = scenario === 'multi-failure'
+    const running = scenario === 'multi-running'
+    const gap = scenario === 'delivery-gap'
+    Object.assign(passed, {
+      verify: failing ? 'fail' : running ? 'pending' : 'pass',
+      crossReview: failing || running ? 'pending' : 'pass',
+      verifyChecks: [
+        { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'11335577' },
+        { name:'drive', status:failing ? 'FAIL' : running ? 'RUNNING' : 'PASS',
+          exitCode:failing ? 1 : running ? null : 0, durationMs:running ? null : 61, head:'11335577' }
+      ],
+      verifyReusedFrom: scenario === 'reuse' ? '11335577' : null,
+      reviewReusedFrom: scenario === 'reuse' ? '11335577' : null,
+      baselineStatus: 'remote_unverified',
+      reportRef: { head:'90a43bc1'.repeat(5), anchorHead:'11335577'.repeat(5), reviewId:'aa11bb22cc33' }
+    })
+    if (gap) Object.assign(passed, {
+      tier:'L2',
+      independentVerification:{ kind:'env-blocked', summary:'浏览器环境不可用。', execution:'ENV_BLOCKED', result:'NOT_RUN' },
+      deliveryGaps:['独立验证 ENV_BLOCKED / NOT_RUN']
+    })
+    snapshot.slices = [passed]
+    snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
+    if (scenario === 'reuse') snapshot.board.push({
+      ...postDefaults, id:'p-reused', kind:'review', sliceKey:'slice-a', head:'11335577', round:1,
+      at:base+46_000, type:'VERIFIED', outcome:'PASS', subject:'终审核验通过', body:'终审原轮次',
+      from:'@reviewer', to:'@main', member:'m-rev', recipient:'m-main', taskId:null, dispatchId:null
+    })
+    break
+  }
   case 'failure':
     noAlert()
     Object.assign(failed, {failures:1,unlockable:false})
@@ -317,6 +352,7 @@ window.orca = { plugin: {
     if (name === 'swarm.unlock.confirm' && current === data.token && data.confirmed === true && data.reason === '演示理由已写明验证边界') {
       current = null
       window.proof.submitted += 1
+      window.proof.unlockAction = data.action
       return 'done'
     }
     throw new Error('Unexpected fixture request: ' + name)

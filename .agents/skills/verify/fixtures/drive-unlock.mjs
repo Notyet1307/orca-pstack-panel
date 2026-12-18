@@ -23,11 +23,15 @@ for (const theme of ['light', 'dark']) {
   await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
   await page.click('.inspector-evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
+  await page.selectOption('#unlock-action', 'continue')
   await page.press('#unlock-reason', 'Escape')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
   await page.click('.inspector-evidence-actions .unlock-offer', { label: 'reopen synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
+  assert(await page.evaluate(() => document.querySelector('#unlock-action').value === 'premise-reset'), 'reopen resets action')
+  const action = theme === 'light' ? 'continue' : 'premise-reset'
+  if (action === 'continue') await page.selectOption('#unlock-action', action)
   await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
   assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')
   await page.fill('#unlock-reason', '演示理由已写明验证边界')
@@ -48,6 +52,8 @@ for (const theme of ['light', 'dark']) {
   await page.press('#unlock-confirm', 'Enter')
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.submitted === 1 &&
     document.querySelector('#feedback').textContent.includes('已核实'))
+  assert(await page.evaluate((action) => window.proof.unlockAction === action &&
+    document.querySelector('#unlock-action').value === 'premise-reset', action), 'submits selected action and resets')
   evidence.push({ theme, ...await page.evaluate(() => window.proof), home, dialog })
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})

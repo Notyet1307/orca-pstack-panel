@@ -166,7 +166,7 @@ export async function auditFiles(root: string): Promise<string[]> {
 }
 
 function auditName(name: string) {
-  return /^(?:verify-receipt\.json|cross-review-receipt\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
+  return /^(?:verify-receipt\.json|cross-review-(?:active|receipt)\.json|dispatch-context\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
 }
 
 export async function attachWatchers(targets: WatchTarget[], change: () => void, signal: AbortSignal) {
