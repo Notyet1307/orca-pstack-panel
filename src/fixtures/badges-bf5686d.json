@@ -1,0 +1,55 @@
+{
+  "src/views/format.ts": {
+    "50": "export function setStatusPillContent(pill: HTMLElement, text: string, palette: BadgePalette) {",
+    "52": "    const dot = element('span', undefined, 'live-pulse-dot')",
+    "54": "    const label = element('span', text, 'pill-label')",
+    "61": "export function createStatusPill(text: string, className: string, palette: BadgePalette): HTMLSpanElement {",
+    "63": "  setStatusPillContent(pill, text, palette)"
+  },
+  "src/views/board.ts": {
+    "13": "  createStatusPill,",
+    "229": "    const badgeEl = createStatusPill(bannerBadge.label, `sb-badge is-${bannerBadge.palette}`, bannerBadge.palette)",
+    "429": "    const pillEl = createStatusPill(pill.label, `outcome-pill is-${pill.palette}`, pill.palette)",
+    "598": "    const badge = createStatusPill(stageLabel, `sb-badge is-${stagePalette}`, stagePalette)"
+  },
+  "src/views/canvas.ts": {
+    "10": "  createStatusPill,",
+    "34": "  setStatusPillContent,",
+    "246": "    const stagePill = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)",
+    "260": "        const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)",
+    "272": "        const pill = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)",
+    "391": "        const badgeEl = createStatusPill(group.badge.label, `sb-badge is-${group.badge.palette}`, group.badge.palette)",
+    "419": "      const nextBadgeClass = `sb-badge is-${group.badge.palette}`",
+    "422": "        setStatusPillContent(entry.badgeEl, group.badge.label, group.badge.palette)",
+    "476": "            const priorBadge = element('span', prior.badge.label, `sb-badge is-${prior.palette}`)",
+    "631": "  const stageBadge = createStatusPill(stageSummary, `sb-badge is-${stagePalette}`, stagePalette)",
+    "643": "      const pill = element('span', ASSESSMENT_LABELS[slice.verify], `sb-badge is-${vTone}`)",
+    "651": "      const pill = createStatusPill(judgment.badgeLabel, `sb-badge is-${rPalette}`, rPalette)",
+    "692": "      const roundBadge = createStatusPill(item.desc.label, `sb-badge is-${roundPalette}`, roundPalette)",
+    "820": "    const badgeEl = createStatusPill(pill.text, `sb-badge is-${stripBadgePalette}`, stripBadgePalette)",
+    "845": "  setStatusPillContent(state.badgeEl, pill.text, stripBadgePalette)",
+    "846": "  state.badgeEl.className = `sb-badge is-${stripBadgePalette}`"
+  },
+  "src/views/members.ts": {
+    "10": "  createStatusPill,",
+    "142": "  const statusPill = createStatusPill(",
+    "144": "    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`,",
+    "288": "  const rootStageBadge = createStatusPill(",
+    "290": "    `sb-badge is-${stagePalette}`,",
+    "315": "      const mainStatusPill = createStatusPill(",
+    "317": "        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`,",
+    "344": "        const pill = createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)",
+    "423": "  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)",
+    "497": "          ? element('span', slot.badgeText, 'proof-chip is-pass mono')",
+    "498": "          : createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)",
+    "682": "        const reasonBadge = element('span', reason, 'sb-badge is-warn')"
+  },
+  "src/views/progress.ts": {
+    "9": "  createStatusPill,",
+    "619": "      const chip = createStatusPill(slot.text, `proof-chip is-${slot.palette}`, slot.palette)",
+    "736": "  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)",
+    "884": "    const ciBadge = element('span', verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', `sb-badge is-${ciPalette}`)",
+    "888": "    const prBadge = element('span', 'PR', 'sb-badge is-neutral')",
+    "912": "  const roBadge = element('span', '只读协调', 'sb-badge is-neutral')"
+  }
+}

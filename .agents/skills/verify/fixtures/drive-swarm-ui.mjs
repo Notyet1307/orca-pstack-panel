@@ -1,8 +1,3 @@
-const existing = SPACE === null
-  ? (await listTaskSpaces()).find((s) => s.name === 'Pstack Swarm visual QA')
-  : (await listTaskSpaces()).find((s) => s.id === SPACE)
-const task = !existing ? await taskSpace('Pstack Swarm visual QA') : await taskSpace(existing.id)
-const page = (await task.pages())[0] ?? await task.newPage()
 const { writeFile } = await import('node:fs/promises')
 const assert = (value, message) => { if (!value) throw new Error(message) }
 const report = { taskSpaceId: task.spaceId, checks: [] }
@@ -331,7 +326,7 @@ async function assertFourColorDashedPaletteAudit(label) {
 }
 
 async function auditWarmLightTheme(label, url, width, height, captureName, isSidebar = false) {
-  await page.goto(url)
+  await navigate(url)
   const scale = await setViewport(width, height)
   await page.waitForSelector('.progress-card')
 
@@ -477,7 +472,7 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
 }
 
 for (const theme of ['light', 'dark']) {
-  await page.goto(`${URL}canvas?theme=${theme}`)
+  await navigate(`${URL}canvas?theme=${theme}`)
   const scale1440 = await setViewport(1440, 860)
   await page.waitForSelector('.progress-card')
   await page.waitForSelector('.inspector-task-row')
@@ -1247,7 +1242,7 @@ for (const theme of ['light', 'dark']) {
   await setViewport(700, 860)
   await assertCleanLayout(`canvas-700-${theme}`)
 
-  await page.goto(`${URL}?theme=${theme}`)
+  await navigate(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)
   await page.waitForSelector('.situation-strip')
   await page.waitForSelector('.progress-card')
@@ -1555,4 +1550,4 @@ await auditWarmLightTheme('sidebar-progress-280-light-warm', `${URL}?theme=light
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
-console.log(JSON.stringify(report, null, 2))
+console.log(`Swarm UI passed ${report.checks.length} checks`)

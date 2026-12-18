@@ -1,3 +1,7 @@
+import { randomBytes } from 'node:crypto'
+
+const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
+
 async function entry(name) {
   const result = await Bun.build({ entrypoints: [`src/${name}.ts`], target: 'browser', format: 'esm', write: false })
   if (!result.success) throw new Error(`Build failed for ${name}`)
@@ -9,6 +13,7 @@ async function entry(name) {
 }
 const [panel, canvas] = await Promise.all([entry('panel'), entry('swarm-canvas')])
 const script = String.raw`
+window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
 const themeParam = new URL(location).searchParams.get('theme')
 const isLight = themeParam === 'light' || themeParam === 'light-warm'
 document.documentElement.classList.add(isLight ? 'light' : 'dark')
@@ -318,15 +323,19 @@ window.orca = { plugin: {
   }
 }}
 `
+function fixtureResponse(body, type) {
+  return new Response(body, { headers: { 'content-type': type, 'cache-control': 'no-store' } })
+}
+
 const server = Bun.serve({
   hostname: '127.0.0.1', port: 0,
   fetch(request) {
     const path = new URL(request.url).pathname
-    if (path === '/' || path === '/canvas') return new Response(path === '/' ? panel.html : canvas.html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
-    if (path === '/panel.js' || path === '/swarm-canvas.js') return new Response(path === '/panel.js' ? panel.bundle : canvas.bundle, { headers: { 'content-type': 'text/javascript' } })
-    if (path === '/mock.js') return new Response(script, { headers: { 'content-type': 'text/javascript; charset=utf-8' } })
-    if (path === '/panel.css') return new Response(Bun.file('src/panel.css'))
+    if (path === '/' || path === '/canvas') return fixtureResponse(path === '/' ? panel.html : canvas.html, 'text/html; charset=utf-8')
+    if (path === '/panel.js' || path === '/swarm-canvas.js') return fixtureResponse(path === '/panel.js' ? panel.bundle : canvas.bundle, 'text/javascript')
+    if (path === '/mock.js') return fixtureResponse(script, 'text/javascript; charset=utf-8')
+    if (path === '/panel.css') return fixtureResponse(Bun.file('src/panel.css'), 'text/css; charset=utf-8')
     return new Response(null, { status: 404 })
   }
 })
-console.log(server.url.href)
+console.log(JSON.stringify({ url: server.url.href, nonce }))
