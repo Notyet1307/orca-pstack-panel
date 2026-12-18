@@ -296,11 +296,14 @@ export function buildCausalChain(
         (ev.head === slice.head && head === slice.verifyReusedFrom)
       const status = ev.kind === 'verify-fail' ? 'FAIL' : 'PASS'
       const checks = slice.verifyChecks.filter((check) => check.status === status && matchesHead(check.head))
-      const summaries = checks.length ? checks
-        : slice.verifySummary && matchesHead(slice.verifySummary.head) ? [slice.verifySummary] : []
+      const summary = slice.verifySummary
+      const matchingSummary = summary && matchesHead(summary.head) && summary.exitCode !== null &&
+        (summary.exitCode === 0) === (status === 'PASS')
+      const summaries = checks.length ? checks : matchingSummary ? [summary] : []
       const summaryParts = summaries.map(({ name, exitCode, durationMs }) => [
         name, exitCode !== null ? `退出码 ${exitCode}` : null, durationMs !== null ? `${durationMs}ms` : null
       ].filter(Boolean).join(' · ')).filter(Boolean).join(' / ')
+      const detail = summaryParts || (status === 'FAIL' && ev.head === slice.head ? slice.deliveryGaps[0] : null)
       const isCurrentPass = ev.kind === 'verify-pass' && bothPass && (!ev.head || ev.head === slice.head)
       raw.push({
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
@@ -309,7 +312,7 @@ export function buildCausalChain(
         tone: ev.kind === 'verify-fail' ? 'danger' : isCurrentPass ? 'pass' : 'neutral',
         title: EVENT_LABELS[ev.kind],
         meta: ev.head,
-        detail: summaryParts ? clipPathLine(summaryParts, 110) : null,
+        detail: detail ? clipPathLine(detail, 110) : null,
         blockingExcerpt: null,
         head: ev.head,
         post: null,
@@ -583,8 +586,9 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
 
-  if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
-    slots.push({ id: 'gaps', text: `交付缺口 ${clipPathLine(slice.deliveryGaps[0], 80)}`, palette: 'warn', tone: 'warn' })
+  if ((slice.verify === 'fail' || judgment.kind === 'pass') && slice.deliveryGaps.length) {
+    slots.push({ id: 'gaps', text: `交付缺口 ${slice.deliveryGaps.slice(0, 3).map((gap) => clipPathLine(gap, 80)).join(' · ')}`,
+      palette: 'warn', tone: 'warn' })
   }
 
   if (isCircuit) {
@@ -622,13 +626,13 @@ function renderProofBar(item: ProgressItem): HTMLElement {
       sep.setAttribute('aria-hidden', 'true')
       bar.append(sep)
     }
-    if (slot.id === primaryId) {
-      bar.append(renderStatusBadge({
+    const label = slot.id === primaryId
+      ? renderStatusBadge({
         kind: StatusBadgeKind.proof, label: slot.text, palette: slot.palette, tone: slot.tone
-      }))
-    } else {
-      bar.append(element('span', slot.text, 'proof-meta'))
-    }
+      })
+      : element('span', slot.text, 'proof-meta')
+    if (slot.id === 'gaps') label.title = slice.deliveryGaps.join('\n')
+    bar.append(label)
   })
 
   return bar

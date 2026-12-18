@@ -68,6 +68,30 @@ for (const [scenario, verifyStatus, expected] of applicabilityCases) {
   }
 }
 
+const checkGapCases = [
+  ['check-missing', '缺失检查 · drive'],
+  ['check-stale', '过期检查 · drive'],
+  ['check-pr-gap', '缺失检查 · drive', 'Asset hash mismatch for [本机路径]']
+]
+for (const [scenario, gap, extra] of checkGapCases) {
+  for (const canvas of [false, true]) {
+    await load(scenario, canvas)
+    const cardSelector = '.progress-card[data-slice-key="slice-a"]'
+    await page.waitForSelector(cardSelector + ' .progress-proof-bar')
+    const proof = await text(cardSelector + ' .progress-proof-bar')
+    assert(proof.includes('验证 未通过 · doctor PASS') && proof.includes(gap) &&
+      (extra === undefined || proof.includes(extra)) && !proof.includes('已验审'), scenario + ' progress proof')
+    await page.click(cardSelector + ' [data-action="progress-inspect-evidence"]')
+    await page.waitForSelector('.inspector-evidence-card')
+    const card = await text('.inspector-evidence-card')
+    assert(card.includes('doctor · PASS · 退出码 0') && card.split(gap).length === 2 &&
+      (extra === undefined || card.includes(extra)) && !card.includes('证据已齐备') &&
+      !card.includes('MISSING_CHECKS=') && !card.includes('STALE_CHECKS=') &&
+      !card.includes('Verification receipt status must be PASS') && !card.includes('cross-review receipt') &&
+      !card.includes('Cross-review receipt'), scenario + ' evidence details')
+  }
+}
+
 await load('long')
 await page.click('[data-action="strip-inspect-evidence"]')
 await page.waitForSelector('[data-action="inspector-back"]')
@@ -114,6 +138,7 @@ for (const [scenario, expected] of scenarios) {
   }
 }
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
-const report = { taskSpaceId: task.spaceId, scenarios: [...scenarios.keys()], evidence, unlock, detailListItems: detail.list, applicability: applicabilityCases.map(([name]) => name) }
+const report = { taskSpaceId: task.spaceId, scenarios: [...scenarios.keys()], evidence, unlock, detailListItems: detail.list,
+  applicability: [...applicabilityCases, ...checkGapCases].map(([name]) => name) }
 await writeFile(OUTPUT + '/evidence-ui.json', JSON.stringify(report, null, 2) + '\n')
-console.log(`Evidence UI passed ${scenarios.size + applicabilityCases.length} scenarios`)
+console.log(`Evidence UI passed ${scenarios.size + report.applicability.length} scenarios`)

@@ -65,7 +65,9 @@ export function createApplicabilityReader(home: string, execute: KitProcess = ex
         const result = json(stdout)
         const applicability = asRecord(result.applicability)
         if (applicability.schema_version !== 1 || applicability.product_head !== head) return resolve(null)
-        resolve({ ...applicability, delivery_gaps: applicability.delivery_gaps ?? result.delivery_gaps })
+        const reviewCheck = asRecord(asRecord(result.checks).cross_review_receipt)
+        resolve({ ...applicability, delivery_gaps: applicability.delivery_gaps ?? result.delivery_gaps,
+          cross_review_errors: reviewCheck.errors })
       })
     })
   }

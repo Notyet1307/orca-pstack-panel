@@ -1641,9 +1641,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       const verifyEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && e.kind === 'verify-fail')
       const body = slice.verify === 'invalid'
         ? `当前 HEAD ${head} 的验证回执格式或字段不一致，需重新验证。`
-        : slice.verifySummary?.name
+        : slice.verifySummary?.name && slice.verifySummary.exitCode
           ? `${slice.verifySummary.name} 未通过，请修复后重新验证。`
-          : `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
+          : slice.deliveryGaps[0] ?? `当前 HEAD ${head} 本地验证未通过，请修复后重新验证。`
       const sourceLine = [
         '本地验证',
         slice.verifyHead ?? head,
