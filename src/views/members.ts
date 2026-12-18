@@ -7,7 +7,6 @@ import {
   ALERT_LABELS,
   ASSESSMENT_LABELS,
   clipPathLine,
-  createStatusPill,
   disambiguateMemberLabels,
   EVENT_LABELS,
   formatDateTime,
@@ -24,6 +23,7 @@ import {
   newestBoard,
   paletteToSemanticTone,
   postReference,
+  renderStatusBadge,
   resolveMemberStatePalette,
   resolveReviewBadgePalette,
   resolveRoleChipVariant,
@@ -33,6 +33,7 @@ import {
   selectPrimaryProofSlot,
   sliceName,
   statusGlyphForPalette,
+  StatusBadgeKind,
   statusGlyphForTone,
   verifyBadgeTone,
   visibleSlices
@@ -139,13 +140,9 @@ function makeMemberRow(
     ctx.dispatch({ type: 'switchTab', tab: 'board' })
   })
 
-  const statusPill = createStatusPill(
-    status.label,
-    `member-state is-${status.tone}${statusPalette !== status.tone ? ` is-${statusPalette}` : ''}`,
-    statusPalette
-  )
-  statusPill.dataset.memberState = status.tone
-  statusPill.dataset.palette = statusPalette
+  const statusPill = renderStatusBadge({
+    kind: StatusBadgeKind.member, label: status.label, palette: statusPalette, memberState: status.tone
+  })
 
   const roleVariant = resolveRoleChipVariant(member.role, member)
   const roleChip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}`)
@@ -285,12 +282,9 @@ function renderMainRootCard(
   const head = element('div', undefined, 'worktree-card-head')
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
-  const rootStageBadge = createStatusPill(
-    mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调',
-    `sb-badge is-${stagePalette}`,
-    stagePalette
-  )
-  rootStageBadge.dataset.palette = stagePalette
+  const rootStageBadge = renderStatusBadge({
+    label: mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', palette: stagePalette
+  })
   titleRow.append(
     element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
     element('strong', mainSlice ? `${mainSlice.label} 主控` : 'main 主控', 'worktree-title'),
@@ -312,13 +306,9 @@ function renderMainRootCard(
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
       const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
       mainRoleChip.dataset.roleVariant = mainRoleVariant
-      const mainStatusPill = createStatusPill(
-        status.label,
-        `member-state is-${status.tone}${mainStatePalette !== status.tone ? ` is-${mainStatePalette}` : ''}`,
-        mainStatePalette
-      )
-      mainStatusPill.dataset.memberState = status.tone
-      mainStatusPill.dataset.palette = mainStatePalette
+      const mainStatusPill = renderStatusBadge({
+        kind: StatusBadgeKind.member, label: status.label, palette: mainStatePalette, memberState: status.tone
+      })
       metaRow.append(
         mainRoleChip,
         document.createTextNode(' · '),
@@ -341,9 +331,7 @@ function renderMainRootCard(
       if (idx > 0) metaRow.append(document.createTextNode(' · '))
       if (slot.id === primaryId) {
         metaRow.append(document.createTextNode(slot.prefix))
-        const pill = createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
-        pill.dataset.palette = slot.palette
-        metaRow.append(pill)
+        metaRow.append(renderStatusBadge({ label: slot.badgeText, palette: slot.palette }))
       } else {
         metaRow.append(document.createTextNode(slot.plainText))
       }
@@ -420,8 +408,7 @@ function renderWorktreeCard(
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = createStatusPill(formatSliceStageSummary(slice), `sb-badge is-${stagePalette}`, stagePalette)
-  stageBadge.dataset.palette = stagePalette
+  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice), palette: stagePalette })
   titleRow.append(stageBadge)
 
   const metaRow = element('div', undefined, 'worktree-meta-row')
@@ -493,11 +480,12 @@ function renderWorktreeCard(
       if (idx > 0) metaRow.append(document.createTextNode(' · '))
       if (slot.id === primaryId) {
         if (slot.prefix) metaRow.append(document.createTextNode(slot.prefix))
-        const pill = slot.isPassChip
-          ? element('span', slot.badgeText, 'proof-chip is-pass mono')
-          : createStatusPill(slot.badgeText, `sb-badge is-${slot.palette}`, slot.palette)
-        pill.dataset.palette = slot.palette
-        metaRow.append(pill)
+        metaRow.append(renderStatusBadge({
+          kind: slot.isPassChip ? StatusBadgeKind.proof : StatusBadgeKind.standard,
+          label: slot.badgeText,
+          palette: slot.palette,
+          mono: slot.isPassChip
+        }))
       } else if (slot.id === 'head') {
         metaRow.append(element('span', slot.plainText, slot.isMono ? 'mono' : 'muted'))
       } else {
@@ -679,8 +667,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
       for (const item of ctx.snapshot.externalAlerts) {
         const li = element('li', undefined, 'external-alert-row')
         const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
-        const reasonBadge = element('span', reason, 'sb-badge is-warn')
-        reasonBadge.dataset.palette = 'warn'
+        const reasonBadge = renderStatusBadge({ label: reason, palette: 'warn' })
         li.append(
           element('strong', item.label),
           element('span', ALERT_LABELS[item.kind], 'muted'),
