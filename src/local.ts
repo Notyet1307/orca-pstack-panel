@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { constants, watch } from 'node:fs'
-import { lstat, open, readdir, realpath } from 'node:fs/promises'
+import { lstat, open, opendir, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { asRecord } from './protocol.ts'
@@ -186,7 +186,38 @@ export async function readDispatchContext(root: string) {
   }
 }
 
-export type WatchTarget = { root: string; path: string; audit?: true }
+export type WatchTarget = { root: string; path: string; audit?: true; verifyRuns?: true }
+
+export const WATCH_PR_RECEIPT = 'watch-pr-receipt.json'
+export const VERIFY_RUNS = 'verify-runs'
+
+export function isCheckName(name: unknown): name is string {
+  return typeof name === 'string' && /^[a-z0-9][a-z0-9_.-]{0,127}$/.test(name)
+}
+
+function verifyRunName(name: string) {
+  return name.endsWith('.json') && isCheckName(name.slice(0, -5))
+}
+
+export async function readVerifyRuns(root: string) {
+  const directory = join(root, '.audit', VERIFY_RUNS)
+  const names: string[] = []
+  try {
+    if (await canonicalDirectory(directory) !== directory) return []
+    let scanned = 0
+    for await (const entry of await opendir(directory)) {
+      if (entry.isFile() && verifyRunName(entry.name)) names.push(entry.name)
+      if (++scanned === 128) break
+    }
+  } catch {
+    return []
+  }
+  const files = await Promise.all(names.sort().map((name) => readFile(root, join(directory, name), 32 * 1024)))
+  return files.flatMap((file, index) => {
+    const run = json(file?.text)
+    return run.name === names[index].slice(0, -5) && run.status === 'RUNNING' && run.exit_code === null ? [run] : []
+  })
+}
 
 export async function auditFiles(root: string): Promise<string[]> {
   const audit = join(root, '.audit')
@@ -201,21 +232,24 @@ export async function auditFiles(root: string): Promise<string[]> {
 }
 
 function auditName(name: string) {
-  return /^(?:verify-receipt\.json|cross-review-(?:active|receipt)\.json|dispatch-context\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
+  return name === WATCH_PR_RECEIPT ||
+    /^(?:verify-receipt\.json|cross-review-(?:active|receipt)\.json|dispatch-context\.json|cross-review-pre-.*\.json|cross-review-report-.*\.md|[^/]+\.tsv)$/.test(name)
 }
 
 export async function attachWatchers(targets: WatchTarget[], change: () => void, signal: AbortSignal) {
   const directories = new Map<string, Set<string>>()
-  for (const { root, path, audit } of targets) {
+  const runsDirectories = new Set<string>()
+  for (const { root, path, audit, verifyRuns } of targets) {
     if (signal.aborted) return
     if (!within(root, path)) continue
-    let directory = audit ? path : dirname(path)
-    let name = audit ? '' : basename(path)
+    let directory = audit || verifyRuns ? path : dirname(path)
+    let name = audit || verifyRuns ? '' : basename(path)
     while (within(root, directory)) {
       if (await canonicalDirectory(directory) === directory) {
         const names = directories.get(directory) ?? new Set<string>()
         names.add(name)
         directories.set(directory, names)
+        if (verifyRuns && directory === path) runsDirectories.add(directory)
         break
       }
       name = basename(directory)
@@ -229,7 +263,8 @@ export async function attachWatchers(targets: WatchTarget[], change: () => void,
     try {
       const watcher = watch(directory, { signal, persistent: false }, (event, filename) => {
         if (!filename || names.has(filename) || filename === basename(directory) ||
-            (names.has('') && (auditName(filename) || event === 'rename'))) change()
+            (names.has('') && (event === 'rename' ||
+              (runsDirectories.has(directory) ? verifyRunName(filename) : auditName(filename))))) change()
       })
       watcher.on('error', change)
     } catch {

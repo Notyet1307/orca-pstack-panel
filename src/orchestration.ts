@@ -28,7 +28,7 @@ export type RunObservation = {
   tasks: Record<string, unknown>[]
   members: MemberObservation[]
   taskWorkspaces: Set<string>
-  waitingGate1: Set<string>
+  waitingGate1: { workspace: string; task: string; explicitL3: boolean }[]
   exclusive: boolean
 }
 
@@ -207,14 +207,18 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     }
     if (!metadata || gates?.runId !== id || !Array.isArray(gates.gates) ||
         taskPage?.runId !== id || !Array.isArray(taskPage.tasks)) incomplete = true
-    const waitingGate1 = new Set<string>()
+    const waitingGate1: RunObservation['waitingGate1'] = []
     for (const gate of gates?.runId === id ? recordList(gates.gates) : []) {
       const question = typeof gate.question === 'string' ? gate.question.trim() : ''
-      if (!['pending', 'open'].includes(String(gate.status)) || !titles.has(gate.task_id) ||
+      const task = tasks.find(({ id }) => id === gate.task_id)
+      if (!['pending', 'open'].includes(String(gate.status)) || typeof gate.task_id !== 'string' || !task ||
+          (gate.run_id != null && gate.run_id !== id) ||
           !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
       const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
-      for (const workspace of workspaces.size === 1 ? workspaces : []) {
-        waitingGate1.add(`${workspace}\u0000${/\bL3\b/.test(question) ? 'L3' : 'unknown'}`)
+      const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
+      if (taskWorkspace) workspaces.add(taskWorkspace)
+      if (workspaces.size === 1) for (const workspace of workspaces) {
+        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /^\[L3\]/i.test(question) })
       }
     }
     return {
@@ -239,8 +243,64 @@ export function configuredReviewer(text: string) {
   return safeModel(line?.match(/--model\s+([\w./-]+)\s+on L3/)?.[1])
 }
 
-export function readyPr(comment: unknown, linked: unknown): number | null {
-  if (typeof comment !== 'string' || typeof linked !== 'number' || !Number.isSafeInteger(linked) || linked < 1) return null
-  const marker = comment.match(/^\[ready\] [\w.-]+\/[\w.-]+#([1-9]\d*) CI green; awaiting Gate 2$/)
-  return marker && Number(marker[1]) === linked ? linked : null
+function parsePrRef(value: unknown) {
+  if (typeof value !== 'string') return null
+  const ref = /^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?|([\w.-]+\/[\w.-]+)#([1-9]\d*))$/i.exec(value.trim())
+  if (!ref) return null
+  const number = Number(ref[2] ?? ref[4])
+  return Number.isSafeInteger(number) ? { repo: (ref[1] ?? ref[3]).toLowerCase(), number } : null
+}
+
+export function githubRepository(projectId: string, config: string): string | null {
+  const project = /^github:([\w.-]+\/[\w.-]+)$/i.exec(projectId)
+  if (project) return project[1].toLowerCase()
+  const remotes = new Map<string, Set<string>>()
+  let name = ''
+  for (const line of config.split('\n')) {
+    if (/^\s*\[/.test(line)) name = /^\s*\[remote\s+"([^"]+)"\s*\]/i.exec(line)?.[1] ?? ''
+    const url = name && /^\s*url\s*=\s*"?((?:https?:\/\/|ssh:\/\/)(?:git@)?github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)\/?(?:["\s]|$)/i.exec(line)
+    if (url) {
+      const repos = remotes.get(name) ?? new Set<string>()
+      repos.add(url[2].replace(/\.git$/i, '').toLowerCase())
+      remotes.set(name, repos)
+    }
+  }
+  const repositories = remotes.get('origin') ?? new Set([...remotes.values()].flatMap((repos) => [...repos]))
+  return repositories.size === 1 ? repositories.values().next().value ?? null : null
+}
+
+function matchesPr(value: unknown, linked: number, repo: string | null) {
+  const ref = parsePrRef(value)
+  return !!ref && ref.number === linked && (!repo || ref.repo === repo)
+}
+
+export function readyPr(comment: unknown, linked: number, repo: string | null): boolean {
+  const marker = typeof comment === 'string' && /^\[ready\] (\S+) CI green; awaiting Gate 2$/.exec(comment)
+  return !!marker && matchesPr(marker[1], linked, repo)
+}
+
+export function watchPrReadiness(
+  receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string
+): { ready: boolean; mergeRestriction: string | null } {
+  const pending = { ready: false, mergeRestriction: null }
+  const ready = { ...pending, ready: true }
+  const fromComment = (repository: string | null) => readyPr(comment, linked, repository) ? ready : pending
+  if (!receipt) return fromComment(repo)
+  const { generation, pr_ref, head_sha, status } = receipt
+  const ref = parsePrRef(pr_ref)
+  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1 ||
+      !ref || ref.number !== linked || (repo && ref.repo !== repo) || (head_sha != null && head_sha !== head) ||
+      [receipt.reason, status, receipt.pr_state, receipt.state].some((value) =>
+        typeof value === 'string' && /^(?:pr_)?(?:closed|merged)$/i.test(value))) return pending
+  if (status === 'armed') return fromComment(ref.repo)
+  if (status !== 'already_settled' || head_sha !== head || receipt.ci_settled !== true ||
+      receipt.required_checks_passed !== true) return pending
+
+  const mergeState = safeLabel(receipt.merge_state_status, '')
+  const reviewPending = receipt.review_requirements_satisfied === false
+  if (receipt.merge_ready === false || reviewPending || (mergeState && mergeState !== 'CLEAN')) {
+    const reasons = [mergeState === 'CLEAN' ? '' : mergeState, reviewPending ? '需评审' : ''].filter(Boolean)
+    return { ready: false, mergeRestriction: reasons.join(' · ') || '待复核合并条件' }
+  }
+  return receipt.merge_ready === true ? ready : pending
 }

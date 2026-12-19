@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
-import { projectWorkspace, readOrchestration } from './orchestration.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readyPr } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 
@@ -14,6 +14,17 @@ const deleted = '/Users/example/project-old'
 const other = '/Users/example/project-other'
 const main = `${project}::${current}`
 const removed = `${project}::${deleted}`
+
+test('ready comments verify normalized GitHub repository and PR identities', () => {
+  const config = '[remote "origin"]\n  url = git@github.com:Demo/Panel.git\n' +
+    '[remote "upstream"]\n  url = https://github.com/Other/Panel.git\n'
+  const repo = githubRepository('local-project', config)
+  assert.equal(repo, 'demo/panel')
+  assert.equal(githubRepository('github:Acme/Panel', config), 'acme/panel')
+  assert.equal(readyPr('[ready] https://github.com/DEMO/Panel/pull/30 CI green; awaiting Gate 2', 30, repo), true)
+  assert.equal(readyPr('[ready] Other/Panel#30 CI green; awaiting Gate 2', 30, repo), false)
+  assert.equal(readyPr('[ready] https://github.com.evil/Demo/Panel/pull/30 CI green; awaiting Gate 2', 30, repo), false)
+})
 const foreign = `${project}-foreign::${other}`
 const run = 'run_shared'
 const history = 'run_deleted'
@@ -65,7 +76,7 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   const data = await readOrchestration(cli, project, signal)
   assert.equal(data.state, 'available')
   assert.deepEqual(calls.filter(({ kind }) => kind === 'workers'), [{ kind: 'workers' }, { kind: 'workers', cursor: 'next-fixture' }])
-  assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [`${main}\u0000L3`])
+  assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [{ workspace: main, task: 'task_active', explicitL3: true }])
   assert.deepEqual(data.runs.map(({ id }) => id), [run, history])
   assert.ok(calls.every((call) => !('id' in call) || call.id !== 'run_unrelated'))
   assert.equal(projectWorkspace(project, main, foreign), null)
@@ -230,7 +241,7 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
   const data = {
     state: 'available' as const, members: [member], runCount: 1, runs: [{
       id: run, goal: null, at: null, coordinator: null, foreignHandles: new Set<string>(), members: [member], exclusive: true,
-      waitingGate1: new Set<string>(), taskWorkspaces: new Set<string>(),
+      waitingGate1: [], taskWorkspaces: new Set<string>(),
       tasks: [{ id: 'task_active', created_at: sqliteStart, completed_at: new Date(end).toISOString() }]
     }]
   }

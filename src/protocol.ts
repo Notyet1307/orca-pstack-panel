@@ -20,9 +20,15 @@ export type Role = 'main' | 'implementer' | 'reviewer' | 'watch-pr' | 'member'
 export type EventKind = 'commit' | 'verify-pass' | 'verify-fail' | 'review-start' | 'review-pass' | 'review-fail' | 'pr' | 'ci-ready'
 export type AlertKind = 'gate1' | 'circuit' | 'gate2'
 export type RunScope = 'current' | 'shared' | 'other' | 'project'
+export type ReviewAttribution = {
+  newFindingsCount: number | null
+  priorBlockingResolved: boolean | number | null
+  premiseSuspect: string | null
+}
 export type ReviewRound = {
   round: number | null; head: string | null; status: string; verdict: string | null
   reasonCode: string | null; at: number | null
+  attribution?: ReviewAttribution | null
 }
 export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
 export type VerifySummary = { name: string | null; exitCode: number | null; durationMs: number | null; head: string | null }
@@ -37,6 +43,9 @@ export type IndependentVerification = {
 }
 export type ReportRef = { reviewId: string; head: string; anchorHead?: string }
 export type EvidenceSummary = {
+  explore: boolean
+  reviewRestartRequired: boolean
+  mergeRestriction: string | null
   circuitOpen: boolean
   verifySummary: VerifySummary | null
   verifyChecks: VerifyCheck[]
@@ -115,6 +124,7 @@ export type BoardPost = {
   kind: 'inbox' | 'review' | 'unlock'; truncated: boolean; reasonCode: string | null
   round: number | null; sliceKey: string | null; head: string | null
   tamperKind: string | null; unlock: CircuitReset | null
+  attribution?: ReviewAttribution | null
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -222,6 +232,7 @@ export function emptySwarm(): SwarmView {
 
 export function emptyEvidence(): EvidenceSummary {
   return {
+    explore: false, reviewRestartRequired: false, mergeRestriction: null,
     circuitOpen: false, verifySummary: null, verifyChecks: [], verifyReusedFrom: null, reviewReusedFrom: null,
     baselineStatus: null, deliveryGaps: [], implicitDecisions: [], notCovered: [], independentVerification: null,
     diffScope: null, blockingFindings: [], reportRef: null, reviewMessageId: null

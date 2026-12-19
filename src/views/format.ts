@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, STAGES, taskOutcome } from '../protocol.ts'
-import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -712,6 +712,7 @@ export type ReviewStateInput = {
   stale?: boolean
   tamperKind?: string | null
   unlock?: CircuitReset | null
+  attribution?: ReviewRound['attribution']
   unlockLimit?: number | null
   isLiveOpenRound?: boolean
 }
@@ -750,9 +751,23 @@ function formatUnlockDetail(input: ReviewStateInput, fallback: string): string {
     : unlock.unlockNumber !== null
       ? `已用额度 ${unlock.unlockNumber} / ${limit}`
       : null
-  const action = unlock.action === 'premise-reset' ? '重置前提' : unlock.action === 'continue' ? '继续当前方案' : unlock.action
+  const action = unlock.action ? (UNLOCK_ACTION_LABELS.get(unlock.action) ?? unlock.action) : null
   const parts = [action ? `动作：${action}` : null, quota, unlock.reason ? `理由：${unlock.reason}` : null].filter(Boolean)
   return parts.length ? parts.join(' · ') : fallback
+}
+
+const UNLOCK_ACTION_LABELS = new Map([
+  ['premise-reset', '重置前提'], ['continue', '继续当前方案'], ['split', '拆分范围'],
+  ['escalate-model', '升级模型'], ['human-override', '人工覆盖']
+])
+
+function reviewDetail(detail: string, attribution: ReviewStateInput['attribution']): string {
+  if (!attribution) return detail
+  const { newFindingsCount, priorBlockingResolved, premiseSuspect } = attribution
+  const resolved = typeof priorBlockingResolved === 'number' ? `此前阻塞项已解决 ${priorBlockingResolved} 项`
+    : priorBlockingResolved === true ? '此前阻塞项已解决' : priorBlockingResolved === false ? '此前阻塞项未解决' : null
+  return [detail, newFindingsCount !== null ? `新增发现 ${newFindingsCount}` : null,
+    resolved, premiseSuspect ? `前提冲突：${premiseSuspect}` : null].filter(Boolean).join(' · ')
 }
 
 const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
@@ -808,6 +823,14 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
     code: 'FORMAT_ERROR/MISSING_L3_AUDIT_LINES',
     label: '缺少 L3 审计项',
     detail: () => '终审报告缺少 L3 必填审计项，本轮作废（不计入熔断）',
+    tone: 'warn',
+    countsForBreaker: false,
+    isVoid: true
+  }],
+  ['FORMAT_ERROR/MISSING_EXPLICIT_INDEPENDENT_VERIFICATION', {
+    code: 'FORMAT_ERROR/MISSING_EXPLICIT_INDEPENDENT_VERIFICATION',
+    label: '缺少显式独立验证声明',
+    detail: () => '终审报告缺少显式独立验证声明，本轮作废（不计入熔断），需重新发起终审',
     tone: 'warn',
     countsForBreaker: false,
     isVoid: true
@@ -919,7 +942,7 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
     return {
       code: entry.code,
       label: isLiveStarted ? '终审中' : '终审派发',
-      detail: entry.detail(input),
+      detail: reviewDetail(entry.detail(input), input.attribution),
       tone: isLiveStarted ? 'active' : 'neutral',
       countsForBreaker: false,
       isVoid: false
@@ -936,7 +959,7 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
   return {
     code: entry.code,
     label: isInvalidPass ? '终审回执已失效' : isStalePass ? staleLabel : entry.label,
-    detail: reused ? `同树复用终审 · ${input.reusedFrom}` : entry.detail(input),
+    detail: reviewDetail(reused ? `同树复用终审 · ${input.reusedFrom}` : entry.detail(input), input.attribution),
     tone: isInvalidPass ? 'danger' : isStalePass || isUnverifiedCurrentPass ? 'warn' : entry.tone,
     countsForBreaker: entry.countsForBreaker,
     isVoid: entry.isVoid
@@ -1069,6 +1092,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
         status: lastRound.status,
         verdict: lastRound.verdict,
         reasonCode: lastRound.reasonCode,
+        attribution: lastRound.attribution,
         round: lastRound.round,
         head: lastRound.head,
         currentHead: slice.head,
@@ -1325,7 +1349,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
 }
 
 export function isSliceVerifiedPass(slice: Slice): boolean {
-  return !slice.circuitOpen && !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+  return !slice.explore && !slice.circuitOpen && !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
 }
 
 export function verifyBadgeTone(slice: Slice): SemanticTone {
@@ -1427,6 +1451,7 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
     receiptHead: slice?.receiptHead ?? null,
     tamperKind: post.tamperKind,
     unlock: post.unlock,
+    attribution: post.attribution,
     unlockLimit: slice?.unlockLimit ?? null,
     isLiveOpenRound
   })
@@ -1437,6 +1462,7 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
 
 export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
+  if (slice.explore) return { label: EXPLORE_LABEL, tone: 'idle', done: slice.stage ?? 0, total }
   if (isReadOnlyMainSlice(slice)) {
     return { label: '只读协调', tone: 'idle', done: 0, total }
   }
@@ -1459,6 +1485,7 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (judgment.kind === 'settled-void') {
     return { label: '本轮作废', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
+  if (slice.mergeRestriction) return { label: 'CI 通过 · 合并受限', tone: 'warn', done: 4, total }
   if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
@@ -1473,7 +1500,8 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
     }
     return { label: '待终审', tone: 'idle', done: 3, total }
   }
-  if (slice.stage === 2) return { label: '待验证', tone: 'idle', done: 2, total }
+  if (slice.stage === 2) return slice.verifyChecks.some((check) => check.status === 'RUNNING')
+    ? { label: '验证中', tone: 'active', done: 2, total } : { label: '待验证', tone: 'idle', done: 2, total }
   if (slice.stage === 1) return { label: '进行中', tone: 'active', done: 1, total }
   if (slice.stage === 0) return { label: '待 Gate 1', tone: 'warn', done: 0, total }
   return { label: '空闲', tone: 'idle', done: 0, total }
@@ -1546,7 +1574,7 @@ function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
-    } else if (gate2Alerts.has(slice.key) || slice.stage === 5) {
+    } else if (!slice.explore && !slice.mergeRestriction && (gate2Alerts.has(slice.key) || slice.stage === 5)) {
       out.push({ priority: 6, kind: 'gate2', slice })
     }
   }
@@ -2636,7 +2664,11 @@ export {
 } from './key-handoffs.ts'
 export type { KeyHandoffPlan } from './key-handoffs.ts'
 
+const EXPLORE_LABEL = '探索模式 · 不参与正式交付'
+
 export function nextStepSuggestion(slice: Slice): string {
+  if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
+  if (slice.mergeRestriction) return `CI 检查已通过，但合并前置条件受限（${slice.mergeRestriction}）。请复核 PR 的合并条件。`
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树 main 仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
@@ -2667,12 +2699,15 @@ export function nextStepSuggestion(slice: Slice): string {
     return '修复失败项并在当前 HEAD 重新运行本地验证签发有效验单。'
   }
   if (judgment.kind === 'settled-void') {
-    return '当前终审轮次已作废（不计入熔断），请核对作废原因并基于当前 HEAD 重新发起独立终审。'
+    const detail = slice.lastRound?.verdict === 'MISSING_EXPLICIT_INDEPENDENT_VERIFICATION'
+      ? '终审报告缺少显式独立验证声明，本轮作废（不计入熔断）' : '当前终审轮次已作废（不计入熔断）'
+    return `${detail}，请核对作废原因并基于当前 HEAD 重新发起独立终审。`
   }
   if (slice.baselineStatus === 'base_behind') return '更新到目标基线后重新验证并发起独立终审。'
   if (slice.baselineStatus === 'baseline_stale') return '目标基线已变化，请重新运行验证和独立终审。'
   if (slice.verify === 'stale') return '请在当前 HEAD 重新运行本地验证更新验单。'
   if (slice.verify === 'pending') return '等待验证完成或复核当前 HEAD 的验单适用性。'
+  if (slice.reviewRestartRequired) return '原终审轮次已失效，请按当前授权重新发起独立终审。'
   if (judgment.kind === 'unverified-pass') {
     return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
   }
@@ -2698,6 +2733,9 @@ export function nextStepSuggestion(slice: Slice): string {
       ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
+  if (slice.stage === 4) return slice.baselineStatus === 'remote_unverified'
+    ? 'PR 已关联。远端基线待联网核验，请复核当前提交的 CI 和评审状态。'
+    : 'PR 已关联，请复核当前提交的 CI 和评审状态。'
   if (isSliceVerifiedPass(slice)) {
     return slice.baselineStatus === 'remote_unverified'
       ? '当前 HEAD 验审均已通过。远端基线待联网核验，确认后可推送并创建 PR 或等待 CI 就绪。'
@@ -2829,7 +2867,9 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 }
 
 export function formatSliceStageSummary(slice: Slice): string {
+  if (slice.explore) return EXPLORE_LABEL
   if (isReadOnlyMainSlice(slice)) return '只读协调'
+  if (slice.mergeRestriction) return 'CI 通过 · 合并受限'
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (slice.crossReview === 'pass' && slice.deliveryGaps.length) return '有交付缺口'
   if (isSliceVerifiedPass(slice)) {
@@ -2924,6 +2964,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         receiptHead: slice.receiptHead,
         tamperKind: post.tamperKind,
         unlock: post.unlock,
+        attribution: post.attribution,
         unlockLimit: slice.unlockLimit,
         isLiveOpenRound: post.kind === 'review' && post.type.trim().toUpperCase() === 'STARTED'
           ? isLiveOpenStartedReview(snapshot, slice, post)
@@ -2962,6 +3003,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         status: slice.lastRound.status,
         verdict: slice.lastRound.verdict,
         reasonCode: slice.lastRound.reasonCode,
+        attribution: slice.lastRound.attribution,
         round: slice.lastRound.round,
         head: slice.lastRound.head,
         currentHead: slice.head,

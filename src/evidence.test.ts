@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -62,12 +62,14 @@ test('linked worktree HEAD follows loose, packed and detached refs and rejects f
 
 test('watching the parent notices audit creation and atomic receipt replacement and releases on abort', { concurrency: false }, () => fixture(async (root) => {
   const audit = join(root, '.audit')
+  const runs = join(audit, 'verify-runs')
   const controller = new AbortController()
   try {
     let changes = 0
     const mount = async (directory: string) => {
       const ready = join(directory, '.watch-ready')
-      await attachWatchers([{ root, path: audit }, { root, path: audit, audit: true }, { root, path: ready }],
+      await attachWatchers([{ root, path: audit }, { root, path: audit, audit: true },
+        { root, path: runs, verifyRuns: true }, { root, path: ready }],
         () => { changes += 1 }, controller.signal)
       const start = changes
       for (let i = 0; i < 200 && changes === start; i++) {
@@ -94,6 +96,15 @@ test('watching the parent notices audit creation and atomic receipt replacement 
     await writeFile(join(audit, 'cross-review-active.json'), '{"state":"RUNNING"}')
     for (let i = 0; i < 200 && changes === beforeUpdate; i++) await delay(10)
     assert.ok(changes > beforeUpdate, 'watch did not observe the in-place activity update')
+    await mkdir(runs)
+    for (const path of [join(audit, 'watch-pr-receipt.json'), join(runs, 'drive.json')]) {
+      await writeFile(path, '{}')
+      await mount(path.endsWith('drive.json') ? runs : audit)
+      const beforeWrite = changes
+      await writeFile(path, '{"changed":true}')
+      for (let i = 0; i < 200 && changes === beforeWrite; i++) await delay(10)
+      assert.ok(changes > beforeWrite, 'watch did not observe the in-place evidence update')
+    }
     controller.abort()
     await delay(30)
     const stopped = changes
@@ -901,4 +912,128 @@ test('an active round suppresses older reports while keeping conclusions from it
   assert.deepEqual(next.blockingFindings, [])
   assert.equal(next.lastRound?.status, 'STARTED')
   assert.equal(next.failures, 1)
+}))
+
+test('dispatch policy and inactive rounds retire old reports while preserving review history', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const suffix = `${head.slice(0, 12)}-${review}`
+  const path = join(audit, `cross-review-report-${suffix}.md`)
+  const pre = {
+    review_id: review, head, repo: root, report_path: path, created_at: verifiedAt,
+    author_agent: 'codex', reviewer_agent: 'antigravity', tier: 'L2', policy_revision: 1, issue_ref: '31b'
+  }
+  const context = { tier: 'L2', policy_revision: 1, issue_ref: '#31b' }
+  const setContext = (changes: object) => writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ ...context, ...changes }))
+  const setActive = (state: string) => writeFile(join(audit, 'cross-review-active.json'), JSON.stringify({ ...pre, state }))
+  const setPre = (fields: object = {}) => writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify({ ...pre, ...fields }))
+  const metrics = parseMetrics({ text: '', partial: false })
+  const read = (rows = metrics) => readEvidence(root, 'tree', head, rows)
+  await setPre()
+  await setContext({})
+  await setActive('FINISHED')
+  await writeFile(path, 'CROSS_REVIEW_VERDICT: PASS\n')
+  assert.equal((await read()).report?.verdict, 'pass')
+  for (const changes of [{ tier: 'L3' }, { policy_revision: 2 }, { issue_ref: '#32' }]) {
+    await setContext(changes)
+    const evidence = await read()
+    assert.equal(evidence.tier, changes.tier ?? 'L2')
+    assert.equal(evidence.report, null)
+    assert.equal(evidence.reportRef, null)
+    assert.equal(evidence.reviewRestartRequired, true)
+    assert.ok(evidence.timeline.some(({ kind }) => kind === 'review-start'))
+  }
+  await setContext({})
+  for (const state of ['CANCELLED', 'FAILED_START', 'SUPERSEDED']) {
+    await setActive(state)
+    assert.equal((await read()).reviewRestartRequired, true, state)
+    assert.equal((await read()).report, null, state)
+    await setActive('FINISHED')
+    await setPre({ state })
+    assert.equal((await read()).reviewRestartRequired, true, `pre ${state}`)
+    await setPre()
+  }
+
+  const formatError = { ...pre, status: 'FORMAT_ERROR', verdict: 'MISSING_EXPLICIT_INDEPENDENT_VERIFICATION', verified_at: Date.now() }
+  const formatMetrics = parseMetrics({ text: JSON.stringify(formatError), partial: false })
+  for (const [state, rows] of [['REJECTED', metrics], ['FINISHED', formatMetrics]] as const) {
+    await setActive(state)
+    const evidence = await read(rows)
+    assert.equal(evidence.lastRound?.verdict, formatError.verdict)
+    assert.equal(evidence.failures, 0)
+  }
+
+  const attributed = parseMetrics({ partial: false, text: JSON.stringify({
+    ...formatError, new_findings_count: 0, prior_blocking_resolved: false,
+    premise_suspect: '/Users/private/account/plan ghp_example-secret ' + '前提'.repeat(200)
+  }) })
+  const [event] = reviewEvents(attributed, root)
+  assert.equal(event.details.attribution?.newFindingsCount, 0)
+  assert.equal(event.details.attribution?.priorBlockingResolved, false)
+  const premise = event.details.attribution?.premiseSuspect ?? ''
+  assert.match(premise, /\[已脱敏\]/)
+  assert.doesNotMatch(premise, /Users\/private|ghp_example/)
+  assert.ok(Buffer.byteLength(premise) <= 240)
+}))
+
+test('dispatch is available before receipts and only matching live runs surface without an aggregate', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  const runs = join(audit, 'verify-runs')
+  await mkdir(runs, { recursive: true })
+  const context = join(audit, 'dispatch-context.json')
+  const metrics = parseMetrics({ text: '', partial: false })
+  const read = () => readEvidence(root, 'tree', head, metrics)
+  await writeFile(context, JSON.stringify({ tier: 'L3', required_checks: ['drive', 'unit'] }))
+  assert.deepEqual((await read()).deliveryGaps, ['缺失检查 · drive、unit'])
+  const drive = { name: 'drive', product_head: head, status: 'RUNNING', exit_code: null }
+  await writeFile(join(runs, 'drive.json'), JSON.stringify(drive))
+  await writeFile(join(runs, 'doctor.json'), JSON.stringify({ ...drive, name: 'doctor', status: 'PASS', exit_code: 0 }))
+  await writeFile(join(runs, 'unit.json'), JSON.stringify({ ...drive, name: 'unit', product_head: previous }))
+  await writeFile(join(runs, 'wrong.json'), JSON.stringify({ ...drive, name: 'wrong', exit_code: 0 }))
+  let evidence = await read()
+  assert.equal(evidence.verify, 'pending')
+  assert.deepEqual(evidence.verifyChecks.map(({ name, status }) => [name, status]), [['drive', 'RUNNING']])
+  assert.deepEqual(evidence.deliveryGaps, ['缺失检查 · unit'])
+  assert.ok(!evidence.timeline.some(({ kind }) => kind === 'verify-pass'))
+
+  const baseline = { product_tree: '1'.repeat(40), base_commit: '2'.repeat(40), base_tree: '3'.repeat(40), target_branch: 'refs/heads/main' }
+  await writeFile(join(runs, 'drive.json'), JSON.stringify({ ...drive, ...baseline, product_head: previous }))
+  const sameTree = (base_commit: string) => readEvidence(root, 'tree', head, metrics, {
+    mainHead: head, signal: new AbortController().signal,
+    readApplicability: async () => ({ schema_version: 1, product_head: head, ...baseline, base_commit })
+  })
+  assert.equal((await sameTree(baseline.base_commit)).verify, 'pending')
+  assert.equal((await sameTree(previous)).verify, 'unknown')
+
+  const external = join(root, 'external.json')
+  await writeFile(external, JSON.stringify({ ...drive, name: 'hardlink' }))
+  await link(external, join(runs, 'hardlink.json'))
+  await symlink(external, join(runs, 'symlink.json'))
+  assert.deepEqual((await read()).verifyChecks, [])
+
+  const renamed = join(audit, 'moved')
+  await rename(runs, renamed)
+  await symlink(renamed, runs, 'dir')
+  evidence = await read()
+  assert.equal(evidence.verify, 'unknown')
+  assert.deepEqual(evidence.verifyChecks, [])
+}))
+
+test('explore is recognized from context before receipts and from historical review receipts', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const metrics = parseMetrics({ text: '', partial: false })
+  const read = () => readEvidence(root, 'tree', head, metrics)
+  const context = join(audit, 'dispatch-context.json')
+  await writeFile(context, JSON.stringify({ tier: 'explore' }))
+  assert.equal((await read()).explore, true)
+  await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+    product_head: head, generator: 'orca-kit verify', verified_at: verifiedAt, status: 'PASS',
+    checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+  }))
+  assert.equal((await read()).verify, 'pass')
+  assert.equal((await read()).explore, true)
+  await rm(context)
+  await writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify({ head, explore: true }))
+  assert.equal((await read()).explore, true)
 }))

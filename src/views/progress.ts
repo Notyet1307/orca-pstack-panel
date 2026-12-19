@@ -364,6 +364,7 @@ export function buildCausalChain(
       status: slice.lastRound.status,
       verdict: slice.lastRound.verdict,
       reasonCode: slice.lastRound.reasonCode,
+      attribution: slice.lastRound.attribution,
       round: slice.lastRound.round,
       head: slice.lastRound.head,
       currentHead: slice.head,

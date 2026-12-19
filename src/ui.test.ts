@@ -3143,7 +3143,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
     coordinator: `boss${id}`,
     exclusive: true,
     foreignHandles: new Set<string>(),
-    waitingGate1: new Set<string>(),
+    waitingGate1: [],
     taskWorkspaces: new Set([ws]),
     tasks: [{ id: `task${id}`, title: i ? '修订功能' : '交付初版', status: i ? 'running' : 'succeeded' }],
     members: [{
@@ -4369,7 +4369,7 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
     coordinator: 'coord',
     exclusive: true,
     foreignHandles: new Set<string>(),
-    waitingGate1: new Set<string>(),
+    waitingGate1: [],
     taskWorkspaces: new Set([workspace]),
     tasks: rawTasks,
     members
@@ -4822,7 +4822,7 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
     }))
     const run: RunObservation = {
       id: 'dag', goal: '依赖派工', at: redlineTime, coordinator: 'coord', exclusive: true,
-      foreignHandles: new Set(), waitingGate1: new Set(), taskWorkspaces: new Set([workspace]), tasks, members
+      foreignHandles: new Set(), waitingGate1: [], taskWorkspaces: new Set([workspace]), tasks, members
     }
     const view = swarmView(
       { state: 'available', runs: [run], runCount: 1, members }, run.id,
@@ -4999,5 +4999,53 @@ test('next steps flag remote baseline review and withhold delivery guidance when
       assert.equal(isSliceVerifiedPass(blocked), false)
       assert.doesNotMatch(nextStepSuggestion(blocked), /可推送并创建 PR/)
     }
+  }
+})
+
+test('StubDomNode.replaceChildren clears text from construction and from textContent', () => {
+  for (const el of [new StubDomNode('p', 'old'), new StubDomNode('p')]) {
+    if (!el.textContent) el.textContent = 'old'
+    el.replaceChildren(new StubDomNode('span', 'new'))
+    assert.equal(el.textContent, 'new')
+    el.textContent = 'old'
+    el.replaceChildren()
+    assert.equal(el.textContent, '')
+  }
+})
+
+test('exploration, dispatch restart, and blocked CI supply action-specific guidance', () => {
+  for (const [verify, crossReview] of [['unknown', 'unknown'], ['pass', 'unknown'], ['pass', 'pass']] as const) {
+    const slice = mkSlice({ explore: true, verify, crossReview, stage: 3 })
+    assert.match(sliceStatus(slice).label, /探索模式/)
+    assert.match(nextStepSuggestion(slice), /不参与正式交付/)
+    assert.doesNotMatch(nextStepSuggestion(slice), /独立终审|推送|Gate 2/)
+    assert.equal(isSliceVerifiedPass(slice), false)
+  }
+  const restart = mkSlice({ verify: 'pass', reviewRestartRequired: true })
+  assert.match(nextStepSuggestion(restart), /当前授权.*重新发起独立终审/)
+  const blocked = mkSlice({ verify: 'pass', crossReview: 'pass', stage: 4, mergeRestriction: 'BLOCKED · 需评审' })
+  assert.match(sliceStatus(blocked).label, /合并受限/)
+  assert.match(nextStepSuggestion(blocked), /CI 检查已通过.*BLOCKED.*需评审/)
+  assert.doesNotMatch(nextStepSuggestion(blocked), /可.*合并|推送/)
+})
+
+test('review format errors override a PASS report and historical actions retain attribution', () => {
+  const slice = mkSlice({
+    crossReview: 'pending', verify: 'pass', report: { verdict: 'pass', independent: false, decisions: false, gaps: false },
+    lastRound: { round: 1, head: 'abcdef01', at: null, status: 'FORMAT_ERROR', verdict: 'MISSING_EXPLICIT_INDEPENDENT_VERIFICATION', reasonCode: null }
+  })
+  const judgment = resolveSliceReviewJudgment(slice)
+  assert.equal(judgment.kind, 'settled-void')
+  assert.match(judgment.detail, /显式独立验证/)
+  assert.match(nextStepSuggestion(slice), /重新发起独立终审/)
+  for (const [action, label] of [['split', '拆分范围'], ['escalate-model', '升级模型'], ['human-override', '人工覆盖']]) {
+    const desc = describeReviewState({
+      status: 'CIRCUIT_UNLOCK', unlock: { action, reason: null, unlockNumber: 1, forceHuman: false },
+      attribution: { newFindingsCount: 0, priorBlockingResolved: false, premiseSuspect: null }
+    })
+    assert.match(desc.detail, new RegExp(label))
+    assert.match(desc.detail, /新增发现 0/)
+    assert.match(desc.detail, /此前阻塞项未解决/)
+    assert.doesNotMatch(desc.detail, /前提冲突/)
   }
 })
