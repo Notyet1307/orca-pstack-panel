@@ -538,7 +538,7 @@ test('pickPrimarySituation follows strict 9-level priority order and counts seco
   const now = new Date(2026, 11, 14, 15, 0, 0).getTime()
   const base: Snapshot = { ...emptySnapshot(), availability: 'ready', at: now }
 
-  const circuit = mkSlice({ key: 's-circuit', label: 'wt-circuit', failures: 3, crossReview: 'fail', verify: 'pass' })
+  const circuit = mkSlice({ key: 's-circuit', label: 'wt-circuit', failures: 3, circuitOpen: true, crossReview: 'fail', verify: 'pass' })
   const reviewFail = mkSlice({ key: 's-rev', label: 'wt-rev', failures: 1, crossReview: 'fail', verify: 'pass' })
   const verifyFail = mkSlice({ key: 's-ver', label: 'wt-ver', verify: 'fail' })
   const stale = mkSlice({ key: 's-stale', label: 'wt-stale', head: '2222bbbb', verify: 'stale', verifyHead: '1111aaaa' })
@@ -676,7 +676,7 @@ test('pickKeyHandoffs deterministically selects the 4 key sets in reverse chrono
     ...emptySnapshot(),
     availability: 'ready',
     at: base + 100_000,
-    slices: [mkSlice({ key: 's-1', label: 'wt-1', failures: 3, crossReview: 'fail', verify: 'pass' })],
+    slices: [mkSlice({ key: 's-1', label: 'wt-1', failures: 3, circuitOpen: true, crossReview: 'fail', verify: 'pass' })],
     tasks: [
       { id: 't-ok', title: '正常任务', summary: '', state: 'done', members: [], dependsOn: [], at: base, completedAt: base + 30_000 },
       { id: 't-fail', title: '受阻任务', summary: '', state: 'failed', members: [], dependsOn: [], at: base + 10_000, completedAt: base + 50_000 }
@@ -772,7 +772,7 @@ test('sliceStatus and headerStatus emit Chinese semantic states without prematur
   assert.equal(awaitingGate2.tone, 'warn')
   assert.equal(awaitingGate2.done, 5)
 
-  const blocked = sliceStatus(mkSlice({ stage: 3, crossReview: 'fail', failures: 3 }))
+  const blocked = sliceStatus(mkSlice({ stage: 3, crossReview: 'fail', failures: 3, circuitOpen: true }))
   assert.equal(blocked.label, '已熔断')
   assert.equal(blocked.tone, 'blocked')
   assert.equal(blocked.done, 3)
@@ -1628,7 +1628,7 @@ test('canvas inspector restricts focus and evidence strictly to visibleSlices of
       key: 's-other',
       label: 'foreign-wt',
       runScope: 'other',
-      failures: 3,
+      failures: 3, circuitOpen: true,
       crossReview: 'fail',
       unlockable: true
     })
@@ -1952,7 +1952,7 @@ test('Progress Ledger groups active/passed/archived tiers, enforces strict green
   })
   const blockedSlice = mkSlice({
     key: 's-blocked', label: 'issue-12-fail', head: 'aaaa1111', tier: 'L3', stage: 3,
-    verify: 'pass', crossReview: 'fail', failures: 3, unlockable: true, runScope: 'current',
+    verify: 'pass', crossReview: 'fail', failures: 3, circuitOpen: true, unlockable: true, runScope: 'current',
     verifySummary: { name: 'verify.sh', exitCode: 0, durationMs: 42, head: 'aaaa1111' },
     blockingFindings: ['缺少工作树归属边界校验。'],
     reportRef: { reviewId: 'rev-1', head: 'aaaa1111'.repeat(5) }
@@ -2778,8 +2778,8 @@ test('BadgePalette, RoleChipVariant, and CSS contracts enforce 4-color + dashed 
   assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'VERIFIED', verdict: 'PASS' })), 'pass')
   assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'TAMPERED' })), 'warn')
 
-  assert.equal(resolveSliceStagePalette(mkSlice({ failures: 3, crossReview: 'fail', stage: 3 })), 'circuit')
-  assert.equal(resolveSliceStagePalette(mkSlice({ failures: null, failuresLowerBound: 3, crossReview: 'fail', stage: 3 })), 'circuit')
+  assert.equal(resolveSliceStagePalette(mkSlice({ failures: 3, circuitOpen: true, crossReview: 'fail', stage: 3 })), 'circuit')
+  assert.equal(resolveSliceStagePalette(mkSlice({ failures: null, failuresLowerBound: 3, circuitOpen: true, crossReview: 'fail', stage: 3 })), 'circuit')
   assert.equal(resolveSliceStagePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' })), 'active')
   assert.equal(resolveReviewBadgePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' })), 'active')
   assert.equal(resolveSliceStagePalette(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pass' })), 'pass')
@@ -3027,7 +3027,7 @@ test('buildBoardThreads constructs 3-level causal handoff trees, synthetic trunk
   const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null })
   const reviewSlice = mkSlice({ key: 's-rev', label: 'issue-18-rev', head: '2222bbbb', tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass' })
   const qaSlice = mkSlice({ key: 's-qa', label: 'issue-18-qa', head: '3333cccc', tier: 'L2', stage: 1 })
-  const orphanSlice = mkSlice({ key: 's-orphan', label: 'issue-18-orphan', head: '4444dddd', tier: 'L3', stage: 3, failures: 3, crossReview: 'fail', verify: 'pass' })
+  const orphanSlice = mkSlice({ key: 's-orphan', label: 'issue-18-orphan', head: '4444dddd', tier: 'L3', stage: 3, failures: 3, circuitOpen: true, crossReview: 'fail', verify: 'pass' })
 
   const roster = [
     { key: 'm-main', slice: 's-main', label: 'main', role: 'main' as const, engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting' as const, since: base, retired: false, jump: 'terminal' as const },
@@ -3220,6 +3220,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       label: 'issue-18',
       runScope,
       failures,
+      circuitOpen: true,
       lastRound: events.at(-1)!.details,
       head: 'bbbbbbbb',
       verify: 'pass',
@@ -3784,7 +3785,7 @@ test('review regressions: overlapping tasks stay unmerged, non-readonly main nev
     key: 's-pass', label: 'issue-1a', head: '90a43bc1', tier: 'L3', stage: 3, verify: 'pass', crossReview: 'pass', failures: 0
   })
   const circuitSlice = mkSlice({
-    key: 's-circ', label: 'issue-1b', head: '6f8d38d8', tier: 'L3', stage: 3, verify: 'pass', crossReview: 'fail', failures: 3
+    key: 's-circ', label: 'issue-1b', head: '6f8d38d8', tier: 'L3', stage: 3, verify: 'pass', crossReview: 'fail', failures: 3, circuitOpen: true
   })
   const verifiedOnlySlice = mkSlice({
     key: 's-vonly', label: 'issue-vonly', head: '22223333', tier: 'L2', stage: 3, verify: 'pass', crossReview: 'unknown', failures: 0
@@ -4988,3 +4989,15 @@ test('active review and pending verification keep their proof badges', () => wit
     assert.equal(badge?.textContent, label)
   }
 }))
+
+test('next steps flag remote baseline review and withhold delivery guidance when applicability is unavailable', () => {
+  for (const stage of [3, 4]) {
+    const slice = mkSlice({ stage, verify: 'pass', crossReview: 'pass', baselineStatus: 'remote_unverified' })
+    assert.match(nextStepSuggestion(slice), /远端基线待联网核验/)
+    for (const assessment of ['invalid', 'pending'] as const) {
+      const blocked = { ...slice, verify: assessment, crossReview: assessment }
+      assert.equal(isSliceVerifiedPass(blocked), false)
+      assert.doesNotMatch(nextStepSuggestion(blocked), /可推送并创建 PR/)
+    }
+  }
+})

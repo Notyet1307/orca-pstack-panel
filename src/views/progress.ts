@@ -18,6 +18,7 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  circuitBadgeText,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   newestBoard,
@@ -428,7 +429,7 @@ function buildProgressSummary(
   const judgment = resolveSliceReviewJudgment(slice)
   if (
     (judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail' ||
-      (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT)) &&
+      isSliceCircuitOpen(slice)) &&
     slice.blockingFindings[0]
   ) {
     return clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 120)
@@ -594,7 +595,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   if (isCircuit) {
     slots.push({
       id: 'breaker',
-      text: `熔断 ${slice.failures ?? `≥${slice.failuresLowerBound}`}/${CIRCUIT_LIMIT}`,
+      text: circuitBadgeText(slice),
       palette: 'circuit',
       tone: 'danger'
     })

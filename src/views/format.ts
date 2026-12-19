@@ -225,7 +225,7 @@ export const EVENT_LABELS: Record<EventKind, string> = {
 
 export const ALERT_LABELS = {
   gate1: 'L3 待 Gate 1 确认',
-  circuit: '连续三轮或以上终审未通过已熔断',
+  circuit: '连续终审未通过已熔断',
   gate2: 'CI 已就绪，待 Gate 2 放行'
 } as const
 
@@ -1325,7 +1325,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
 }
 
 export function isSliceVerifiedPass(slice: Slice): boolean {
-  return !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+  return !slice.circuitOpen && !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
 }
 
 export function verifyBadgeTone(slice: Slice): SemanticTone {
@@ -1344,8 +1344,20 @@ export function resolveReviewBadgePalette(slice: Slice): BadgePalette {
   return reviewBadgeTone(slice)
 }
 
-export function isSliceCircuitOpen(slice: Pick<Slice, 'failures' | 'failuresLowerBound'>): boolean {
-  return (slice.failures ?? slice.failuresLowerBound ?? 0) >= CIRCUIT_LIMIT
+export function isSliceCircuitOpen(slice: Pick<Slice, 'circuitOpen'>): boolean {
+  return slice.circuitOpen
+}
+
+export function earlyCircuitReason(slice: Slice): string | null {
+  return isSliceCircuitOpen(slice) && slice.failures === 2
+    ? '连续 2 轮终审未通过且存在共享前提冲突，已提前熔断'
+    : null
+}
+
+export function circuitBadgeText(slice: Slice): string {
+  if (earlyCircuitReason(slice)) return '熔断 · 前提冲突'
+  const count = slice.failures ?? (slice.failuresLowerBound !== null ? `≥${slice.failuresLowerBound}` : CIRCUIT_LIMIT)
+  return `熔断 ${count}/${CIRCUIT_LIMIT}`
 }
 
 export function hasSliceLiveRunEvidence(
@@ -1428,8 +1440,7 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (isReadOnlyMainSlice(slice)) {
     return { label: '只读协调', tone: 'idle', done: 0, total }
   }
-  const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
-    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const circuit = isSliceCircuitOpen(slice)
   const judgment = resolveSliceReviewJudgment(slice)
   const invalidEvidence = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || slice.verify === 'invalid'
   const reviewFailed = judgment.kind === 'unsettled-fail' || judgment.kind === 'settled-fail'
@@ -1503,12 +1514,6 @@ type PendingCandidate = {
   slice: Slice
 }
 
-function isCircuitSlice(slice: Slice, alertSlices: Set<string>): boolean {
-  return alertSlices.has(slice.key) ||
-    (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
-    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
-}
-
 export function newestBoard(snapshot: Snapshot): BoardPost[] {
   return [...snapshot.board].sort((a, b) =>
     b.at - a.at || (b.sequence ?? -1) - (a.sequence ?? -1) || a.id.localeCompare(b.id)
@@ -1525,14 +1530,13 @@ function findLatestSlicePost(posts: BoardPost[], sliceKey: string, preferReview:
 
 function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   const slices = visibleSlices(snapshot)
-  const circuitAlerts = new Set(snapshot.alerts.filter((a) => a.kind === 'circuit').map((a) => a.slice))
   const gate1Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate1').map((a) => a.slice))
   const gate2Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate2').map((a) => a.slice))
   const out: PendingCandidate[] = []
 
   for (const slice of slices) {
     const judgment = resolveSliceReviewJudgment(slice)
-    if (isCircuitSlice(slice, circuitAlerts)) {
+    if (isSliceCircuitOpen(slice)) {
       out.push({ priority: 1, kind: 'circuit', slice })
     } else if (judgment.pendingKind === 'review-fail') {
       out.push({ priority: 2, kind: 'review-fail', slice })
@@ -1575,11 +1579,11 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     const refPost = findLatestSlicePost(posts, slice.key, top.kind === 'circuit' || top.kind === 'review-fail' || top.kind === 'stale-head')
 
     if (top.kind === 'circuit') {
-      const failText = slice.failures !== null
+      const failText = earlyCircuitReason(slice) ?? (slice.failures !== null
         ? `连续 ${slice.failures} 轮终审未通过`
         : slice.failuresLowerBound !== null
           ? `连续至少 ${slice.failuresLowerBound} 轮终审未通过`
-          : '连续终审失败已达熔断阈值'
+          : '连续终审失败已达熔断阈值')
       const roundDesc = slice.lastRound
         ? describeReviewState({ ...slice.lastRound, currentHead: slice.head, currentAssessment: slice.crossReview })
         : null
@@ -2410,8 +2414,7 @@ function resolveAuthoritativeTrack(
     const judgment = resolveSliceReviewJudgment(ownedSlice)
     const hasCiReady = snapshot.timeline.some((ev) => ev.slice === ownedSlice.key && ev.kind === 'ci-ready')
     if (isSliceCircuitOpen(ownedSlice)) {
-      const failNum = ownedSlice.failures ?? (ownedSlice.failuresLowerBound !== null ? `≥${ownedSlice.failuresLowerBound}` : CIRCUIT_LIMIT)
-      return { label: `熔断 ${failNum}/${CIRCUIT_LIMIT}`, palette: 'circuit', tone: 'danger', source: 'authoritative' }
+      return { label: circuitBadgeText(ownedSlice), palette: 'circuit', tone: 'danger', source: 'authoritative' }
     }
     if (judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail') {
       const label = judgment.round !== null ? `终审打回 R${judgment.round}` : '终审打回'
@@ -2637,12 +2640,13 @@ export function nextStepSuggestion(slice: Slice): string {
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树 main 仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
-  const circuit = (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) ||
-    (slice.failuresLowerBound !== null && slice.failuresLowerBound >= CIRCUIT_LIMIT)
+  const circuit = isSliceCircuitOpen(slice)
   if (circuit) {
-    return slice.unlockable
-      ? '先核对未通过原因与方案方向；确认必要后可申请解除熔断并重新发起终审。'
-      : '连续失败已熔断，请在主工作区核对原因与解锁额度后再决定是否重置。'
+    const reason = earlyCircuitReason(slice)
+    const next = slice.unlockable
+      ? '先核对未通过原因与方案方向。确认必要后可申请解除熔断并重新发起终审。'
+      : '请在主工作区核对原因与解锁额度后再决定是否重置。'
+    return `${reason ?? '连续失败已熔断'}。${next}`
   }
   const judgment = resolveSliceReviewJudgment(slice)
   if (judgment.kind === 'invalid-receipt') {
@@ -2695,7 +2699,9 @@ export function nextStepSuggestion(slice: Slice): string {
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
   if (isSliceVerifiedPass(slice)) {
-    return '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
+    return slice.baselineStatus === 'remote_unverified'
+      ? '当前 HEAD 验审均已通过。远端基线待联网核验，确认后可推送并创建 PR 或等待 CI 就绪。'
+      : '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
   }
   if (slice.verify === 'pass' && judgment.kind === 'not-started') {
     return '当前 HEAD 本地验证已通过，可发起跨家族独立终审。'

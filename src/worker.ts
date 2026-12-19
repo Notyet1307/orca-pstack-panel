@@ -9,7 +9,7 @@ import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, 
 import type { ReadCli, WatchTarget } from './local.ts'
 import { agentState, configuredReviewer, readOrchestration, readyPr, safeModel, sessionUuid, taskRole } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
-import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
+import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
@@ -239,7 +239,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         unlockMetrics(homeDir, metricsPath, target.root), unlockAudit(target.root)
       ])
       const [head, finalFocus] = await Promise.all([currentHead(target), orca.host.call('workspace.readContext', {}, { signal })])
-      if (!metrics || metrics.failures < CIRCUIT_LIMIT || metrics.unlocksUsed >= CIRCUIT_UNLOCK_LIMIT || !audit || head !== target.head ||
+      if (!metrics?.circuitOpen || metrics.contextDigest !== target.contextDigest || metrics.unlocksUsed >= CIRCUIT_UNLOCK_LIMIT || !audit || head !== target.head ||
           finalFocus?.workspaceId !== target.primaryId || stopping || selections ||
           selectedId !== target.projectId || signal.aborted) return null
       return { head, audit, metrics }
@@ -417,7 +417,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const checkout = root ? await gitCheckout(mainRoot, root) : null
           const first = checkout ? await readHead(checkout) : null
           const head = first?.head ?? null
-          const options = checkout && !tree.isMainWorktree && root !== mainRoot && mainHead && sources.readApplicability
+          const options = checkout && root !== mainRoot && sources.readApplicability
             ? { mainHead, gitFingerprint, commonGit: checkout.common, signal, readApplicability: sources.readApplicability } : undefined
           const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
           const last = checkout ? await readHead(checkout) : null
@@ -437,6 +437,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             head: consistent ? head.slice(0, 8) : null, tier: tier ?? null, stage: null,
             implementation: null,
             review: consistent ? evidence?.review ?? null : null, failures: evidence?.failures ?? null,
+            circuitOpen: evidence?.circuitOpen ?? false,
             lastRound: evidence?.lastRound ?? null, receiptHead: evidence?.receiptHead ?? null,
             verifyHead: evidence?.verifyHead ?? null, unlocksUsed: evidence?.unlocksUsed ?? null, unlockLimit: CIRCUIT_UNLOCK_LIMIT,
             failuresLowerBound: evidence?.failuresLowerBound ?? null, runScope,
@@ -465,19 +466,19 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (current() && canOfferUnlock && (!visibleRun || runScope === 'current') && primary && root && tree.active &&
               tree.identity && tree.path === root &&
               consistent && tree.head === head && hostWorkspaces.get(tree.workspaceId)?.path === root &&
-              !within(root, mainRoot) && (slice.failures ?? 0) >= CIRCUIT_LIMIT) {
+              !within(root, mainRoot) && slice.circuitOpen) {
             const [checked, audit] = await Promise.all([unlockMetrics(homeDir, metricsPath, root), unlockAudit(root)])
             slice.unlocksUsed = checked?.unlocksUsed ?? null
-            if (checked && checked.failures >= CIRCUIT_LIMIT && unlockQuotaAvailable(slice) && audit) {
+            if (checked?.circuitOpen && checked.issueRef === evidence?.issueRef && unlockQuotaAvailable(slice) && audit) {
               slice.unlockable = true
               nextUnlockTargets.set(key, { key, projectId: project.id, projectLabel: safeLabel(project.name, '当前项目'),
                 worktree: slice.label, primaryId: primary.workspaceId, primary: mainRoot, id: tree.id,
-                identity: tree.identity, root, head })
+                identity: tree.identity, root, head, contextDigest: checked.contextDigest })
             }
           }
           const alerts: Alert[] = []
           if (gate1) alerts.push({ slice: key, kind: 'gate1' })
-          if (slice.failures !== null && slice.failures >= CIRCUIT_LIMIT) alerts.push({ slice: key, kind: 'circuit' })
+          if (slice.circuitOpen) alerts.push({ slice: key, kind: 'circuit' })
           if (ready) alerts.push({ slice: key, kind: 'gate2' })
 
           const rowTargets = [...(last?.targets ?? first?.targets ?? [])]

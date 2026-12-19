@@ -2,7 +2,7 @@ const { writeFile } = await import('node:fs/promises')
 const assert = (value, message) => { if (!value) throw new Error(message) }
 const evidence = []
 for (const theme of ['light', 'dark']) {
-  await navigate(URL + '?theme=' + theme)
+  await navigate(URL + '?scenario=early-circuit&theme=' + theme)
   const viewport = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
     width: Math.round(280 * scale), height: Math.round(760 * scale), deviceScaleFactor: 1, mobile: false
   })
@@ -18,7 +18,7 @@ for (const theme of ['light', 'dark']) {
     situation: document.querySelector('#situation-strip')?.textContent ?? '',
     width: innerWidth
   }))
-  assert(!home.unlockVisibleOnHome && home.situation.includes('已熔断') && home.width === 280, 'sidebar home must route unlock via evidence drawer')
+  assert(!home.unlockVisibleOnHome && home.situation.includes('存在共享前提冲突，已提前熔断') && home.width === 280, 'sidebar home must route unlock via evidence drawer')
   await page.click('[data-action="strip-inspect-evidence"]', { label: 'open evidence drawer' })
   await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
   await page.click('.inspector-evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
@@ -56,6 +56,11 @@ for (const theme of ['light', 'dark']) {
     document.querySelector('#unlock-action').value === 'premise-reset', action), 'submits selected action and resets')
   evidence.push({ theme, ...await page.evaluate(() => window.proof), home, dialog })
 }
+await navigate(URL + '?scenario=early-quota')
+await page.click('[data-action="strip-inspect-evidence"]', { label: 'inspect exhausted unlock quota' })
+await page.waitForSelector('.inspector-evidence-actions .unlock-offer[disabled]')
+assert(await page.evaluate(() => document.querySelector('.unlock-offer[disabled]')?.textContent === '额度已用尽'),
+  'an early breaker with exhausted quota disables unlock')
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(OUTPUT + '/unlock-mock-ui.json', JSON.stringify(evidence, null, 2) + '\n')
 console.log(`Unlock UI passed in ${evidence.length} themes`)

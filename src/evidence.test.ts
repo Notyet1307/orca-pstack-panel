@@ -1,3 +1,4 @@
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -595,7 +596,7 @@ test('bound verification distinguishes check gaps from malformed receipts and me
     }
   })
   assert.equal(changed.verify, 'pending')
-  assert.deepEqual(changed.deliveryGaps, [])
+  assert.deepEqual(changed.deliveryGaps, ['本机验审适用性待复核'])
 
   const legacy = await read(upstream, app.verify, [attributed])
   assert.equal(legacy.verify, 'fail')
@@ -613,6 +614,115 @@ test('bound verification distinguishes check gaps from malformed receipts and me
   assert.deepEqual((await read(checkErrors)).deliveryGaps, [])
 }))
 
+test('same HEAD dirt and unavailable or blocked Kit revoke matching receipts on the next read', () => fixture(async (home) => {
+  const kit = join(home, 'ops/orca-pstack-kit/bin/orca-kit')
+  await mkdir(join(kit, '..'), { recursive: true })
+  await mkdir(join(home, '.local/bin'), { recursive: true })
+  await writeFile(kit, 'fixture', { mode: 0o755 })
+  await symlink(kit, join(home, '.local/bin/orca-kit'))
+  const root = join(home, 'tree')
+  await mkdir(root)
+  const git = (...args: string[]) => execFileSync('/usr/bin/git', args, {
+    cwd: root, env: cliEnvironment(home), encoding: 'utf8'
+  }).trim()
+  git('init', '-q')
+  await writeFile(join(root, 'README.md'), 'clean\n')
+  git('add', 'README.md')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture')
+  const candidate = git('rev-parse', 'HEAD')
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const verify = JSON.stringify({ generator: 'orca-kit verify', product_head: candidate,
+    verified_at: verifiedAt, status: 'PASS', checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }] })
+  const suffix = candidate.slice(0, 12) + '-' + review
+  const report = join(audit, `cross-review-report-${suffix}.md`)
+  const pre = { review_id: review, repo: root, head: candidate, created_at: verifiedAt, tier: 'L2',
+    author_agent: 'codex', reviewer_agent: 'antigravity', report_path: report, tree_sha256: 'd'.repeat(64),
+    verify_receipt_sha256: createHash('sha256').update(verify).digest('hex') }
+  await Promise.all([
+    writeFile(join(audit, 'verify-receipt.json'), verify),
+    writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify(pre)),
+    writeFile(join(audit, 'cross-review-receipt.json'), JSON.stringify({
+      ...pre, verified_at: verifiedAt, verdict: 'PASS', tree_unchanged: true
+    })),
+    writeFile(report, 'CROSS_REVIEW_VERDICT: PASS\n')
+  ])
+  let calls = 0
+  let blocked = false
+  const reader = createApplicabilityReader(home, (file, args, opts, callback) => {
+    if (args[2] === '/usr/bin/git') return execFile(file, args, opts, callback)
+    calls += 1
+    callback(blocked ? Object.assign(new Error(), { code: 2 }) : null, JSON.stringify({
+      applicability: { schema_version: 1, product_head: blocked ? null : candidate,
+        verify: 'exact_head', cross_review: 'exact_head' },
+      delivery_gaps: blocked ? ['DISPATCH_AUTHORIZATION_INVALID: fixture path /private/secret'] : []
+    }), '')
+  })
+  const metrics = parseMetrics({ text: '', partial: false })
+  const options = { mainHead: previous, signal: new AbortController().signal, readApplicability: reader }
+  const read = () => readEvidence(root, 'tree', candidate, metrics, options)
+  async function expect(assessment: string) {
+    const evidence = await read()
+    assert.deepEqual([evidence.verify, evidence.crossReview], [assessment, assessment])
+    return evidence
+  }
+  await expect('pass')
+  await writeFile(join(audit, 'scratch.txt'), 'audit only')
+  await expect('pass')
+  assert.equal(calls, 1)
+  await writeFile(join(root, 'README.md'), 'dirty')
+  await expect('invalid')
+  git('add', 'README.md')
+  await expect('invalid')
+  git('restore', '--staged', '--worktree', 'README.md')
+  await expect('pass')
+  git('mv', 'README.md', '.audit/moved.md')
+  await expect('invalid')
+  git('mv', '.audit/moved.md', 'README.md')
+  await expect('pass')
+  await writeFile(join(root, 'new.txt'), 'product')
+  await expect('invalid')
+  await rm(join(root, 'new.txt'))
+  await expect('pass')
+  const missing = await readEvidence(root, 'tree', candidate, metrics, {
+    ...options, readApplicability: async () => null
+  })
+  assert.deepEqual([missing.verify, missing.crossReview], ['pending', 'pending'])
+  blocked = true
+  reader.invalidate?.()
+  const authorization = await expect('invalid')
+  assert.match(authorization.deliveryGaps.join(' '), /DISPATCH_AUTHORIZATION_INVALID/)
+  assert.doesNotMatch(authorization.deliveryGaps.join(' '), /private|secret/)
+  await writeFile(join(audit, 'dispatch-context.json'), '{"tier":"broken"}')
+  await expect('invalid')
+}))
+
+test('breaker uses the newest counted failure and scopes resets, quota and rounds to the issue', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const context = join(audit, 'dispatch-context.json')
+  await writeFile(context, '{"issue_ref":" # 31A "}')
+  const row = (id: number, issue: string, extra = {}) => ({ repo: root, review_id: String(id).padStart(12, '0'),
+    issue_ref: issue, status: 'REJECTED', verdict: 'FAIL', verified_at: verifiedAt, ...extra })
+  const read = (...rows: ReturnType<typeof row>[]) => readEvidence(root, 'tree', head,
+    parseMetrics({ text: rows.map((item) => JSON.stringify(item)).join('\n'), partial: false }))
+  const first = row(1, '31a', { premise_suspect: 'The gate assumes a cached verdict always applies.' })
+  const foreign = row(3, '#30')
+  for (const premise_suspect of ['NONE', '<placeholder>', '无前提冲突', undefined]) {
+    const evidence = await read(first, row(2, '#31a', { premise_suspect }), foreign)
+    assert.equal(evidence.failures, 2)
+    assert.equal(evidence.circuitOpen, false)
+    assert.equal(evidence.events.at(-1)?.details.round, 2)
+  }
+  const second = row(2, '#31a', { premise_suspect: 'The cache outlives the verification inputs.' })
+  const evidence = await read(first, second, second, row(4, '#30', { status: 'VERIFIED', verdict: 'PASS' }),
+    row(5, '#30', { status: 'CIRCUIT_UNLOCK' }), row(6, '#30', { status: 'CIRCUIT_ACK' }))
+  assert.deepEqual([evidence.failures, evidence.circuitOpen, evidence.unlocksUsed], [2, true, 0])
+  await writeFile(context, '{"issue_ref":31}')
+  const damaged = await read(first, second, foreign)
+  assert.deepEqual([damaged.failures, damaged.circuitOpen, damaged.unlocksUsed], [null, false, null])
+}))
+
 test('the applicability reader runs the trusted local kit with no network Git transports and caches by inputs', () => fixture(async (home) => {
   const bin = join(home, 'ops/orca-pstack-kit/bin')
   const installed = join(home, '.local/bin')
@@ -625,6 +735,13 @@ test('the applicability reader runs the trusted local kit with no network Git tr
   let calls = 0
   let code = 1
   const read = createApplicabilityReader(home, (file, args, options, callback) => {
+    if (args[2] === '/usr/bin/git') {
+      assert.equal(file, '/usr/bin/sandbox-exec')
+      assert.deepEqual(args.slice(3), ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall', '-z'])
+      assert.equal(options.env?.GIT_OPTIONAL_LOCKS, '0')
+      callback(null, '', '')
+      return
+    }
     calls += 1
     assert.equal(file, '/usr/bin/sandbox-exec')
     assert.deepEqual(args, ['-p', '(version 1) (allow default) (deny network*)', executable, 'pr-check', '--repo', root, '--head', head,
@@ -650,13 +767,12 @@ test('the applicability reader runs the trusted local kit with no network Git tr
   assert.deepEqual(first[0]?.cross_review_errors, ['Review authorization changed'])
   assert.deepEqual(first[0], first[1])
   assert.equal(calls, 1)
-  code = 2
   assert.equal((await read({ ...inputs, mainHead: previous }, signal))?.verify, 'tree_reused')
   assert.equal(calls, 2)
   assert.equal((await read({ ...inputs, fingerprint: 'v2' }, signal))?.product_head, head)
   assert.equal(calls, 3)
   await chmod(executable, 0o775)
-  assert.equal(await read({ ...inputs, fingerprint: 'v3' }, signal), null)
+  assert.equal(await read({ ...inputs, fingerprint: 'v2' }, signal), null)
   assert.equal(calls, 3)
   await chmod(executable, 0o755)
   code = 124
