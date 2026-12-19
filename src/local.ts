@@ -151,6 +151,41 @@ export function json(input: string | undefined): Record<string, unknown> {
   }
 }
 
+export function normalizeIssueRef(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/^#/, '').trim().toLowerCase() : ''
+}
+
+export async function readDispatchContext(root: string) {
+  const audit = join(root, '.audit')
+  const path = join(audit, 'dispatch-context.json')
+  const absent = { file: null, data: {} as Record<string, unknown>, issue: '' }
+  try {
+    const directory = await lstat(audit)
+    if (!directory.isDirectory() || await realpath(audit) !== audit) return null
+    await lstat(path)
+  } catch (error) {
+    return asRecord(error).code === 'ENOENT' ? absent : null
+  }
+  const file = await readFile(root, path)
+  if (!file) return null
+  try {
+    const data: Record<string, unknown> = JSON.parse(file.text)
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        (data.issue_ref != null && typeof data.issue_ref !== 'string') ||
+        (data.tier != null && (typeof data.tier !== 'string' || !['', 'explore', 'L1', 'L2', 'L3'].includes(data.tier))) ||
+        (Object.hasOwn(data, 'explore') && typeof data.explore !== 'boolean') ||
+        (Object.hasOwn(data, 'policy_revision') && (typeof data.policy_revision !== 'number' ||
+          !Number.isInteger(data.policy_revision) || data.policy_revision < 1)) ||
+        (data.base_branch != null && typeof data.base_branch !== 'string') ||
+        (Object.hasOwn(data, 'dispatch_history') && !Array.isArray(data.dispatch_history)) ||
+        (Object.hasOwn(data, 'required_checks') &&
+          (!Array.isArray(data.required_checks) || !data.required_checks.every((name) => typeof name === 'string')))) return null
+    return { file, data, issue: normalizeIssueRef(data.issue_ref) }
+  } catch {
+    return null
+  }
+}
+
 export type WatchTarget = { root: string; path: string; audit?: true }
 
 export async function auditFiles(root: string): Promise<string[]> {
@@ -238,6 +273,7 @@ export async function readHead(checkout: NonNullable<Awaited<ReturnType<typeof g
   const targets: WatchTarget[] = [
     { root, path: join(root, '.git') },
     { root: common, path: headFile },
+    { root: common, path: join(dir, 'index') },
     { root: common, path: join(dir, 'logs/HEAD') },
     { root: common, path: packed },
     { root: common, path: branches }

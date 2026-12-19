@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { circuitFailures, countUnlocks, parseMetrics } from './evidence.ts'
-import { trustedKit } from './kit.ts'
+import { circuitState, countUnlocks, parseMetrics, scopeMetrics } from './evidence.ts'
+import { kitEnvironment, PROFILE, SANDBOX, trustedKit } from './kit.ts'
 import type { KitProcess } from './kit.ts'
-import { canonicalDirectory, cliEnvironment, gitHash, json, readFile, within } from './local.ts'
-import { CIRCUIT_LIMIT, isSwarmSurface, isUnlockAction, unlockReason } from './protocol.ts'
+import { gitHash, json, readDispatchContext, readFile, within } from './local.ts'
+import { isSwarmSurface, isUnlockAction, unlockReason } from './protocol.ts'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { UnlockAction, UnlockResult } from './protocol.ts'
 
@@ -24,6 +24,7 @@ export type UnlockTarget = {
   identity: string
   root: string
   head: string
+  contextDigest?: string
 }
 type Outcome = 'acknowledged' | 'refused' | 'unknown'
 export type UnlockRunner = {
@@ -33,7 +34,7 @@ export type UnlockRunner = {
 
 export function coordinatorProcess(env: NodeJS.ProcessEnv): boolean {
   return !env.ORCA_TERMINAL_HANDLE?.trim().startsWith('structworker_') &&
-    !env.ORCA_STRUCTURED_SESSION && !env.ORCA_SHARED_TOOL_PROCESS_PROVIDER &&
+    !env.ORCA_DISPATCH_ID?.trim() && !env.ORCA_STRUCTURED_SESSION && !env.ORCA_SHARED_TOOL_PROCESS_PROVIDER &&
     !env.ORCA_AGENT_SESSION_TOOL_TOKEN && !env.ORCA_AGENT_SESSION_SPAWN_TOKEN &&
     !env.ORCA_REVIEW_METRICS_FILE?.trim() && !env.ORCA_REVIEW_MAX_CONSECUTIVE_FAILS?.trim() &&
     !env.ORCA_REVIEW_MAX_CIRCUIT_UNLOCKS?.trim()
@@ -52,8 +53,8 @@ export function createUnlockRunner(home: string, environment = process.env, exec
       const executable = await trustedKit(home)
       if (!executable) return 'refused'
       return new Promise((resolve) => {
-        execute(executable, ['review', 'unlock', '--repo', target.root, '--action', action, '--reason', reason], {
-          cwd: target.primary, env: cliEnvironment(home), shell: false, timeout: 15_000,
+        execute(SANDBOX, ['-p', PROFILE, executable, 'review', 'unlock', '--repo', target.root, '--action', action, '--reason', reason], {
+          cwd: target.primary, env: kitEnvironment(home), shell: false, timeout: 15_000,
           maxBuffer: 128 * 1024, encoding: 'utf8'
         }, (error, stdout, stderr) => {
           if (error) {
@@ -71,21 +72,16 @@ export function createUnlockRunner(home: string, environment = process.env, exec
 }
 
 export async function unlockMetrics(home: string, path: string, target: string) {
-  const file = await readFile(home, path, METRICS_LIMIT)
+  const [file, context] = await Promise.all([readFile(home, path, METRICS_LIMIT), readDispatchContext(target)])
+  if (!context) return null
   const metrics = parseMetrics(file)
-  if (metrics.state !== 'available') return null
-  const aliases = new Map<string, boolean>()
-  for (const row of metrics.rows) {
-    const path = typeof row.repo === 'string' ? row.repo.trim() : ''
-    if (!isAbsolute(path)) return null
-    if (!aliases.has(path)) aliases.set(path, path === target || await canonicalDirectory(path) === target)
-  }
-  const rows = metrics.rows.filter((row) => aliases.get(String(row.repo).trim()))
-    .map((row) => ({ ...row, repo: target }))
-  return {
-    rows, digest: digest(rows), unlocksUsed: countUnlocks(rows),
-    failures: circuitFailures({ rows, state: 'available' }, target) ?? 0
-  }
+  if (metrics.state !== 'available' || metrics.rows.some((row) => !isAbsolute(String(row.repo).trim()))) return null
+  const scoped = await scopeMetrics(metrics, target, context.issue)
+  const state = circuitState(scoped)
+  if (!state) return null
+  const { rows } = scoped
+  const contextDigest = digest(context.file?.text ?? null)
+  return { ...state, rows, issueRef: context.issue, contextDigest, digest: digest([contextDigest, rows]), unlocksUsed: countUnlocks(rows) }
 }
 
 function digest(rows: unknown) {
@@ -253,6 +249,7 @@ export function registerUnlock(orca: OrcaWorkerApi, input: Inputs) {
         input.refresh()
         if (outcome === 'refused') return 'refused'
         return outcome === 'acknowledged' && after?.head === target.head && after.metrics?.failures === 0 &&
+          after.metrics.contextDigest === checked.metrics.contextDigest &&
           unlocked(checked.metrics.rows, after.metrics.rows, target, reason, action) ? 'done' : 'uncertain'
       } finally {
         busy = false

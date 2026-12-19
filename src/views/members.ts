@@ -15,6 +15,7 @@ import {
   formatSliceStageSummary,
   iconSvg,
   isReadOnlyMainSlice,
+  earlyCircuitReason,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isUnattachedMainMember,
@@ -462,7 +463,7 @@ function renderWorktreeCard(
       }
     ]
     if (isCircuit) {
-      slots.push({ id: 'breaker', palette: 'circuit', badgeText: '已熔断', plainText: '已熔断' })
+      slots.push({ id: 'breaker', palette: 'circuit', badgeText: '已熔断', plainText: earlyCircuitReason(slice) ?? '已熔断' })
     } else if (slice.failures !== null && slice.failures > 0) {
       const text = `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`
       slots.push({ id: 'breaker', palette: 'warn', badgeText: text, plainText: text })

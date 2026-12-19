@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { Snapshot, UnlockChallenge } from './protocol.ts'
 import { CANVAS, PANEL } from './protocol.ts'
+import { readEvidence } from './evidence.ts'
 import { activateWorker } from './worker.ts'
 import { coordinatorProcess, createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
@@ -91,6 +92,14 @@ async function setup(home: string) {
   return { primary, root, git, metrics }
 }
 
+test('a dispatch without an issue retains worktree-scoped unlock metrics', () => withHome(async (home) => {
+  const { root, metrics } = await setup(home)
+  await mkdir(join(root, '.audit'))
+  await writeFile(join(root, '.audit/dispatch-context.json'), '{"tier":"L2","issue_ref":null}')
+  const state = await unlockMetrics(home, metrics, root)
+  assert.deepEqual([state?.failures, state?.circuitOpen, state?.unlocksUsed], [3, true, 0])
+}))
+
 test('the only child command uses the verified external checkout, exact argv and a clean environment', () => withHome(async (home) => {
   const { root, primary } = await setup(home)
   const kit = join(home, 'ops/orca-pstack-kit/bin/orca-kit')
@@ -103,6 +112,11 @@ test('the only child command uses the verified external checkout, exact argv and
   const calls: unknown[] = []
   const target = { root, primary, key: 'card', head: HEAD, projectId: 'r', projectLabel: 'P', worktree: 'W',
     primaryId: 'primary', id: 'tree', identity: 'instance' }
+  const managed = { ORCA_DISPATCH_ID: 'ctx_123' }
+  assert.equal(coordinatorProcess(managed), false)
+  const managedRunner = createUnlockRunner(home, managed, () => assert.fail('managed worker launched Kit'))
+  assert.equal(await managedRunner.ready(), false)
+  assert.equal(await managedRunner.run(target, REASON, 'continue'), 'refused')
   const runner = createUnlockRunner(home, { unrelated: 'secret' }, (file, args, options, cb) => {
     calls.push({ file, args, argsLength: args.length, env: options.env, cwd: options.cwd, shell: options.shell })
     cb(null, `CROSS_REVIEW_UNLOCKED repo=${root} head=${HEAD} prior_failures=3 unlocks_used=1/2\n`, '')
@@ -110,8 +124,11 @@ test('the only child command uses the verified external checkout, exact argv and
   assert.equal(await runner.ready(), true)
   assert.equal(await runner.run(target, REASON, 'continue'), 'acknowledged')
   assert.deepEqual(calls, [{
-    file: kit, args: ['review', 'unlock', '--repo', root, '--action', 'continue', '--reason', REASON], argsLength: 8,
-    env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }, cwd: primary, shell: false
+    file: '/usr/bin/sandbox-exec',
+    args: ['-p', '(version 1) (allow default) (deny network*)', kit, 'review', 'unlock', '--repo', root, '--action', 'continue', '--reason', REASON], argsLength: 11,
+    env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8', GIT_ALLOW_PROTOCOL: 'file',
+      GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_0: 'false', PYTHONDONTWRITEBYTECODE: '1' }, cwd: primary, shell: false
   }])
   assert.equal(await runner.run({ ...target, primary: root }, REASON), 'refused')
   assert.equal(await runner.run(target, '--force-human'), 'refused')
@@ -256,7 +273,20 @@ test('a canvas can arm only its own challenge, and another frame cannot confirm 
 test('the Worker re-reads real linked HEAD, metrics, local identity and the primary workspace before execution', () => withHome(async (home) => {
   const { root, primary, git, metrics } = await setup(home)
   await writeFile(join(primary, 'AGENTS.md'), '# Orca + pstack\n')
-  const baseline = await readFile(metrics, 'utf8')
+  const audit = join(root, '.audit')
+  const dispatch = join(audit, 'dispatch-context.json')
+  const valid = '{"issue_ref":"#31a","tier":"L3"}'
+  await mkdir(audit)
+  await writeFile(dispatch, valid)
+  const scopedFailure = (id: string, premise_suspect?: string) =>
+    ({ ...failure(root, id), issue_ref: ' #31A ', premise_suspect })
+  const scopedReset = { repo: root, head: HEAD, issue_ref: '31a', status: 'CIRCUIT_UNLOCK',
+    verdict: 'RESET', verified_at: nowTime() }
+  const rows = (...entries: object[]) => entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n'
+  const foreign = [{ ...scopedReset, issue_ref: '#30', status: 'VERIFIED', verdict: 'PASS' },
+    { ...scopedReset, issue_ref: '#30' }, { ...scopedReset, issue_ref: '#30' }]
+  const baseline = rows(scopedFailure('1'), scopedFailure('2', 'Current proof assumes the wrong target'), ...foreign)
+  await writeFile(metrics, baseline)
   const id = 'repo-fixture'
   const mainId = 'identity:main-key'
   const childId = 'identity:child-key'
@@ -270,12 +300,13 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
   let available = true
   let called = 0
   let uncertain = true
+  let switchIssue = false
   const runner: UnlockRunner = {
     ready: async () => available,
-    async run(target, reason) {
+    async run(target, reason, action) {
       called += 1
       if (uncertain) return 'unknown'
-      await appendFile(metrics, JSON.stringify(resetRow(target, reason)) + '\n')
+      await appendFile(metrics, rows({ ...resetRow(target, reason), issue_ref: '#31a', action }))
       return 'acknowledged'
     }
   }
@@ -290,16 +321,30 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
     return { ok: true }
   })
   const stop = activateWorker(h.api, {
-    home, watch: async () => {}, unlock: runner, cli: async (query) =>
-      query.kind === 'trees' ? { hostScope: { hostIds: ['local'] }, truncated: false, worktrees: [main, cliChild] } :
+    home, watch: async () => {}, unlock: runner,
+    evidence: async (...args) => {
+      const evidence = await readEvidence(...args)
+      if (switchIssue && args[0] === root) {
+        switchIssue = false
+        await writeFile(dispatch, '{"issue_ref":"#30","tier":"L3"}')
+      }
+      return evidence
+    },
+    cli: async (query) => query.kind === 'trees' ? { hostScope: { hostIds: ['local'] }, truncated: false, worktrees: [main, cliChild] } :
         { workers: [], scope: { source: 'all' }, page: { total: 0 } }
   })
   const snapshot = () => h.request('swarm.refresh', undefined) as Promise<Snapshot>
-  const send = () => h.request('swarm.unlock.confirm', { token: h.challenge().token, reason: REASON, confirmed: true })
+  const send = (action = 'premise-reset') => h.request('swarm.unlock.confirm', {
+    token: h.challenge().token, reason: REASON, confirmed: true, action
+  })
   async function arm() {
     const state = await snapshot()
     const slice = state.slices.find((item) => item.label === '演示切片')
     assert.equal(slice?.unlockable, true)
+    assert.equal(slice.circuitOpen, true)
+    assert.equal(slice.failures, 2)
+    assert.equal(slice.unlocksUsed, 0)
+    assert.ok(state.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'circuit'))
     assert.equal(await h.request('swarm.unlock.prepare', { key: slice.key, revision: state.revision }), 'armed')
   }
 
@@ -317,9 +362,29 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
       assert.equal(slice.unlockable, false)
       assert.equal(await h.request('swarm.unlock.prepare', { key: slice.key, revision: state.revision }), 'stale')
     }
+    switchIssue = true
+    await assertQuota(null)
+    await writeFile(dispatch, valid)
+    for (const premise of ['NONE', '<placeholder>', '无前提冲突', undefined]) {
+      await writeFile(metrics, rows(scopedFailure('1', 'Older premise'), scopedFailure('2', premise),
+        { ...failure(root, 'x'), issue_ref: '#30' }))
+      await assertQuota(0)
+      assert.equal((await snapshot()).alerts.some((alert) => alert.kind === 'circuit'), false)
+    }
+    await writeFile(metrics, baseline)
+    for (const broken of ['{', '{"issue_ref":31}', '{"issue_ref":"31a","tier":"broken"}']) {
+      await writeFile(dispatch, broken)
+      assert.equal(await unlockMetrics(home, metrics, root), null)
+      await assertQuota(null)
+    }
+    await writeFile(dispatch, valid)
+    await arm()
+    await writeFile(dispatch, '{"issue_ref":"#30","tier":"L3"}')
+    assert.equal(await send(), 'stale')
+    await writeFile(dispatch, valid)
     await writeFile(metrics, '{bad record}\n' + baseline)
     await assertQuota(null)
-    const oldReset = JSON.stringify({ repo: root, head: HEAD, status: 'CIRCUIT_UNLOCK', verdict: 'RESET', verified_at: nowTime() }) + '\n'
+    const oldReset = rows(scopedReset)
     await writeFile(metrics, oldReset.repeat(2) + baseline)
     await assertQuota(2)
     await writeFile(metrics, baseline)
@@ -341,7 +406,7 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
     assert.equal(await send(), 'stale')
     cliChild = child
     await arm()
-    await appendFile(metrics, JSON.stringify(failure(root, '4')) + '\n')
+    await appendFile(metrics, rows(scopedFailure('4')))
     assert.equal(await send(), 'stale')
     await writeFile(metrics, baseline)
     assert.equal(called, 0)
@@ -350,10 +415,13 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
     assert.equal(await send(), 'stale')
     assert.equal(called, 1)
     uncertain = false
-    await arm()
-    assert.equal(await send(), 'done')
-    assert.equal(called, 2)
-    assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
+    for (const action of ['premise-reset', 'continue']) {
+      await writeFile(metrics, baseline)
+      await arm()
+      assert.equal(await send(action), 'done')
+      assert.equal((await snapshot()).slices.some((slice) => slice.unlockable), false)
+    }
+    assert.equal(called, 3)
   } finally { stop() }
 }))
 

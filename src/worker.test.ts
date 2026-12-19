@@ -158,7 +158,7 @@ test('missing focus and an Orca refusal do not invent a healthy project', () => 
   }
 }))
 
-test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL streak produce alerts', () => fixture(async (home, alpha) => {
+test('project-bound Gate 1, PR readiness and an early premise-conflict breaker produce alerts', () => fixture(async (home, alpha) => {
   const repo = project('project-alpha', alpha, '甲')
   const main = workspace('identity:wt2:local:alpha-main', repo)
   const cache = join(home, '.cache/orca-pstack-kit')
@@ -171,7 +171,7 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     review_id: id.padStart(12, '0'), tree_unchanged: true, verified_at: at
   })
   await writeFile(join(cache, 'review-metrics.jsonl'),
-    [metric('1', alpha), metric('2', alpha), metric('3', alpha), metric('4', join(home, 'bravo'))].map((row) => JSON.stringify(row)).join('\n'))
+    [metric('1', alpha), { ...metric('2', alpha), premise_suspect: 'The receipt assumes a clean checkout.' }, metric('4', join(home, 'bravo'))].map((row) => JSON.stringify(row)).join('\n'))
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main], truncated: false },
@@ -213,7 +213,8 @@ test('only project-bound Gate 1, recorded PR readiness and a three-round FAIL st
     assert.deepEqual(snapshot.alerts.map((alert) => alert.kind).sort(), ['circuit', 'gate1', 'gate2'])
     assert.equal(snapshot.slices[0].tier, 'L3')
     assert.equal(snapshot.slices[0].implementation, 1)
-    assert.equal(snapshot.slices[0].failures, 3)
+    assert.equal(snapshot.slices[0].failures, 2)
+    assert.equal(snapshot.slices[0].circuitOpen, true)
     assert.equal(snapshot.members.length, 1)
     assert.equal(snapshot.roster.find((m) => m.role === 'implementer')?.key, snapshot.members[0].key)
     assert.equal(normalizedRoster(snapshot).filter((m) => m.role === 'implementer').length, 1)
@@ -410,13 +411,17 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
     await symlink(executable, join(installed, 'orca-kit'))
     let applicabilityReads = 0
     let dirty = false
+    let managed = false
     const readApplicability = createApplicabilityReader(home, (_file, args, options, callback) => {
+      if (args[2] === '/usr/bin/git') {
+        callback(null, dirty ? ' M README.md\0' : '', '')
+        return
+      }
       applicabilityReads += 1
       assert.equal(options.cwd, child)
-      const state = dirty ? 'diagnostic_dirty' : 'tree_reused'
       callback(null, JSON.stringify({
         applicability: { schema_version: 1, product_head: args[args.indexOf('--head') + 1],
-          verify: state, cross_review: state, ancestor_status: 'remote_unverified' }
+          verify: 'tree_reused', cross_review: 'tree_reused', ancestor_status: 'remote_unverified' }
       }), '')
     })
     let inboxReads = 0
@@ -427,7 +432,10 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
           home, watch: async () => {},
           readApplicability,
           cli: async (query) => {
-            if (query.kind === 'trees') return reply([{ ...cliWorktree(main), displayName: 'main', isMainWorktree: true }, branchTree])
+            if (query.kind === 'trees') return reply([
+              { ...cliWorktree(main), displayName: 'main', isMainWorktree: true },
+              { ...branchTree, lineage: managed ? { origin: 'orchestration' } : undefined }
+            ])
             if (query.kind === 'workers') return {
               scope: { source: 'all' },
               workers: [{
@@ -570,9 +578,20 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       const cleanSlice = cleanView.slices.find(({ key }) => key === slice.key)
       assert.equal(cleanSlice?.verify, 'pass')
       assert.equal(cleanSlice?.crossReview, 'pass')
+      assert.equal(applicabilityReads, 2)
+      managed = true
+      const missingContext = await worker.request('swarm.refresh', undefined, caller)
+      const blocked = missingContext.slices.find(({ key }) => key === slice.key)
+      assert.deepEqual([blocked?.verify, blocked?.crossReview], ['invalid', 'invalid'])
+      assert.match(blocked?.deliveryGaps.join(' ') ?? '', /DISPATCH_AUTHORIZATION_MISSING/)
+      assert.equal(applicabilityReads, 2)
+      await writeFile(join(audit, 'dispatch-context.json'), '{"tier":"L3","issue_ref":null}')
+      const restored = await worker.request('swarm.refresh', undefined, caller)
+      const restoredSlice = restored.slices.find(({ key }) => key === slice.key)
+      assert.deepEqual([restoredSlice?.verify, restoredSlice?.crossReview], ['pass', 'pass'])
       assert.equal(applicabilityReads, 3)
       await writeFile(join(alpha, 'AGENTS.md'), 'ordinary project')
-      assert.deepEqual(await worker.request('swarm.openReport', { key: slice.key, revision: cleanView.revision }, caller), { opened: false })
+      assert.deepEqual(await worker.request('swarm.openReport', { key: slice.key, revision: restored.revision }, caller), { opened: false })
       assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 2 }, () =>
         ({ workspaceId: branch.id, path: '.audit/' + reportName })))
     } finally {

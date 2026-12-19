@@ -37,6 +37,7 @@ export type IndependentVerification = {
 }
 export type ReportRef = { reviewId: string; head: string; anchorHead?: string }
 export type EvidenceSummary = {
+  circuitOpen: boolean
   verifySummary: VerifySummary | null
   verifyChecks: VerifyCheck[]
   verifyReusedFrom: string | null
@@ -221,7 +222,7 @@ export function emptySwarm(): SwarmView {
 
 export function emptyEvidence(): EvidenceSummary {
   return {
-    verifySummary: null, verifyChecks: [], verifyReusedFrom: null, reviewReusedFrom: null,
+    circuitOpen: false, verifySummary: null, verifyChecks: [], verifyReusedFrom: null, reviewReusedFrom: null,
     baselineStatus: null, deliveryGaps: [], implicitDecisions: [], notCovered: [], independentVerification: null,
     diffScope: null, blockingFindings: [], reportRef: null, reviewMessageId: null
   }

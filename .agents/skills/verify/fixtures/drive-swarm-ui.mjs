@@ -570,7 +570,7 @@ for (const theme of ['light', 'dark']) {
       rescue.revision += 1
       rescue.slices = [
         rescue.slices[0],
-        { ...rescue.slices[1], stage: 1, failures: 0, crossReview: 'unknown', verify: 'unknown', lastRound: null, report: null, unlockable: false }
+        { ...rescue.slices[1], stage: 1, failures: 0, circuitOpen: false, crossReview: 'unknown', verify: 'unknown', lastRound: null, report: null, unlockable: false }
       ]
       rescue.alerts = []
       rescue.roster = [

@@ -1,5 +1,5 @@
 import { element } from './frame.ts'
-import { CIRCUIT_LIMIT, isUnlockAction, unlockQuotaAvailable, unlockReason } from './protocol.ts'
+import { isUnlockAction, unlockQuotaAvailable, unlockReason } from './protocol.ts'
 import type { Slice, Snapshot, UnlockChallenge } from './protocol.ts'
 import { formatUnlockQuota, unlockFailureSummary } from './views/format.ts'
 
@@ -40,14 +40,13 @@ export function unlockConfirmation(
   }
 
   function eligible(snapshot: Snapshot, key: string) {
-    return snapshot.slices.find((slice) => slice.key === key && slice.unlockable && unlockQuotaAvailable(slice))
+    return snapshot.slices.find((slice) => slice.key === key && slice.circuitOpen && slice.unlockable && unlockQuotaAvailable(slice))
   }
 
   function offer(slice: Slice) {
     const { key, label } = slice
     const quotaKnown = unlockQuotaAvailable(slice)
-    const circuit = (slice.failures ?? slice.failuresLowerBound ?? 0) >= CIRCUIT_LIMIT
-    if (!slice.unlockable && (!circuit || quotaKnown)) return null
+    if (!slice.circuitOpen || (!slice.unlockable && quotaKnown)) return null
     const button = element('button', '申请解锁', 'unlock-offer')
     button.type = 'button'
     button.setAttribute('aria-label', `申请解锁 ${label}`)

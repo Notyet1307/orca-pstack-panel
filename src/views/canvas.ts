@@ -16,6 +16,7 @@ import {
   headerStatus,
   iconSvg,
   isReadOnlyMainSlice,
+  earlyCircuitReason,
   isSliceCircuitOpen,
   nextStepSuggestion,
   pickPrimarySituation,
@@ -554,6 +555,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     rPalette,
     failures: slice.failures,
     failuresLowerBound: slice.failuresLowerBound,
+    circuitOpen: slice.circuitOpen,
     unlocksUsed: slice.unlocksUsed,
     unlockLimit: slice.unlockLimit,
     unlockable: slice.unlockable,
@@ -663,7 +665,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
         : slice.failuresLowerBound !== null
           ? `连续失败 ≥ ${slice.failuresLowerBound} 轮`
           : '失败计数未知'
-      dd.textContent = `${failPart} · ${formatUnlockQuota(slice)}`
+      dd.textContent = `${earlyCircuitReason(slice) ?? failPart} · ${formatUnlockQuota(slice)}`
     })
   }
 

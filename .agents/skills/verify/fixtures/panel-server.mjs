@@ -69,6 +69,7 @@ const head = '1e2f3a4b'.repeat(5)
 const base = Date.now() - 54_000
 const postDefaults = {kind:'inbox',truncated:false,reasonCode:null,round:null,sliceKey:null,head:null,tamperKind:null,unlock:null}
 const evidenceDefaults = {
+  circuitOpen:false,
   verifySummary:null, verifyChecks:[], verifyReusedFrom:null, reviewReusedFrom:null, baselineStatus:null, deliveryGaps:[],
   implicitDecisions:[], notCovered:[], independentVerification:null,
   diffScope:null, blockingFindings:[], reportRef:null, reviewMessageId:null
@@ -89,7 +90,7 @@ const snapshot = {
     {
       ...evidenceDefaults,
       key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), tier:'L3', stage:3,
-      implementation:2, review:3, failures:3, verify:'pass', crossReview:'fail', decisions:5,
+      implementation:2, review:3, failures:3, circuitOpen:true, verify:'pass', crossReview:'fail', decisions:5,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'fail', independent:true, decisions:true, gaps:true }, unlockable:true,
       verifySummary:{ name:'面板验证',exitCode:0,durationMs:42,head:head.slice(0,8) },
@@ -242,7 +243,14 @@ switch (scenario) {
   }
   case 'failure':
     noAlert()
-    Object.assign(failed, {failures:1,unlockable:false})
+    Object.assign(failed, {failures:1,circuitOpen:false,unlockable:false})
+    break
+  case 'early-circuit': case 'early-quota':
+    Object.assign(failed, {failures:2, review:2, lastRound:{...failed.lastRound, round:2}})
+    Object.assign(snapshot.board.find((post) => post.id === 'p-5'), {
+      round:2, body:'演示工作树连续第 2 轮跨家族终审未通过且存在共享前提冲突，已触发提前熔断。'
+    })
+    if (scenario === 'early-quota') Object.assign(failed, {unlocksUsed:2, unlockable:false})
     break
   case 'quota':
     Object.assign(failed, {unlocksUsed:1})
