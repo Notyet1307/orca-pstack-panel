@@ -527,6 +527,7 @@ async function activePresent(audit: string, path: string) {
 type EvidenceOptions = {
   mainHead: string | null
   readApplicability: ReadApplicability
+  requiresDispatch?: boolean
   signal: AbortSignal
   gitFingerprint?: string
   commonGit?: string
@@ -569,9 +570,11 @@ export async function readEvidence(root: string, slice: string, head: string | n
   let app: Record<string, unknown> = {}
   let changed = false
   let scopedContext = context
-  let block = context === null ? 'DISPATCH_AUTHORIZATION_INVALID' : null
+  const dispatchBlock = (current: typeof context) => current === null ? 'DISPATCH_AUTHORIZATION_INVALID'
+    : options?.requiresDispatch && !current.file ? 'DISPATCH_AUTHORIZATION_MISSING' : null
+  let block: string | null = dispatchBlock(context)
   const needsApplicability = !!options && !!(verifyFile || receiptFile || hasActive)
-  if (head && options && context && (!hasActive || activeFile) && (verifyFile || receiptFile || hasActive)) {
+  if (head && options && context && !block && (!hasActive || activeFile) && (verifyFile || receiptFile || hasActive)) {
     const baselineInputs = commonGit ? await Promise.all(baselineRefs.map((path) => readFile(commonGit, path, 4096))) : []
     const fingerprint = createHash('sha256').update(JSON.stringify([
       options.gitFingerprint, hasActive, matches, [verifyFile, receiptFile, activeFile, context.file, ...preFiles, ...baselineInputs]
@@ -589,7 +592,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     changed = contextChanged || fileDigest(afterVerify) !== verifyDigest || fileDigest(afterReview) !== fileDigest(receiptFile) ||
       fileDigest(afterActive) !== fileDigest(initialActive)
     if (contextChanged) scopedContext = null
-    if (afterContext === null) block = 'DISPATCH_AUTHORIZATION_INVALID'
+    block = dispatchBlock(afterContext)
     if (result?.schema_version === 1) {
       block ??= authorizationBlock(result.delivery_gaps) ?? authorizationBlock([result.delivery_block]) ??
         (result.delivery_block === 'PR_CHECK_BLOCKED' ? result.delivery_block : null)
@@ -657,7 +660,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const staleBaseline = ancestor === 'base_behind' || app.cross_review === 'baseline_stale'
   const invalidEvidence = malformedActive || reviewBinding === 'invalid' || (receiptFile && !Object.keys(receipt).length)
   let crossReview: Assessment
-  if (invalidEvidence || (needsApplicability && (block || dirty))) crossReview = 'invalid'
+  if (invalidEvidence) crossReview = 'invalid'
   else if (staleBaseline && reviewBinding === 'stale') crossReview = 'stale'
   else if (!receiptFile && latestCurrent && !changed) crossReview = reportAssessment
   else if (held) crossReview = 'pending'
@@ -733,7 +736,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     }
   }
   const intactTail = scoped.state === 'partial' ? scopedMetrics.slice(scoped.intactFrom) : []
-  const failuresLowerBound = intactTail.length ? failureStreak(intactTail, true).failures : null
+  const tailStreak = intactTail.length ? failureStreak(intactTail, true) : null
   const applicabilityGap = needsApplicability
     ? block ? `本机交付检查受阻（${block}）`
       : dirty ? '工作树有未提交的产品改动，验审回执待重新核验'
@@ -758,14 +761,14 @@ export async function readEvidence(root: string, slice: string, head: string | n
     latestReview: latestCurrent && { at: latestCurrent.at, dispatch: preDispatchId(latestCurrent.pre) },
     tier: latestCurrent?.tier ?? latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     issueRef: scopedContext?.issue,
-    failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? ((failuresLowerBound ?? 0) >= CIRCUIT_LIMIT),
+    failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? tailStreak?.circuitOpen ?? false,
     verify, crossReview, timeline, decisions,
     lastRound, events,
     receiptHead: receipt.verdict === 'PASS' && receipt.tree_unchanged === true && gitHash(receipt.head)
       ? receipt.head.slice(0, 8) : null,
     verifyHead: gitHash(verificationReceipt.product_head) ? verificationReceipt.product_head.slice(0, 8) : null,
     unlocksUsed: circuit ? countUnlocks(scopedMetrics) : null,
-    failuresLowerBound,
+    failuresLowerBound: tailStreak?.failures ?? null,
     report: report ? {
       verdict: report.verdict, independent: report.fields.has('independent_verification'),
       decisions: report.fields.has('implicit_decisions'), gaps: report.fields.has('not_covered_by_tests')

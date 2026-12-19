@@ -411,6 +411,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
     await symlink(executable, join(installed, 'orca-kit'))
     let applicabilityReads = 0
     let dirty = false
+    let managed = false
     const readApplicability = createApplicabilityReader(home, (_file, args, options, callback) => {
       if (args[2] === '/usr/bin/git') {
         callback(null, dirty ? ' M README.md\0' : '', '')
@@ -431,7 +432,10 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
           home, watch: async () => {},
           readApplicability,
           cli: async (query) => {
-            if (query.kind === 'trees') return reply([{ ...cliWorktree(main), displayName: 'main', isMainWorktree: true }, branchTree])
+            if (query.kind === 'trees') return reply([
+              { ...cliWorktree(main), displayName: 'main', isMainWorktree: true },
+              { ...branchTree, lineage: managed ? { origin: 'orchestration' } : undefined }
+            ])
             if (query.kind === 'workers') return {
               scope: { source: 'all' },
               workers: [{
@@ -575,8 +579,19 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       assert.equal(cleanSlice?.verify, 'pass')
       assert.equal(cleanSlice?.crossReview, 'pass')
       assert.equal(applicabilityReads, 2)
+      managed = true
+      const missingContext = await worker.request('swarm.refresh', undefined, caller)
+      const blocked = missingContext.slices.find(({ key }) => key === slice.key)
+      assert.deepEqual([blocked?.verify, blocked?.crossReview], ['invalid', 'invalid'])
+      assert.match(blocked?.deliveryGaps.join(' ') ?? '', /DISPATCH_AUTHORIZATION_MISSING/)
+      assert.equal(applicabilityReads, 2)
+      await writeFile(join(audit, 'dispatch-context.json'), '{"tier":"L3","issue_ref":null}')
+      const restored = await worker.request('swarm.refresh', undefined, caller)
+      const restoredSlice = restored.slices.find(({ key }) => key === slice.key)
+      assert.deepEqual([restoredSlice?.verify, restoredSlice?.crossReview], ['pass', 'pass'])
+      assert.equal(applicabilityReads, 3)
       await writeFile(join(alpha, 'AGENTS.md'), 'ordinary project')
-      assert.deepEqual(await worker.request('swarm.openReport', { key: slice.key, revision: cleanView.revision }, caller), { opened: false })
+      assert.deepEqual(await worker.request('swarm.openReport', { key: slice.key, revision: restored.revision }, caller), { opened: false })
       assert.deepEqual(host.callsOf('editor.open'), Array.from({ length: 2 }, () =>
         ({ workspaceId: branch.id, path: '.audit/' + reportName })))
     } finally {

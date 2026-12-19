@@ -171,7 +171,7 @@ export async function readDispatchContext(root: string) {
   try {
     const data: Record<string, unknown> = JSON.parse(file.text)
     if (!data || typeof data !== 'object' || Array.isArray(data) ||
-        (Object.hasOwn(data, 'issue_ref') && typeof data.issue_ref !== 'string') ||
+        (data.issue_ref != null && typeof data.issue_ref !== 'string') ||
         (data.tier != null && (typeof data.tier !== 'string' || !['', 'explore', 'L1', 'L2', 'L3'].includes(data.tier))) ||
         (Object.hasOwn(data, 'explore') && typeof data.explore !== 'boolean') ||
         (Object.hasOwn(data, 'policy_revision') && (typeof data.policy_revision !== 'number' ||

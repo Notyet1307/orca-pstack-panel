@@ -91,6 +91,14 @@ async function setup(home: string) {
   return { primary, root, git, metrics }
 }
 
+test('a dispatch without an issue retains worktree-scoped unlock metrics', () => withHome(async (home) => {
+  const { root, metrics } = await setup(home)
+  await mkdir(join(root, '.audit'))
+  await writeFile(join(root, '.audit/dispatch-context.json'), '{"tier":"L2","issue_ref":null}')
+  const state = await unlockMetrics(home, metrics, root)
+  assert.deepEqual([state?.failures, state?.circuitOpen, state?.unlocksUsed], [3, true, 0])
+}))
+
 test('the only child command uses the verified external checkout, exact argv and a clean environment', () => withHome(async (home) => {
   const { root, primary } = await setup(home)
   const kit = join(home, 'ops/orca-pstack-kit/bin/orca-kit')

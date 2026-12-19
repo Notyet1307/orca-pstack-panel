@@ -688,6 +688,11 @@ test('same HEAD dirt and unavailable or blocked Kit revoke matching receipts on 
     ...options, readApplicability: async () => null
   })
   assert.deepEqual([missing.verify, missing.crossReview], ['pending', 'pending'])
+  const missingContext = await readEvidence(root, 'tree', candidate, metrics, { ...options, requiresDispatch: true })
+  assert.deepEqual([missingContext.verify, missingContext.crossReview], ['invalid', 'invalid'])
+  assert.match(missingContext.deliveryGaps.join(' '), /DISPATCH_AUTHORIZATION_MISSING/)
+  await writeFile(join(audit, 'dispatch-context.json'), '{"tier":"L2","issue_ref":null}')
+  await expect('pass')
   blocked = true
   reader.invalidate?.()
   const authorization = await expect('invalid')
@@ -695,6 +700,42 @@ test('same HEAD dirt and unavailable or blocked Kit revoke matching receipts on 
   assert.doesNotMatch(authorization.deliveryGaps.join(' '), /private|secret/)
   await writeFile(join(audit, 'dispatch-context.json'), '{"tier":"broken"}')
   await expect('invalid')
+}))
+
+test('dirt revokes existing receipts but preserves unstarted and rejected review states', () => fixture(async (root) => {
+  const audit = join(root, '.audit')
+  const suffix = head.slice(0, 12) + '-' + review
+  const report = join(audit, `cross-review-report-${suffix}.md`)
+  await mkdir(audit)
+  await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+    generator: 'orca-kit verify', product_head: head, verified_at: verifiedAt,
+    status: 'PASS', checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+  }))
+  const read = (metrics = parseMetrics({ text: '', partial: false })) => readEvidence(root, 'tree', head, metrics, {
+    mainHead: previous, signal: new AbortController().signal,
+    readApplicability: async () => ({
+      schema_version: 1, product_head: head, worktree_dirty: true,
+      verify: 'diagnostic_dirty', cross_review: 'diagnostic_dirty'
+    })
+  })
+  const unstarted = await read()
+  assert.deepEqual([unstarted.verify, unstarted.crossReview], ['invalid', 'unknown'])
+  assert.match(unstarted.deliveryGaps.join(' '), /未提交的产品改动/)
+
+  const round = { review_id: review, head, repo: root, tier: 'L2', report_path: report }
+  await Promise.all([
+    writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify({
+      ...round, author_agent: 'codex', reviewer_agent: 'pi', created_at: verifiedAt
+    })),
+    writeFile(join(audit, 'cross-review-active.json'), JSON.stringify({ ...round, state: 'REJECTED' })),
+    writeFile(report, '## Blocking Findings\n- Update the documented boundary.\n\nCROSS_REVIEW_VERDICT: FAIL\n')
+  ])
+  const rejected = await read(parseMetrics({ text: JSON.stringify({
+    ...round, status: 'REJECTED', verdict: 'FAIL', verified_at: verifiedAt
+  }), partial: false }))
+  assert.deepEqual([rejected.verify, rejected.crossReview], ['invalid', 'fail'])
+  assert.deepEqual(rejected.blockingFindings, ['Update the documented boundary.'])
+  assert.equal(rejected.lastRound?.status, 'REJECTED')
 }))
 
 test('breaker uses the newest counted failure and scopes resets, quota and rounds to the issue', () => fixture(async (root) => {
@@ -718,6 +759,13 @@ test('breaker uses the newest counted failure and scopes resets, quota and round
   const evidence = await read(first, second, second, row(4, '#30', { status: 'VERIFIED', verdict: 'PASS' }),
     row(5, '#30', { status: 'CIRCUIT_UNLOCK' }), row(6, '#30', { status: 'CIRCUIT_ACK' }))
   assert.deepEqual([evidence.failures, evidence.circuitOpen, evidence.unlocksUsed], [2, true, 0])
+  for (const [premise_suspect, circuitOpen] of [['NONE', false], ['Newest failure questions the premise', true]] as const) {
+    const tail = [first, row(2, '#31a', { premise_suspect }), foreign].map((entry) => JSON.stringify(entry)).join('\n')
+    const partial = parseMetrics({ text: `{corrupt\n${tail}`, partial: false })
+    const partialEvidence = await readEvidence(root, 'tree', head, partial)
+    assert.deepEqual([partialEvidence.failures, partialEvidence.failuresLowerBound, partialEvidence.circuitOpen,
+      partialEvidence.unlocksUsed], [null, 2, circuitOpen, null])
+  }
   await writeFile(context, '{"issue_ref":31}')
   const damaged = await read(first, second, foreign)
   assert.deepEqual([damaged.failures, damaged.circuitOpen, damaged.unlocksUsed], [null, false, null])

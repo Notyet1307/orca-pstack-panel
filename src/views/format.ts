@@ -1349,9 +1349,9 @@ export function isSliceCircuitOpen(slice: Pick<Slice, 'circuitOpen'>): boolean {
 }
 
 export function earlyCircuitReason(slice: Slice): string | null {
-  return isSliceCircuitOpen(slice) && slice.failures === 2
-    ? '连续 2 轮终审未通过且存在共享前提冲突，已提前熔断'
-    : null
+  if (!isSliceCircuitOpen(slice) || (slice.failures ?? slice.failuresLowerBound) !== 2) return null
+  const rounds = slice.failures === null ? '至少 2' : '2'
+  return `连续 ${rounds} 轮终审未通过且存在共享前提冲突，已提前熔断`
 }
 
 export function circuitBadgeText(slice: Slice): string {

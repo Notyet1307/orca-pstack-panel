@@ -22,7 +22,7 @@ type ProjectRow = { id: string; name: string; path: string }
 type Jump = { workspaceId: string; terminalId?: string }
 type ReportTarget = { root: string; primary: string; projectId: string; workspaceId: string; ref: ReportRef }
 type Inventory = { id: string; workspaceId: string; identity: string | null; path: string; head: string | null;
-  displayName: unknown; isMainWorktree: boolean; active: boolean; coordinator: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
+  displayName: unknown; isMainWorktree: boolean; managed: boolean; active: boolean; coordinator: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
 type Sources = {
   cli: ReadCli
   home: string
@@ -61,6 +61,7 @@ function inventory(raw: Record<string, unknown>, project: ProjectRow) {
         typeof row.instanceId === 'string' && row.instanceId && row.instanceId === identity.instanceId ?
         `${identityKey}:${row.instanceId}` : null,
       head: gitHash(row.head) ? row.head : null,
+      managed: row.orchestrationProvenance != null || asRecord(row.lineage).origin === 'orchestration',
       active: row.isArchived === false && row.isBare === false && row.isMainWorktree === false,
       coordinator: row.isArchived === false && row.isBare === false && row.isMainWorktree === true,
       comment: row.comment, linkedPR: row.linkedPR, inReview: row.workspaceStatus === 'in-review'
@@ -418,7 +419,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const first = checkout ? await readHead(checkout) : null
           const head = first?.head ?? null
           const options = checkout && root !== mainRoot && sources.readApplicability
-            ? { mainHead, gitFingerprint, commonGit: checkout.common, signal, readApplicability: sources.readApplicability } : undefined
+            ? { mainHead, gitFingerprint, commonGit: checkout.common, signal,
+              readApplicability: sources.readApplicability, requiresDispatch: tree.managed } : undefined
           const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
           const last = checkout ? await readHead(checkout) : null
           const consistent = head !== null && head === last?.head
