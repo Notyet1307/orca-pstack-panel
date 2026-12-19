@@ -649,8 +649,8 @@ test('same HEAD dirt and unavailable or blocked Kit revoke matching receipts on 
   ])
   let calls = 0
   let blocked = false
-  const reader = createApplicabilityReader(home, (file, args, opts, callback) => {
-    if (args[2] === '/usr/bin/git') return execFile(file, args, opts, callback)
+  const reader = createApplicabilityReader(home, (_file, args, opts, callback) => {
+    if (args[2] === '/usr/bin/git') return execFile(args[2], args.slice(3), opts, callback)
     calls += 1
     callback(blocked ? Object.assign(new Error(), { code: 2 }) : null, JSON.stringify({
       applicability: { schema_version: 1, product_head: blocked ? null : candidate,
