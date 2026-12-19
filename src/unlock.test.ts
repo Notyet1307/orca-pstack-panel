@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { Snapshot, UnlockChallenge } from './protocol.ts'
 import { CANVAS, PANEL } from './protocol.ts'
+import { readEvidence } from './evidence.ts'
 import { activateWorker } from './worker.ts'
 import { coordinatorProcess, createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
@@ -282,8 +283,8 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
   const scopedReset = { repo: root, head: HEAD, issue_ref: '31a', status: 'CIRCUIT_UNLOCK',
     verdict: 'RESET', verified_at: nowTime() }
   const rows = (...entries: object[]) => entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n'
-  const foreign = [{ ...scopedReset, issue_ref: '#30' }, { ...scopedReset, issue_ref: '#30' },
-    { ...scopedReset, issue_ref: '#30', status: 'VERIFIED', verdict: 'PASS' }]
+  const foreign = [{ ...scopedReset, issue_ref: '#30', status: 'VERIFIED', verdict: 'PASS' },
+    { ...scopedReset, issue_ref: '#30' }, { ...scopedReset, issue_ref: '#30' }]
   const baseline = rows(scopedFailure('1'), scopedFailure('2', 'Current proof assumes the wrong target'), ...foreign)
   await writeFile(metrics, baseline)
   const id = 'repo-fixture'
@@ -299,6 +300,7 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
   let available = true
   let called = 0
   let uncertain = true
+  let switchIssue = false
   const runner: UnlockRunner = {
     ready: async () => available,
     async run(target, reason, action) {
@@ -319,8 +321,16 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
     return { ok: true }
   })
   const stop = activateWorker(h.api, {
-    home, watch: async () => {}, unlock: runner, cli: async (query) =>
-      query.kind === 'trees' ? { hostScope: { hostIds: ['local'] }, truncated: false, worktrees: [main, cliChild] } :
+    home, watch: async () => {}, unlock: runner,
+    evidence: async (...args) => {
+      const evidence = await readEvidence(...args)
+      if (switchIssue && args[0] === root) {
+        switchIssue = false
+        await writeFile(dispatch, '{"issue_ref":"#30","tier":"L3"}')
+      }
+      return evidence
+    },
+    cli: async (query) => query.kind === 'trees' ? { hostScope: { hostIds: ['local'] }, truncated: false, worktrees: [main, cliChild] } :
         { workers: [], scope: { source: 'all' }, page: { total: 0 } }
   })
   const snapshot = () => h.request('swarm.refresh', undefined) as Promise<Snapshot>
@@ -352,6 +362,9 @@ test('the Worker re-reads real linked HEAD, metrics, local identity and the prim
       assert.equal(slice.unlockable, false)
       assert.equal(await h.request('swarm.unlock.prepare', { key: slice.key, revision: state.revision }), 'stale')
     }
+    switchIssue = true
+    await assertQuota(null)
+    await writeFile(dispatch, valid)
     for (const premise of ['NONE', '<placeholder>', '无前提冲突', undefined]) {
       await writeFile(metrics, rows(scopedFailure('1', 'Older premise'), scopedFailure('2', premise),
         { ...failure(root, 'x'), issue_ref: '#30' }))

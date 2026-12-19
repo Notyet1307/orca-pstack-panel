@@ -469,9 +469,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
               tree.identity && tree.path === root &&
               consistent && tree.head === head && hostWorkspaces.get(tree.workspaceId)?.path === root &&
               !within(root, mainRoot) && slice.circuitOpen) {
-            const [checked, audit] = await Promise.all([unlockMetrics(homeDir, metricsPath, root), unlockAudit(root)])
+            const [freshMetrics, audit] = await Promise.all([unlockMetrics(homeDir, metricsPath, root), unlockAudit(root)])
+            const checked = freshMetrics?.issueRef === evidence?.issueRef ? freshMetrics : null
             slice.unlocksUsed = checked?.unlocksUsed ?? null
-            if (checked?.circuitOpen && checked.issueRef === evidence?.issueRef && unlockQuotaAvailable(slice) && audit) {
+            if (checked?.circuitOpen && unlockQuotaAvailable(slice) && audit) {
               slice.unlockable = true
               nextUnlockTargets.set(key, { key, projectId: project.id, projectLabel: safeLabel(project.name, '当前项目'),
                 worktree: slice.label, primaryId: primary.workspaceId, primary: mainRoot, id: tree.id,
