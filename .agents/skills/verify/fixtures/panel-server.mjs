@@ -69,6 +69,7 @@ const head = '1e2f3a4b'.repeat(5)
 const base = Date.now() - 54_000
 const postDefaults = {kind:'inbox',truncated:false,reasonCode:null,round:null,sliceKey:null,head:null,tamperKind:null,unlock:null}
 const evidenceDefaults = {
+  explore:false, reviewRestartRequired:false, mergeRestriction:null,
   circuitOpen:false,
   verifySummary:null, verifyChecks:[], verifyReusedFrom:null, reviewReusedFrom:null, baselineStatus:null, deliveryGaps:[],
   implicitDecisions:[], notCovered:[], independentVerification:null,

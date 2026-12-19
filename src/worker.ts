@@ -5,9 +5,9 @@ import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
 import { createApplicabilityReader } from './kit.ts'
 import type { ReadApplicability } from './kit.ts'
 import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
-import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, MODELS, readCli, readFile, readHead, readIgnoredProjects, within } from './local.ts'
+import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, MODELS, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
 import type { ReadCli, WatchTarget } from './local.ts'
-import { agentState, configuredReviewer, readOrchestration, readyPr, safeModel, sessionUuid, taskRole } from './orchestration.ts'
+import { agentState, configuredReviewer, githubRepository, readOrchestration, safeModel, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
@@ -77,7 +77,7 @@ function stageOf(slice: Slice, waitingGate1: boolean, pr: number | null, ready: 
   if (slice.crossReview === 'fail') return 1
   if (slice.crossReview === 'pending' || slice.crossReview === 'pass') return 3
   if (slice.verify === 'pass') return 3
-  if (slice.verify === 'fail' || hasCommit) return 2
+  if (slice.verify === 'fail' || slice.verify === 'pending' || hasCommit) return 2
   if (slice.implementation) return 1
   return null
 }
@@ -408,9 +408,14 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/remotes/upstream/main']
           .map((path) => ({ root: mainCheckout.common, path: join(mainCheckout.common, path) })) : []
         if (sources.readApplicability) targets.push(...gitInputs)
+        const gitConfig = mainCheckout
+          ? { root: mainCheckout.common, path: join(mainCheckout.common, 'config') } : null
+        if (gitConfig && !sources.readApplicability) targets.push(gitConfig)
+        const configText = gitConfig ? (await readFile(gitConfig.root, gitConfig.path))?.text ?? '' : ''
+        const prRepository = githubRepository(project.id, configText)
         const gitFingerprint = sources.readApplicability ? createHmac('sha256', secret)
           .update(JSON.stringify(await Promise.all(gitInputs.map(async ({ root, path }) =>
-            (await readFile(root, path))?.text ?? null)))).digest('hex') : undefined
+            path === gitConfig?.path ? configText : (await readFile(root, path))?.text ?? null)))).digest('hex') : undefined
         const rows = await Promise.all(list.trees.map(async (tree, index) => {
           const key = opaque(tree.id)
           const root = await canonicalDirectory(tree.path)
@@ -428,13 +433,19 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const runScope = worktreeScope(tree.id, membersOfTree, orchestration.runs, visibleRun)
           const observed = visibleRun && runScope === 'current' ? membersOfTree.filter((member) => member.run === visibleRun.id) : membersOfTree
           const gateRuns = visibleRun && runScope === 'current' ? [visibleRun] : orchestration.runs
-          const waitingAt = (tier: string) => gateRuns.some((run) => run.waitingGate1.has(`${tree.id}\u0000${tier}`))
-          const tier = evidence?.tier ?? (waitingAt('L3') ? 'L3' : null)
-          const gate1 = tier === 'L3' && (waitingAt('L3') || waitingAt('unknown'))
+          const gates = gateRuns.flatMap((run) => evidence?.dispatchRun != null && evidence.dispatchRun !== run.id ? []
+            : run.waitingGate1.filter((gate) => gate.workspace === tree.id &&
+              (evidence?.dispatchTask == null || evidence.dispatchTask === gate.task)))
+          const explore = evidence?.explore ?? false
+          const tier = evidence?.tier ?? (gates.some((gate) => gate.explicitL3) ? 'L3' : null)
+          const gate1 = !explore && tier === 'L3' && gates.length > 0
           const linked = prNumber(tree.linkedPR)
-          const ready = tree.inReview && readyPr(tree.comment, linked) !== null
+          const pr = consistent && tree.inReview && !explore && linked !== null
+            ? watchPrReadiness(evidence?.watchPrReceipt ?? null, tree.comment, linked, prRepository, head) : null
+          const ready = pr?.ready ?? false
           const slice: Slice = {
             ...emptyEvidence(),
+            explore, mergeRestriction: pr?.mergeRestriction ?? null,
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
             head: consistent ? head.slice(0, 8) : null, tier: tier ?? null, stage: null,
             implementation: null,
@@ -449,6 +460,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             unlockable: false
           }
           if (consistent && evidence) {
+            slice.reviewRestartRequired = evidence.reviewRestartRequired
             slice.verifySummary = evidence.verifySummary
             slice.verifyChecks = evidence.verifyChecks
             slice.verifyReusedFrom = evidence.verifyReusedFrom
@@ -487,7 +499,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const rowTargets = [...(last?.targets ?? first?.targets ?? [])]
           if (root && checkout) {
             const audit = join(root, '.audit')
-            rowTargets.push({ root, path: audit, audit: true }, { root, path: audit })
+            rowTargets.push({ root, path: audit, audit: true }, { root, path: audit },
+              { root, path: join(audit, VERIFY_RUNS), verifyRuns: true })
             for (const path of evidence?.baselineRefs ?? []) rowTargets.push({ root: checkout.common, path })
           }
           const reflog = checkout ? await readFile(checkout.common, join(checkout.dir, 'logs/HEAD'), 256 * 1024, true) : null
@@ -495,7 +508,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             ...(evidence?.timeline.filter((event) => consistent || event.kind.startsWith('review-')) ?? [])]
           const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
-          if (ready) timeline.push({ slice: key, at: null, kind: 'ci-ready', head: null, round: null })
+          if (ready) timeline.push({ slice: key, at: null, kind: 'ci-ready', head: slice.head, round: null })
           const hostWorkspace = hostWorkspaces.get(tree.workspaceId)
           const workspace = hostWorkspace?.path === tree.path ? hostWorkspace.id : null
           const canListAgents = workspace && (orca.api.minor >= 10 || workspace === focused)

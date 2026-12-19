@@ -364,6 +364,7 @@ export function buildCausalChain(
       status: slice.lastRound.status,
       verdict: slice.lastRound.verdict,
       reasonCode: slice.lastRound.reasonCode,
+      attribution: slice.lastRound.attribution,
       round: slice.lastRound.round,
       head: slice.lastRound.head,
       currentHead: slice.head,
@@ -423,6 +424,7 @@ function buildProgressSummary(
   chain: readonly CausalChainItem[],
   tasks: readonly SwarmTask[]
 ): string {
+  if (slice.mergeRestriction) return nextStepSuggestion(slice)
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
@@ -496,7 +498,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       hasActiveTask
 
     let tier: ProgressTier
-    if (isRetiredRun && !hasAlert && status.tone !== 'blocked') {
+    if (isRetiredRun && !hasAlert && !slice.mergeRestriction && status.tone !== 'blocked') {
       tier = 'archived'
     } else if (needsIntervention) {
       tier = 'active'
@@ -587,7 +589,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
 
-  if ((slice.verify === 'fail' || judgment.kind === 'pass') && slice.deliveryGaps.length) {
+  if (!slice.explore && (slice.verify === 'fail' || judgment.kind === 'pass') && slice.deliveryGaps.length) {
     slots.push({ id: 'gaps', text: `交付缺口 ${slice.deliveryGaps.slice(0, 3).map((gap) => clipPathLine(gap, 80)).join(' · ')}`,
       palette: 'warn', tone: 'warn' })
   }
@@ -877,7 +879,7 @@ function renderCalmPassedRow(
   const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   const name = element('strong', slice.label, 'progress-row-label')
-  const statusText = verifiedPass
+  const statusText = slice.explore ? `· ${formatSliceStageSummary(slice)}` : verifiedPass
     ? `· 已验审 ${slice.head ?? ''}`.trim()
     : slice.deliveryGaps.length ? '· 有交付缺口'
     : item.hasReportedEvidence

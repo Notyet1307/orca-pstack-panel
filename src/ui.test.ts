@@ -3143,7 +3143,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
     coordinator: `boss${id}`,
     exclusive: true,
     foreignHandles: new Set<string>(),
-    waitingGate1: new Set<string>(),
+    waitingGate1: [],
     taskWorkspaces: new Set([ws]),
     tasks: [{ id: `task${id}`, title: i ? '修订功能' : '交付初版', status: i ? 'running' : 'succeeded' }],
     members: [{
@@ -4369,7 +4369,7 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
     coordinator: 'coord',
     exclusive: true,
     foreignHandles: new Set<string>(),
-    waitingGate1: new Set<string>(),
+    waitingGate1: [],
     taskWorkspaces: new Set([workspace]),
     tasks: rawTasks,
     members
@@ -4822,7 +4822,7 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
     }))
     const run: RunObservation = {
       id: 'dag', goal: '依赖派工', at: redlineTime, coordinator: 'coord', exclusive: true,
-      foreignHandles: new Set(), waitingGate1: new Set(), taskWorkspaces: new Set([workspace]), tasks, members
+      foreignHandles: new Set(), waitingGate1: [], taskWorkspaces: new Set([workspace]), tasks, members
     }
     const view = swarmView(
       { state: 'available', runs: [run], runCount: 1, members }, run.id,
@@ -5000,4 +5000,120 @@ test('next steps flag remote baseline review and withhold delivery guidance when
       assert.doesNotMatch(nextStepSuggestion(blocked), /可推送并创建 PR/)
     }
   }
+})
+
+test('StubDomNode.replaceChildren clears text from construction and from textContent', () => {
+  for (const el of [new StubDomNode('p', 'old'), new StubDomNode('p')]) {
+    if (!el.textContent) el.textContent = 'old'
+    el.replaceChildren(new StubDomNode('span', 'new'))
+    assert.equal(el.textContent, 'new')
+    el.textContent = 'old'
+    el.replaceChildren()
+    assert.equal(el.textContent, '')
+  }
+})
+
+test('exploration, dispatch restart, and blocked CI supply action-specific guidance', () => {
+  for (const [verify, crossReview] of [['unknown', 'unknown'], ['pass', 'unknown'], ['pass', 'pass']] as const) {
+    const slice = mkSlice({ explore: true, verify, crossReview, stage: 3 })
+    assert.match(sliceStatus(slice).label, /探索模式/)
+    assert.match(nextStepSuggestion(slice), /不参与正式交付/)
+    assert.doesNotMatch(nextStepSuggestion(slice), /独立终审|推送|Gate 2/)
+    assert.equal(isSliceVerifiedPass(slice), false)
+  }
+  const restart = mkSlice({ verify: 'pass', reviewRestartRequired: true })
+  assert.match(nextStepSuggestion(restart), /当前授权.*重新发起独立终审/)
+  const blocked = mkSlice({ verify: 'pass', crossReview: 'pass', stage: 4, mergeRestriction: 'BLOCKED · 需评审' })
+  assert.match(sliceStatus(blocked).label, /合并受限/)
+  assert.match(nextStepSuggestion(blocked), /CI 检查已通过.*BLOCKED.*需评审/)
+  assert.doesNotMatch(nextStepSuggestion(blocked), /可.*合并|推送/)
+})
+
+test('review format errors override a PASS report and historical actions retain attribution', () => {
+  const slice = mkSlice({
+    crossReview: 'pending', verify: 'pass', report: { verdict: 'pass', independent: false, decisions: false, gaps: false },
+    lastRound: { round: 1, head: 'abcdef01', at: null, status: 'FORMAT_ERROR', verdict: 'MISSING_EXPLICIT_INDEPENDENT_VERIFICATION', reasonCode: null }
+  })
+  const judgment = resolveSliceReviewJudgment(slice)
+  assert.equal(judgment.kind, 'settled-void')
+  assert.match(judgment.detail, /显式独立验证/)
+  assert.match(nextStepSuggestion(slice), /重新发起独立终审/)
+  for (const [action, label] of [['split', '拆分范围'], ['escalate-model', '升级模型'], ['human-override', '人工覆盖']]) {
+    const desc = describeReviewState({
+      status: 'CIRCUIT_UNLOCK', unlock: { action, reason: null, unlockNumber: 1, forceHuman: false },
+      attribution: { newFindingsCount: 0, priorBlockingResolved: false, premiseSuspect: null }
+    })
+    assert.match(desc.detail, new RegExp(label))
+    assert.match(desc.detail, /新增发现 0/)
+    assert.match(desc.detail, /此前阻塞项未解决/)
+    assert.doesNotMatch(desc.detail, /前提冲突/)
+  }
+})
+
+test('reported exploration stays visible outside formal delivery in Progress and dispatch status', () => withStubDocument(() => {
+  const completedAt = redlineTime + 2000
+  for (const [verify, crossReview] of [['unknown', 'unknown'], ['pass', 'unknown'], ['pass', 'pass'], ['stale', 'stale']] as const) {
+    const slice: Slice = { ...redlineSlice, explore: true, stage: verify === 'unknown' ? null : 3,
+      tier: crossReview === 'pass' ? 'L1' : null,
+      verify, crossReview, deliveryGaps: crossReview === 'pass' ? ['探索轮次无法交付'] : [] }
+    const snapshot = redlineSnapshot({
+      slices: [slice], tasks: [redlineTask('task', 'succeeded', { completedAt })],
+      board: [redlineDispatch, redlinePost('reported', 'worker_done', '探索已交卷', 2, { outcome: 'succeeded' })]
+    })
+    const ctx = makeStubCtx(snapshot)
+    renderProgress(ctx)
+    const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
+    assert.match(row?.textContent ?? '', /探索模式 · 不参与正式交付/)
+    assert.doesNotMatch(row?.textContent ?? '', /待验审|有交付缺口/)
+    const [group] = buildDispatchGroups(snapshot)
+    assert.equal(group.governed, false)
+    assert.equal(group.pendingVerify, false)
+    assert.equal(group.needsAttention, false)
+    assert.match(group.authoritativeBadge?.label ?? '', /探索模式/)
+    assert.match(group.badge.label, /探索模式/)
+    const situation = pickPrimarySituation(snapshot)
+    assert.match(situation.body, /探索模式/)
+    assert.doesNotMatch(situation.title + situation.body, /待验审|需重验|终审|放行/)
+    ctx.expandedPassedSlices.add(slice.key)
+    renderProgress(ctx)
+    assert.doesNotMatch(ctx.contentEl.textContent ?? '', /待验审|探索轮次无法交付/)
+  }
+}))
+
+test('reported PR with passing checks and restricted merge stays visible as a warning', () => withStubDocument(() => {
+  const slice: Slice = { ...redlineSlice, stage: 4, verify: 'pass', crossReview: 'pass', mergeRestriction: 'BLOCKED · 需评审' }
+  const snapshot = redlineSnapshot({
+    slices: [slice], tasks: [redlineTask('task', 'succeeded', { completedAt: redlineTime + 2000 })],
+    board: [redlineDispatch, redlinePost('reported', 'worker_done', 'PR 已关联', 2, { outcome: 'succeeded' })],
+    timeline: [{ slice: slice.key, kind: 'pr', head: null, at: null, round: null }]
+  })
+  const ledger = buildProgressLedger(snapshot)
+  assert.equal(ledger.active[0]?.tone, 'warn')
+  assert.equal(ledger.passed.length, 0)
+  const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  renderProgress(ctx)
+  const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
+  assert.match(row?.textContent ?? '', /合并受限.*BLOCKED/)
+  assert.doesNotMatch(row?.textContent ?? '', /✓ 已验审/)
+  const [group] = buildDispatchGroups(snapshot)
+  assert.equal(group.authoritativeBadge?.palette, 'warn')
+  assert.match(group.authoritativeBadge?.label ?? '', /合并受限/)
+  assert.equal(group.closed, false)
+  assert.match(pickPrimarySituation(snapshot).body, /CI 检查已通过.*BLOCKED/)
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+  assert.match(inspector.textContent, /CI 检查已通过.*BLOCKED/)
+}))
+
+test('a historical UNVERIFIED_PASS metric cannot override a required review restart', () => {
+  const slice: Slice = {
+    ...redlineSlice, verify: 'pass', crossReview: 'unknown', reviewRestartRequired: true,
+    lastRound: { round: 1, head: redlineSlice.head, status: 'UNVERIFIED_PASS', verdict: 'PASS', reasonCode: null, at: redlineTime }
+  }
+  const snapshot = redlineSnapshot({ slices: [slice] })
+  assert.equal(resolveSliceReviewJudgment(slice).kind, 'not-started')
+  assert.match(sliceStatus(slice).label, /重新终审/)
+  assert.match(pickPrimarySituation(snapshot).body, /按当前授权重新发起独立终审/)
+  assert.doesNotMatch(nextStepSuggestion(slice), /核验命令/)
+  assert.match(sliceReviewHistory(snapshot, slice)[0]?.desc.label ?? '', /通过待核验/)
 })

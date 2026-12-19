@@ -146,7 +146,7 @@ function reviewPosts(
   }).sort((a, b) => b.event.at - a.event.at || b.event.index - a.event.index).slice(0, MAX_POSTS)
   return recent.map(({ event, workspace, candidate }) => {
     const { id, index, at, details, subject, engine, unlock, tamperKind, truncated } = event
-    const { status: type, verdict: outcome, reasonCode, round, head } = details
+    const { status: type, verdict: outcome, reasonCode, round, head, attribution } = details
     const circuit = event.effect === 'reset'
     const model = safeModel(event.model)
     const actor = candidate && !circuit ? rosterKey(key, candidate) : null
@@ -161,7 +161,7 @@ function reviewPosts(
       subject, body: circuit ? unlock?.reason ?? '' : [engine, model].filter(Boolean).join(' · '),
       from: circuit ? '@main' : '@reviewer', to: '@project', member: member?.key ?? null, recipient: null,
       taskId: null, dispatchId: candidate && member ? key(`dispatch:${candidate.run}:${candidate.dispatch}`) : null,
-      outcome, kind: circuit ? 'unlock' : 'review', round, head, reasonCode, tamperKind, unlock,
+      outcome, kind: circuit ? 'unlock' : 'review', round, head, reasonCode, tamperKind, unlock, attribution,
       truncated, sliceKey: key(workspace), thread: key(`review:${workspace}:${id ?? index}`)
     }
   })

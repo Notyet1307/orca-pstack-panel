@@ -122,6 +122,9 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
   if (group.badge.source === 'authoritative' && group.executionBadge.palette === 'submitted') {
     parts.push('执行：已交卷')
   }
+  if (group.ownedSlice?.explore && group.badge !== group.authoritativeBadge) {
+    parts.push(formatSliceStageSummary(group.ownedSlice))
+  }
   return parts.join(' · ')
 }
 

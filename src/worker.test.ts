@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
@@ -1039,3 +1040,156 @@ test('historical completed main dispatch in same run never overwrites live agent
       await worker.deactivate()
     }
   }))
+
+test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR repository, HEAD and latest receipt', () => fixture(async (home, alpha) => {
+  const repo = project('github:demo/alpha', alpha, '甲')
+  const main = workspace('identity:wt2:local:alpha-main', repo)
+  const ws = { ...main, id: 'identity:wt2:local:alpha-slice', name: 'slice', path: join(home, 'slice') }
+  const root = ws.path
+  const audit = join(root, '.audit')
+  const common = join(alpha, '.git')
+  const checkout = join(common, 'worktrees/slice')
+  await mkdir(audit, { recursive: true })
+  await mkdir(checkout, { recursive: true })
+  await writeFile(join(root, '.git'), `gitdir: ${checkout}\n`)
+  await writeFile(join(checkout, 'gitdir'), join(root, '.git'))
+  await writeFile(join(checkout, 'commondir'), '../..')
+  await writeFile(join(checkout, 'HEAD'), head)
+
+  const id = cliWorktree(ws).id
+  const runId = 'run_current'
+  const taskId = 'task_fixture'
+  const dispatchContext = { tier: 'L3', run_id: runId, task_id: taskId }
+  const writeContext = (data: object) => writeFile(join(audit, 'dispatch-context.json'), JSON.stringify(data))
+  let questionTask: string | null = taskId
+  let linkedPR: number | null = null
+  let workspaceStatus = 'in-review'
+  let comment = ''
+  const host = mockHost({ capabilities, results: {
+    'project.list': { projects: [repo], truncated: false },
+    'workspace.list': { workspaces: [main, ws], truncated: false },
+    'workspace.readContext': context(main.id), 'agents.list': { agents: [] }, 'statusBar.update': { ok: true }
+  } })
+  const worker = await mountWorker({
+    default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+      if (query.kind === 'trees') return reply([
+        { ...cliWorktree(main), isMainWorktree: true },
+        { ...cliWorktree(ws), isArchived: false, isBare: false, linkedPR, workspaceStatus, comment }
+      ])
+      if (query.kind === 'runs') return { runs: [{ id: runId }] }
+      if (query.kind === 'run') return { run: { id: runId } }
+      if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: 1 }, workers: [{
+        runId, taskId, dispatchId: 'ctx_fixture', resource: { worktreeId: id },
+        projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } }
+      }] }
+      if (query.kind === 'tasks') return { runId, tasks: [
+        { id: taskId, title: '实现', worktreeId: id }, { id: 'task_older', title: '旧任务', worktreeId: id }
+      ] }
+      return { runId, gates: questionTask ? [{ task_id: questionTask, status: 'pending', question: 'Gate 1 等待确认' }] : [] }
+    } }) },
+    deactivate: () => stopWorker?.()
+  }, { host })
+  try {
+    const read = async () => {
+      const snapshot = await worker.request('swarm.refresh', undefined, caller)
+      const slice = snapshot.slices.find((row) => !row.main)
+      assert.ok(slice)
+      return { slice, alerts: snapshot.alerts.filter((a) => a.slice === slice.key).map(({ kind }) => kind),
+        events: snapshot.timeline.filter((e) => e.slice === slice.key).map(({ kind }) => kind) }
+    }
+    await writeContext(dispatchContext)
+    const gate = await read()
+    assert.equal(gate.slice.stage, 0)
+    assert.deepEqual(gate.alerts, ['gate1'])
+    questionTask = 'task_older'
+    assert.ok(!(await read()).alerts.includes('gate1'))
+    questionTask = null
+
+    linkedPR = 30
+    const ready = '[ready] demo/alpha#30 CI green; awaiting Gate 2'
+    const green = { pr_ref: 'https://github.com/DEMO/alpha/pull/30', worktree: root, status: 'already_settled',
+      reason: 'all_checks_green', head_sha: head, ci_settled: true, required_checks_passed: true,
+      merge_ready: true, merge_state_status: 'CLEAN', review_requirements_satisfied: true }
+    const path = join(audit, 'watch-pr-receipt.json')
+    let generation = 0
+    const write = (fields: object) => writeFile(path, JSON.stringify({ ...green, generation: ++generation, ...fields }))
+    const expect = async (stage: number, label: string, restriction: RegExp | null = null) => {
+      const { slice, events, alerts } = await read()
+      assert.equal(slice.stage, stage, label)
+      assert.equal(events.includes('ci-ready'), stage === 5, label)
+      assert.equal(alerts.includes('gate2'), stage === 5, label)
+      if (restriction) assert.match(slice.mergeRestriction ?? '', restriction)
+      assert.ok(!JSON.stringify(slice).includes(root))
+    }
+
+    await write({})
+    comment = 'PR opened'
+    await expect(5, 'green without ready comment')
+    comment = ready
+    await expect(5, 'green with ready comment')
+    await write({ merge_ready: false, merge_state_status: 'BLOCKED', review_requirements_satisfied: false })
+    await expect(4, 'new blocked generation overrules old green', /BLOCKED.*需评审/)
+    await write({ head_sha: head.slice(0, 39) + 'b' })
+    await expect(4, 'stale HEAD')
+    for (const reason of ['pr_closed', 'pr_merged']) {
+      await write({ reason })
+      await expect(4, reason)
+    }
+    await write({ pr_ref: 'another/alpha#30' })
+    comment = '[ready] another/alpha#30 CI green; awaiting Gate 2'
+    await expect(4, 'another repository with same PR number')
+    comment = ready
+    await write({ worktree: alpha })
+    await expect(4, 'receipt belongs to another worktree')
+    await write({ generation: 0 })
+    await expect(4, 'invalid generation')
+    await write({ required_checks_passed: false })
+    await expect(4, 'settled with failed checks')
+    await write({ status: 'cancelled' })
+    await expect(4, 'cancelled watch')
+    await write({ status: 'armed', head_sha: null })
+    comment = '[ready] https://github.com/demo/alpha/pull/31 CI green; awaiting Gate 2'
+    await expect(4, 'wrong PR number')
+    comment = '[ready] https://github.com/demo/alpha/pull/30 CI green; awaiting Gate 2'
+    await expect(5, 'URL comment on armed generation')
+    workspaceStatus = 'done'
+    await expect(4, 'no longer in-review')
+    workspaceStatus = 'in-review'
+    await write({ worktree: root + '/.' })
+    await expect(5, 'canonical worktree path')
+    const alias = join(home, 'slice-alias')
+    await symlink(root, alias, 'dir')
+    await write({ worktree: alias })
+    await expect(5, 'symlinked worktree path')
+    await write({ worktree: alias, merge_ready: false, merge_state_status: 'BLOCKED' })
+    await expect(4, 'symlinked worktree path with merge restriction', /BLOCKED/)
+    await writeContext({ ...dispatchContext, explore: true })
+    await expect(4, 'exploration never enters Gate 2')
+  } finally {
+    await worker.deactivate()
+  }
+}))
+
+test('Doctor rejects a type error in a staged browser view', () => fixture(async (home, alpha) => {
+  const repo = fileURLToPath(new URL('../', import.meta.url))
+  for (const name of ['orca-plugin.json', 'scripts', 'src']) await cp(join(repo, name), join(alpha, name), { recursive: true })
+  const bin = join(home, 'bin')
+  await mkdir(bin)
+  const orcaBin = execFileSync('bash', ['-c', 'command -v orca'], { encoding: 'utf8' }).trim()
+  await writeFile(join(bin, 'orca'), [
+    '#!/bin/bash',
+    'if [[ "$1 $2" == "plugin test" ]]; then exit 0; fi',
+    'exec "$PSTACK_TEST_ORCA" "$@"'
+  ].join('\n'), { mode: 0o755 })
+  await writeFile(join(bin, 'orca-kit'), '#!/bin/bash\n[[ "$1" == verify-map ]]\n', { mode: 0o755 })
+  const doctor = () => spawnSync('bash', ['scripts/verify.sh'], {
+    cwd: alpha, encoding: 'utf8', env: {
+      ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, PSTACK_TEST_ORCA: orcaBin
+    }
+  })
+
+  await appendFile(join(alpha, 'src/views/app.ts'), "\nconst doctorTypeProbe: number = 'wrong'\n")
+  const bad = doctor()
+  assert.equal(bad.status, 2, bad.stderr + bad.stdout)
+  assert.match(bad.stdout + bad.stderr, /src\/views\/app\.ts\(\d+,\d+\): error TS2322/)
+}))
