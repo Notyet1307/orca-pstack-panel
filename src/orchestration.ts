@@ -218,7 +218,7 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
       const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
       if (taskWorkspace) workspaces.add(taskWorkspace)
       if (workspaces.size === 1) for (const workspace of workspaces) {
-        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /^\[L3\]/i.test(question) })
+        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(question) })
       }
     }
     return {

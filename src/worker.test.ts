@@ -1157,6 +1157,12 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     workspaceStatus = 'in-review'
     await write({ worktree: root + '/.' })
     await expect(5, 'canonical worktree path')
+    const alias = join(home, 'slice-alias')
+    await symlink(root, alias, 'dir')
+    await write({ worktree: alias })
+    await expect(5, 'symlinked worktree path')
+    await write({ worktree: alias, merge_ready: false, merge_state_status: 'BLOCKED' })
+    await expect(4, 'symlinked worktree path with merge restriction', /BLOCKED/)
     await writeContext({ ...dispatchContext, explore: true })
     await expect(4, 'exploration never enters Gate 2')
   } finally {

@@ -943,6 +943,15 @@ test('dispatch policy and inactive rounds retire old reports while preserving re
     assert.equal(evidence.reviewRestartRequired, true)
     assert.ok(evidence.timeline.some(({ kind }) => kind === 'review-start'))
   }
+  await setContext({ tier: 'L3' })
+  const reconciled = parseMetrics({ text: JSON.stringify({
+    ...pre, status: 'UNVERIFIED_PASS', verdict: 'PASS', verified_at: Date.now()
+  }), partial: false })
+  const restarted = await read(reconciled)
+  assert.equal(restarted.reviewRestartRequired, true)
+  assert.equal(restarted.crossReview, 'unknown')
+  assert.equal(restarted.lastRound?.status, 'UNVERIFIED_PASS')
+  assert.equal(restarted.report, null)
   await setContext({})
   for (const state of ['CANCELLED', 'FAILED_START', 'SUPERSEDED']) {
     await setActive(state)

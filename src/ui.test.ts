@@ -5049,3 +5049,71 @@ test('review format errors override a PASS report and historical actions retain 
     assert.doesNotMatch(desc.detail, /前提冲突/)
   }
 })
+
+test('reported exploration stays visible outside formal delivery in Progress and dispatch status', () => withStubDocument(() => {
+  const completedAt = redlineTime + 2000
+  for (const [verify, crossReview] of [['unknown', 'unknown'], ['pass', 'unknown'], ['pass', 'pass'], ['stale', 'stale']] as const) {
+    const slice: Slice = { ...redlineSlice, explore: true, stage: verify === 'unknown' ? null : 3,
+      tier: crossReview === 'pass' ? 'L1' : null,
+      verify, crossReview, deliveryGaps: crossReview === 'pass' ? ['探索轮次无法交付'] : [] }
+    const snapshot = redlineSnapshot({
+      slices: [slice], tasks: [redlineTask('task', 'succeeded', { completedAt })],
+      board: [redlineDispatch, redlinePost('reported', 'worker_done', '探索已交卷', 2, { outcome: 'succeeded' })]
+    })
+    const ctx = makeStubCtx(snapshot)
+    renderProgress(ctx)
+    const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
+    assert.match(row?.textContent ?? '', /探索模式 · 不参与正式交付/)
+    assert.doesNotMatch(row?.textContent ?? '', /待验审|有交付缺口/)
+    const [group] = buildDispatchGroups(snapshot)
+    assert.equal(group.governed, false)
+    assert.equal(group.pendingVerify, false)
+    assert.equal(group.needsAttention, false)
+    assert.match(group.authoritativeBadge?.label ?? '', /探索模式/)
+    assert.match(group.badge.label, /探索模式/)
+    const situation = pickPrimarySituation(snapshot)
+    assert.match(situation.body, /探索模式/)
+    assert.doesNotMatch(situation.title + situation.body, /待验审|需重验|终审|放行/)
+    ctx.expandedPassedSlices.add(slice.key)
+    renderProgress(ctx)
+    assert.doesNotMatch(ctx.contentEl.textContent ?? '', /待验审|探索轮次无法交付/)
+  }
+}))
+
+test('reported PR with passing checks and restricted merge stays visible as a warning', () => withStubDocument(() => {
+  const slice: Slice = { ...redlineSlice, stage: 4, verify: 'pass', crossReview: 'pass', mergeRestriction: 'BLOCKED · 需评审' }
+  const snapshot = redlineSnapshot({
+    slices: [slice], tasks: [redlineTask('task', 'succeeded', { completedAt: redlineTime + 2000 })],
+    board: [redlineDispatch, redlinePost('reported', 'worker_done', 'PR 已关联', 2, { outcome: 'succeeded' })],
+    timeline: [{ slice: slice.key, kind: 'pr', head: null, at: null, round: null }]
+  })
+  const ledger = buildProgressLedger(snapshot)
+  assert.equal(ledger.active[0]?.tone, 'warn')
+  assert.equal(ledger.passed.length, 0)
+  const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  renderProgress(ctx)
+  const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
+  assert.match(row?.textContent ?? '', /合并受限.*BLOCKED/)
+  assert.doesNotMatch(row?.textContent ?? '', /✓ 已验审/)
+  const [group] = buildDispatchGroups(snapshot)
+  assert.equal(group.authoritativeBadge?.palette, 'warn')
+  assert.match(group.authoritativeBadge?.label ?? '', /合并受限/)
+  assert.equal(group.closed, false)
+  assert.match(pickPrimarySituation(snapshot).body, /CI 检查已通过.*BLOCKED/)
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+  assert.match(inspector.textContent, /CI 检查已通过.*BLOCKED/)
+}))
+
+test('a historical UNVERIFIED_PASS metric cannot override a required review restart', () => {
+  const slice: Slice = {
+    ...redlineSlice, verify: 'pass', crossReview: 'unknown', reviewRestartRequired: true,
+    lastRound: { round: 1, head: redlineSlice.head, status: 'UNVERIFIED_PASS', verdict: 'PASS', reasonCode: null, at: redlineTime }
+  }
+  const snapshot = redlineSnapshot({ slices: [slice] })
+  assert.equal(resolveSliceReviewJudgment(slice).kind, 'not-started')
+  assert.match(sliceStatus(slice).label, /重新终审/)
+  assert.match(pickPrimarySituation(snapshot).body, /按当前授权重新发起独立终审/)
+  assert.doesNotMatch(nextStepSuggestion(slice), /核验命令/)
+  assert.match(sliceReviewHistory(snapshot, slice)[0]?.desc.label ?? '', /通过待核验/)
+})

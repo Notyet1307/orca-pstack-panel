@@ -539,7 +539,7 @@ async function readWatchPrReceipt(root: string, audit: string) {
   if (!file) return await activePresent(audit, path) ? {} : null
   const receipt = json(file.text)
   const worktree = receipt.worktree
-  return worktree == null || (typeof worktree === 'string' && isAbsolute(worktree) && resolve(worktree) === root)
+  return worktree == null || (typeof worktree === 'string' && (worktree === root || await canonicalDirectory(worktree) === root))
     ? receipt : {}
 }
 

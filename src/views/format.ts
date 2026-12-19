@@ -179,7 +179,7 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
     container.append(ul)
   }
   if (slice.reviewReusedFrom) container.append(element('p', `同树复用终审 · ${slice.reviewReusedFrom}`, 'evidence-note'))
-  if (slice.deliveryGaps.length) list('交付缺口', slice.deliveryGaps)
+  if (!slice.explore && slice.deliveryGaps.length) list('交付缺口', slice.deliveryGaps)
   if (slice.crossReview === 'pass' && (slice.tier === 'L2' || slice.tier === 'L3')) {
     if (slice.implicitDecisions.length) list('隐含决策', slice.implicitDecisions)
     if (slice.notCovered.length) list('未覆盖项', slice.notCovered)
@@ -1084,6 +1084,14 @@ function formatSettledStreak(slice: Pick<Slice, 'failures' | 'failuresLowerBound
 export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
   const head = slice.head ?? 'HEAD 未知'
   const lastRound = slice.lastRound
+  if (slice.reviewRestartRequired) {
+    const label = '待重新终审'
+    return {
+      kind: 'not-started', tone: 'warn', badgeLabel: label, label, detail: RESTART_REVIEW_GUIDANCE,
+      note: RESTART_REVIEW_GUIDANCE, round: null, at: null, sourceHead: slice.head, sourceLabel: label,
+      pendingKind: 'stale-head', cardTitle: `${label} · ${slice.label}`, cardBody: RESTART_REVIEW_GUIDANCE
+    }
+  }
   const roundMatchesCurrentHead = lastRound !== null &&
     (slice.crossReview !== 'unknown' || slice.head !== null) &&
     (!slice.head || !lastRound.head || lastRound.head === slice.head)
@@ -1349,7 +1357,8 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
 }
 
 export function isSliceVerifiedPass(slice: Slice): boolean {
-  return !slice.explore && !slice.circuitOpen && !slice.deliveryGaps.length && slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+  return !slice.explore && !slice.mergeRestriction && !slice.circuitOpen && !slice.deliveryGaps.length &&
+    slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
 }
 
 export function verifyBadgeTone(slice: Slice): SemanticTone {
@@ -1402,6 +1411,7 @@ export function hasSliceLiveRunEvidence(
 }
 
 export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
+  if (slice.explore) return 'neutral'
   if (isSliceCircuitOpen(slice)) return 'circuit'
   const status = sliceStatus(slice)
   if (status.tone === 'blocked') return 'danger'
@@ -1485,7 +1495,8 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (judgment.kind === 'settled-void') {
     return { label: '本轮作废', tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
-  if (slice.mergeRestriction) return { label: 'CI 通过 · 合并受限', tone: 'warn', done: 4, total }
+  if (slice.reviewRestartRequired) return { label: judgment.label, tone: 'warn', done: Math.min(3, slice.stage ?? 3), total }
+  if (slice.mergeRestriction) return { label: MERGE_RESTRICTION_LABEL, tone: 'warn', done: 4, total }
   if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
@@ -1518,6 +1529,7 @@ export type SituationKind =
   | 'stale-head'
   | 'gate1'
   | 'gate2'
+  | 'merge-restricted'
   | 'blocked'
   | 'active'
   | 'idle'
@@ -1538,7 +1550,7 @@ export type PrimarySituation = {
 
 type PendingCandidate = {
   priority: number
-  kind: 'circuit' | 'review-fail' | 'verify-fail' | 'stale-head' | 'gate1' | 'gate2'
+  kind: 'circuit' | 'review-fail' | 'verify-fail' | 'stale-head' | 'gate1' | 'gate2' | 'merge-restricted'
   slice: Slice
 }
 
@@ -1563,6 +1575,7 @@ function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   const out: PendingCandidate[] = []
 
   for (const slice of slices) {
+    if (slice.explore) continue
     const judgment = resolveSliceReviewJudgment(slice)
     if (isSliceCircuitOpen(slice)) {
       out.push({ priority: 1, kind: 'circuit', slice })
@@ -1574,8 +1587,10 @@ function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
-    } else if (!slice.explore && !slice.mergeRestriction && (gate2Alerts.has(slice.key) || slice.stage === 5)) {
-      out.push({ priority: 6, kind: 'gate2', slice })
+    } else if (slice.mergeRestriction) {
+      out.push({ priority: 6, kind: 'merge-restricted', slice })
+    } else if (gate2Alerts.has(slice.key) || slice.stage === 5) {
+      out.push({ priority: 7, kind: 'gate2', slice })
     }
   }
 
@@ -1740,6 +1755,14 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       }
     }
 
+    if (top.kind === 'merge-restricted') {
+      return {
+        kind: top.kind, tone: 'warn', title: `${MERGE_RESTRICTION_LABEL} · ${slice.label}`,
+        body: nextStepSuggestion(slice), sourceLine: head, slice, nextPendingSliceKey,
+        postId: refPost?.id ?? null, otherCount, externalAlertCount
+      }
+    }
+
     const ciEvent = [...snapshot.timeline].reverse().find((e) => e.slice === slice.key && (e.kind === 'ci-ready' || e.kind === 'pr'))
     const bothPass = isSliceVerifiedPass(slice)
     return {
@@ -1864,7 +1887,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       : runningTasks.length > 0
         ? `${runningTasks.length} 项派工进行中`
         : primarySlice?.label ?? '推进中'
-    const body = activeTask
+    const body = primarySlice?.explore ? EXPLORE_LABEL : activeTask
       ? `正在推进：${activeTask.title}`
       : primarySlice && !isReadOnlyMainSlice(primarySlice)
         ? `${primarySlice.label} 当前处于${primarySlice.stage !== null ? STAGE_LABELS[primarySlice.stage] : '活跃阶段'}。`
@@ -1897,7 +1920,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       kind: 'retired',
       tone: 'neutral',
       title: '已结束',
-      body: selectedRun?.retired === true
+      body: primarySlice?.explore ? EXPLORE_LABEL : selectedRun?.retired === true
         ? '当前运行关联的工作树均已退出，可回看历史交接与证据。'
         : '当前运行派工均已结束，无活跃子工作树，可回看历史交接与证据。',
       sourceLine: selectedRun?.at !== null && selectedRun?.at !== undefined
@@ -1915,18 +1938,20 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
   const groups = buildDispatchGroups(snapshot)
   const allClosed = groups.length > 0 && groups.every((g) => g.closed)
-  const pendingVerifyCount = groups.filter((g) => g.pendingVerify).length
+  const pendingVerification = groups.filter((g) => g.pendingVerify)
+  const pendingVerifyCount = pendingVerification.length
   const allSubmittedOrClosed = groups.length > 0 &&
     groups.every((g) => g.closed || g.executionBadge.palette === 'submitted')
-  const primarySlice = preferNonMainSlice(visibleSlices(snapshot))
-  const idleTitle = allClosed
+  const primarySlice = pendingVerification[0]?.ownedSlice ?? preferNonMainSlice(visibleSlices(snapshot))
+  const explore = primarySlice?.explore
+  const idleTitle = explore ? '探索模式' : allClosed
     ? '全部完成'
     : allSubmittedOrClosed && pendingVerifyCount > 0
       ? `已全部交卷 · ${pendingVerifyCount} 项待验审`
       : allSubmittedOrClosed
         ? '全部完成'
         : '当前空闲'
-  const idleBody = allClosed
+  const idleBody = explore ? EXPLORE_LABEL : allClosed
     ? `本次 ${groups.length} 项派工均已完成，可核对证据或发起下一步。`
     : allSubmittedOrClosed && pendingVerifyCount > 0
       ? `本次 ${groups.length} 项派工均已交卷，其中 ${pendingVerifyCount} 项尚待本地验证或跨家族终审。`
@@ -2439,6 +2464,10 @@ function resolveAuthoritativeTrack(
   latestKind: TaskStateKind
 ): DispatchBadge | null {
   if (ownedSlice) {
+    if (ownedSlice.explore) {
+      return { label: EXPLORE_LABEL, palette: latestKind === 'reported' ? 'submitted' : 'neutral',
+        tone: 'neutral', source: 'authoritative' }
+    }
     const judgment = resolveSliceReviewJudgment(ownedSlice)
     const hasCiReady = snapshot.timeline.some((ev) => ev.slice === ownedSlice.key && ev.kind === 'ci-ready')
     if (isSliceCircuitOpen(ownedSlice)) {
@@ -2453,6 +2482,10 @@ function resolveAuthoritativeTrack(
     }
     if (ownedSlice.verify === 'stale' || judgment.kind === 'stale') {
       return { label: sliceStatus(ownedSlice).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
+    }
+    if (ownedSlice.reviewRestartRequired || ownedSlice.mergeRestriction) {
+      return { label: ownedSlice.reviewRestartRequired ? judgment.label : MERGE_RESTRICTION_LABEL,
+        palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (
       judgment.kind === 'settled-void' ||
@@ -2556,7 +2589,7 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
       ? ownedSlice?.label ?? allSliceByKey.get(sliceKey)?.label ??
         latest.members.map((id) => rosterByKey.get(id)).find((m) => m && m.role !== 'main')?.label ?? null
       : null
-    const governed = Boolean(ownedSlice && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
+    const governed = Boolean(ownedSlice && !ownedSlice.explore && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
     const worktreeRemoved = Boolean(sliceKey !== null && snapshot.slices.every((s) => s.key !== sliceKey))
 
     const matchesLatestScope = (p: BoardPost): boolean =>
@@ -2665,6 +2698,8 @@ export {
 export type { KeyHandoffPlan } from './key-handoffs.ts'
 
 const EXPLORE_LABEL = '探索模式 · 不参与正式交付'
+const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
+const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 
 export function nextStepSuggestion(slice: Slice): string {
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
@@ -2707,7 +2742,7 @@ export function nextStepSuggestion(slice: Slice): string {
   if (slice.baselineStatus === 'baseline_stale') return '目标基线已变化，请重新运行验证和独立终审。'
   if (slice.verify === 'stale') return '请在当前 HEAD 重新运行本地验证更新验单。'
   if (slice.verify === 'pending') return '等待验证完成或复核当前 HEAD 的验单适用性。'
-  if (slice.reviewRestartRequired) return '原终审轮次已失效，请按当前授权重新发起独立终审。'
+  if (slice.reviewRestartRequired) return RESTART_REVIEW_GUIDANCE
   if (judgment.kind === 'unverified-pass') {
     return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
   }
@@ -2766,6 +2801,8 @@ export function headerStatus(snapshot: Snapshot): { text: string; tone: Semantic
     case 'gate1':
     case 'gate2':
       return { text: '待确认', tone: 'warn' }
+    case 'merge-restricted':
+      return { text: '合并受限', tone: 'warn' }
     case 'active':
       return { text: '进行中', tone: 'active' }
     case 'retired':
@@ -2869,7 +2906,8 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 export function formatSliceStageSummary(slice: Slice): string {
   if (slice.explore) return EXPLORE_LABEL
   if (isReadOnlyMainSlice(slice)) return '只读协调'
-  if (slice.mergeRestriction) return 'CI 通过 · 合并受限'
+  if (slice.mergeRestriction) return MERGE_RESTRICTION_LABEL
+  if (slice.reviewRestartRequired) return '待重新终审'
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (slice.crossReview === 'pass' && slice.deliveryGaps.length) return '有交付缺口'
   if (isSliceVerifiedPass(slice)) {
