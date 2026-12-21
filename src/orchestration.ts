@@ -1,5 +1,5 @@
 import { runId } from './local.ts'
-import type { ReadCli } from './local.ts'
+import type { DispatchIdentity, ReadCli } from './local.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
 import type { AgentState, Role } from './protocol.ts'
 import { safeLabel } from './evidence.ts'
@@ -52,8 +52,16 @@ export function sessionUuid(value: unknown): string | null {
 
 export function taskRole(value: unknown): Role {
   if (typeof value !== 'string') return 'member'
-  if (/^watch-pr\b/i.test(value.trim())) return 'watch-pr'
-  return /^(?:实现|修复|implement(?:ation)?\b|fix\b)/i.test(value.trim()) ? 'implementer' : 'member'
+  const title = value.trim()
+  if (/^Fresh Cross-Family Read-Only Review(?:\s|$)/i.test(title)) return 'reviewer'
+  if (/^watch-pr\b/i.test(title)) return 'watch-pr'
+  return /^(?:实现|修复|implement(?:ation)?\b|fix\b)/i.test(title) ? 'implementer' : 'member'
+}
+
+export function matchesAgent(member: MemberObservation, agent: { sessionId?: string | null; terminalId?: string | null }) {
+  const session = sessionUuid(agent.sessionId)
+  return (session !== null && member.session === session) ||
+    (!!agent.terminalId && member.terminal === agent.terminalId && (!session || !member.session || member.session === session))
 }
 
 export function projectWorkspace(projectId: string, ...values: unknown[]): string | null {
@@ -123,7 +131,10 @@ export function taskTitle(task: Record<string, unknown>) {
   return task.task_title ?? task.title ?? task.display_name
 }
 
-export async function readOrchestration(cli: ReadCli, projectId: string, signal: AbortSignal): Promise<Orchestration> {
+export async function readOrchestration(
+  cli: ReadCli, projectId: string, signal: AbortSignal,
+  dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>
+): Promise<Orchestration> {
   const [globalPage, runPage] = await Promise.all([
     workerPages(cli, signal),
     cli({ kind: 'runs' }, signal).catch(() => null)
@@ -162,6 +173,11 @@ export async function readOrchestration(cli: ReadCli, projectId: string, signal:
     const key = `${member.run}\u0000${member.dispatch}`
     if (seen.has(key)) continue
     seen.add(key)
+    if (!member.task) {
+      const match = dispatches?.get(member.workspace)?.find(({ dispatch, run }) =>
+        dispatch === member.dispatch && (!run || run === member.run))
+      member.task = match?.task ?? null
+    }
     const members = grouped.get(member.run) ?? []
     members.push(member)
     grouped.set(member.run, members)

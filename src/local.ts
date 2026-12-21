@@ -155,10 +155,21 @@ export function normalizeIssueRef(value: unknown): string {
   return typeof value === 'string' ? value.trim().replace(/^#/, '').trim().toLowerCase() : ''
 }
 
+export type DispatchIdentity = { run: string | null; task: string | null; dispatch: string | null }
+
+function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | null {
+  const { run_id, task_id, dispatch_id } = data
+  const validId = (value: unknown): value is string => typeof value === 'string' && /^[^\s\x00-\x1f\x7f]{1,512}$/.test(value)
+  if ((run_id != null && run_id !== '' && !runId(run_id)) ||
+      (task_id != null && task_id !== '' && !validId(task_id)) ||
+      (dispatch_id != null && dispatch_id !== '' && !validId(dispatch_id))) return null
+  return { run: runId(run_id) ? run_id : null, task: validId(task_id) ? task_id : null, dispatch: validId(dispatch_id) ? dispatch_id : null }
+}
+
 export async function readDispatchContext(root: string) {
   const audit = join(root, '.audit')
   const path = join(audit, 'dispatch-context.json')
-  const absent = { file: null, data: {} as Record<string, unknown>, issue: '' }
+  const absent = { file: null, data: {} as Record<string, unknown>, issue: '', current: null, history: [] as DispatchIdentity[] }
   try {
     const directory = await lstat(audit)
     if (!directory.isDirectory() || await realpath(audit) !== audit) return null
@@ -180,7 +191,14 @@ export async function readDispatchContext(root: string) {
         (Object.hasOwn(data, 'dispatch_history') && !Array.isArray(data.dispatch_history)) ||
         (Object.hasOwn(data, 'required_checks') &&
           (!Array.isArray(data.required_checks) || !data.required_checks.every((name) => typeof name === 'string')))) return null
-    return { file, data, issue: normalizeIssueRef(data.issue_ref) }
+    const current = dispatchIdentity(data)
+    if (!current) return null
+    const history = Array.isArray(data.dispatch_history) ? data.dispatch_history.flatMap((row: unknown) => {
+      const identity = dispatchIdentity(asRecord(row))
+      return identity?.dispatch ? [identity] : []
+    }) : []
+    const dispatched = current.run || current.task || current.dispatch || data.tier || data.explore === true
+    return { file, data, issue: normalizeIssueRef(data.issue_ref), current: dispatched ? current : null, history }
   } catch {
     return null
   }
