@@ -280,6 +280,136 @@ switch (scenario) {
     Object.assign(snapshot, {metrics:'partial',metricsReason:'malformed',orchestration:'partial',inventoryTruncated:true})
     Object.assign(failed, {unlocksUsed:null,unlockable:false,failures:null,failuresLowerBound:3})
     break
+  case 'open-question': {
+    noAlert()
+    const askAt = Date.now() - 8 * 60_000
+    const askSlice = {
+      ...failed, ...ordinary, key:'slice-ask', label:'issue-35-ask', head:'aa11bb22', tier:'L2', stage:1, runScope:'current'
+    }
+    snapshot.at = Date.now()
+    snapshot.slices = [{ ...mainSlice }, askSlice]
+    snapshot.roster = [
+      { key:'m-ask', slice:'slice-ask', label:'issue-35-ask', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'waiting', since:askAt - 60_000, retired:false, jump:'terminal' }
+    ]
+    snapshot.tasks = [
+      { id:'t-ask', title:'核对旧版回调字段兼容', summary:'等待主管确认接口字段策略', state:'waiting', members:['m-ask'], dependsOn:[], at:askAt - 120_000, completedAt:null }
+    ]
+    snapshot.board = [
+      { ...postDefaults, id:'p-ask-open', sequence:1, at:askAt, type:'question', subject:'确认接口兼容范围', body:'请确认旧版回调字段是否继续保留？', from:'@implementer', to:'@main', member:'m-ask', recipient:'m-main', taskId:'t-ask', dispatchId:'d-ask', outcome:null }
+    ]
+    snapshot.threads = [{ id:'th-ask', subject:'接口兼容确认', posts:['p-ask-open'] }]
+    snapshot.timeline = [{ slice:'slice-ask', at:askAt - 60_000, kind:'commit', head:'aa11bb22', round:null }]
+    snapshot.decisions = []
+    break
+  }
+  case 'ci-unconfirmed': {
+    noAlert()
+    const nowTs = Date.now()
+    const unconfirmedSlice = {
+      ...passed,
+      key:'slice-ci-old', label:'issue-35-ci', head:'cc33dd44', tier:'L2', stage:4, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'cc33dd44', receiptHead:'cc33dd44',
+      ci:{ status:'unconfirmed', at:nowTs - 14 * 60_000, armedAt:null },
+      lastRound:{ round:1, head:'cc33dd44', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 16 * 60_000 }
+    }
+    snapshot.at = nowTs
+    snapshot.slices = [{ ...mainSlice }, unconfirmedSlice]
+    snapshot.roster = [
+      { key:'m-ci', slice:'slice-ci-old', label:'issue-35-ci', role:'implementer', engine:'codex', model:'gpt-6.3-astra', state:'done', since:nowTs - 30 * 60_000, retired:false, jump:null }
+    ]
+    snapshot.tasks = [
+      { id:'t-ci', title:'PR 新提交后复核 CI', summary:'PR 已推送新 HEAD', state:'done', members:['m-ci'], dependsOn:[], at:nowTs - 30 * 60_000, completedAt:nowTs - 15 * 60_000 }
+    ]
+    snapshot.board = [
+      { ...postDefaults, id:'p-ci-ready-old', sequence:1, at:nowTs - 22 * 60_000, type:'handoff', subject:'PR 已就绪', body:'[ready] 旧 HEAD 00112233 检查通过', from:'@watch-pr', to:'@main', member:null, recipient:'m-main', taskId:'t-ci', dispatchId:'d-ci', sliceKey:'slice-ci-old', outcome:null }
+    ]
+    snapshot.threads = [{ id:'th-ci', subject:'PR 监听', posts:['p-ci-ready-old'] }]
+    snapshot.timeline = [
+      { slice:'slice-ci-old', at:nowTs - 22 * 60_000, kind:'ci-ready', head:'00112233', round:null },
+      { slice:'slice-ci-old', at:nowTs - 14 * 60_000, kind:'commit', head:'cc33dd44', round:null },
+      { slice:'slice-ci-old', at:nowTs - 14 * 60_000, kind:'pr', head:'cc33dd44', round:null }
+    ]
+    snapshot.decisions = []
+    break
+  }
+  case 'layered': {
+    noAlert()
+    const nowTs = Date.now()
+    const qSlice = {
+      ...failed, ...ordinary, key:'slice-q', label:'issue-35-ask', head:'aa11bb22', tier:'L2', stage:1, runScope:'current'
+    }
+    const ciOldSlice = {
+      ...passed,
+      key:'slice-ci-old', label:'issue-35-ci', head:'cc33dd44', tier:'L2', stage:4, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'cc33dd44', receiptHead:'cc33dd44',
+      ci:{ status:'unconfirmed', at:nowTs - 14 * 60_000, armedAt:null },
+      lastRound:{ round:1, head:'cc33dd44', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 16 * 60_000 }
+    }
+    const implSlice = {
+      ...failed, ...ordinary, key:'slice-impl', label:'issue-35-ui', head:'ee55ff66', tier:'L2', stage:1, runScope:'current'
+    }
+    const revSlice = {
+      ...failed, ...ordinary, key:'slice-review', label:'issue-35-rev', head:'1122aabb', tier:'L3', stage:3, runScope:'current',
+      verify:'pass', crossReview:'pending', verifyHead:'1122aabb',
+      lastRound:{ round:2, head:'1122aabb', status:'STARTED', verdict:'PENDING', reasonCode:null, at:nowTs - 18 * 60_000 }
+    }
+    const ciWaitSlice = {
+      ...passed,
+      key:'slice-ci-wait', label:'issue-35-wait', head:'3344ccdd', tier:'L2', stage:4, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'3344ccdd', receiptHead:'3344ccdd',
+      ci:{ status:'waiting', at:nowTs - 26 * 60_000, armedAt:nowTs - 26 * 60_000 },
+      lastRound:{ round:1, head:'3344ccdd', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 28 * 60_000 }
+    }
+    const doneSlice = {
+      ...passed,
+      key:'slice-done', label:'issue-35-done', head:'90a43bc1', tier:'L2', stage:5, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'90a43bc1', receiptHead:'90a43bc1',
+      ci:{ status:'ready', at:nowTs - 40 * 60_000, armedAt:null }
+    }
+    const archSlice = {
+      ...failed, ...ordinary, key:'slice-arch', label:'issue-34-old', head:'77889900', tier:null, stage:null, runScope:'current'
+    }
+    snapshot.at = nowTs
+    snapshot.goal = '多任务并发交付：待处理优先分层与紧凑进展视图验收'
+    snapshot.slices = [{ ...mainSlice }, qSlice, ciOldSlice, implSlice, revSlice, ciWaitSlice, doneSlice, archSlice]
+    snapshot.roster = [
+      { key:'m-q', slice:'slice-q', label:'issue-35-ask', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'waiting', since:nowTs - 20 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-impl', slice:'slice-impl', label:'issue-35-ui', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 25 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-rev-live', slice:'slice-review', label:'issue-35-rev', role:'reviewer', engine:'codex', model:'gpt-6.3-astra', state:'working', since:nowTs - 18 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-done', slice:'slice-done', label:'issue-35-done', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 50 * 60_000, retired:true, jump:null }
+    ]
+    snapshot.tasks = [
+      { id:'t-q', title:'确认旧版回调字段兼容', summary:'等待主管答复接口范围', state:'waiting', members:['m-q'], dependsOn:[], at:nowTs - 20 * 60_000, completedAt:null },
+      { id:'t-unmapped', title:'预发镜像容器拉取受阻', summary:'预发镜像源返回 503', state:'blocked', members:[], dependsOn:[], at:nowTs - 15 * 60_000, completedAt:null },
+      { id:'t-impl', title:'首页分层布局与窄栏适配', summary:'正在完成紧凑进行中行与窄栏验证', state:'running', members:['m-impl'], dependsOn:[], at:nowTs - 25 * 60_000, completedAt:null },
+      { id:'t-rev', title:'跨家族终审核验', summary:'独立终审进行中', state:'running', members:['m-rev-live'], dependsOn:[], at:nowTs - 18 * 60_000, completedAt:null },
+      { id:'t-done', title:'协议与证据底座收口', summary:'已完成本地验证与终审', state:'done', members:['m-done'], dependsOn:[], at:nowTs - 50 * 60_000, completedAt:nowTs - 40 * 60_000 }
+    ]
+    snapshot.board = [
+      { ...postDefaults, id:'p-layered-ask', sequence:1, at:nowTs - 6 * 60_000, type:'question', subject:'确认旧版回调字段', body:'请确认旧版回调字段是否继续兼容？', from:'@implementer', to:'@main', member:'m-q', recipient:'m-main', taskId:'t-q', dispatchId:'d-q', outcome:null },
+      { ...postDefaults, id:'p-layered-esc', sequence:2, at:nowTs - 9 * 60_000, type:'escalation', subject:'预发环境受阻上报', body:'预发镜像源返回 503，无法拉取验证容器', from:'@implementer', to:'@main', member:null, recipient:'m-main', taskId:'t-unmapped', dispatchId:'d-unmapped', outcome:'blocked' },
+      { ...postDefaults, id:'p-layered-ci', sequence:3, at:nowTs - 22 * 60_000, type:'handoff', subject:'旧 HEAD CI 就绪', body:'[ready] 旧 HEAD 00112233 检查通过', from:'@watch-pr', to:'@main', member:null, recipient:'m-main', taskId:null, dispatchId:null, sliceKey:'slice-ci-old', outcome:null },
+      { ...postDefaults, id:'p-layered-done', sequence:4, at:nowTs - 40 * 60_000, type:'worker_done', subject:'底座交付完成', body:'[done] 协议与证据底座已完成验证并提交。', from:'@implementer', to:'@main', member:'m-done', recipient:'m-main', taskId:'t-done', dispatchId:'d-done', outcome:'succeeded' }
+    ]
+    snapshot.threads = [
+      { id:'th-q', subject:'确认旧版回调字段', posts:['p-layered-ask'] },
+      { id:'th-esc', subject:'预发环境受阻上报', posts:['p-layered-esc'] },
+      { id:'th-ci', subject:'CI 监听', posts:['p-layered-ci'] },
+      { id:'th-done', subject:'底座交付完成', posts:['p-layered-done'] }
+    ]
+    snapshot.timeline = [
+      { slice:'slice-ci-old', at:nowTs - 22 * 60_000, kind:'ci-ready', head:'00112233', round:null },
+      { slice:'slice-ci-old', at:nowTs - 14 * 60_000, kind:'commit', head:'cc33dd44', round:null },
+      { slice:'slice-ci-old', at:nowTs - 14 * 60_000, kind:'pr', head:'cc33dd44', round:null },
+      { slice:'slice-impl', at:nowTs - 3 * 60_000, kind:'commit', head:'ee55ff66', round:null },
+      { slice:'slice-review', at:nowTs - 24 * 60_000, kind:'verify-pass', head:'1122aabb', round:null },
+      { slice:'slice-ci-wait', at:nowTs - 30 * 60_000, kind:'commit', head:'3344ccdd', round:null },
+      { slice:'slice-ci-wait', at:nowTs - 26 * 60_000, kind:'pr', head:'3344ccdd', round:null },
+      { slice:'slice-done', at:nowTs - 40 * 60_000, kind:'ci-ready', head:'90a43bc1', round:null }
+    ]
+    snapshot.decisions = []
+    break
+  }
 }
 const fullPost = '完整中文交接\n- 已核对审查结果。\n- ' + '确认记录已脱敏。'.repeat(100) +
   '\n<script>window.__xss=2</script>\n- 保留最后一项。'
@@ -352,7 +482,14 @@ window.resetSnapshot = () => {
 window.orca = { plugin: {
   on(name, fn) { listeners.set(name, fn) },
   async request(name, data) {
-    if (name === 'swarm.get' || name === 'swarm.refresh') return structuredClone(snapshot)
+    if (name === 'swarm.get') return structuredClone(snapshot)
+    if (name === 'swarm.refresh') {
+      if (scenario === 'layered') {
+        snapshot.revision += 1
+        snapshot.at = (snapshot.at ?? Date.now()) + 120_000
+      }
+      return structuredClone(snapshot)
+    }
     if (name === 'swarm.openCanvas') {
       window.proof.opened += 1
       if (Object.keys(data).length) {

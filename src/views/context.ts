@@ -37,6 +37,7 @@ export type SwarmViewContext = {
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   readonly expandedProgressChains: Set<string>
+  readonly expandedActiveSlices: Set<string>
   readonly expandedPassedSlices: Set<string>
   progressMount: ProgressMount | null
   boardMount: BoardMount | null

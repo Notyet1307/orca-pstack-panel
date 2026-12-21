@@ -2451,7 +2451,7 @@ export function buildBoardThreads(
   return threads
 }
 
-type OpenIntervention = {
+export type OpenIntervention = {
   post: BoardPost
   task: SwarmTask | null
   slice: Slice | null

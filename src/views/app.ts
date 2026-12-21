@@ -381,6 +381,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedSlices.clear()
       ctx.expandedPosts.clear()
       ctx.expandedProgressChains.clear()
+      ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
       ctx.boardMemberFilter = null
@@ -396,6 +397,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.progressMount = null
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
       ctx.expandedProgressChains.clear()
+      ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
       ctx.boardMemberFilter = null
@@ -510,6 +512,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
     expandedProgressChains: new Set<string>(),
+    expandedActiveSlices: new Set<string>(),
     expandedPassedSlices: new Set<string>(),
     progressMount: null,
     boardMount: null,

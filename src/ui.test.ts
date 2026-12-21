@@ -18,7 +18,7 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { BoardPost, PostDetail, RosterMember, RunScope, Slice, Snapshot, SwarmTask } from './protocol.ts'
 import { swarmView } from './swarm.ts'
-import { formatProgressTime } from './views/progress.ts'
+import { formatCompactActiveStage, formatProgressTime } from './views/progress.ts'
 import { refreshWhileVisible } from './views/app.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
@@ -1081,6 +1081,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     expandedSlices: new Set(),
     expandedPosts: new Set(),
     expandedProgressChains: new Set(),
+    expandedActiveSlices: new Set(),
     expandedPassedSlices: new Set(),
     progressMount: null,
     boardMount: null,
@@ -2480,6 +2481,7 @@ test('opening post detail from Progress skips swarm.post.detail and fallback not
       }
     })
     ctx = makeStubCtx(snapshot, {
+      expandedActiveSlices: new Set(['s-12']),
       expandedProgressChains: new Set(['s-12']),
       openPostDetail: opener.openPostDetail
     })
@@ -3831,7 +3833,7 @@ test('review regressions: overlapping tasks stay unmerged, non-readonly main nev
       return isPill && isColored
     }
     const assertMaxOneColoredPerRow = (root: StubDomNode, label: string) => {
-      const rowClasses = ['progress-title-row', 'progress-proof-bar', 'progress-row-passed', 'worktree-title-row', 'worktree-meta-row', 'member-top']
+      const rowClasses = ['progress-summary-bar', 'progress-title-row', 'progress-proof-bar', 'progress-row-active', 'progress-row-passed', 'worktree-title-row', 'worktree-meta-row', 'member-top']
       for (const node of walk(root)) {
         const cls = node.className.split(/\s+/)
         if (!rowClasses.some((r) => cls.includes(r))) continue
@@ -4674,7 +4676,7 @@ test('redline invariant (b) each rendered row has at most one colored status bad
 
   const progress = makeStubCtx(snapshot)
   renderProgress(progress)
-  checkRows(progress.contentEl, 'Progress', ['progress-title-row', 'progress-proof-bar', 'progress-row-passed'])
+  checkRows(progress.contentEl, 'Progress', ['progress-summary-bar', 'progress-title-row', 'progress-proof-bar', 'progress-row-active', 'progress-row-passed'])
 
   const members = makeStubCtx(snapshot)
   renderMembers(members)
@@ -4993,6 +4995,10 @@ test('active review and pending verification keep their proof badges', () => wit
     assert.equal(ledger.pending.length, 0)
     assert.equal(ledger.active[0]?.waitingSince, redlineTime)
     renderProgress(ctx)
+    const compactRow = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-row-active'))
+    assert.ok(compactRow, 'active slice must render as compact row by default')
+    assert.match(compactRow.textContent, /终审中 · 已等待/)
+    compactRow.click()
     const proof = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))
     assert.ok(proof)
     const badge = redlineNodes(proof).find((node) => redlineHasClass(node, 'proof-chip'))
@@ -5311,3 +5317,230 @@ test('soft refresh timer pauses while hidden and on pagehide, then resumes on pa
   assert.equal(calls, 4)
   windowStub.dispatchEvent(new Event('pagehide'))
 })
+
+test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and compact active rows preserve Slice 2 invariants', () => withStubDocument(() => {
+  const now = Date.now()
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })
+  const emptySnap = redlineSnapshot({ slices: [mainSlice], roster: [], tasks: [], board: [], timeline: [] })
+  const emptyCtx = makeStubCtx(emptySnap)
+  renderProgress(emptyCtx)
+  assert.equal(redlineNodes(emptyCtx.contentEl).some((n) => redlineHasClass(n, 'progress-summary-bar')), false,
+    'summary bar must be hidden when totalCount === 0')
+
+  const pendingQuestionSlice = mkSlice({
+    key: 's-q', label: 'wt-question', tier: 'L2', stage: 1, head: 'aaaa1111', runScope: 'current'
+  })
+  const pendingUnconfirmedSlice = mkSlice({
+    key: 's-unconfirmed', label: 'wt-ci-old', tier: 'L2', stage: 4, head: 'bbbb2222', runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: 'bbbb2222', receiptHead: 'bbbb2222',
+    ci: { status: 'unconfirmed', at: now - 10 * 60_000, armedAt: null }
+  })
+  const pendingRestrictedSlice = mkSlice({
+    key: 's-restricted', label: 'wt-restricted', tier: 'L2', stage: 4, head: 'cccc3333', runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: 'cccc3333', receiptHead: 'cccc3333',
+    mergeRestriction: 'BLOCKED · 需评审'
+  })
+  const activeImplSlice = mkSlice({
+    key: 's-impl', label: 'wt-impl', tier: 'L2', stage: 1, head: 'dddd4444', runScope: 'current'
+  })
+  const activeReviewSlice = mkSlice({
+    key: 's-rev', label: 'wt-review', tier: 'L2', stage: 3, head: 'eeee5555', runScope: 'current',
+    verify: 'pass', crossReview: 'pending',
+    lastRound: { round: 1, head: 'eeee5555', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now - 18 * 60_000 }
+  })
+  const activeCiWaitSlice = mkSlice({
+    key: 's-ci-wait', label: 'wt-ci-wait', tier: 'L2', stage: 4, head: 'ffff6666', runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: 'ffff6666', receiptHead: 'ffff6666',
+    ci: { status: 'waiting', at: now - 26 * 60_000, armedAt: now - 26 * 60_000 }
+  })
+  const activeNoTimeSlice = mkSlice({
+    key: 's-no-time', label: 'wt-notime', tier: 'L1', stage: 1, head: '12345678', runScope: 'current'
+  })
+  const passedSlice = mkSlice({
+    key: 's-passed', label: 'wt-passed', tier: 'L2', stage: 5, head: '99990000', runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: '99990000', receiptHead: '99990000'
+  })
+  const archivedSlice = mkSlice({
+    key: 's-arch', label: 'wt-arch', tier: null, stage: null, head: '00001111', runScope: 'current'
+  })
+
+  const questionPost: BoardPost = {
+    ...postFields, id: 'p-q', sequence: 2, at: now - 5 * 60_000, type: 'question',
+    subject: '确认接口兼容', body: '是否保留旧版回调字段？', from: '@implementer', to: '@main',
+    member: 'm-q', recipient: 'm-main', taskId: 't-q', dispatchId: 'd-q', outcome: null
+  }
+  const unmappedEscalation: BoardPost = {
+    ...postFields, id: 'p-esc', sequence: 3, at: now - 7 * 60_000, type: 'escalation',
+    subject: '依赖环境异常', body: '远端镜像拉取失败，无法继续', from: '@implementer', to: '@main',
+    member: null, recipient: 'm-main', taskId: 't-esc', dispatchId: 'd-esc', outcome: 'blocked'
+  }
+
+  const snapshot = redlineSnapshot({
+    at: now,
+    slices: [
+      mainSlice, pendingQuestionSlice, pendingUnconfirmedSlice, pendingRestrictedSlice,
+      activeImplSlice, activeReviewSlice, activeCiWaitSlice, activeNoTimeSlice, passedSlice, archivedSlice
+    ],
+    roster: [
+      redlineMember(pendingQuestionSlice, 'm-q', 'waiting'),
+      redlineMember(activeImplSlice, 'm-impl', 'working'),
+      redlineMember(activeNoTimeSlice, 'm-notime', 'working')
+    ],
+    tasks: [
+      redlineTask('t-q', 'waiting', { title: '接口兼容派工', members: ['m-q'], at: now - 10 * 60_000 }),
+      redlineTask('t-esc', 'blocked', { title: '未映射受阻派工', members: [], at: now - 12 * 60_000 }),
+      redlineTask('t-impl', 'running', { title: '实现派工', members: ['m-impl'], at: now - 20 * 60_000 })
+    ],
+    board: [questionPost, unmappedEscalation],
+    timeline: [
+      { slice: pendingUnconfirmedSlice.key, at: now - 20 * 60_000, kind: 'ci-ready', head: 'oldhead0', round: null },
+      { slice: activeImplSlice.key, at: now - 3 * 60_000, kind: 'commit', head: 'dddd4444', round: null },
+      { slice: activeCiWaitSlice.key, at: now - 30 * 60_000, kind: 'commit', head: 'ffff6666', round: null }
+    ]
+  })
+
+  assert.equal(formatSliceStageSummary(activeImplSlice, snapshot), '实现 / 修复')
+  assert.equal(formatCompactActiveStage(activeImplSlice, snapshot), '实现中')
+
+  let switchedTab: TabId | null = null
+  const ctx = makeStubCtx(snapshot, {
+    dispatch(action) {
+      if (action.type === 'switchTab') switchedTab = action.tab
+    }
+  })
+  renderProgress(ctx)
+
+  const nodes = redlineNodes(ctx.contentEl)
+  const summaryBar = nodes.find((n) => redlineHasClass(n, 'progress-summary-bar'))
+  assert.ok(summaryBar, 'summary bar must render when totalCount > 0')
+  assert.equal(summaryBar.textContent, '待处理 4 · 进行中 4 · 已交卷 1')
+
+  assert.equal(nodes.some((n) => redlineHasClass(n, 'unlock-offer')), false, 'home must never render unlock-offer')
+
+  const unconfirmedCard = nodes.find((n) => n.dataset.sliceKey === pendingUnconfirmedSlice.key && redlineHasClass(n, 'progress-card'))
+  assert.ok(unconfirmedCard, 'unconfirmed CI slice must render as expanded pending card')
+  const unconfirmedProof = redlineNodes(unconfirmedCard).find((n) => redlineHasClass(n, 'progress-proof-bar'))
+  assert.match(unconfirmedProof?.textContent ?? '', /CI 曾就绪，待核实/)
+  assert.doesNotMatch(unconfirmedProof?.textContent ?? '', /CI 就绪(?!·未验审)|✓ 已验审/)
+
+  const restrictedCard = nodes.find((n) => n.dataset.sliceKey === pendingRestrictedSlice.key && redlineHasClass(n, 'progress-card'))
+  const restrictedProof = restrictedCard ? redlineNodes(restrictedCard).find((n) => redlineHasClass(n, 'progress-proof-bar')) : null
+  assert.match(restrictedProof?.textContent ?? '', /CI 通过 · 合并受限/)
+
+  const qCard = nodes.find((n) => n.dataset.sliceKey === pendingQuestionSlice.key && redlineHasClass(n, 'progress-card'))
+  const qJump = qCard ? redlineNodes(qCard).find((n) => n.dataset.action === 'open-intervention-board') : null
+  assert.equal(qJump?.textContent, '查看提问')
+  qJump!.click()
+  assert.equal(switchedTab, 'board')
+  assert.deepEqual(ctx.boardTaskFilter?.ids, ['t-q'])
+  assert.equal(ctx.boardHandoffMode, 'all')
+
+  switchedTab = null
+  const unmappedCard = nodes.find((n) => n.dataset.postId === unmappedEscalation.id && redlineHasClass(n, 'progress-card'))
+  assert.ok(unmappedCard, 'unmapped escalation must render as pending card')
+  const escJump = redlineNodes(unmappedCard).find((n) => n.dataset.action === 'open-intervention-board')
+  assert.equal(escJump?.textContent, '查看上报')
+  escJump!.click()
+  assert.equal(switchedTab, 'board')
+  assert.deepEqual(ctx.boardTaskFilter?.ids, ['t-esc'])
+
+  const implRow = nodes.find((n) => n.dataset.sliceKey === activeImplSlice.key && redlineHasClass(n, 'progress-row-active'))
+  const revRow = nodes.find((n) => n.dataset.sliceKey === activeReviewSlice.key && redlineHasClass(n, 'progress-row-active'))
+  const ciWaitRow = nodes.find((n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-row-active'))
+  const noTimeRow = nodes.find((n) => n.dataset.sliceKey === activeNoTimeSlice.key && redlineHasClass(n, 'progress-row-active'))
+  assert.match(implRow?.textContent ?? '', /wt-impl实现中 · 最近进展 3 分钟前/)
+  assert.match(revRow?.textContent ?? '', /wt-review终审中 · 已等待 18 分钟/)
+  assert.match(ciWaitRow?.textContent ?? '', /wt-ci-wait等待 CI · 已等待 26 分钟/)
+  assert.equal(noTimeRow?.textContent, '●wt-notime实现中')
+
+  ciWaitRow!.click()
+  assert.equal(ctx.expandedActiveSlices.has(activeCiWaitSlice.key), true)
+  const expandedCiCard = redlineNodes(ctx.contentEl).find(
+    (n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-card')
+  )
+  assert.ok(expandedCiCard, 'clicking compact active row must expand into full card')
+  assert.match(redlineNodes(expandedCiCard).find((n) => redlineHasClass(n, 'progress-proof-bar'))?.textContent ?? '', /等待 CI/)
+
+  ctx.snapshot = { ...snapshot, revision: snapshot.revision + 1, at: now + 60_000 }
+  renderProgress(ctx)
+  assert.ok(
+    redlineNodes(ctx.contentEl).some((n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-card')),
+    'expanded active slice must remain open across incremental snapshot refresh'
+  )
+
+  const collapseBtn = redlineNodes(ctx.contentEl).find(
+    (n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-card')
+  )
+  const btn = collapseBtn ? redlineNodes(collapseBtn).find((n) => n.dataset.action === 'collapse-progress-card') : null
+  assert.equal(btn?.textContent, '收起')
+  btn!.click()
+  assert.equal(ctx.expandedActiveSlices.has(activeCiWaitSlice.key), false)
+  assert.ok(
+    redlineNodes(ctx.contentEl).some((n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-row-active')),
+    'collapsing expanded active card must return to compact row'
+  )
+
+  const memberOnlyPost: BoardPost = {
+    ...postFields, id: 'p-member-ask', sequence: 4, at: now - 4 * 60_000, type: 'ask',
+    subject: '确认成员问题', body: '仅绑定成员的提问', from: '@implementer', to: '@main',
+    member: 'm-q', recipient: 'm-main', taskId: null, dispatchId: null, outcome: null
+  }
+  const memberOnlySnap = redlineSnapshot({
+    at: now,
+    slices: [pendingQuestionSlice],
+    roster: [redlineMember(pendingQuestionSlice, 'm-q', 'waiting')],
+    tasks: [],
+    board: [memberOnlyPost]
+  })
+  const memberCtx = makeStubCtx(memberOnlySnap, {
+    dispatch(action) { if (action.type === 'switchTab') switchedTab = action.tab }
+  })
+  renderProgress(memberCtx)
+  const memberJump = redlineNodes(memberCtx.contentEl).find((n) => n.dataset.action === 'open-intervention-board')
+  switchedTab = null
+  memberJump!.click()
+  assert.equal(switchedTab, 'board')
+  assert.equal(memberCtx.boardTaskFilter, null)
+  assert.equal(memberCtx.boardMemberFilter?.key, 'm-q')
+
+  const orphanPost: BoardPost = {
+    ...postFields, id: 'p-orphan-esc', sequence: 5, at: now - 2 * 60_000, type: 'escalation',
+    subject: '孤立环境受阻', body: '无成员无派工上报', from: '@implementer', to: '@main',
+    member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'blocked'
+  }
+  const orphanCtx = makeStubCtx(redlineSnapshot({ at: now, slices: [], roster: [], tasks: [], board: [orphanPost] }), {
+    dispatch(action) { if (action.type === 'switchTab') switchedTab = action.tab }
+  })
+  renderProgress(orphanCtx)
+  const orphanJump = redlineNodes(orphanCtx.contentEl).find((n) => n.dataset.action === 'open-intervention-board')
+  switchedTab = null
+  orphanJump!.click()
+  assert.equal(switchedTab, 'board')
+  assert.equal(orphanCtx.boardTaskFilter, null)
+  assert.equal(orphanCtx.boardMemberFilter, null)
+  assert.equal(orphanCtx.boardQuery, '孤立环境受阻')
+
+  const closedCiSlice = mkSlice({
+    key: 's-closed-ci', label: 'wt-closed', tier: 'L2', stage: 4, head: 'abab1212', runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: 'abab1212', receiptHead: 'abab1212',
+    ci: { status: 'closed', at: now - 15 * 60_000, armedAt: null }
+  })
+  const closedCtx = makeStubCtx(redlineSnapshot({
+    at: now,
+    slices: [closedCiSlice],
+    roster: [],
+    tasks: [],
+    timeline: [
+      { slice: closedCiSlice.key, at: now - 20 * 60_000, kind: 'pr', head: 'abab1212', round: null },
+      { slice: closedCiSlice.key, at: now - 18 * 60_000, kind: 'ci-ready', head: 'abab1212', round: null }
+    ]
+  }))
+  renderProgress(closedCtx)
+  const closedRowText = redlineNodes(closedCtx.contentEl).find((n) => redlineHasClass(n, 'progress-row-passed'))?.textContent ?? ''
+  assert.doesNotMatch(closedRowText, /CI 就绪/)
+  closedCtx.expandedPassedSlices.add(closedCiSlice.key)
+  renderProgress(closedCtx)
+  const closedProof = redlineNodes(closedCtx.contentEl).find((n) => redlineHasClass(n, 'progress-proof-bar'))?.textContent ?? ''
+  assert.doesNotMatch(closedProof, /CI 就绪/)
+  assert.match(closedProof, /PR 已关联/)
+}))

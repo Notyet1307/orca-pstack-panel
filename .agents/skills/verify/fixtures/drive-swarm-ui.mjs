@@ -55,8 +55,10 @@ async function assertCleanLayout(label) {
       injectedImg: document.querySelectorAll('main img').length,
       injectedScript: document.querySelectorAll('main script').length,
       multiColoredRows: [
+        '.progress-summary-bar',
         '.progress-title-row',
         '.progress-proof-bar',
+        '.progress-row-active',
         '.progress-row-passed',
         '.worktree-title-row',
         '.worktree-meta-row',
@@ -519,7 +521,8 @@ for (const theme of ['light', 'dark']) {
       progressGroups,
       countProgress: document.querySelector('#count-progress')?.textContent?.trim() ?? '',
       hasBrandBee: Boolean(document.querySelector('#brand-bee, .bee-avatar, .graph-svg')),
-      activeCards: document.querySelectorAll('.progress-tier-active .progress-card').length,
+      summaryBarText: document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? '',
+      pendingCards: document.querySelectorAll('.progress-tier-pending .progress-card').length,
       passedRows: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
       passedRowText: document.querySelector('.progress-row-passed')?.textContent ?? '',
       proofBarText: document.querySelector('.progress-proof-bar')?.textContent ?? '',
@@ -544,7 +547,8 @@ for (const theme of ['light', 'dark']) {
     `canvas tab sliding glass lens failed (${theme}): ${JSON.stringify(wideAudit)}`)
   assert(wideAudit.progressGroups >= 1, `expected .progress-card-actions.glass-btn-group (${theme})`)
   assert(!wideAudit.hasBrandBee, `bees or graph-svg must not appear in DOM (${theme})`)
-  assert(wideAudit.countProgress === '2' && wideAudit.activeCards === 1 && wideAudit.passedRows === 1 &&
+  assert(wideAudit.countProgress === '2' && wideAudit.summaryBarText === '待处理 1 · 进行中 0 · 已交卷 1' &&
+    wideAudit.pendingCards === 1 && wideAudit.passedRows === 1 &&
     wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('已验审 90a43bc1') &&
     wideAudit.proofBarText.includes('面板验证'),
     `canvas Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`)
@@ -1547,6 +1551,200 @@ for (const theme of ['light', 'dark']) {
 
 await auditWarmLightTheme('canvas-progress-1440-light-warm', `${URL}canvas?theme=light-warm`, 1440, 860, 'canvas-progress-1440-light-warm')
 await auditWarmLightTheme('sidebar-progress-280-light-warm', `${URL}?theme=light-warm`, 280, 760, 'sidebar-progress-280-light-warm', true)
+
+async function assertSummaryBarContrast(label) {
+  const sample = await page.evaluate(() => {
+    const bar = document.querySelector('.progress-summary-bar')
+    if (!bar) return null
+    const bg = getComputedStyle(bar).backgroundColor
+    const items = [...bar.querySelectorAll('.progress-summary-label, .progress-summary-num')].map((el) => ({
+      cls: el.className,
+      text: el.textContent?.trim() ?? '',
+      fg: getComputedStyle(el).color
+    }))
+    return { bg, items }
+  })
+  assert(sample && sample.items.length >= 6, `${label}: expected .progress-summary-bar stats`)
+  const bgRgb = await resolveColorRgba(sample.bg, `${label} .progress-summary-bar bg`)
+  for (const item of sample.items) {
+    const fgRgb = await resolveColorRgba(item.fg, `${label} ${item.cls} (${item.text}) fg`)
+    const ratio = contrastRatio(fgRgb, bgRgb)
+    assert(ratio >= 4.5, `${label}: ${item.cls} (${item.text}) contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${sample.bg})`)
+  }
+}
+
+await navigate(`${URL}?scenario=open-question&theme=light`)
+await setViewport(280, 760)
+await page.waitForSelector('.progress-tier-pending .progress-card')
+const openQuestionAudit = await page.evaluate(() => ({
+  pillText: document.querySelector('#live-pill')?.textContent?.trim() ?? '',
+  pillTone: document.querySelector('#live-pill')?.getAttribute('data-tone') ?? '',
+  stripText: document.querySelector('#situation-strip')?.textContent ?? '',
+  summaryBar: document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? '',
+  cardText: document.querySelector('.progress-tier-pending .progress-card')?.textContent ?? '',
+  jumpLabel: document.querySelector('.progress-tier-pending [data-action="open-intervention-board"]')?.textContent?.trim() ?? ''
+}))
+assert(
+  openQuestionAudit.pillText === '待回复' && openQuestionAudit.pillTone === 'warn' &&
+    !openQuestionAudit.stripText.includes('无待处理') && !openQuestionAudit.stripText.includes('空闲') &&
+    openQuestionAudit.summaryBar === '待处理 1 · 进行中 0 · 已交卷 0' &&
+    openQuestionAudit.cardText.includes('请确认旧版回调字段是否继续保留？') &&
+    openQuestionAudit.jumpLabel === '查看提问',
+  `open-question triage check failed: ${JSON.stringify(openQuestionAudit)}`
+)
+await page.click('.progress-tier-pending [data-action="open-intervention-board"]', { label: 'jump from open question pending card to board' })
+await page.waitForSelector('.board-post[data-post-id="p-ask-open"]')
+const questionJumpAudit = await page.evaluate(() => ({
+  boardSelected: document.querySelector('#tab-board')?.getAttribute('aria-selected') === 'true',
+  filterText: document.querySelector('.filter-active-row')?.textContent ?? '',
+  postVisible: Boolean(document.querySelector('.board-post[data-post-id="p-ask-open"]'))
+}))
+assert(
+  questionJumpAudit.boardSelected && questionJumpAudit.filterText.includes('核对旧版回调字段兼容') && questionJumpAudit.postVisible,
+  `open-question board jump failed: ${JSON.stringify(questionJumpAudit)}`
+)
+await assertCleanLayout('sidebar-open-question-board-280-light')
+
+for (const theme of ['light', 'dark', 'light-warm']) {
+  await navigate(`${URL}canvas?scenario=layered&theme=${theme}`)
+  const scale1440 = await setViewport(1440, 1040)
+  await page.waitForSelector('.progress-summary-bar')
+  await page.waitForSelector('.progress-row-active')
+
+  const layeredWide = await page.evaluate(() => {
+    const summaryBar = document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? ''
+    const pendingCards = [...document.querySelectorAll('.progress-tier-pending .progress-card')]
+    const activeRows = [...document.querySelectorAll('.progress-tier-active .progress-row-active')]
+    const ciCard = document.querySelector('.progress-card[data-slice-key="slice-ci-old"]')
+    const ciProof = ciCard?.querySelector('.progress-proof-bar')?.textContent ?? ''
+    return {
+      summaryBar,
+      pendingCount: pendingCards.length,
+      activeCount: activeRows.length,
+      passedCount: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
+      archivedToggle: document.querySelector('.progress-archived-toggle')?.textContent?.trim() ?? '',
+      minPendingHeight: Math.min(...pendingCards.map((el) => Math.round(el.getBoundingClientRect().height))),
+      maxActiveHeight: Math.max(...activeRows.map((el) => Math.round(el.getBoundingClientRect().height))),
+      activeTexts: activeRows.map((el) => el.textContent?.trim() ?? ''),
+      activeHasProofBar: Boolean(document.querySelector('.progress-tier-active .progress-proof-bar')),
+      ciCardText: ciCard?.textContent ?? '',
+      ciProof
+    }
+  })
+  assert(
+    layeredWide.summaryBar === '待处理 3 · 进行中 3 · 已交卷 1' &&
+      layeredWide.pendingCount === 3 && layeredWide.activeCount === 3 && layeredWide.passedCount === 1 &&
+      layeredWide.archivedToggle.includes('已归档 / 历史') && layeredWide.archivedToggle.includes('1') &&
+      layeredWide.minPendingHeight > layeredWide.maxActiveHeight + 40 &&
+      !layeredWide.activeHasProofBar &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-ui') && t.includes('实现中 · 最近进展 3 分钟前')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('终审中 · 已等待 18 分钟')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-wait') && t.includes('等待 CI · 已等待 26 分钟')) &&
+      layeredWide.ciCardText.includes('CI 曾就绪，待核实') &&
+      layeredWide.ciProof.includes('CI 曾就绪，待核实') &&
+      !layeredWide.ciProof.includes('✓ 已验审') && !layeredWide.ciProof.includes('CI 就绪'),
+    `layered canvas audit failed (${theme}): ${JSON.stringify(layeredWide)}`
+  )
+  await assertSummaryBarContrast(`canvas-layered-1440-${theme}`)
+  await assertCleanLayout(`canvas-layered-1440-${theme}`)
+  await capture(`canvas-layered-1440-${theme}`, 1440, 1040, scale1440)
+
+  if (theme === 'light') {
+    const beforeRefresh = await page.evaluate(() => ({
+      snapTime: document.querySelector('#snapshot-time')?.textContent?.trim() ?? '',
+      activeMeta: [...document.querySelectorAll('.progress-row-active .progress-row-active-meta')].map((el) => el.textContent?.trim() ?? ''),
+      pendingTimes: [...document.querySelectorAll('.progress-tier-pending .progress-time')].map((el) => el.textContent?.trim() ?? '')
+    }))
+    await page.click('#refresh', { label: 'refresh panel to prove real progress times stay unchanged' })
+    await page.waitForFunction((prev) => !document.querySelector('#refresh').disabled &&
+      (document.querySelector('#snapshot-time')?.textContent?.trim() ?? '') !== prev, beforeRefresh.snapTime)
+    const afterRefresh = await page.evaluate(() => ({
+      snapTime: document.querySelector('#snapshot-time')?.textContent?.trim() ?? '',
+      activeMeta: [...document.querySelectorAll('.progress-row-active .progress-row-active-meta')].map((el) => el.textContent?.trim() ?? ''),
+      pendingTimes: [...document.querySelectorAll('.progress-tier-pending .progress-time')].map((el) => el.textContent?.trim() ?? '')
+    }))
+    assert(
+      afterRefresh.snapTime !== beforeRefresh.snapTime &&
+        JSON.stringify(afterRefresh.activeMeta) === JSON.stringify(beforeRefresh.activeMeta) &&
+        JSON.stringify(afterRefresh.pendingTimes) === JSON.stringify(beforeRefresh.pendingTimes) &&
+        !afterRefresh.activeMeta.some((t) => t.includes('刚刚')),
+      `panel refresh altered task progress times: ${JSON.stringify({ beforeRefresh, afterRefresh })}`
+    )
+
+    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"]', { label: 'expand compact active row on demand' })
+    const expandedActive = await page.evaluate(() => {
+      const card = document.querySelector('.progress-tier-active .progress-card[data-slice-key="slice-ci-wait"]')
+      const proof = card?.querySelector('.progress-proof-bar')?.textContent ?? ''
+      const collapse = card?.querySelector('[data-action="collapse-progress-card"]')?.textContent?.trim() ?? ''
+      return { expanded: Boolean(card), proof, collapse }
+    })
+    assert(
+      expandedActive.expanded && expandedActive.proof.includes('等待 CI') && expandedActive.collapse === '收起',
+      `expanding compact active row failed: ${JSON.stringify(expandedActive)}`
+    )
+    await page.evaluate(() => window.pushStatusOnlySnapshot())
+    assert(
+      await page.evaluate(() => Boolean(document.querySelector('.progress-tier-active .progress-card[data-slice-key="slice-ci-wait"]'))),
+      'expanded active card must stay open across incremental snapshot push'
+    )
+    await page.click('.progress-tier-active .progress-card[data-slice-key="slice-ci-wait"] [data-action="collapse-progress-card"]', { label: 'collapse active card back to compact row' })
+    assert(
+      await page.evaluate(() => Boolean(document.querySelector('.progress-tier-active .progress-row-active[data-slice-key="slice-ci-wait"]'))),
+      'collapsing expanded active card must restore compact row'
+    )
+    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"]', { label: 're-expand active row before switching run' })
+    await page.selectOption('#run', 'retired')
+    await page.selectOption('#run', 'active')
+    assert(
+      await page.evaluate(() => Boolean(document.querySelector('.progress-tier-active .progress-row-active[data-slice-key="slice-ci-wait"]'))),
+      'switching run must reset expanded active slice state'
+    )
+
+    for (const w of [1024, 840, 700]) {
+      await setViewport(w, 860)
+      await assertCleanLayout(`canvas-layered-w${w}-${theme}`)
+    }
+  }
+
+  await navigate(`${URL}?scenario=layered&theme=${theme}`)
+  const scale280 = await setViewport(280, 760)
+  await page.waitForSelector('.progress-summary-bar')
+  await page.waitForSelector('.progress-row-active')
+  await assertSummaryBarContrast(`sidebar-layered-280-${theme}`)
+  await assertCleanLayout(`sidebar-layered-280-${theme}`)
+  await capture(`sidebar-layered-280-${theme}`, 280, 760, scale280)
+
+  if (theme === 'light') {
+    await page.evaluate(() => {
+      document.querySelector('.progress-tier-active')?.scrollIntoView({ block: 'end' })
+    })
+    await capture('sidebar-layered-tiers-280-light', 280, 760, scale280)
+    await page.evaluate(() => {
+      const inner = document.querySelector('.canvas-inner')
+      if (inner) inner.scrollTop = 0
+    })
+    const scale240 = await setViewport(240, 760)
+    await assertCleanLayout('sidebar-layered-240-light')
+    await capture('sidebar-layered-240-light', 240, 760, scale240)
+    for (const w of [272, 320, 400, 480]) {
+      await setViewport(w, 760)
+      await assertCleanLayout(`sidebar-layered-w${w}-light`)
+    }
+    await setViewport(240, 760)
+    await page.click('.progress-card[data-post-id="p-layered-esc"] [data-action="open-intervention-board"]', { label: 'jump from unmapped escalation card in 240px sidebar' })
+    await page.waitForSelector('.board-post[data-post-id="p-layered-esc"]')
+    const unmappedJump = await page.evaluate(() => ({
+      boardSelected: document.querySelector('#tab-board')?.getAttribute('aria-selected') === 'true',
+      postVisible: Boolean(document.querySelector('.board-post[data-post-id="p-layered-esc"]')),
+      filterText: document.querySelector('.filter-active-row')?.textContent ?? ''
+    }))
+    assert(
+      unmappedJump.boardSelected && unmappedJump.postVisible && unmappedJump.filterText.includes('预发镜像容器拉取受阻'),
+      `240px unmapped escalation jump failed: ${JSON.stringify(unmappedJump)}`
+    )
+    await assertCleanLayout('sidebar-layered-escalation-board-240-light')
+  }
+}
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
