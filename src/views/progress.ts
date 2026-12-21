@@ -5,6 +5,7 @@ import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../pro
 import type { SwarmViewContext } from './context.ts'
 import {
   ASSESSMENT_LABELS,
+  buildPendingCandidates,
   clipPathLine,
   describeBoardReviewPost,
   describeReviewState,
@@ -23,6 +24,7 @@ import {
   isSliceVerifiedPass,
   newestBoard,
   nextStepSuggestion,
+  openInterventions,
   paletteToSemanticTone,
   postReference,
   renderStatusBadge,
@@ -33,7 +35,6 @@ import {
   resolveSliceStagePalette,
   reviewBadgeTone,
   selectPrimaryProofSlot,
-  sliceStatus,
   statusGlyphForPalette,
   StatusBadgeKind,
   statusGlyphForTone,
@@ -44,7 +45,7 @@ import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 
-export type ProgressTier = 'active' | 'passed' | 'archived'
+export type ProgressTier = 'pending' | 'active' | 'passed' | 'archived'
 
 export type CausalChainKind =
   | 'task'
@@ -80,6 +81,7 @@ export type ProgressItem = {
   hasReportedEvidence: boolean
   summaryLine: string
   latestAt: number | null
+  waitingSince: number | null
   members: RosterMember[]
   activeJumpMember: RosterMember | null
   tasks: SwarmTask[]
@@ -88,7 +90,18 @@ export type ProgressItem = {
   hasCiReady: boolean
 }
 
+type UnmappedProgressItem = {
+  slice: null
+  title: string
+  label: string
+  tone: 'danger' | 'warn'
+  post: BoardPost
+  latestAt: number | null
+  waitingSince: number | null
+}
+
 export type ProgressLedger = {
+  pending: (ProgressItem | UnmappedProgressItem)[]
   active: ProgressItem[]
   passed: ProgressItem[]
   archived: ProgressItem[]
@@ -257,7 +270,7 @@ export function buildCausalChain(
     const tone: SemanticTone = isFailPost
       ? 'danger'
       : isReadyHandoff
-        ? 'pass'
+        ? slice.ci?.status === 'unconfirmed' ? 'warn' : 'pass'
         : out?.tone ?? 'neutral'
     raw.push({
       id: `post:${post.id}`,
@@ -415,8 +428,34 @@ export function buildCausalChain(
   return foldAdjacentCommits(raw)
 }
 
-function semanticToneOfSlice(slice: Slice, snapshot: Snapshot): SemanticTone {
-  return paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot))
+export function formatProgressTime(latestAt: number | null, waitingSince: number | null, now = Date.now()): string | null {
+  const at = waitingSince ?? latestAt
+  if (at === null || !Number.isFinite(at)) return null
+  const minutes = Math.max(0, Math.floor((now - at) / 60_000))
+  if (minutes === 0 && waitingSince === null) return '最近进展 刚刚'
+  const duration = minutes >= 1440 ? `${Math.floor(minutes / 1440)} 天`
+    : minutes >= 60 ? `${Math.floor(minutes / 60)} 小时` : `${minutes} 分钟`
+  return waitingSince === null ? `最近进展 ${duration}前` : `已等待 ${duration}`
+}
+
+function stageWaitingSince(slice: Slice, events: Snapshot['timeline']): number | null {
+  if (slice.crossReview === 'pending' && resolveSliceReviewJudgment(slice).kind === 'in-progress') {
+    const round = slice.lastRound
+    if (round?.status === 'STARTED' && round.head === slice.head && round.at !== null) return round.at
+    const starts = events.filter((event) => event.kind === 'review-start' && event.head === slice.head &&
+      (round?.round == null || event.round === round.round)).flatMap(({ at }) => at === null ? [] : [at])
+    return starts.length ? Math.max(...starts) : null
+  }
+  if (slice.verify === 'pending') {
+    const starts = slice.verifyChecks.flatMap((check) =>
+      check.status === 'RUNNING' && check.head === slice.head && check.startedAt != null ? [check.startedAt] : [])
+    if (starts.length) return Math.min(...starts)
+  }
+  if (slice.ci?.status === 'waiting' && slice.ci.armedAt !== null) {
+    const commits = events.filter((event) => event.kind === 'commit').flatMap(({ at }) => at === null ? [] : [at])
+    if (commits.length && slice.ci.armedAt >= Math.max(...commits)) return slice.ci.armedAt
+  }
+  return null
 }
 
 function buildProgressSummary(
@@ -424,7 +463,7 @@ function buildProgressSummary(
   chain: readonly CausalChainItem[],
   tasks: readonly SwarmTask[]
 ): string {
-  if (slice.mergeRestriction) return nextStepSuggestion(slice)
+  if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice)
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
@@ -449,7 +488,8 @@ function buildProgressSummary(
 export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
   const slices = visibleSlices(snapshot)
   const roster = normalizedRoster(snapshot)
-  const alertSlices = new Set(snapshot.alerts.map((a) => a.slice))
+  const slicePending = new Map(buildPendingCandidates(snapshot).map((item) => [item.slice.key, item]))
+  const interventions = openInterventions(snapshot)
   const selectedRunObj = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
   const isRetiredRun = selectedRunObj?.retired === true
 
@@ -458,20 +498,25 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     snapshot.slices.find((s) => isReadOnlyMainSlice(s)) ?? null
 
   const active: ProgressItem[] = []
+  const pending: ProgressLedger['pending'] = interventions.filter(({ slice }) => !slice || isReadOnlyMainSlice(slice))
+    .map(({ task, label, tone, post }) => ({
+      slice: null, title: task?.title ?? post.subject, label, tone, post,
+      latestAt: Math.max(post.at, task?.at ?? -1, task?.completedAt ?? -1),
+      waitingSince: tone === 'warn' ? post.at : null
+    }))
   const passed: ProgressItem[] = []
   const archived: ProgressItem[] = []
 
   for (const slice of nonReadOnlySlices) {
     const judgment = resolveSliceReviewJudgment(slice)
-    const status = sliceStatus(slice)
-    const verifiedPass = isSliceVerifiedPass(slice)
-    const hasAlert = alertSlices.has(slice.key)
+    const intervention = interventions.find((item) => item.slice?.key === slice.key)
+    const candidate = slicePending.get(slice.key)
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
     const tasks = snapshot.tasks.filter((t) => t.members.some((id) => nonMainKeys.has(id)))
     const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
-    const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'blocked'))
-    const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'blocked')
+    const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting'))
+    const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'waiting' || k === 'pending')
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
     const allMembersRetired = members.length > 0 && members.every((m) => m.retired)
@@ -489,18 +534,18 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
     const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')
 
-    const needsIntervention =
-      hasAlert ||
-      status.tone === 'blocked' ||
-      (status.tone === 'warn' && !(verifiedPass && !hasAlert)) ||
-      judgment.kind === 'in-progress' ||
-      hasActiveMember ||
-      hasActiveTask
+    const blocked = taskKinds.includes('blocked') || members.some((member) => !member.retired && member.state === 'blocked')
+    const needsIntervention = Boolean(candidate || intervention || blocked)
+    const verifiedPass = isSliceVerifiedPass(slice)
+    const ongoing = judgment.kind === 'in-progress' || slice.verify === 'pending' || slice.ci?.status === 'waiting' ||
+      hasActiveMember || hasActiveTask
 
     let tier: ProgressTier
-    if (isRetiredRun && !hasAlert && !slice.mergeRestriction && status.tone !== 'blocked') {
+    if (needsIntervention) {
+      tier = 'pending'
+    } else if (isRetiredRun) {
       tier = 'archived'
-    } else if (needsIntervention) {
+    } else if (ongoing) {
       tier = 'active'
     } else if (verifiedPass) {
       tier = 'passed'
@@ -515,16 +560,17 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     }
 
     const reportedOnly = tier === 'passed' && !verifiedPass
-    const itemTone: SemanticTone = verifiedPass && !hasAlert
-      ? 'pass'
-      : reportedOnly || tier === 'archived'
-        ? 'neutral'
-        : semanticToneOfSlice(slice, snapshot)
+    const itemTone: SemanticTone = tier === 'pending' ?
+      blocked || intervention?.tone === 'danger' || (candidate?.priority ?? Infinity) <= 3 ? 'danger' : 'warn'
+      : tier === 'active' ? paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot)) : verifiedPass ? 'pass' : 'neutral'
 
     const activeJumpMember = members.find((m) => !m.retired && m.jump === 'terminal') ??
       members.find((m) => !m.retired && m.jump === 'workspace') ??
       null
-    const latestAt = chain.find((c) => c.at !== null)?.at ?? slice.lastRound?.at ?? snapshot.at
+    const latestAt = Math.max(chain.find((c) => c.at !== null)?.at ?? -1, slice.lastRound?.at ?? -1, slice.ci?.at ?? -1,
+      intervention?.post.at ?? -1)
+    const waitingSince = intervention?.tone === 'warn' ? intervention.post.at
+      : tier === 'active' ? stageWaitingSince(slice, sliceEvents) : null
 
     const item: ProgressItem = {
       slice,
@@ -534,8 +580,9 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       verifiedPass,
       reportedOnly,
       hasReportedEvidence,
-      summaryLine: buildProgressSummary(slice, chain, tasks),
-      latestAt,
+      summaryLine: intervention ? (intervention.post.body || intervention.post.subject) : buildProgressSummary(slice, chain, tasks),
+      latestAt: latestAt >= 0 ? latestAt : null,
+      waitingSince,
       members,
       activeJumpMember,
       tasks,
@@ -544,23 +591,25 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       hasCiReady
     }
 
-    if (tier === 'active') active.push(item)
+    if (tier === 'pending') pending.push(item)
+    else if (tier === 'active') active.push(item)
     else if (tier === 'passed') passed.push(item)
     else archived.push(item)
   }
 
   const severityRank = (tone: SemanticTone) =>
     tone === 'danger' ? 0 : tone === 'warn' ? 1 : tone === 'active' ? 2 : tone === 'pass' ? 3 : 4
-  active.sort((a, b) => severityRank(a.tone) - severityRank(b.tone) || (b.latestAt ?? -1) - (a.latestAt ?? -1))
+  pending.sort((a, b) => severityRank(a.tone) - severityRank(b.tone) || (b.latestAt ?? -1) - (a.latestAt ?? -1))
+  active.sort((a, b) => (b.latestAt ?? -1) - (a.latestAt ?? -1))
   passed.sort((a, b) => Number(b.verifiedPass) - Number(a.verifiedPass) || (b.latestAt ?? -1) - (a.latestAt ?? -1))
   archived.sort((a, b) => (b.latestAt ?? -1) - (a.latestAt ?? -1))
 
   return {
-    active,
+    pending, active,
     passed,
     archived,
     readOnlyMain,
-    totalCount: active.length + passed.length + archived.length
+    totalCount: pending.length + active.length + passed.length + archived.length
   }
 }
 
@@ -735,7 +784,7 @@ function renderExpandedCard(
   const titleRow = element('div', undefined, 'progress-title-row')
   const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
   const stageTone = paletteToSemanticTone(stagePalette)
-  const glyphPalette = item.verifiedPass
+  const glyphPalette = item.verifiedPass && (item.tier === 'passed' || item.tier === 'archived')
     ? 'pass'
     : item.reportedOnly
       ? 'submitted'
@@ -746,13 +795,12 @@ function renderExpandedCard(
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice), palette: stagePalette, tone: stageTone })
+  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette, tone: stageTone })
   titleRow.append(stageBadge)
 
   const headRight = element('div', undefined, 'progress-head-right')
-  if (item.latestAt !== null) {
-    headRight.append(element('span', formatClock(item.latestAt), 'progress-time mono muted'))
-  }
+  const time = formatProgressTime(item.latestAt, item.waitingSince)
+  if (time) headRight.append(element('span', time, 'progress-time muted'))
   if (collapsiblePassed) {
     const collapseBtn = element('button', '收起', 'link-btn progress-collapse-btn')
     collapseBtn.type = 'button'
@@ -891,6 +939,8 @@ function renderCalmPassedRow(
   left.append(glyph, name, statusEl)
 
   const right = element('span', undefined, 'progress-row-right')
+  const time = formatProgressTime(item.latestAt, item.waitingSince)
+  if (time) right.append(element('span', time, 'progress-time muted'))
   if (item.hasCiReady) {
     const ciPalette = verifiedPass ? 'pass' : 'warn'
     const ciBadge = renderStatusBadge({ label: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', palette: ciPalette })
@@ -958,17 +1008,35 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     return
   }
 
-  if (ledger.active.length > 0) {
+  for (const [tier, label, items] of [
+    ['pending', '待处理', ledger.pending],
+    ['active', '进行中', ledger.active]
+  ] as const) {
+    if (items.length === 0) continue
     const section = element('section', undefined, 'progress-tier progress-tier-active')
-    section.dataset.tier = 'active'
+    section.dataset.tier = tier
     const head = element('div', undefined, 'progress-tier-head')
     head.append(
-      element('h2', '需介入 / 进行中', 'progress-tier-title'),
-      element('span', String(ledger.active.length), 'progress-tier-count')
+      element('h2', label, 'progress-tier-title'),
+      element('span', String(items.length), 'progress-tier-count')
     )
     const stack = element('div', undefined, 'progress-card-stack')
-    for (const item of ledger.active) {
-      stack.append(renderExpandedCard(ctx, item, false, rerender))
+    for (const item of items) {
+      if (item.slice) {
+        stack.append(renderExpandedCard(ctx, item, false, rerender))
+      } else {
+        const card = element('article', undefined, `surface-card progress-card is-${item.tone}`)
+        const head = element('div', undefined, 'progress-title-row')
+        head.append(element('strong', item.title, 'progress-title'),
+          renderStatusBadge({ label: item.label, palette: item.tone }))
+        const time = formatProgressTime(item.latestAt, item.waitingSince)
+        if (time) head.append(element('span', time, 'progress-time muted'))
+        const detail = element('button', '查看交接', 'link-btn')
+        detail.type = 'button'
+        detail.addEventListener('click', () => void ctx.openPostDetail(item.post))
+        card.append(head, element('p', item.post.body || item.post.subject, 'progress-summary'), detail)
+        stack.append(card)
+      }
     }
     section.append(head, stack)
     host.append(section)

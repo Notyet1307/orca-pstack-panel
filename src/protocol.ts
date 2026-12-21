@@ -11,6 +11,8 @@ export const CIRCUIT_UNLOCK_LIMIT = 2
 export const MIN_UNLOCK_REASON = 8
 export const MAX_UNLOCK_REASON = 512
 export const STAGES = ['Gate 1 / 规划', '实现 / 修复', 'Commit & Verify', '跨家族终审', 'PR & Watch-PR', 'Gate 2 / 放行'] as const
+export const CI_UNCONFIRMED_LABEL = 'CI 曾就绪，待核实'
+export const CI_WAITING_LABEL = '等待 CI'
 
 export type Tier = 'L1' | 'L2' | 'L3'
 export type Assessment = 'pass' | 'fail' | 'pending' | 'unknown' | 'stale' | 'invalid'
@@ -32,7 +34,7 @@ export type ReviewRound = {
 }
 export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
 export type VerifySummary = { name: string | null; exitCode: number | null; durationMs: number | null; head: string | null }
-export type VerifyCheck = VerifySummary & { status: 'PASS' | 'FAIL' | 'RUNNING' }
+export type VerifyCheck = VerifySummary & { status: 'PASS' | 'FAIL' | 'RUNNING'; startedAt?: number | null }
 export type IndependentExecution = 'EXECUTED' | 'ENV_BLOCKED' | 'STATIC_ONLY' | 'UNREPORTED'
 export type IndependentResult = 'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'NOT_RUN'
 export type IndependentVerification = {
@@ -69,6 +71,7 @@ export type Slice = EvidenceSummary & {
   head: string | null
   tier: Tier | null
   stage: number | null
+  ci?: { status: 'waiting' | 'unconfirmed' | 'restricted' | 'ready' | 'closed'; at: number | null; armedAt: number | null }
   implementation: number | null
   review: number | null
   failures: number | null
@@ -188,7 +191,7 @@ export function unlockReason(value: unknown): string | null {
 declare module 'orca' {
   interface PluginRequests {
     'swarm.get': { output: Snapshot }
-    'swarm.refresh': { output: Snapshot }
+    'swarm.refresh': { input: { force?: boolean } | undefined; output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
     'swarm.selectRun': { input: { runId: string | null }; output: Snapshot }
     'swarm.openCanvas': { input: CanvasIntent; output: { opened: boolean } }

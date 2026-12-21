@@ -16,6 +16,7 @@ import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 import { formatSliceStageSummary, pickPrimarySituation, visibleSlices } from './views/format.ts'
+import { buildProgressLedger } from './views/progress.ts'
 
 const local = 'local'
 const capabilities = ['workspace:read', 'workspace:write', 'agent:read', 'storage:own', 'settings:own', 'notifications:show']
@@ -161,13 +162,17 @@ test('missing focus and an Orca refusal do not invent a healthy project', () => 
 }))
 
 test('project-bound Gate 1, PR readiness and an early premise-conflict breaker produce alerts', () => fixture(async (home, alpha) => {
-  const repo = project('project-alpha', alpha, '甲')
+  const repo = project('github:demo/alpha', alpha, '甲')
   const main = workspace('identity:wt2:local:alpha-main', repo)
   const cache = join(home, '.cache/orca-pstack-kit')
   const run = 'run_fixture'
   const session = 'f6f8786c-fd8e-4e69-8be8-65e87bb83081'
   const at = new Date().toISOString()
   await mkdir(cache, { recursive: true })
+  await mkdir(join(alpha, '.audit'))
+  await writeFile(join(alpha, '.audit/watch-pr-receipt.json'), JSON.stringify({
+    generation: 1, status: 'armed', pr_ref: 'demo/alpha#2', head_sha: head
+  }))
   const metric = (id: string, path: string) => ({
     id, repo: path, head, status: 'REJECTED', verdict: 'FAIL',
     review_id: id.padStart(12, '0'), tree_unchanged: true, verified_at: at
@@ -697,7 +702,7 @@ test('non-pstack and canonically ignored projects never reach CLI, audit reads, 
 
 test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
   fixture(async (home, alpha) => {
-    const repo = project('alpha', alpha, '甲')
+    const repo = project('github:demo/alpha', alpha, '甲')
     const paths = [alpha, join(home, 'shared'), join(home, 'other'), join(home, 'assigned')]
     const spaces = paths.map((path, index) => workspace(`identity:tree-${index}`, { ...repo, path }))
     const trees = spaces.map((item, index) => ({
@@ -716,6 +721,9 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
         await writeFile(join(root, '.git'), `gitdir: ${gitDir}\n`)
       }
       await mkdir(join(root, '.audit'))
+      await writeFile(join(root, '.audit/watch-pr-receipt.json'), JSON.stringify({
+        generation: 1, status: 'armed', pr_ref: `demo/alpha#${index + 1}`, head_sha: head
+      }))
       await writeFile(join(root, '.audit/round.tsv'),
         `ts\tphase\tdecision\twhy\tevidence\tresult\n${new Date(now).toISOString()}\tdesign\tIn scope\twhy\ttest\tPASS\n`)
     }
@@ -1044,13 +1052,15 @@ test('historical completed main dispatch in same run never overwrites live agent
   }))
 
 test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR repository, HEAD and latest receipt', () => fixture(async (home, alpha) => {
-  const repo = project('github:demo/alpha', alpha, '甲')
+  const repo = project('project-alpha', alpha, '甲')
   const main = workspace('identity:wt2:local:alpha-main', repo)
   const ws = { ...main, id: 'identity:wt2:local:alpha-slice', name: 'slice', path: join(home, 'slice') }
   const root = ws.path
   const audit = join(root, '.audit')
   const common = join(alpha, '.git')
   const checkout = join(common, 'worktrees/slice')
+  const config = join(common, 'config')
+  await writeFile(config, '[remote "origin"]\n  url = https://github.com/demo/alpha.git\n')
   await mkdir(audit, { recursive: true })
   await mkdir(checkout, { recursive: true })
   await writeFile(join(root, '.git'), `gitdir: ${checkout}\n`)
@@ -1109,7 +1119,8 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
 
     linkedPR = 30
     const ready = '[ready] demo/alpha#30 CI green; awaiting Gate 2'
-    const green = { pr_ref: 'https://github.com/DEMO/alpha/pull/30', worktree: root, status: 'already_settled',
+    const checkedAt = Date.now() - 10_000
+    const green = { pr_ref: 'https://github.com/DEMO/alpha/pull/30', worktree: root, status: 'already_settled', checked_at: checkedAt,
       reason: 'all_checks_green', head_sha: head, ci_settled: true, required_checks_passed: true,
       merge_ready: true, merge_state_status: 'CLEAN', review_requirements_satisfied: true }
     const path = join(audit, 'watch-pr-receipt.json')
@@ -1122,20 +1133,40 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       assert.equal(alerts.includes('gate2'), stage === 5, label)
       if (restriction) assert.match(slice.mergeRestriction ?? '', restriction)
       assert.ok(!JSON.stringify(slice).includes(root))
+      return slice
+    }
+    const expectUnconfirmed = async (label: string) => {
+      const slice = await expect(4, label)
+      assert.equal(slice.ci?.status, 'unconfirmed', label)
+      assert.equal(slice.ci.at, null, label)
+      assert.match(formatSliceStageSummary(slice), /CI 曾就绪，待核实/, label)
+      const status = host.callsOf('statusBar.update').at(-1)
+      assert.match(status.text, /待 Gate 0.*CI 曾就绪，待核实/, label)
+      assert.equal(status.tone, 'warning', label)
     }
 
+    comment = ready
+    await expectUnconfirmed('ready comment without a receipt')
+    await writeFile(path, '{}')
+    await expectUnconfirmed('ready comment with an empty receipt')
     await write({})
     comment = 'PR opened'
-    await expect(5, 'green without ready comment')
+    assert.equal((await expect(5, 'green without ready comment')).ci?.at, checkedAt)
     comment = ready
     await expect(5, 'green with ready comment')
     await write({ merge_ready: false, merge_state_status: 'BLOCKED', review_requirements_satisfied: false })
     await expect(4, 'new blocked generation overrules old green', /BLOCKED.*需评审/)
-    await write({ head_sha: head.slice(0, 39) + 'b' })
-    await expect(4, 'stale HEAD')
+    await write({})
+    await writeFile(join(checkout, 'HEAD'), 'b'.repeat(40))
+    comment = ''
+    await expectUnconfirmed('new HEAD with previous passed receipt')
+    await rm(path)
+    comment = ready
+    await expectUnconfirmed('new HEAD with residual ready comment')
+    await writeFile(join(checkout, 'HEAD'), head)
     for (const reason of ['pr_closed', 'pr_merged']) {
       await write({ reason })
-      await expect(4, reason)
+      assert.equal((await expect(4, reason)).ci?.status, 'closed')
     }
     await write({ pr_ref: 'another/alpha#30' })
     comment = '[ready] another/alpha#30 CI green; awaiting Gate 2'
@@ -1146,14 +1177,19 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await write({ generation: 0 })
     await expect(4, 'invalid generation')
     await write({ required_checks_passed: false })
-    await expect(4, 'settled with failed checks')
+    assert.equal((await expect(4, 'settled with failed checks')).ci?.status, 'waiting')
     await write({ status: 'cancelled' })
     await expect(4, 'cancelled watch')
     await write({ status: 'armed', head_sha: null })
     comment = '[ready] https://github.com/demo/alpha/pull/31 CI green; awaiting Gate 2'
     await expect(4, 'wrong PR number')
     comment = '[ready] https://github.com/demo/alpha/pull/30 CI green; awaiting Gate 2'
+    await expectUnconfirmed('URL comment on unbound armed generation')
+    await write({ status: 'armed', armed_at: checkedAt })
     await expect(5, 'URL comment on armed generation')
+    await rm(config)
+    await expectUnconfirmed('cannot establish local repository identity')
+    await writeFile(config, '[remote "origin"]\n  url = https://github.com/demo/alpha.git\n')
     workspaceStatus = 'done'
     await expect(4, 'no longer in-review')
     workspaceStatus = 'in-review'
@@ -1246,7 +1282,8 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     }
   }
   const state = { assignments: [] as ReturnType<typeof assignment>[],
-    agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0 }
+    agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, treeReads: 0, inboxReads: 0,
+    evidenceReads: 0, followup: null as 'question' | 'worker_done' | null }
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main, child], truncated: false },
@@ -1255,10 +1292,13 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     'statusBar.update': { ok: true }
   } })
   const cli = async (query: CliQuery) => {
-    if (query.kind === 'trees') return reply([
-      { ...cliWorktree(main), isMainWorktree: true },
-      { ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }
-    ])
+    if (query.kind === 'trees') {
+      state.treeReads++
+      return reply([
+        { ...cliWorktree(main), isMainWorktree: true },
+        { ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }
+      ])
+    }
     if (query.kind === 'workers') {
       state.workerReads++
       return { scope: { source: 'all' }, workers: state.assignments.map(({ row }) => row), page: { total: state.assignments.length } }
@@ -1268,15 +1308,24 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     const assignments = state.assignments.filter(({ row }) => row.runId === query.id)
     if (query.kind === 'tasks') return { runId: query.id, tasks: assignments.map(({ task }) => task) }
     if (query.kind === 'gates') return { runId: query.id, gates: [] }
-    return { messages: assignments.map(({ row, task }, index) => ({
+    state.inboxReads++
+    const messages = assignments.map(({ row, task }, index) => ({
       sequence: index + 1, created_at: at + index, type: 'handoff',
       from_handle: row.agentTerminalHandle, to_handle: `run:${query.id}`,
       subject: task.title, body: '进度', payload: { dispatchId: row.dispatchId, taskId: task.id }
-    })) }
+    }))
+    if (state.followup && messages[0]) {
+      messages.push({ ...messages[0], sequence: 10, created_at: at + 10,
+        type: state.followup, subject: state.followup === 'question' ? '需要答复' : '已交卷' })
+    }
+    return { messages }
   }
   let stop: (() => void) | undefined
   const worker = await mountWorker({
-    default: (api) => { stop = activateWorker(api, { cli, home, watch }) },
+    default: (api) => { stop = activateWorker(api, { cli, home, watch, evidence: (...args) => {
+      state.evidenceReads++
+      return readEvidence(...args)
+    } }) },
     deactivate: () => stop?.()
   }, { host })
   const slice = (snapshot: Snapshot) => snapshot.slices.find((item) => item.label === child.name)!
@@ -1415,6 +1464,42 @@ test('agent events and dispatch reassignments refresh the member cache once per 
   await f.selectRun(null)
   assert.equal(f.state.workerReads, reads + 4)
 }, attachWatchers))
+
+test('soft refresh shares a fresh snapshot and coalesces a stale one while known agent events reread inbox', (t) =>
+  startupFixture(async (f) => {
+    const assigned = f.assignment('ctx_mail', '复核交付')
+    f.state.assignments = [assigned]
+    f.state.agents = [assigned.agent]
+    const initial = await f.refresh()
+    const reads = () => [f.state.treeReads, f.state.workerReads, f.state.inboxReads, f.state.evidenceReads]
+    const baseline = reads()
+    const soft = () => f.worker.request('swarm.refresh', { force: false }, caller)
+    assert.equal((await soft()).revision, initial.revision)
+    assert.deepEqual(reads(), baseline)
+    await assert.rejects(f.worker.request('swarm.refresh', { force: 'false' }, caller))
+
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    t.mock.timers.tick(21_000)
+    const [panel, canvas] = await Promise.all([soft(), soft()])
+    assert.equal(panel.revision, initial.revision + 1)
+    assert.equal(canvas.revision, panel.revision)
+    assert.ok(panel.at! > initial.at!)
+    assert.equal(buildProgressLedger(panel).active[0]?.latestAt, buildProgressLedger(initial).active[0]?.latestAt)
+    assert.deepEqual(reads(), [baseline[0] + 1, baseline[1] + 1, baseline[2] + 1, baseline[3] + 2])
+    t.mock.timers.reset()
+
+    let current = panel
+    for (const type of ['question', 'worker_done'] as const) {
+      f.state.followup = type
+      const before = reads()
+      await f.worker.emit('agent.status.changed', {
+        workspaceId: f.child.id, paneKey: assigned.agent.terminalId, terminalId: assigned.agent.terminalId,
+        state: type === 'question' ? 'waiting' : 'done', receivedAt: f.at
+      })
+      current = await f.updateAfter(current, (next) => next.board.some((post) => post.type === type))
+      assert.deepEqual(reads().slice(0, 3), [before[0], before[1], before[2] + 1])
+    }
+  }))
 
 test('live and archived read-only reviews and PR watches never count as implementation', () => startupFixture(async (f) => {
   const title = 'Fresh Cross-Family Read-Only Review (L3)'

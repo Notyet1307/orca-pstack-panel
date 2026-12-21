@@ -226,8 +226,10 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
   if (slice) head.append(renderSliceSwitcher(ctx, slice))
   host.append(head)
 
+  const unmapped = !situation.slice && situation.postId && (situation.kind === 'question' || situation.kind === 'blocked')
+  if (unmapped) host.append(element('strong', situation.title), element('p', situation.body, 'inspector-note'))
   if (!slice) {
-    host.append(element('p', '当前运行暂无可核对工作树。', 'inspector-empty'))
+    if (!unmapped) host.append(element('p', '当前运行暂无可核对工作树。', 'inspector-empty'))
   } else {
     const card = element('div', undefined, 'inspector-card')
     const judgment = resolveSliceReviewJudgment(slice)
@@ -246,7 +248,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     if (slice.tier) {
       titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
     }
-    const stagePill = renderStatusBadge({ label: formatSliceStageSummary(slice), palette: stagePalette })
+    const stagePill = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette })
     titleRow.append(stagePill)
     card.append(titleRow)
 
@@ -284,7 +286,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     }
 
     renderDetailRow(dl, '下一步', (dd) => {
-      dd.textContent = nextStepSuggestion(slice)
+      dd.textContent = nextStepSuggestion(slice, ctx.snapshot)
     })
 
     card.append(dl)
@@ -516,7 +518,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const slices = visibleSlices(ctx.snapshot)
   const judgment = resolveSliceReviewJudgment(slice)
   const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
-  const stageSummary = formatSliceStageSummary(slice)
+  const stageSummary = formatSliceStageSummary(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const vTone = readOnly ? null : verifyBadgeTone(slice)
   const rTone = readOnly ? null : reviewBadgeTone(slice)
@@ -532,7 +534,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   })
   const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
   const decisionTotal = Math.max(slice.decisions, decisionRows.length)
-  const nextStep = nextStepSuggestion(slice)
+  const nextStep = nextStepSuggestion(slice, ctx.snapshot)
   const nextSig = JSON.stringify({
     key: slice.key,
     label: slice.label,

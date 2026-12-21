@@ -22,6 +22,36 @@ import { renderMembers } from './members.ts'
 import { buildProgressLedger, renderProgress } from './progress.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
+const SOFT_REFRESH_INTERVAL = 30_000
+
+export function refreshWhileVisible(page: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
+  frame: EventTarget, refresh: () => void) {
+  let timer: ReturnType<typeof setInterval> | undefined
+  const pause = () => {
+    clearInterval(timer)
+    timer = undefined
+  }
+  const sync = () => {
+    pause()
+    if (page.visibilityState !== 'visible') return
+    refresh()
+    timer = setInterval(refresh, SOFT_REFRESH_INTERVAL)
+    const handle = timer as unknown as { unref?: () => void }
+    handle.unref?.()
+  }
+  const stop = () => {
+    pause()
+    page.removeEventListener('visibilitychange', sync)
+  }
+  frame.addEventListener('pagehide', stop)
+  frame.addEventListener('pageshow', () => {
+    page.addEventListener('visibilitychange', sync)
+    sync()
+  })
+  page.addEventListener('visibilitychange', sync)
+  sync()
+}
+
 export function createPostDetailOpener(deps: {
   getRevision: () => number
   requestDetail: (revision: number, postId: string) => Promise<PostDetail>
@@ -565,5 +595,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   redraw(ctx.snapshot)
   void request(() => orca.plugin.request('swarm.get')).then(() => {
     if (!isSidebar) void consumeCanvasIntent()
+  })
+  let softPending = false
+  refreshWhileVisible(document, window, () => {
+    if (document.visibilityState !== 'visible' || pending || softPending || ctx.ui.unlockDialog !== 'closed' ||
+        (ctx.snapshot.at !== null && Date.now() - ctx.snapshot.at < SOFT_REFRESH_INTERVAL)) return
+    softPending = true
+    void orca.plugin.request('swarm.refresh', { force: false }).then(redraw).catch(() => {}).finally(() => {
+      softPending = false
+    })
   })
 }

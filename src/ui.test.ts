@@ -18,6 +18,8 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { BoardPost, PostDetail, RosterMember, RunScope, Slice, Snapshot, SwarmTask } from './protocol.ts'
 import { swarmView } from './swarm.ts'
+import { formatProgressTime } from './views/progress.ts'
+import { refreshWhileVisible } from './views/app.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
   BLOCKED_THREAD_NODE_CAP,
@@ -534,9 +536,9 @@ test('taskStateBadge and formatOutcome enforce neutral submitted semantics (neve
   assert.equal(formatHandleLabel('@implementer', null, []), '执行方')
 })
 
-test('pickPrimarySituation follows strict 9-level priority order and counts secondary items', () => {
+test('pickPrimarySituation follows pending priority and counts secondary items', () => {
   const now = new Date(2026, 11, 14, 15, 0, 0).getTime()
-  const base: Snapshot = { ...emptySnapshot(), availability: 'ready', at: now }
+  const base: Snapshot = { ...emptySnapshot(), availability: 'ready', at: now, alerts: [{ slice: 's-g2', kind: 'gate2' }] }
 
   const circuit = mkSlice({ key: 's-circuit', label: 'wt-circuit', failures: 3, circuitOpen: true, crossReview: 'fail', verify: 'pass' })
   const reviewFail = mkSlice({ key: 's-rev', label: 'wt-rev', failures: 1, crossReview: 'fail', verify: 'pass' })
@@ -1944,7 +1946,7 @@ test('read-only main coordinator eliminates false unknown labels and merges live
   })
 })
 
-test('Progress Ledger groups active/passed/archived tiers, enforces strict green verified proof, and folds adjacent commits in causal chain', () => {
+test('Progress Ledger groups pending/passed/archived work, requires verified proof and folds adjacent commits', () => {
   const now = Date.UTC(2026, 11, 15, 9, 30, 0)
   const mainSlice = mkSlice({
     key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
@@ -2001,7 +2003,7 @@ test('Progress Ledger groups active/passed/archived tiers, enforces strict green
   }
 
   const ledger = buildProgressLedger(snapshot)
-  assert.deepEqual(ledger.active.map((i) => i.slice.key), ['s-blocked'])
+  assert.deepEqual(ledger.pending.map((i) => i.slice?.key), ['s-blocked'])
   assert.deepEqual(ledger.passed.map((i) => i.slice.key), ['s-pass', 's-reported'])
   assert.deepEqual(ledger.archived.map((i) => i.slice.key), ['s-arch'])
 
@@ -2025,7 +2027,7 @@ test('Progress Ledger groups active/passed/archived tiers, enforces strict green
     ctx.expandedProgressChains.add('s-blocked')
     renderProgress(ctx)
     const text = ctx.contentEl.textContent ?? ''
-    assert.match(text, /需介入 \/ 进行中/)
+    assert.match(text, /待处理/)
     assert.match(text, /已通过 \/ 已交卷/)
     assert.match(text, /已归档 \/ 历史/)
     assert.match(text, /✓issue-12-pass· 已验审 bbbb2222|issue-12-pass.*已验审 bbbb2222/)
@@ -3977,7 +3979,7 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
     ]
   }
   assert.deepEqual(taskStateBadge(waitingBaseSnap.tasks[0]!), { label: '等待中', tone: 'neutral', kind: 'waiting' })
-  assert.deepEqual(headerStatus(waitingBaseSnap), { text: '空闲', tone: 'neutral' })
+  assert.deepEqual(headerStatus(waitingBaseSnap), { text: '等待中', tone: 'neutral' })
   const waitNoQGroups = buildDispatchGroups(waitingBaseSnap)
   assert.equal(waitNoQGroups[0]!.badge.label, '等待中')
   assert.equal(waitNoQGroups[0]!.badge.palette, 'neutral')
@@ -4914,7 +4916,7 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
   }).detail, /继续当前方案.*已用额度 1 \/ 2.*核对后继续收敛/)
 }))
 
-test('a pre-PR slice with a delivery gap stays active and warns in both the ledger and dispatch track', () => {
+test('a pre-PR slice with a delivery gap appears as pending in both the ledger and dispatch track', () => {
   for (const [tier, gap] of [['L2', '独立验证 ENV_BLOCKED / NOT_RUN'], ['L3', '探索轮次无法交付']] as const) {
     for (const stage of [3, 4]) {
       const slice: Slice = { ...redlineSlice, tier, stage, verify: 'pass', crossReview: 'pass', deliveryGaps: [gap] }
@@ -4928,7 +4930,7 @@ test('a pre-PR slice with a delivery gap stays active and warns in both the ledg
       assert.match(formatSliceStageSummary(slice), /交付缺口/)
       const ledger = buildProgressLedger(snapshot)
       assert.equal(ledger.passed.length, 0)
-      assert.equal(ledger.active[0]?.tone, 'warn')
+      assert.equal(ledger.pending[0]?.tone, 'warn')
       assert.equal(buildDispatchGroups(snapshot)[0]?.authoritativeBadge?.palette, 'warn')
     }
   }
@@ -4943,9 +4945,10 @@ test('the failed named check appears on the progress card and its causal chain',
     slices: [slice],
     timeline: [{ slice: slice.key, head, kind: 'verify-fail', at: redlineTime, round: null }]
   })
-  const item = buildProgressLedger(snapshot).active[0]
-  assert.match(item?.summaryLine ?? '', /drive · 退出码 1/)
-  assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /drive · 退出码 1/)
+  const item = buildProgressLedger(snapshot).pending[0]
+  assert.ok(item?.slice && 'chain' in item)
+  assert.match(item.summaryLine, /drive · 退出码 1/)
+  assert.match(item.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /drive · 退出码 1/)
 })
 
 test('verification gaps stay visible while the completed check remains PASS', () => withStubDocument(() => {
@@ -4970,8 +4973,9 @@ test('verification gaps stay visible while the completed check remains PASS', ()
   assert.match(proof, /验证 未通过 · doctor PASS/)
   for (const gap of slice.deliveryGaps) assert.ok(proof.includes(gap))
   assert.equal(pickPrimarySituation(snapshot)?.body, '缺失检查 · drive')
-  const item = buildProgressLedger(snapshot).active[0]
-  assert.match(item?.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /缺失检查 · drive/)
+  const item = buildProgressLedger(snapshot).pending[0]
+  assert.ok(item?.slice && 'chain' in item)
+  assert.match(item.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /缺失检查 · drive/)
   assert.equal(isSliceVerifiedPass(slice), false)
 }))
 
@@ -5088,7 +5092,7 @@ test('reported PR with passing checks and restricted merge stays visible as a wa
     timeline: [{ slice: slice.key, kind: 'pr', head: null, at: null, round: null }]
   })
   const ledger = buildProgressLedger(snapshot)
-  assert.equal(ledger.active[0]?.tone, 'warn')
+  assert.equal(ledger.pending[0]?.tone, 'warn')
   assert.equal(ledger.passed.length, 0)
   const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
   renderProgress(ctx)
@@ -5116,4 +5120,157 @@ test('a historical UNVERIFIED_PASS metric cannot override a required review rest
   assert.match(pickPrimarySituation(snapshot).body, /按当前授权重新发起独立终审/)
   assert.doesNotMatch(nextStepSuggestion(slice), /核验命令/)
   assert.match(sliceReviewHistory(snapshot, slice)[0]?.desc.label ?? '', /通过待核验/)
+})
+
+test('unanswered mail is actionable across dispatch, home, progress and both inspector modes', () => withStubDocument(() => {
+  for (const state of ['running', 'waiting']) {
+    for (const mapped of [true, false]) {
+      for (const [type, body, label, tone] of [
+        ['question', '请确认接口范围', '待回复', 'warn'],
+        ['ask', '是否继续？', '待回复', 'warn'],
+        ['escalation', '执行环境受阻', '受阻', 'danger'],
+        ['handoff', '[ci-blocked] 检查失败', 'CI 受阻', 'danger']
+      ] as const) {
+        const post = redlinePost('open', type, body, 2, mapped ? {} : { member: null })
+        const task = redlineTask('task', state, { members: mapped ? ['worker'] : [] })
+        const snapshot = redlineSnapshot({
+          roster: mapped ? [redlineMember(redlineSlice, 'worker', state === 'running' ? 'working' : 'waiting')] : [],
+          tasks: [task], board: [post]
+        })
+        const [group] = buildDispatchGroups(snapshot)
+        assert.equal(group.badge.label, label)
+        assert.equal(group.badge.tone, tone)
+        assert.equal(group.needsAttention, true)
+        const situation = pickPrimarySituation(snapshot)
+        assert.equal(situation.postId, post.id)
+        assert.equal(situation.tone, tone)
+        assert.equal(situation.slice?.key ?? null, mapped ? redlineSlice.key : null)
+        assert.deepEqual(headerStatus(snapshot), { text: tone === 'danger' ? '受阻' : '待回复', tone })
+        const item = buildProgressLedger(snapshot).pending[0]
+        assert.equal(item?.tone, tone)
+        assert.equal(item?.latestAt, post.at)
+        assert.equal(item?.waitingSince, tone === 'warn' ? post.at : null)
+        const ctx = makeStubCtx(snapshot)
+        renderProgress(ctx)
+        assert.ok(ctx.contentEl.textContent?.includes(body))
+        const strip = new StubDomNode('div')
+        renderSituationStrip(ctx, strip as unknown as HTMLElement)
+        assert.ok(strip.textContent.includes(body))
+        for (const mode of mapped ? ['default', 'evidence'] as const : ['default'] as const) {
+          const inspector = new StubDomNode('aside')
+          const evidenceCtx = makeStubCtx(snapshot, { inspectorMode: mode, inspectorSliceKey: mapped ? redlineSlice.key : null })
+          renderCanvasInspector(evidenceCtx, inspector as unknown as HTMLElement, null, null)
+          assert.ok(inspector.textContent.includes(body), mode)
+        }
+
+        const done = { ...snapshot, tasks: [{ ...task, state: 'succeeded', completedAt: post.at + 1 }] }
+        assert.equal(buildProgressLedger(done).pending.length, 0)
+        assert.equal(buildDispatchGroups(done)[0]?.needsAttention, false)
+      }
+    }
+  }
+
+  const waiting = redlineSnapshot({ tasks: [redlineTask('task', 'waiting')],
+    roster: [redlineMember(redlineSlice, 'worker', 'waiting')] })
+  assert.equal(buildDispatchGroups(waiting)[0]?.needsAttention, false)
+  assert.equal(buildProgressLedger(waiting).pending.length, 0)
+  assert.equal(buildProgressLedger(waiting).active[0]?.slice.key, redlineSlice.key)
+  const question = redlinePost('q', 'ask', '可以交卷吗？', 2)
+  const escalation = redlinePost('blocked', 'escalation', '资源不可用', 1)
+  const reply = redlinePost('reply', 'reply', '可以', 3, redlineToWorker)
+  const update = redlinePost('update', 'handoff', '继续核对其他检查', 4)
+  assert.equal(pickPrimarySituation({ ...waiting, board: [question, escalation] }).postId, escalation.id)
+  assert.equal(pickPrimarySituation({ ...waiting, board: [question, update] }).postId, question.id)
+  assert.equal(buildProgressLedger({ ...waiting, board: [question, reply] }).pending.length, 0)
+}))
+
+test('CI states populate the four ledger sections with the same labels as home and evidence', () => withStubDocument(() => {
+  const base = { ...redlineSlice, verify: 'pass', crossReview: 'pass' } satisfies Slice
+  const checked = { ...base, key: 'passed', stage: 5, label: 'issue-1a' }
+  const ready: Slice = { ...base, key: 'ready', stage: 5, ci: { status: 'ready', at: redlineTime, armedAt: null } }
+  const waiting: Slice = { ...base, key: 'wait', stage: 4, ci: { status: 'waiting', at: null, armedAt: null } }
+  const unconfirmed: Slice = { ...base, key: 'unconfirmed', stage: 4, ci: { status: 'unconfirmed', at: null, armedAt: null } }
+  const archived = mkSlice({ key: 'archived', stage: null })
+  const snapshot = redlineSnapshot({
+    slices: [checked, ready, waiting, unconfirmed, archived], roster: [],
+    alerts: [{ slice: ready.key, kind: 'gate2' }],
+    timeline: [{ slice: ready.key, kind: 'ci-ready', at: redlineTime, head: ready.head, round: null }]
+  })
+  const ledger = buildProgressLedger(snapshot)
+  assert.deepEqual(ledger.pending.map((item) => item.slice?.key), [ready.key, unconfirmed.key])
+  assert.deepEqual(ledger.active.map((item) => item.slice.key), [waiting.key])
+  assert.deepEqual(ledger.passed.map((item) => item.slice.key), [checked.key])
+  assert.deepEqual(ledger.archived.map((item) => item.slice.key), [archived.key])
+  assert.equal(isSliceVerifiedPass(unconfirmed), false)
+  assert.match(pickPrimarySituation(snapshot).title, /CI 曾就绪，待核实/)
+  const member = redlineMember(unconfirmed, 'worker', 'done')
+  const unconfirmedOnly = { ...snapshot, slices: [unconfirmed], alerts: [], timeline: [], roster: [member],
+    tasks: [redlineTask('task', 'succeeded')] }
+  assert.deepEqual(headerStatus(unconfirmedOnly), { text: 'CI 曾就绪，待核实', tone: 'warn' })
+  assert.equal(buildDispatchGroups(unconfirmedOnly)[0]?.badge.label, 'CI 曾就绪，待核实')
+  const ctx = makeStubCtx(unconfirmedOnly, { inspectorSliceKey: unconfirmed.key, inspectorMode: 'evidence' })
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+  assert.match(inspector.textContent, /CI 曾就绪，待核实/)
+  renderProgress(ctx)
+  assert.match(ctx.contentEl.textContent ?? '', /CI 曾就绪，待核实/)
+  assert.doesNotMatch(ctx.contentEl.textContent ?? '', /✓ 已验审|CI 就绪·待放行/)
+}))
+
+test('progress timestamps use task events and bound stage starts across refreshes', () => {
+  const start = redlineTime
+  const now = start + 18 * 60_000
+  const waiting: Slice = { ...redlineSlice, stage: 4, ci: { status: 'waiting', at: start, armedAt: start } }
+  const reviewing: Slice = { ...redlineSlice, stage: 3, crossReview: 'pending', verify: 'pass',
+    lastRound: { round: 2, status: 'STARTED', verdict: 'PENDING', head: redlineSlice.head, at: start, reasonCode: null } }
+  const verifying: Slice = { ...redlineSlice, stage: 2, verify: 'pending',
+    verifyChecks: [{ name: 'drive', status: 'RUNNING', startedAt: start, head: redlineSlice.head, exitCode: null, durationMs: null }] }
+  const commit = { slice: redlineSlice.key, at: start - 10_000, kind: 'commit', head: redlineSlice.head, round: null } as const
+  for (const [slice, latestAt] of [[waiting, start], [reviewing, start], [verifying, commit.at]] as const) {
+    for (const at of [now, now + 70_000]) {
+      const snapshot = redlineSnapshot({ at, slices: [slice], roster: [], timeline: [commit] })
+      const ledger = buildProgressLedger(snapshot)
+      assert.equal(ledger.pending.length, 0)
+      assert.equal(ledger.active[0]?.latestAt, latestAt)
+      assert.equal(ledger.active[0]?.waitingSince, start)
+      assert.equal(formatProgressTime(latestAt, ledger.active[0]!.waitingSince, now), '已等待 18 分钟')
+    }
+  }
+  const newCommit = { ...commit, at: now - 3 * 60_000 }
+  const progressed = buildProgressLedger(redlineSnapshot({ slices: [waiting], timeline: [newCommit] })).active[0]!
+  assert.equal(progressed.waitingSince, null)
+  assert.equal(formatProgressTime(progressed.latestAt, progressed.waitingSince, now), '最近进展 3 分钟前')
+  const unknown = redlineSnapshot({ at: now, slices: [redlineSlice], roster: [redlineMember(redlineSlice, 'worker', 'working')] })
+  assert.equal(buildProgressLedger(unknown).active[0]?.latestAt, null)
+  assert.equal(pickPrimarySituation(unknown, now).sourceLine, null)
+  assert.equal(formatProgressTime(null, null, now), null)
+  assert.equal(formatProgressTime(now - 20_000, null, now), '最近进展 刚刚')
+  assert.equal(formatProgressTime(start, null, start + 7_200_000), '最近进展 2 小时前')
+  assert.equal(formatProgressTime(start, null, start + 172_800_000), '最近进展 2 天前')
+  assert.equal(buildProgressLedger({ ...unknown, at: start + 172_800_000 }).pending.length, 0)
+})
+
+test('soft refresh timer pauses while hidden and on pagehide, then resumes on pageshow', (t) => {
+  const documentStub = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState })
+  const windowStub = new EventTarget()
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let calls = 0
+  refreshWhileVisible(documentStub, windowStub, () => calls++)
+  assert.equal(calls, 1)
+  t.mock.timers.tick(30_000)
+  assert.equal(calls, 2)
+  documentStub.visibilityState = 'hidden'
+  documentStub.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(60_000)
+  assert.equal(calls, 2)
+  documentStub.visibilityState = 'visible'
+  documentStub.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(calls, 3)
+  windowStub.dispatchEvent(new Event('pagehide'))
+  documentStub.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(60_000)
+  assert.equal(calls, 3)
+  windowStub.dispatchEvent(new Event('pageshow'))
+  assert.equal(calls, 4)
+  windowStub.dispatchEvent(new Event('pagehide'))
 })

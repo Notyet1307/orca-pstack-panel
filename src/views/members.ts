@@ -409,7 +409,7 @@ function renderWorktreeCard(
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice), palette: stagePalette })
+  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette })
   titleRow.append(stageBadge)
 
   const metaRow = element('div', undefined, 'worktree-meta-row')
