@@ -16,6 +16,7 @@ export type WorktreeView = {
   jump: RosterMember['jump']
   runScope?: RunScope
   events?: ReturnType<typeof reviewEvents>
+  roles?: ReadonlyMap<MemberObservation, Role>
   reviewDispatches?: ReadonlyMap<string, ReviewProvider>
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
 }
@@ -31,8 +32,9 @@ export type InboxPostSource = {
 }
 
 function effectiveRole(member: MemberObservation, trees: Map<string, WorktreeView>): Role {
-  if (trees.get(member.workspace)?.reviewDispatches?.has(member.dispatch)) return 'reviewer'
-  return member.role
+  const tree = trees.get(member.workspace)
+  if (tree?.reviewDispatches?.has(member.dispatch)) return 'reviewer'
+  return tree?.roles?.get(member) ?? member.role
 }
 
 const MAX_TASKS = 48
@@ -265,7 +267,7 @@ export function swarmView(
     if (path) paths.set(path, member.workspace)
     const id = rosterKey(key, member)
     const reviewProvider = tree?.reviewDispatches?.get(member.dispatch)
-    const role: Role = reviewProvider ? 'reviewer' : member.role
+    const role = effectiveRole(member, trees)
     roster.set(id, {
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
       engine: member.engine || (reviewProvider ? publicLabel(reviewProvider.engine, '') || null : null),

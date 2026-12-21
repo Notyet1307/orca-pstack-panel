@@ -2915,7 +2915,14 @@ export function formatSliceStageSummary(slice: Slice): string {
     if (slice.stage === 4) return 'PR 与 CI 监听'
     return '验审已通过'
   }
-  if (slice.stage === null) return '阶段未知'
+  if (slice.stage === null) {
+    const idle = !slice.main && slice.head !== null && !slice.tier && !slice.implementation &&
+      slice.verify === 'unknown' && slice.crossReview === 'unknown' && !isSliceCircuitOpen(slice) &&
+      !slice.failures && !slice.failuresLowerBound && !slice.lastRound && !slice.report && slice.review === null &&
+      !slice.verifyHead && !slice.verifyChecks.length && !slice.receiptHead && !slice.baselineStatus &&
+      !slice.deliveryGaps.length && !slice.decisions
+    return idle ? '空闲' : '阶段未知'
+  }
   if (isLightweight) {
     if (slice.stage === 0) return '准备开始'
     if (slice.stage === 5) return '待合并收口'

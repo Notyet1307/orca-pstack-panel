@@ -12,9 +12,10 @@ import { readEvidence } from './evidence.ts'
 import { createApplicabilityReader } from './kit.ts'
 import { attachedMainMembers, normalizedRoster } from './graph-state.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
-import { ignoreReposPath } from './local.ts'
+import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
+import { formatSliceStageSummary, pickPrimarySituation, visibleSlices } from './views/format.ts'
 
 const local = 'local'
 const capabilities = ['workspace:read', 'workspace:write', 'agent:read', 'storage:own', 'settings:own', 'notifications:show']
@@ -496,6 +497,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       assert.equal((await worker.request('swarm.focus', { revision: all.revision, key: focusKey }, caller)).result, 'terminal')
       assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'tty-review' }])
       const slice = all.slices.find((row) => row.label === 'issue-1b')!
+      assert.equal(slice.implementation, null)
       const post = all.board.find((row) => row.kind === 'inbox')!
       assert.equal(post.truncated, true)
       assert.equal(slice.reviewMessageId, post.id)
@@ -1192,4 +1194,241 @@ test('Doctor rejects a type error in a staged browser view', () => fixture(async
   const bad = doctor()
   assert.equal(bad.status, 2, bad.stderr + bad.stdout)
   assert.match(bad.stdout + bad.stderr, /src\/views\/app\.ts\(\d+,\d+\): error TS2322/)
+}))
+
+async function startupFixture(
+  run: (fixture: Awaited<ReturnType<typeof mountStartupFixture>>) => Promise<void>,
+  watch: typeof attachWatchers = async () => {}
+) {
+  await fixture(async (home, alpha) => {
+    const prepared = await mountStartupFixture(home, alpha, watch)
+    try {
+      await run(prepared)
+    } finally {
+      await prepared.worker.deactivate()
+    }
+  })
+}
+
+async function mountStartupFixture(home: string, alpha: string, watch: typeof attachWatchers) {
+  const repo = project('project-startup', alpha, '启动验证')
+  const main = workspace('identity:startup-main', repo)
+  const root = join(home, 'startup')
+  const child = { ...workspace('identity:startup-child', { ...repo, path: root }), name: 'startup' }
+  const checkout = join(alpha, '.git/worktrees/startup')
+  const audit = join(root, '.audit')
+  await mkdir(audit, { recursive: true })
+  await mkdir(checkout, { recursive: true })
+  await writeFile(join(root, '.git'), `gitdir: ${checkout}\n`)
+  await writeFile(join(checkout, 'gitdir'), join(root, '.git'))
+  await writeFile(join(checkout, 'commondir'), '../..')
+  const writeHead = (value: string) => writeFile(join(checkout, 'HEAD'), value)
+  await writeHead(head)
+
+  const id = cliWorktree(child).id
+  const runId = 'run_startup'
+  const at = Date.now()
+  const assignment = (dispatchId: string, title: string, options: {
+    run?: string; workspace?: string; taskFromContext?: boolean; done?: boolean
+  } = {}) => {
+    const owner = options.run ?? runId
+    const worktreeId = options.workspace ?? id
+    const taskId = `task_${dispatchId}`
+    return {
+      row: { runId: owner, dispatchId, taskId: options.taskFromContext ? null : taskId,
+        dispatchStatus: options.done ? 'released' : 'active', agentTerminalHandle: `tty_${dispatchId}`,
+        resource: { worktreeId }, projection: {
+          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' }
+        } },
+      task: { id: taskId, title, status: options.done ? 'succeeded' : 'running' },
+      agent: { terminalId: `tty_${dispatchId}`, state: options.done ? 'done' : 'working',
+        stateStartedAt: at, agent: 'codex', task: { title }, title: null }
+    }
+  }
+  const state = { assignments: [] as ReturnType<typeof assignment>[],
+    agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0 }
+  const host = mockHost({ capabilities, results: {
+    'project.list': { projects: [repo], truncated: false },
+    'workspace.list': { workspaces: [main, child], truncated: false },
+    'workspace.readContext': context(main.id),
+    'agents.list': (input: { workspaceId?: string }) => ({ agents: input.workspaceId === child.id ? state.agents : [] }),
+    'statusBar.update': { ok: true }
+  } })
+  const cli = async (query: CliQuery) => {
+    if (query.kind === 'trees') return reply([
+      { ...cliWorktree(main), isMainWorktree: true },
+      { ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }
+    ])
+    if (query.kind === 'workers') {
+      state.workerReads++
+      return { scope: { source: 'all' }, workers: state.assignments.map(({ row }) => row), page: { total: state.assignments.length } }
+    }
+    if (query.kind === 'runs') return { runs: [] }
+    if (query.kind === 'run') return { run: { id: query.id, objective: query.id === runId ? '启动 Run' : '其他 Run', created_at: at } }
+    const assignments = state.assignments.filter(({ row }) => row.runId === query.id)
+    if (query.kind === 'tasks') return { runId: query.id, tasks: assignments.map(({ task }) => task) }
+    if (query.kind === 'gates') return { runId: query.id, gates: [] }
+    return { messages: assignments.map(({ row, task }, index) => ({
+      sequence: index + 1, created_at: at + index, type: 'handoff',
+      from_handle: row.agentTerminalHandle, to_handle: `run:${query.id}`,
+      subject: task.title, body: '进度', payload: { dispatchId: row.dispatchId, taskId: task.id }
+    })) }
+  }
+  let stop: (() => void) | undefined
+  const worker = await mountWorker({
+    default: (api) => { stop = activateWorker(api, { cli, home, watch }) },
+    deactivate: () => stop?.()
+  }, { host })
+  const slice = (snapshot: Snapshot) => snapshot.slices.find((item) => item.label === child.name)!
+  const refresh = () => worker.request('swarm.refresh', undefined, caller)
+  const selectRun = (runId: string | null) => worker.request('swarm.selectRun', { runId }, caller)
+  const contextPath = join(audit, 'dispatch-context.json')
+  const writeDispatch = (data: object) => writeFile(contextPath, JSON.stringify(data))
+  async function updateAfter(previous: Snapshot, accept: (next: Snapshot) => boolean) {
+    const deadline = Date.now() + 2500
+    do {
+      const next = await worker.request('swarm.get', undefined, caller)
+      if (next.revision > previous.revision && accept(next)) return next
+      await delay(20)
+    } while (Date.now() < deadline)
+    throw new Error('Expected a matching snapshot from the workspace or agent event')
+  }
+  return { worker, state, assignment, slice, refresh, selectRun, writeDispatch, writeHead, updateAfter,
+    child, mainId: cliWorktree(main).id, runId, at, contextPath, archivedId: `${repo.id}::${join(home, 'archived-review')}` }
+}
+
+test('startup distinguishes an idle, unavailable, dispatched and locally active child worktree', () => startupFixture(async (f) => {
+  let snapshot = await f.refresh()
+  let child = f.slice(snapshot)
+  assert.equal(child.stage, null)
+  assert.equal(formatSliceStageSummary(child), '空闲')
+  assert.equal(formatSliceStageSummary(snapshot.slices.find((item) => item.main)!), '只读协调')
+
+  const coordinator = f.assignment('coordinator', '协调演示', { workspace: f.mainId, done: true })
+  f.state.assignments = [coordinator]
+  snapshot = await f.refresh()
+  const allRuns = await f.selectRun(null)
+  assert.equal(allRuns.runs[0].retired, false)
+  assert.equal(f.slice(allRuns).stage, null)
+  assert.equal(pickPrimarySituation(allRuns).kind, 'retired')
+
+  const malformedVerify = join(f.child.path, '.audit/verify-receipt.json')
+  await writeFile(malformedVerify, 'incomplete')
+  child = f.slice(await f.refresh())
+  assert.equal(child.stage, null)
+  assert.equal(formatSliceStageSummary(child), '阶段未知')
+  await rm(malformedVerify)
+
+  await f.writeHead('invalid')
+  child = f.slice(await f.refresh())
+  assert.equal(child.head, null)
+  assert.equal(child.stage, null)
+  assert.equal(formatSliceStageSummary(child), '阶段未知')
+  await f.writeHead(head)
+
+  f.state.agents = [f.assignment('local', '排查启动状态').agent]
+  child = f.slice(await f.refresh())
+  assert.equal(child.stage, 1)
+  assert.equal(formatSliceStageSummary(child), '实现 / 修复')
+  f.state.agents = [{ ...f.state.agents[0], state: 'done' }]
+  assert.equal(f.slice(await f.refresh()).stage, 1)
+
+  f.state.agents = []
+  f.state.assignments = []
+  const dispatch = { run_id: f.runId, task_id: 'task_delayed', dispatch_id: 'ctx_delayed', tier: 'L2' }
+  await f.writeDispatch({ ...dispatch, dispatch_id: 42 })
+  assert.equal(f.slice(await f.refresh()).stage, null)
+  const external = join(f.child.path, 'external.json')
+  await writeFile(external, JSON.stringify(dispatch))
+  await rm(f.contextPath)
+  await symlink(external, f.contextPath)
+  assert.equal(f.slice(await f.refresh()).stage, null)
+  await rm(f.contextPath)
+  await f.writeDispatch(dispatch)
+  snapshot = await f.refresh()
+  child = f.slice(snapshot)
+  assert.equal(child.stage, 1)
+  assert.equal(child.implementation, null)
+  assert.equal(formatSliceStageSummary(child), '实现 / 修复')
+  assert.ok(!JSON.stringify(snapshot).match(/ctx_delayed|task_delayed|run_startup|swarm-worker-/))
+  f.state.assignments = [coordinator]
+  snapshot = await f.refresh()
+  snapshot = await f.selectRun(snapshot.runs[0].id)
+  child = f.slice(snapshot)
+  assert.equal(child.runScope, 'current')
+  assert.equal(child.stage, 1)
+
+  await f.writeDispatch({ ...dispatch, tier: 'explore' })
+  assert.match(formatSliceStageSummary(f.slice(await f.refresh())), /^探索模式/)
+}))
+
+test('agent events and dispatch reassignments refresh the member cache once per missing identity', () => startupFixture(async (f) => {
+  const empty = await f.refresh()
+  const assigned = f.assignment('ctx_first', '收敛独审证据判定')
+  f.state.assignments = [assigned]
+  f.state.agents = [assigned.agent]
+  const changeAgent = (terminalId: string) => f.worker.emit('agent.status.changed', {
+    workspaceId: f.child.id, paneKey: terminalId, terminalId, state: 'working', receivedAt: f.at
+  })
+  const reads = f.state.workerReads
+  await changeAgent(assigned.agent.terminalId)
+  let snapshot = await f.updateAfter(empty, (next) => next.roster.some(({ role }) => role === 'implementer'))
+  assert.equal(f.state.workerReads, reads + 1)
+  const initial = f.slice(snapshot)
+  assert.equal(initial.stage, 1)
+  assert.equal(initial.implementation, 1)
+  assert.equal(formatSliceStageSummary(initial), '实现 / 修复')
+  assert.deepEqual(snapshot.members.filter(({ slice }) => slice === initial.key).map(({ role }) => role), ['implementer'])
+  assert.equal(snapshot.board.find(({ subject }) => subject === assigned.task.title)?.from, '@implementer')
+
+  const redispatched = f.assignment('ctx_next', '重构成员归属')
+  const historical = f.assignment('ctx_first', assigned.task.title, { taskFromContext: true, done: true })
+  const latest = { run_id: f.runId, task_id: redispatched.task.id, dispatch_id: redispatched.row.dispatchId }
+  f.state.assignments = [historical, redispatched]
+  f.state.agents = []
+  await f.writeDispatch({ ...latest, tier: 'L2', dispatch_history: [{
+    run_id: f.runId, task_id: historical.task.id, dispatch_id: historical.row.dispatchId
+  }] })
+  snapshot = await f.updateAfter(snapshot, (next) => f.slice(next).implementation === 2)
+  assert.equal(f.state.workerReads, reads + 2)
+  assert.equal(f.slice(snapshot).stage, 1)
+  assert.ok(snapshot.tasks.find(({ title }) => title === historical.task.title)?.members.length)
+  assert.equal(snapshot.board.filter(({ from }) => from === '@implementer').length, 2)
+
+  await f.selectRun(snapshot.selectedRun)
+  const absent = { ...latest, run_id: 'run_other', dispatch_id: 'ctx_pending' }
+  await f.writeDispatch(absent)
+  snapshot = await f.updateAfter(snapshot, (next) => f.slice(next).runScope === 'other')
+  assert.equal(f.state.workerReads, reads + 3)
+  assert.ok(!visibleSlices(snapshot).includes(f.slice(snapshot)))
+  assert.ok(!snapshot.members.some(({ slice }) => slice === initial.key))
+  await f.writeDispatch({ ...absent, title: '同一派工的标题更新' })
+  snapshot = await f.updateAfter(snapshot, () => true)
+  assert.equal(f.state.workerReads, reads + 3)
+
+  await changeAgent('tty_unbound')
+  snapshot = await f.updateAfter(snapshot, () => true)
+  assert.equal(f.state.workerReads, reads + 4)
+  await changeAgent('tty_unbound')
+  await f.updateAfter(snapshot, () => true)
+  assert.equal(f.state.workerReads, reads + 4)
+  await f.selectRun(null)
+  assert.equal(f.state.workerReads, reads + 4)
+}, attachWatchers))
+
+test('live and archived read-only reviews and PR watches never count as implementation', () => startupFixture(async (f) => {
+  const title = 'Fresh Cross-Family Read-Only Review (L3)'
+  const active = f.assignment('ctx_reviewer', title)
+  const archived = f.assignment('ctx_archived', title, { workspace: f.archivedId, done: true })
+  const watch = f.assignment('ctx_watch', 'watch-pr #123')
+  f.state.assignments = [active, archived, watch]
+  f.state.agents = [active.agent, watch.agent]
+  const snapshot = await f.refresh()
+  const child = f.slice(snapshot)
+  assert.equal(child.implementation, null)
+  assert.equal(child.stage, null)
+  assert.deepEqual(snapshot.members.map(({ role }) => role).sort(), ['reviewer', 'watch-pr'])
+  assert.deepEqual(snapshot.roster.filter(({ role }) => role === 'reviewer').map(({ retired }) => retired).sort(), [false, true])
+  assert.equal(snapshot.board.filter(({ from }) => from === '@reviewer').length, 2)
+  assert.equal(snapshot.board.filter(({ from }) => from === '@watch-pr').length, 1)
 }))
