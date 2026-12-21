@@ -179,7 +179,9 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
     container.append(ul)
   }
   if (slice.reviewReusedFrom) container.append(element('p', `同树复用终审 · ${slice.reviewReusedFrom}`, 'evidence-note'))
-  if (!slice.explore && slice.deliveryGaps.length) list('交付缺口', slice.deliveryGaps)
+  if (!slice.explore && slice.deliveryGaps.length) {
+    list(hasBlockingDeliveryGap(slice) || slice.verify === 'fail' ? '交付缺口' : '交付检查', slice.deliveryGaps)
+  }
   if (slice.crossReview === 'pass' && (slice.tier === 'L2' || slice.tier === 'L3')) {
     if (slice.implicitDecisions.length) list('隐含决策', slice.implicitDecisions)
     if (slice.notCovered.length) list('未覆盖项', slice.notCovered)
@@ -1361,6 +1363,15 @@ export function isSliceVerifiedPass(slice: Slice): boolean {
     slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
 }
 
+export function hasBlockingDeliveryGap(slice: Slice): boolean {
+  return !slice.explore && !slice.reviewRestartRequired && slice.crossReview === 'pass' && slice.deliveryGaps.length > 0
+}
+
+export function isRunningVerification(slice: Slice): boolean {
+  return slice.verify === 'pending' && slice.head !== null &&
+    slice.verifyChecks.some((check) => check.status === 'RUNNING' && check.head === slice.head)
+}
+
 export function verifyBadgeTone(slice: Slice): SemanticTone {
   const raw = assessmentTone(slice.verify)
   return raw === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : raw
@@ -1399,7 +1410,7 @@ export function hasSliceLiveRunEvidence(
   roster: readonly RosterMember[] = normalizedRoster(snapshot)
 ): boolean {
   if (isReadOnlyMainSlice(slice)) return false
-  if (resolveSliceReviewJudgment(slice).kind === 'in-progress') return true
+  if (isRunningVerification(slice) || resolveSliceReviewJudgment(slice).kind === 'in-progress') return true
   if (roster.some((m) => !m.retired && m.slice === slice.key && m.state === 'working')) return true
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
@@ -1411,8 +1422,7 @@ export function hasSliceLiveRunEvidence(
 }
 
 export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
-  if (slice.explore) return 'neutral'
-  if (isSliceCircuitOpen(slice)) return 'circuit'
+  if (!slice.explore && isSliceCircuitOpen(slice)) return 'circuit'
   const status = sliceStatus(slice)
   if (status.tone === 'blocked') return 'danger'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
@@ -1500,7 +1510,7 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   }
   if (slice.reviewRestartRequired) return { label: judgment.label, tone: 'warn', done: Math.min(3, slice.stage ?? 3), total }
   if (slice.mergeRestriction) return { label: MERGE_RESTRICTION_LABEL, tone: 'warn', done: 4, total }
-  if (judgment.kind === 'pass' && slice.deliveryGaps.length) {
+  if (hasBlockingDeliveryGap(slice)) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
@@ -1514,7 +1524,7 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
     }
     return { label: '待终审', tone: 'idle', done: 3, total }
   }
-  if (slice.stage === 2) return slice.verifyChecks.some((check) => check.status === 'RUNNING')
+  if (slice.stage === 2) return isRunningVerification(slice)
     ? { label: '验证中', tone: 'active', done: 2, total } : { label: '待验证', tone: 'idle', done: 2, total }
   if (slice.stage === 1) return { label: '进行中', tone: 'active', done: 1, total }
   if (slice.stage === 0) return { label: '待 Gate 1', tone: 'warn', done: 0, total }
@@ -1595,13 +1605,13 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
     } else if (slice.mergeRestriction) {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
     } else if ((slice.verify === 'stale' || judgment.pendingKind === 'stale-head') &&
-        !hasSliceLiveRunEvidence(snapshot, slice) && !slice.verifyChecks.some((check) => check.status === 'RUNNING')) {
+        !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
     } else if (gate2Alerts.has(slice.key)) {
       out.push({ priority: 7, kind: 'gate2', slice })
-    } else if (slice.deliveryGaps.length) {
+    } else if (hasBlockingDeliveryGap(slice)) {
       out.push({ priority: 8, kind: 'delivery-gap', slice })
     }
   }
@@ -1631,7 +1641,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       kind: message.tone === 'danger' ? 'blocked' : 'question',
       tone: message.tone,
       title: `${message.label} · ${message.slice?.label ?? message.task?.title ?? '当前运行'}`,
-      body: message.post.body || message.post.subject,
+      body: message.detail,
       sourceLine: [postReference(message.post), formatClock(message.post.at, now)].filter(Boolean).join(' · '),
       slice: message.slice, nextPendingSliceKey: pending[0]?.slice.key ?? null,
       postId: message.post.id, otherCount: mail.length - 1 + pending.length, externalAlertCount
@@ -1843,7 +1853,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
   const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
   const liveRunningSlices = currentSlices.filter((s) => !s.main &&
-    (resolveSliceReviewJudgment(s).kind === 'in-progress' || s.verifyChecks.some((check) => check.status === 'RUNNING')))
+    (resolveSliceReviewJudgment(s).kind === 'in-progress' || isRunningVerification(s)))
   const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting')
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
@@ -1915,7 +1925,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     const body = primarySlice?.explore ? EXPLORE_LABEL : activeTask
       ? `正在推进：${activeTask.title}`
       : primarySlice && !isReadOnlyMainSlice(primarySlice)
-        ? `${primarySlice.label} 当前处于${primarySlice.stage !== null ? STAGE_LABELS[primarySlice.stage] : '活跃阶段'}。`
+        ? `${primarySlice.label} · ${formatSliceStageSummary(primarySlice)}`
         : primarySlice && isReadOnlyMainSlice(primarySlice)
           ? '主控会话正在协调推进，暂无子工作树在运行。'
           : '成员正在处理当前运行任务。'
@@ -2124,22 +2134,23 @@ function matchReplyQuestionBranch(
     Boolean(post.recipient && branch.askerMember && post.recipient === branch.askerMember)
   const matchesHandle = (branch: ThreadBranch): boolean =>
     Boolean(targetHandle) && targetHandle === branch.askerHandle
+  const canReply = (branch: ThreadBranch) => !ciBlockedPost(branch.parent) && isCompatibleQuestionBranch(post, postThreadId, branch)
   const pickBest = (candidates: readonly ThreadBranch[]): ThreadBranch | null =>
     candidates.find(matchesRecipient) ?? candidates.find(matchesHandle) ?? candidates[0] ?? null
 
   if (postThreadId !== null) {
     const openInThread = openQuestions.filter(
-      (b) => !ciBlockedPost(b.parent) && b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+      (b) => b.sourceThreadId === postThreadId && canReply(b)
     )
     if (openInThread.length > 0) return pickBest(openInThread)
 
     const repliedInThread = branches.filter(
-      (b) => b.kind === 'question' && b.sourceThreadId === postThreadId && isCompatibleQuestionBranch(post, postThreadId, b)
+      (b) => b.kind === 'question' && b.sourceThreadId === postThreadId && canReply(b)
     )
     if (repliedInThread.length > 0) return pickBest(repliedInThread)
   }
 
-  const compatibleOpen = openQuestions.filter((b) => !ciBlockedPost(b.parent) && isCompatibleQuestionBranch(post, postThreadId, b))
+  const compatibleOpen = openQuestions.filter(canReply)
   return compatibleOpen.find(matchesRecipient) ?? compatibleOpen.find(matchesHandle) ?? null
 }
 
@@ -2445,6 +2456,7 @@ type OpenIntervention = {
   task: SwarmTask | null
   slice: Slice | null
   label: string
+  detail: string
   tone: 'danger' | 'warn'
 }
 
@@ -2471,8 +2483,10 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
       if (!task && sender?.retired) return []
       const ciBlocked = ciBlockedPost(post)
       if (ciBlocked && thread.slice?.ci?.status === 'ready') return []
-      const blocked = ciBlocked || /^escalation$/i.test(post.type)
+      const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
+      const blocked = ciBlocked || /^escalation$/i.test(post.type) || blockedTask !== null
       return [{ post, task, slice: thread.slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
+        detail: blockedTask && /^(question|ask)$/i.test(post.type) ? `派工受阻：${blockedTask.title}` : post.body || post.subject,
         tone: blocked ? 'danger' as const : 'warn' as const }]
     })
   }).sort((a, b) => Number(b.tone === 'danger') - Number(a.tone === 'danger') ||
@@ -2567,7 +2581,7 @@ function resolveAuthoritativeTrack(
     if (ownedSlice.ci?.status === 'unconfirmed') {
       return { label: CI_UNCONFIRMED_LABEL, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
-    const live = hasSliceLiveRunEvidence(snapshot, ownedSlice) || ownedSlice.verifyChecks.some((check) => check.status === 'RUNNING')
+    const live = hasSliceLiveRunEvidence(snapshot, ownedSlice)
     if (!live && (ownedSlice.verify === 'stale' || judgment.kind === 'stale')) {
       return { label: sliceStatus(ownedSlice).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
@@ -2586,7 +2600,10 @@ function resolveAuthoritativeTrack(
       const label = judgment.round !== null ? `终审中 R${judgment.round}` : '终审中'
       return { label, palette: 'active', tone: 'active', source: 'authoritative' }
     }
-    if (ownedSlice.deliveryGaps.length) {
+    if (isRunningVerification(ownedSlice)) {
+      return { label: '验证中', palette: 'active', tone: 'active', source: 'authoritative' }
+    }
+    if (hasBlockingDeliveryGap(ownedSlice)) {
       return { label: '有交付缺口', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (snapshot.alerts.some((alert) => alert.slice === ownedSlice.key && (alert.kind === 'gate1' || alert.kind === 'gate2'))) {
@@ -2778,7 +2795,7 @@ const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权�
 
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
-  if (mail && sliceStatus(slice).tone !== 'blocked') return mail.post.body || mail.post.subject
+  if (mail && sliceStatus(slice).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
   if (slice.ci?.status === 'unconfirmed') return `${CI_UNCONFIRMED_LABEL}。请核对当前仓库、PR 与提交的监听回执。`
   if (slice.mergeRestriction) return `CI 检查已通过，但合并前置条件受限（${slice.mergeRestriction}）。请复核 PR 的合并条件。`
@@ -2835,7 +2852,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
   }
-  if (slice.deliveryGaps.length && slice.verify === 'pass' && judgment.kind === 'pass') {
+  if (hasBlockingDeliveryGap(slice)) {
     return '请补齐交付缺口后复核放行条件。'
   }
   if (slice.stage === 5) {
@@ -2999,9 +3016,11 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
   if (slice.mergeRestriction) return MERGE_RESTRICTION_LABEL
   if (slice.reviewRestartRequired) return '待重新终审'
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
-  if (slice.deliveryGaps.length) return '有交付缺口'
+  if (hasBlockingDeliveryGap(slice)) return '有交付缺口'
   if (slice.ci?.status === 'waiting') return CI_WAITING_LABEL
   if (slice.ci?.status === 'closed') return 'PR 已关闭或合并'
+  if (resolveSliceReviewJudgment(slice).kind === 'in-progress') return '终审中'
+  if (isRunningVerification(slice)) return '验证中'
   if (isSliceVerifiedPass(slice)) {
     if (slice.stage === 5) return isLightweight ? '待合并收口' : '待 Gate 2 放行'
     if (slice.stage === 4) return 'PR 与 CI 监听'

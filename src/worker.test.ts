@@ -15,8 +15,8 @@ import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './proto
 import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
-import { formatSliceStageSummary, pickPrimarySituation, visibleSlices } from './views/format.ts'
-import { buildProgressLedger } from './views/progress.ts'
+import { buildDispatchGroups, formatSliceStageSummary, headerStatus, pickPrimarySituation, visibleSlices } from './views/format.ts'
+import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 
 const local = 'local'
 const capabilities = ['workspace:read', 'workspace:write', 'agent:read', 'storage:own', 'settings:own', 'notifications:show']
@@ -1464,6 +1464,48 @@ test('agent events and dispatch reassignments refresh the member cache once per 
   await f.selectRun(null)
   assert.equal(f.state.workerReads, reads + 4)
 }, attachWatchers))
+
+test('required checks from dispatch remain ordinary work until there is a delivery gap', () => startupFixture(async (f) => {
+  const assigned = f.assignment('ctx_required_checks', '实现面板状态')
+  f.state.assignments = [assigned]
+  f.state.agents = [assigned.agent]
+  await f.writeDispatch({ run_id: f.runId, task_id: assigned.task.id, dispatch_id: assigned.row.dispatchId,
+    tier: 'L2', required_checks: ['doctor', 'drive'] })
+
+  for (const state of ['running', 'waiting']) {
+    assigned.task.status = state
+    assigned.row.projection.stage.activity = state === 'running' ? 'working' : 'waiting'
+    assigned.agent.state = assigned.row.projection.stage.activity
+    const snapshot = await f.refresh()
+    const slice = f.slice(snapshot)
+    assert.deepEqual(slice.deliveryGaps, ['缺失检查 · doctor、drive'])
+    assert.equal(slice.verify, 'unknown')
+    assert.equal(formatSliceStageSummary(slice), '实现 / 修复')
+    assert.equal(buildDispatchGroups(snapshot)[0]?.needsAttention, false)
+    assert.equal(headerStatus(snapshot).text, state === 'running' ? '进行中' : '等待中')
+    assert.equal(buildProgressLedger(snapshot).pending.length, 0)
+    assert.equal(buildProgressLedger(snapshot).active[0]?.slice.key, slice.key)
+  }
+
+  const runs = join(f.child.path, '.audit/verify-runs')
+  const startedAt = Date.now() - 18 * 60_000
+  await mkdir(runs)
+  await writeFile(join(runs, 'doctor.json'), JSON.stringify({
+    name: 'doctor', product_head: head, status: 'RUNNING', exit_code: null, started_at: new Date(startedAt).toISOString()
+  }))
+  const snapshot = await f.refresh()
+  const slice = f.slice(snapshot)
+  assert.deepEqual(slice.deliveryGaps, ['缺失检查 · drive'])
+  assert.equal(slice.stage, 2)
+  assert.equal(slice.verify, 'pending')
+  assert.equal(formatSliceStageSummary(slice), '验证中')
+  assert.equal(buildDispatchGroups(snapshot)[0]?.badge.label, '验证中')
+  assert.equal(headerStatus(snapshot).tone, 'active')
+  const ledger = buildProgressLedger(snapshot)
+  assert.equal(ledger.pending.length, 0)
+  assert.equal(ledger.active[0]?.waitingSince, startedAt)
+  assert.equal(formatProgressTime(ledger.active[0]?.latestAt ?? null, ledger.active[0]?.waitingSince ?? null, Date.now()), '已等待 18 分钟')
+}))
 
 test('soft refresh shares a fresh snapshot and coalesces a stale one while known agent events reread inbox', (t) =>
   startupFixture(async (f) => {

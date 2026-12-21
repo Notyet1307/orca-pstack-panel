@@ -4985,7 +4985,13 @@ test('active review and pending verification keep their proof badges', () => wit
       ...redlineSlice, stage: 3, verify, crossReview: 'pending', deliveryGaps: ['缺失检查 · unit'],
       lastRound: { round: 2, head: redlineSlice.head, status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: redlineTime }
     }
-    const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }))
+    const snapshot = redlineSnapshot({ slices: [slice] })
+    const ctx = makeStubCtx(snapshot)
+    assert.equal(pickPrimarySituation(snapshot).tone, 'active')
+    assert.equal(formatSliceStageSummary(slice), '终审中')
+    const ledger = buildProgressLedger(snapshot)
+    assert.equal(ledger.pending.length, 0)
+    assert.equal(ledger.active[0]?.waitingSince, redlineTime)
     renderProgress(ctx)
     const proof = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))
     assert.ok(proof)
@@ -5184,6 +5190,26 @@ test('unanswered mail is actionable across dispatch, home, progress and both ins
   assert.equal(buildProgressLedger({ ...waiting, board: [question, reply] }).pending.length, 0)
 }))
 
+test('a reply leaves CI blockers open, and blocked dispatches take precedence over their earlier questions', () => {
+  const task = redlineTask('task', 'running')
+  const ci = redlinePost('ci', 'handoff', '[ci-blocked] 检查失败', 1)
+  const reply = redlinePost('reply', 'reply', '收到', 2, redlineToWorker)
+  const snapshot = redlineSnapshot({
+    tasks: [task], board: [ci, reply], threads: [{ id: 'ci-thread', subject: 'CI', posts: [ci.id, reply.id] }]
+  })
+  assert.equal(pickPrimarySituation(snapshot).postId, ci.id)
+  assert.equal(buildDispatchGroups(snapshot)[0]?.badge.label, 'CI 受阻')
+  const explore: Slice = { ...redlineSlice, explore: true }
+  const question = redlinePost('q', 'ask', '是否继续？', 1)
+  const exploration = { ...snapshot, slices: [explore], board: [question] }
+  assert.equal(formatSliceStageSummary(explore, exploration), '待回复')
+  assert.equal(resolveSliceStagePalette(explore, exploration), 'warn')
+  const blocked = { ...exploration, tasks: [{ ...task, state: 'blocked' }] }
+  assert.equal(buildDispatchGroups(blocked)[0]?.badge.label, '受阻')
+  assert.equal(pickPrimarySituation(blocked).kind, 'blocked')
+  assert.equal(buildProgressLedger(blocked).pending[0]?.tone, 'danger')
+})
+
 test('CI states populate the four ledger sections with the same labels as home and evidence', () => withStubDocument(() => {
   const base = { ...redlineSlice, verify: 'pass', crossReview: 'pass' } satisfies Slice
   const checked = { ...base, key: 'passed', stage: 5, label: 'issue-1a' }
@@ -5253,11 +5279,22 @@ test('progress timestamps use task events and bound stage starts across refreshe
 test('soft refresh timer pauses while hidden and on pagehide, then resumes on pageshow', (t) => {
   const documentStub = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState })
   const windowStub = new EventTarget()
-  t.mock.timers.enable({ apis: ['setInterval'] })
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 0 })
   let calls = 0
-  refreshWhileVisible(documentStub, windowStub, () => calls++)
+  let at = Date.now()
+  refreshWhileVisible(documentStub, windowStub, () => at, () => {
+    calls++
+    at = Date.now() + 1000
+  })
+  assert.equal(calls, 0)
+  t.mock.timers.tick(30_000)
   assert.equal(calls, 1)
   t.mock.timers.tick(30_000)
+  assert.equal(calls, 2)
+  documentStub.visibilityState = 'hidden'
+  documentStub.dispatchEvent(new Event('visibilitychange'))
+  documentStub.visibilityState = 'visible'
+  documentStub.dispatchEvent(new Event('visibilitychange'))
   assert.equal(calls, 2)
   documentStub.visibilityState = 'hidden'
   documentStub.dispatchEvent(new Event('visibilitychange'))

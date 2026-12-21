@@ -17,8 +17,10 @@ import {
   formatOutcome,
   formatRoleEngineChip,
   formatSliceStageSummary,
+  hasBlockingDeliveryGap,
   iconSvg,
   isReadOnlyMainSlice,
+  isRunningVerification,
   circuitBadgeText,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
@@ -94,6 +96,7 @@ type UnmappedProgressItem = {
   slice: null
   title: string
   label: string
+  detail: string
   tone: 'danger' | 'warn'
   post: BoardPost
   latestAt: number | null
@@ -446,7 +449,7 @@ function stageWaitingSince(slice: Slice, events: Snapshot['timeline']): number |
       (round?.round == null || event.round === round.round)).flatMap(({ at }) => at === null ? [] : [at])
     return starts.length ? Math.max(...starts) : null
   }
-  if (slice.verify === 'pending') {
+  if (isRunningVerification(slice)) {
     const starts = slice.verifyChecks.flatMap((check) =>
       check.status === 'RUNNING' && check.head === slice.head && check.startedAt != null ? [check.startedAt] : [])
     if (starts.length) return Math.min(...starts)
@@ -499,8 +502,8 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
 
   const active: ProgressItem[] = []
   const pending: ProgressLedger['pending'] = interventions.filter(({ slice }) => !slice || isReadOnlyMainSlice(slice))
-    .map(({ task, label, tone, post }) => ({
-      slice: null, title: task?.title ?? post.subject, label, tone, post,
+    .map(({ task, label, tone, detail, post }) => ({
+      slice: null, title: task?.title ?? post.subject, label, tone, detail, post,
       latestAt: Math.max(post.at, task?.at ?? -1, task?.completedAt ?? -1),
       waitingSince: tone === 'warn' ? post.at : null
     }))
@@ -580,7 +583,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       verifiedPass,
       reportedOnly,
       hasReportedEvidence,
-      summaryLine: intervention ? (intervention.post.body || intervention.post.subject) : buildProgressSummary(slice, chain, tasks),
+      summaryLine: intervention?.detail ?? buildProgressSummary(slice, chain, tasks),
       latestAt: latestAt >= 0 ? latestAt : null,
       waitingSince,
       members,
@@ -638,7 +641,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
 
-  if (!slice.explore && (slice.verify === 'fail' || judgment.kind === 'pass') && slice.deliveryGaps.length) {
+  if (!slice.explore && slice.deliveryGaps.length && (slice.verify === 'fail' || hasBlockingDeliveryGap(slice))) {
     slots.push({ id: 'gaps', text: `交付缺口 ${slice.deliveryGaps.slice(0, 3).map((gap) => clipPathLine(gap, 80)).join(' · ')}`,
       palette: 'warn', tone: 'warn' })
   }
@@ -929,7 +932,7 @@ function renderCalmPassedRow(
   const name = element('strong', slice.label, 'progress-row-label')
   const statusText = slice.explore ? `· ${formatSliceStageSummary(slice)}` : verifiedPass
     ? `· 已验审 ${slice.head ?? ''}`.trim()
-    : slice.deliveryGaps.length ? '· 有交付缺口'
+    : hasBlockingDeliveryGap(slice) ? '· 有交付缺口'
     : item.hasReportedEvidence
       ? (isGoverned ? '· 已交卷（待验审）' : '· 已交卷')
       : item.tier === 'archived'
@@ -1034,7 +1037,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
         const detail = element('button', '查看交接', 'link-btn')
         detail.type = 'button'
         detail.addEventListener('click', () => void ctx.openPostDetail(item.post))
-        card.append(head, element('p', item.post.body || item.post.subject, 'progress-summary'), detail)
+        card.append(head, element('p', item.detail, 'progress-summary'), detail)
         stack.append(card)
       }
     }
