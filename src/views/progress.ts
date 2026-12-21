@@ -5,6 +5,7 @@ import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../pro
 import type { SwarmViewContext } from './context.ts'
 import {
   ASSESSMENT_LABELS,
+  buildDispatchGroups,
   buildPendingCandidates,
   clipPathLine,
   describeBoardReviewPost,
@@ -43,7 +44,7 @@ import {
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
-import type { BadgePalette, SemanticTone } from './format.ts'
+import type { BadgePalette, OpenIntervention, SemanticTone } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 
@@ -88,6 +89,7 @@ export type ProgressItem = {
   activeJumpMember: RosterMember | null
   tasks: SwarmTask[]
   chain: CausalChainItem[]
+  intervention: OpenIntervention | null
   hasPr: boolean
   hasCiReady: boolean
 }
@@ -99,6 +101,7 @@ type UnmappedProgressItem = {
   detail: string
   tone: 'danger' | 'warn'
   post: BoardPost
+  task: SwarmTask | null
   latestAt: number | null
   waitingSince: number | null
 }
@@ -461,6 +464,48 @@ function stageWaitingSince(slice: Slice, events: Snapshot['timeline']): number |
   return null
 }
 
+export function formatCompactActiveStage(slice: Slice, snapshot?: Snapshot): string {
+  const summary = formatSliceStageSummary(slice, snapshot)
+  return summary === '实现 / 修复' ? '实现中' : summary
+}
+
+function interventionActionLabel(tone: 'danger' | 'warn'): string {
+  return tone === 'warn' ? '查看提问' : '查看上报'
+}
+
+function openInterventionInBoard(
+  ctx: SwarmViewContext,
+  post: BoardPost,
+  task: SwarmTask | null,
+  fallbackLabel: string
+) {
+  ctx.boardHandoffMode = 'all'
+  ctx.boardKindFilter = 'all'
+  ctx.boardQuery = ''
+  if (post.taskId) {
+    const matchedGroup = buildDispatchGroups(ctx.snapshot).find((g) => g.taskIds.includes(post.taskId!))
+    const matchedTask = task ?? ctx.snapshot.tasks.find((t) => t.id === post.taskId) ?? null
+    ctx.boardTaskFilter = {
+      ids: matchedGroup ? [...matchedGroup.taskIds] : [post.taskId],
+      label: matchedTask?.title ?? fallbackLabel
+    }
+    ctx.boardMemberFilter = null
+  } else if (post.member) {
+    ctx.boardTaskFilter = null
+    ctx.boardMemberFilter = {
+      key: post.member,
+      label: formatHandleLabel(post.from, post.member, normalizedRoster(ctx.snapshot)),
+      isMain: post.from === '@main' || post.from === '@coordinator'
+    }
+  } else {
+    ctx.boardTaskFilter = null
+    ctx.boardMemberFilter = null
+    const fallbackQuery = (post.subject || post.body).trim().slice(0, 48)
+    if (fallbackQuery) ctx.boardQuery = fallbackQuery
+  }
+  ctx.dispatch({ type: 'switchTab', tab: 'board' })
+}
+
 function buildProgressSummary(
   slice: Slice,
   chain: readonly CausalChainItem[],
@@ -478,9 +523,19 @@ function buildProgressSummary(
   ) {
     return clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 120)
   }
-  const failedCheck = slice.verify === 'fail'
-    ? chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head) : null
-  const latestWithDetail = failedCheck ?? chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
+  if (slice.verify === 'fail') {
+    const failedCheck = chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head)
+    if (failedCheck?.detail) return clipPathLine(failedCheck.detail, 120)
+    if (slice.deliveryGaps[0]) return clipPathLine(slice.deliveryGaps[0], 120)
+    return clipPathLine(nextStepSuggestion(slice), 120)
+  }
+  if (hasBlockingDeliveryGap(slice) && slice.deliveryGaps[0]) {
+    return clipPathLine(`交付缺口：${slice.deliveryGaps[0]}`, 120)
+  }
+  if ((slice.tier === 'L3' && slice.stage === 0) || slice.stage === 5) {
+    return clipPathLine(nextStepSuggestion(slice), 120)
+  }
+  const latestWithDetail = chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
   if (latestWithDetail) {
     return clipPathLine(latestWithDetail.blockingExcerpt || latestWithDetail.detail || latestWithDetail.title, 120)
   }
@@ -503,7 +558,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
   const active: ProgressItem[] = []
   const pending: ProgressLedger['pending'] = interventions.filter(({ slice }) => !slice || isReadOnlyMainSlice(slice))
     .map(({ task, label, tone, detail, post }) => ({
-      slice: null, title: task?.title ?? post.subject, label, tone, detail, post,
+      slice: null, title: task?.title ?? post.subject, label, tone, detail, post, task,
       latestAt: Math.max(post.at, task?.at ?? -1, task?.completedAt ?? -1),
       waitingSince: tone === 'warn' ? post.at : null
     }))
@@ -590,6 +645,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       activeJumpMember,
       tasks,
       chain,
+      intervention: intervention ?? null,
       hasPr,
       hasCiReady
     }
@@ -662,7 +718,13 @@ function renderProofBar(item: ProgressItem): HTMLElement {
     })
   }
 
-  if (item.hasCiReady) {
+  if (slice.mergeRestriction) {
+    slots.push({ id: 'delivery', text: 'CI 通过 · 合并受限', palette: 'warn', tone: 'warn' })
+  } else if (slice.ci?.status === 'unconfirmed') {
+    slots.push({ id: 'delivery', text: 'CI 曾就绪，待核实', palette: 'warn', tone: 'warn' })
+  } else if (slice.ci?.status === 'waiting') {
+    slots.push({ id: 'delivery', text: '等待 CI', palette: 'neutral', tone: 'neutral' })
+  } else if (slice.ci?.status === 'ready' || (!slice.ci && item.hasCiReady)) {
     const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
     slots.push({
       id: 'delivery',
@@ -774,7 +836,7 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
 function renderExpandedCard(
   ctx: SwarmViewContext,
   item: ProgressItem,
-  collapsiblePassed: boolean,
+  onCollapse: (() => void) | null,
   onRerender: () => void
 ): HTMLElement {
   const { slice } = item
@@ -804,13 +866,11 @@ function renderExpandedCard(
   const headRight = element('div', undefined, 'progress-head-right')
   const time = formatProgressTime(item.latestAt, item.waitingSince)
   if (time) headRight.append(element('span', time, 'progress-time muted'))
-  if (collapsiblePassed) {
+  if (onCollapse) {
     const collapseBtn = element('button', '收起', 'link-btn progress-collapse-btn')
     collapseBtn.type = 'button'
-    collapseBtn.addEventListener('click', () => {
-      ctx.expandedPassedSlices.delete(slice.key)
-      onRerender()
-    })
+    collapseBtn.dataset.action = 'collapse-progress-card'
+    collapseBtn.addEventListener('click', onCollapse)
     headRight.append(collapseBtn)
   }
   head.append(titleRow, headRight)
@@ -836,6 +896,18 @@ function renderExpandedCard(
 
   const chainOpen = ctx.expandedProgressChains.has(slice.key)
   const actionItems: GlassButtonGroupItem[] = []
+
+  if (item.intervention) {
+    const mail = item.intervention
+    actionItems.push({
+      label: interventionActionLabel(mail.tone),
+      iconPath: 'M3 4 H13 V10.5 H7.5 L4.5 13 V10.5 H3 Z',
+      iconSize: 13,
+      className: 'toolbar-btn',
+      dataset: { action: 'open-intervention-board' },
+      onClick: () => openInterventionInBoard(ctx, mail.post, mail.task, slice.label)
+    })
+  }
 
   if (item.activeJumpMember?.jump) {
     const jumpMember = item.activeJumpMember
@@ -912,10 +984,145 @@ function renderExpandedCard(
   return card
 }
 
+function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgressItem): HTMLElement {
+  const card = element('article', undefined, `surface-card progress-card is-${item.tone}`)
+  card.dataset.progressTier = 'pending'
+  card.dataset.tone = item.tone
+  card.dataset.postId = item.post.id
+
+  const head = element('div', undefined, 'progress-card-head')
+  const titleRow = element('div', undefined, 'progress-title-row')
+  const glyph = element('span', statusGlyphForPalette(item.tone), `status-glyph is-${item.tone}`)
+  glyph.setAttribute('aria-hidden', 'true')
+  titleRow.append(
+    glyph,
+    element('strong', item.title, 'progress-title'),
+    renderStatusBadge({ label: item.label, palette: item.tone })
+  )
+  const headRight = element('div', undefined, 'progress-head-right')
+  const time = formatProgressTime(item.latestAt, item.waitingSince)
+  if (time) headRight.append(element('span', time, 'progress-time muted'))
+  head.append(titleRow, headRight)
+  card.append(head)
+
+  const summary = element('p', item.detail, 'progress-summary')
+  summary.title = item.detail
+  card.append(summary)
+
+  const actions = createGlassButtonGroup({
+    ariaLabel: '待处理操作',
+    className: 'progress-card-actions',
+    items: [
+      {
+        label: interventionActionLabel(item.tone),
+        iconPath: 'M3 4 H13 V10.5 H7.5 L4.5 13 V10.5 H3 Z',
+        iconSize: 13,
+        className: 'toolbar-btn',
+        dataset: { action: 'open-intervention-board' },
+        onClick: () => openInterventionInBoard(ctx, item.post, item.task, item.title)
+      },
+      {
+        label: '查看交接',
+        iconPath: 'M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9.5 2.5 V5 H12 M6.5 8 H10 M6.5 10.5 H9',
+        iconSize: 13,
+        className: 'toolbar-btn',
+        dataset: { action: 'open-intervention-detail' },
+        onClick: () => void ctx.openPostDetail(item.post)
+      }
+    ]
+  })
+  card.append(actions)
+  return card
+}
+
+function renderCompactActiveRow(
+  ctx: SwarmViewContext,
+  item: ProgressItem,
+  onExpand: () => void
+): HTMLElement {
+  const { slice } = item
+  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
+  const btn = element('button', undefined, `progress-row-active is-${stagePalette}`)
+  btn.type = 'button'
+  btn.dataset.sliceKey = slice.key
+  btn.dataset.progressTier = 'active'
+  btn.dataset.tone = item.tone
+  btn.dataset.action = 'expand-active-slice'
+  btn.setAttribute('aria-expanded', 'false')
+
+  const main = element('span', undefined, 'progress-row-active-main')
+  const head = element('span', undefined, 'progress-row-active-head')
+  const glyph = element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`)
+  glyph.setAttribute('aria-hidden', 'true')
+  const name = element('strong', slice.label, 'progress-row-label')
+  head.append(glyph, name)
+
+  const stageText = formatCompactActiveStage(slice, ctx.snapshot)
+  const timeText = formatProgressTime(item.latestAt, item.waitingSince)
+  const metaText = timeText ? `${stageText} · ${timeText}` : stageText
+  const meta = element('span', metaText, 'progress-row-active-meta muted')
+  main.append(head, meta)
+
+  const right = element('span', undefined, 'progress-row-right')
+  const chevron = element('span', undefined, 'chevron')
+  chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 13))
+  right.append(chevron)
+
+  btn.append(main, right)
+  btn.addEventListener('click', onExpand)
+  return btn
+}
+
+function renderProgressSummaryBar(ledger: ProgressLedger): HTMLElement {
+  const bar = element('div', undefined, 'progress-summary-bar')
+  const pendingTone = ledger.pending.some((item) => item.tone === 'danger')
+    ? 'danger'
+    : ledger.pending.length > 0
+      ? 'warn'
+      : 'neutral'
+  const hasLiveActive = ledger.active.some((item) => item.tone === 'active')
+  const stats = [
+    { key: 'pending', label: '待处理', count: ledger.pending.length, tone: pendingTone },
+    { key: 'active', label: '进行中', count: ledger.active.length, tone: hasLiveActive ? 'active' : 'neutral' },
+    { key: 'passed', label: '已交卷', count: ledger.passed.length, tone: 'neutral' }
+  ] as const
+
+  stats.forEach((stat, idx) => {
+    if (idx > 0) {
+      const sep = element('span', ' · ', 'progress-summary-sep')
+      sep.setAttribute('aria-hidden', 'true')
+      bar.append(sep)
+    }
+    const item = element('span', undefined, 'progress-summary-stat')
+    item.dataset.stat = stat.key
+    const numClass = stat.tone === 'neutral'
+      ? 'progress-summary-num'
+      : `progress-summary-num is-${stat.tone}`
+    item.append(
+      element('span', `${stat.label} `, 'progress-summary-label'),
+      element('strong', String(stat.count), numClass)
+    )
+    bar.append(item)
+  })
+  return bar
+}
+
+function focusSliceTarget(host: HTMLElement, sliceKey: string, selector: string) {
+  if (typeof host.querySelectorAll !== 'function') return
+  for (const el of Array.from(host.querySelectorAll<HTMLElement>('[data-slice-key]'))) {
+    if (el.dataset.sliceKey !== sliceKey) continue
+    const target = selector ? el.querySelector<HTMLElement>(selector) : el
+    if (target && typeof target.focus === 'function') {
+      target.focus()
+      return
+    }
+  }
+}
+
 function renderCalmPassedRow(
   ctx: SwarmViewContext,
   item: ProgressItem,
-  onRerender: () => void
+  onExpand: () => void
 ): HTMLElement {
   const { slice, verifiedPass } = item
   const btn = element('button', undefined, `progress-row-passed is-${verifiedPass ? 'pass' : 'neutral'}`)
@@ -944,7 +1151,8 @@ function renderCalmPassedRow(
   const right = element('span', undefined, 'progress-row-right')
   const time = formatProgressTime(item.latestAt, item.waitingSince)
   if (time) right.append(element('span', time, 'progress-time muted'))
-  if (item.hasCiReady) {
+  const showCiReady = slice.ci?.status === 'ready' || (!slice.ci && item.hasCiReady)
+  if (showCiReady) {
     const ciPalette = verifiedPass ? 'pass' : 'warn'
     const ciBadge = renderStatusBadge({ label: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', palette: ciPalette })
     right.append(ciBadge)
@@ -957,10 +1165,7 @@ function renderCalmPassedRow(
   right.append(chevron)
 
   btn.append(left, right)
-  btn.addEventListener('click', () => {
-    ctx.expandedPassedSlices.add(slice.key)
-    onRerender()
-  })
+  btn.addEventListener('click', onExpand)
   return btn
 }
 
@@ -1011,35 +1216,55 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     return
   }
 
-  for (const [tier, label, items] of [
-    ['pending', '待处理', ledger.pending],
-    ['active', '进行中', ledger.active]
-  ] as const) {
-    if (items.length === 0) continue
-    const section = element('section', undefined, 'progress-tier progress-tier-active')
-    section.dataset.tier = tier
+  const renderCollapsibleItem = (
+    expanded: Set<string>,
+    item: ProgressItem,
+    renderCollapsed: (onExpand: () => void) => HTMLElement
+  ): HTMLElement => {
+    const key = item.slice.key
+    if (expanded.has(key)) {
+      return renderExpandedCard(ctx, item, () => {
+        expanded.delete(key)
+        rerender()
+        focusSliceTarget(host, key, '')
+      }, rerender)
+    }
+    return renderCollapsed(() => {
+      expanded.add(key)
+      rerender()
+      focusSliceTarget(host, key, '[data-action="collapse-progress-card"]')
+    })
+  }
+
+  host.append(renderProgressSummaryBar(ledger))
+
+  if (ledger.pending.length > 0) {
+    const section = element('section', undefined, 'progress-tier progress-tier-pending')
+    section.dataset.tier = 'pending'
     const head = element('div', undefined, 'progress-tier-head')
     head.append(
-      element('h2', label, 'progress-tier-title'),
-      element('span', String(items.length), 'progress-tier-count')
+      element('h2', '待处理', 'progress-tier-title'),
+      element('span', String(ledger.pending.length), 'progress-tier-count')
     )
     const stack = element('div', undefined, 'progress-card-stack')
-    for (const item of items) {
-      if (item.slice) {
-        stack.append(renderExpandedCard(ctx, item, false, rerender))
-      } else {
-        const card = element('article', undefined, `surface-card progress-card is-${item.tone}`)
-        const head = element('div', undefined, 'progress-title-row')
-        head.append(element('strong', item.title, 'progress-title'),
-          renderStatusBadge({ label: item.label, palette: item.tone }))
-        const time = formatProgressTime(item.latestAt, item.waitingSince)
-        if (time) head.append(element('span', time, 'progress-time muted'))
-        const detail = element('button', '查看交接', 'link-btn')
-        detail.type = 'button'
-        detail.addEventListener('click', () => void ctx.openPostDetail(item.post))
-        card.append(head, element('p', item.detail, 'progress-summary'), detail)
-        stack.append(card)
-      }
+    for (const item of ledger.pending) {
+      stack.append(item.slice ? renderExpandedCard(ctx, item, null, rerender) : renderUnmappedPendingCard(ctx, item))
+    }
+    section.append(head, stack)
+    host.append(section)
+  }
+
+  if (ledger.active.length > 0) {
+    const section = element('section', undefined, 'progress-tier progress-tier-active')
+    section.dataset.tier = 'active'
+    const head = element('div', undefined, 'progress-tier-head')
+    head.append(
+      element('h2', '进行中', 'progress-tier-title'),
+      element('span', String(ledger.active.length), 'progress-tier-count')
+    )
+    const stack = element('div', undefined, 'progress-card-stack progress-active-stack')
+    for (const item of ledger.active) {
+      stack.append(renderCollapsibleItem(ctx.expandedActiveSlices, item, (onExpand) => renderCompactActiveRow(ctx, item, onExpand)))
     }
     section.append(head, stack)
     host.append(section)
@@ -1055,11 +1280,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     )
     const stack = element('div', undefined, 'progress-card-stack')
     for (const item of ledger.passed) {
-      if (ctx.expandedPassedSlices.has(item.slice.key)) {
-        stack.append(renderExpandedCard(ctx, item, true, rerender))
-      } else {
-        stack.append(renderCalmPassedRow(ctx, item, rerender))
-      }
+      stack.append(renderCollapsibleItem(ctx.expandedPassedSlices, item, (onExpand) => renderCalmPassedRow(ctx, item, onExpand)))
     }
     section.append(head, stack)
     host.append(section)
@@ -1086,11 +1307,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     if (ctx.archivedProgressExpanded) {
       const stack = element('div', undefined, 'progress-card-stack progress-archived-list')
       for (const item of ledger.archived) {
-        if (ctx.expandedPassedSlices.has(item.slice.key)) {
-          stack.append(renderExpandedCard(ctx, item, true, rerender))
-        } else {
-          stack.append(renderCalmPassedRow(ctx, item, rerender))
-        }
+        stack.append(renderCollapsibleItem(ctx.expandedPassedSlices, item, (onExpand) => renderCalmPassedRow(ctx, item, onExpand)))
       }
       section.append(stack)
     }

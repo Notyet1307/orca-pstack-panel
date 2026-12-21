@@ -125,12 +125,23 @@ const scenarios = new Map([
   ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '终审未通过'],
   ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '本次派工'],
   ['old-head', '旧 HEAD'], ['shared', '本次派工'], ['external', '其他工作树'],
-  ['partial', '数据不完整'], ['long', '本次派工']
+  ['partial', '数据不完整'], ['long', '本次派工'],
+  ['open-question', '待回复'], ['ci-unconfirmed', 'CI 曾就绪，待核实']
 ])
 for (const [scenario, expected] of scenarios) {
   await load(scenario)
   const body = await text('body')
   assert(body.includes(expected), scenario + ' missing ' + expected)
+  if (scenario === 'ci-unconfirmed') {
+    const proof = await text('.progress-card[data-slice-key="slice-ci-old"] .progress-proof-bar')
+    assert(proof.includes('CI 曾就绪，待核实') && !proof.includes('✓ 已验审') && !proof.includes('CI 就绪'),
+      'ci-unconfirmed progress proof bar must downgrade stale ready state: ' + proof)
+    await page.click('.progress-card[data-slice-key="slice-ci-old"] [data-action="progress-inspect-evidence"]')
+    await page.waitForSelector('.inspector-evidence-card')
+    const card = await text('.inspector-evidence-card')
+    assert(card.includes('CI 曾就绪，待核实') && !card.includes('证据已齐备'),
+      'ci-unconfirmed evidence details must downgrade stale ready state: ' + card)
+  }
   if (scenario === 'unknown-quota') {
     await page.click('[data-action="strip-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
