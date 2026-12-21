@@ -1,7 +1,7 @@
-import { runId } from './local.ts'
+import { gitHash, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { AgentState, Role } from './protocol.ts'
+import type { AgentState, Role, Slice } from './protocol.ts'
 import { safeLabel } from './evidence.ts'
 
 export type MemberObservation = {
@@ -297,26 +297,34 @@ export function readyPr(comment: unknown, linked: number, repo: string | null): 
 
 export function watchPrReadiness(
   receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string
-): { ready: boolean; mergeRestriction: string | null } {
-  const pending = { ready: false, mergeRestriction: null }
-  const ready = { ...pending, ready: true }
-  const fromComment = (repository: string | null) => readyPr(comment, linked, repository) ? ready : pending
-  if (!receipt) return fromComment(repo)
-  const { generation, pr_ref, head_sha, status } = receipt
-  const ref = parsePrRef(pr_ref)
-  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1 ||
-      !ref || ref.number !== linked || (repo && ref.repo !== repo) || (head_sha != null && head_sha !== head) ||
-      [receipt.reason, status, receipt.pr_state, receipt.state].some((value) =>
-        typeof value === 'string' && /^(?:pr_)?(?:closed|merged)$/i.test(value))) return pending
-  if (status === 'armed') return fromComment(ref.repo)
-  if (status !== 'already_settled' || head_sha !== head || receipt.ci_settled !== true ||
-      receipt.required_checks_passed !== true) return pending
-
-  const mergeState = safeLabel(receipt.merge_state_status, '')
-  const reviewPending = receipt.review_requirements_satisfied === false
-  if (receipt.merge_ready === false || reviewPending || (mergeState && mergeState !== 'CLEAN')) {
-    const reasons = [mergeState === 'CLEAN' ? '' : mergeState, reviewPending ? '需评审' : ''].filter(Boolean)
-    return { ready: false, mergeRestriction: reasons.join(' · ') || '待复核合并条件' }
+): NonNullable<Slice['ci']> & { mergeRestriction: string | null } {
+  const row = receipt ?? {}
+  const { generation, pr_ref, head_sha, status } = row
+  const samePr = matchesPr(pr_ref, linked, repo)
+  const closed = samePr && [row.reason, status, row.pr_state, row.state].some((value) =>
+    typeof value === 'string' && /^(?:pr_)?(?:closed|merged)$/i.test(value))
+  const valid = samePr && typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 1
+  const current = valid && repo !== null && head_sha === head
+  const passed = status === 'already_settled' && row.ci_settled === true && row.required_checks_passed === true
+  const checkedAt = current && !closed ? timestamp(row.checked_at) : null
+  const armedAt = current && !closed && status === 'armed' ? timestamp(row.armed_at) : null
+  const waiting = { status: 'waiting', at: checkedAt ?? armedAt, armedAt, mergeRestriction: null } as const
+  if (closed) return { ...waiting, status: 'closed' }
+  if (samePr && head_sha === head && row.required_checks_passed === false) return waiting
+  const commentReady = readyPr(comment, linked, repo)
+  if (!current) {
+    const oldPass = valid && repo !== null && gitHash(head_sha) && head_sha !== head && passed
+    return { ...waiting, status: commentReady || oldPass ? 'unconfirmed' : 'waiting' }
   }
-  return receipt.merge_ready === true ? ready : pending
+  if (status === 'armed' && commentReady) return { ...waiting, status: 'ready' }
+  if (!passed) return waiting
+
+  const mergeState = row.merge_state_status
+  const mergeStateClear = mergeState == null || mergeState === '' || mergeState === 'CLEAN'
+  const reviewPending = row.review_requirements_satisfied === false
+  if (row.merge_ready === false || reviewPending || !mergeStateClear) {
+    const reasons = [mergeStateClear ? '' : safeLabel(mergeState, ''), reviewPending ? '需评审' : ''].filter(Boolean)
+    return { ...waiting, status: 'restricted', mergeRestriction: reasons.join(' · ') || '待复核合并条件' }
+  }
+  return row.merge_ready === true ? { ...waiting, status: 'ready' } : waiting
 }

@@ -145,7 +145,7 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
           engine: null,
           model: null,
           state: 'unknown',
-          since: selectedRunObj?.at ?? snapshot.at,
+          since: null,
           retired: retiredRun,
           jump: null
         })
@@ -187,7 +187,7 @@ export function normalizedRoster(snapshot: Snapshot): RosterMember[] {
       engine: null,
       model: null,
       state: 'unknown',
-      since: snapshot.at,
+      since: null,
       retired: allRetired,
       jump: null
     })

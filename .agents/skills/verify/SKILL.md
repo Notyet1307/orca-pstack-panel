@@ -11,7 +11,7 @@ Use Orca 1.4.291 or newer on macOS with plugins enabled. Run `bash scripts/stage
 
 ## Doctor
 
-Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker, evidence, and UI tests run in Orca's stand-in host using temporary fixtures, covering project isolation, pagination, scrubbed messages, live `main` coordinator merging across selected runs, exhaustive Tab/Unlock state-machine BFS invariants, zero `innerHTML` blast-radius proof, Progress Ledger 3-tier grouping and causal chain folding, and filesystem proof for the editor pointer. The script also runs the feature-map validator. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures or the synthetic browser fixtures.
+Run `bash scripts/verify.sh`. Validate and inspect must succeed for `local.pstack-panel`. The Worker, evidence, and UI tests run in Orca's stand-in host using temporary fixtures, covering project isolation, pagination, scrubbed messages, live `main` coordinator merging across selected runs, exhaustive Tab/Unlock state-machine BFS invariants, zero `innerHTML` blast-radius proof, Progress Ledger 4-tier grouping and causal chain folding, and filesystem proof for the editor pointer. The script also runs the feature-map validator. Orca 1.4.308 check reports an empty `panels` array for HTML contributions. Check the actual HTML via desktop captures or the synthetic browser fixtures.
 
 ## Drive
 

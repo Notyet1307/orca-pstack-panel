@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
-import { githubRepository, projectWorkspace, readOrchestration, readyPr } from './orchestration.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 
@@ -24,6 +24,35 @@ test('ready comments verify normalized GitHub repository and PR identities', () 
   assert.equal(readyPr('[ready] https://github.com/DEMO/Panel/pull/30 CI green; awaiting Gate 2', 30, repo), true)
   assert.equal(readyPr('[ready] Other/Panel#30 CI green; awaiting Gate 2', 30, repo), false)
   assert.equal(readyPr('[ready] https://github.com.evil/Demo/Panel/pull/30 CI green; awaiting Gate 2', 30, repo), false)
+})
+
+test('Gate 2 requires a watch receipt for the current GitHub repository, PR and commit', () => {
+  const head = 'b'.repeat(40)
+  const comment = '[ready] Demo/Panel#30 CI green; awaiting Gate 2'
+  const armed = { status: 'armed', generation: 1, pr_ref: 'demo/panel#30', head_sha: head, armed_at: at }
+  const green = { ...armed, status: 'already_settled', ci_settled: true, required_checks_passed: true,
+    merge_ready: true, review_requirements_satisfied: true, merge_state_status: 'CLEAN', checked_at: at }
+  const read = (receipt: Record<string, unknown> | null, note: string | null = comment, repo: string | null = 'demo/panel') =>
+    watchPrReadiness(receipt, note, 30, repo, head)
+  for (const receipt of [null, {}, { ...armed, head_sha: null }, { ...green, head_sha: 'a'.repeat(40) }]) {
+    assert.equal(read(receipt).status, 'unconfirmed')
+    assert.equal(read(receipt).at, null)
+  }
+  assert.equal(read(armed, comment, null).status, 'unconfirmed')
+  assert.equal(read({ ...green, head_sha: 'a'.repeat(40) }, null).status, 'unconfirmed')
+  assert.equal(read(armed, '[ready] Other/Panel#30 CI green; awaiting Gate 2').status, 'waiting')
+  assert.equal(read({ ...armed, pr_ref: 'other/panel#30' }).status, 'unconfirmed')
+  assert.equal(read({ ...armed, pr_ref: 'demo/panel#31' }).status, 'unconfirmed')
+  assert.equal(read({ ...armed, generation: 0 }).status, 'unconfirmed')
+  assert.equal(read({ ...green, pr_state: 'MERGED' }).status, 'closed')
+  assert.equal(read({ ...green, required_checks_passed: false }).status, 'waiting')
+  assert.equal(read(armed).status, 'ready')
+  assert.equal(read(armed, null).armedAt, at)
+  assert.equal(read(green, null).status, 'ready')
+  assert.equal(read(green, null).at, at)
+  assert.equal(read({ ...green, merge_ready: false, review_requirements_satisfied: false }).status, 'restricted')
+  assert.equal(read({ ...green, merge_state_status: 'BLOCKED' }).mergeRestriction, 'BLOCKED')
+  assert.equal(read({ ...green, merge_state_status: '•' }).status, 'restricted')
 })
 const foreign = `${project}-foreign::${other}`
 const run = 'run_shared'

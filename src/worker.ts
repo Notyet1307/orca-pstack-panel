@@ -9,7 +9,7 @@ import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, 
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { agentState, configuredReviewer, githubRepository, matchesAgent, readOrchestration, safeModel, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
-import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
+import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
@@ -139,12 +139,13 @@ function summary(data: Snapshot) {
   const circuit = data.alerts.some((alert) => alert.kind === 'circuit')
   const complete = data.availability === 'ready' && data.orchestration === 'available'
   const slices = data.slices.filter((slice) => !data.selectedRun || slice.runScope === 'current')
+  const unconfirmed = slices.filter((slice) => slice.ci?.status === 'unconfirmed').length
   const circuitKnown = data.availability === 'ready' && !data.inventoryTruncated && slices.length > 0 &&
     slices.every((slice) => slice.failures !== null)
   const health = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' }[data.health]
   return {
-    id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? '已熔断' : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}`,
-    tone: circuit || data.health === 'fail' ? 'danger' as const : gates > 0 ? 'warning' as const : 'neutral' as const,
+    id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? '已熔断' : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}${unconfirmed ? ` · ${CI_UNCONFIRMED_LABEL} ${unconfirmed}` : ''}`,
+    tone: circuit || data.health === 'fail' ? 'danger' as const : gates > 0 || unconfirmed > 0 ? 'warning' as const : 'neutral' as const,
     tooltip: `${data.projects.find((project) => project.key === data.project)?.label ?? '无聚焦项目'} · 本机健康 · 点击开合右侧栏，活动栏可选 Pstack Swarm`
   }
 }
@@ -477,12 +478,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const tier = evidence?.tier ?? (gates.some((gate) => gate.explicitL3) ? 'L3' : null)
           const gate1 = !explore && tier === 'L3' && gates.length > 0
           const linked = prNumber(tree.linkedPR)
-          const pr = consistent && tree.inReview && !explore && linked !== null
+          const readiness = consistent && tree.inReview && !explore && linked !== null
             ? watchPrReadiness(evidence?.watchPrReceipt ?? null, tree.comment, linked, prRepository, head) : null
-          const ready = pr?.ready ?? false
+          const ready = readiness?.status === 'ready'
           const slice: Slice = {
             ...emptyEvidence(),
-            explore, mergeRestriction: pr?.mergeRestriction ?? null,
+            explore, mergeRestriction: readiness?.mergeRestriction ?? null,
+            ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined,
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
             head: consistent ? head.slice(0, 8) : null, tier: tier ?? null, stage: null,
             implementation: null,
@@ -545,7 +547,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             ...(evidence?.timeline.filter((event) => consistent || event.kind.startsWith('review-')) ?? [])]
           const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
-          if (ready) timeline.push({ slice: key, at: null, kind: 'ci-ready', head: slice.head, round: null })
+          if (ready) timeline.push({ slice: key, at: readiness.at, kind: 'ci-ready', head: slice.head, round: null })
           const hostWorkspace = hostWorkspaces.get(tree.workspaceId)
           const workspace = hostWorkspace?.path === tree.path ? hostWorkspace.id : null
           const canListAgents = workspace && (orca.api.minor >= 10 || workspace === focused)
@@ -739,17 +741,22 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     }
   }
 
+  let inFlight: Promise<void> | undefined
   function run(generation: number, force: boolean) {
     if (force) sources.readApplicability?.invalidate?.()
     const signal = controller.signal
-    return refresh(generation, force, signal).catch(() => {
+    const request = refresh(generation, force, signal).catch(() => {
       if (stopping || signal.aborted || generation !== serial) return
       jumps = new Map()
       unlockTargets.clear()
       reportTargets.clear()
       postSources.clear()
       publish({ ...emptySnapshot(), projects: snapshot.projects, pinned: snapshot.pinned, availability: 'unavailable' })
+    }).finally(() => {
+      if (inFlight === request) inFlight = undefined
     })
+    inFlight = request
+    return request
   }
 
   let queuedForce = false
@@ -773,6 +780,14 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     queuedForce = false
     ++serial
     await run(serial, force)
+    return snapshot
+  }
+
+  async function softRefresh() {
+    await pinReady
+    if (!inFlight && !stopping && !timer &&
+        (snapshot.at === null || Date.now() - snapshot.at >= ORCHESTRATION_INTERVAL)) run(++serial, false)
+    await inFlight
     return snapshot
   }
 
@@ -933,8 +948,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     }),
     orca.panels.handle('swarm.refresh', (value, context) => {
       assertCaller(context)
-      if (value !== undefined && value !== null) throw invalid()
-      return reload()
+      if (value == null) return reload()
+      const { force } = validInput(value, [], ['force'])
+      if (force !== undefined && typeof force !== 'boolean') throw invalid()
+      return force === false ? softRefresh() : reload()
     }),
     orca.panels.handle('swarm.select', async (value, context) => {
       await pinReady
@@ -1001,6 +1018,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     orca.events.on('agent.status.changed', ({ workspaceId, workspaceListId, sessionId, terminalId, paneKey }) => {
       const id = workspaceListId ?? workspaceId
       if (!id || !workspaceIds.has(id)) return
+      inboxCache.clear()
       const tree = listCache?.data.trees.find((tree) => tree.id === id || tree.workspaceId === id)
       if (tree && memberCache && !memberCache.source.members.some((member) =>
         member.workspace === tree.id && matchesAgent(member, { sessionId, terminalId }))) {

@@ -238,7 +238,8 @@ function verifyChecks(receipt: Record<string, unknown>): VerifyCheck[] {
     const head = check.product_head ?? receipt.product_head
     return [{
       name: redact(check.name, 96) || null, status, exitCode: typeof exit_code === 'number' ? exit_code : null,
-      durationMs: count(check.duration_ms), head: gitHash(head) ? head.slice(0, 8) : null
+      durationMs: count(check.duration_ms), head: gitHash(head) ? head.slice(0, 8) : null,
+      ...(status === 'RUNNING' ? { startedAt: timestamp(check.started_at) } : {})
     }]
   })
 }
