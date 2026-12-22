@@ -539,7 +539,8 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
         assert.equal(inboxReads, reads + 1)
       } finally { Date.now = clock }
 
-      const open = { revision: all.revision, key: slice.key }
+      const afterDetail: Snapshot = await worker.request('swarm.get', undefined, caller)
+      const open = { revision: afterDetail.revision, key: slice.key }
       await assert.rejects(worker.request('swarm.openReport', { ...open, path: reportPath } as never, caller))
       await assert.rejects(worker.request('swarm.openReport', open, { panel: 'foreign' }))
       assert.deepEqual(await worker.request('swarm.openReport', { ...open, revision: selected.revision }, caller), { opened: false })
@@ -1276,6 +1277,149 @@ test('bound worker inventory retains 12 healthy runs across batch steps and cach
     }
   }))
 
+test('history navigation rechecks requested inboxes without rereading unrelated settled tasks', (t) =>
+  fixture(async (home, alpha, bravo) => {
+    const repo = project('alpha', alpha, '甲')
+    const main = workspace('identity:main', repo)
+    const tree = { ...cliWorktree(main), isMainWorktree: true }
+    const history = runHistory(19, tree.id, `bravo::${bravo}`)
+    const oldest = history.newest.at(-1)!
+    const calls: CliQuery[] = []
+    let revoked = false
+    let pending = false
+    let replied = false
+    let observedAt = Date.now()
+    let detailFallback: string | null = null
+    let mail: 'none' | 'question' | 'reply' = 'none'
+    let onWatch = () => {}
+    let delayTreeRead: (() => Promise<void>) | null = null
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main], truncated: false },
+      'workspace.readContext': context(main.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => { stop = activateWorker(api, { home, watch: async (_targets, changed) => { onWatch = changed }, cli: async (query) => {
+        calls.push(query)
+        if (query.kind === 'trees') {
+          const pause = delayTreeRead
+          delayTreeRead = null
+          if (pause) await pause()
+          return reply([tree])
+        }
+        const page = await history.cli(query)
+        if (query.kind === 'runs') return { runs: (page.runs as Record<string, unknown>[]).map((run) => ({
+          ...run, objective: `目标 ${run.id}`, updated_at: 100,
+          ...(run.id === detailFallback ? {} : { coordinator_handle: null })
+        })) }
+        if (query.kind === 'workers') {
+          observedAt += 100
+          return { ...page, workers: (page.workers as Record<string, unknown>[])
+            .filter((row) => !revoked || row.runId !== oldest)
+            .map((row) => ({ ...row, agentTerminalHandle: `term_${row.runId}`,
+              projection: { ...asRecord(row.projection), liveness: { observedAt } } })) }
+        }
+        if (query.kind === 'run' && detailFallback) return { run: { id: 'run_other', objective: '外部详情' } }
+        if (query.kind === 'tasks' && pending && query.id === oldest) return { runId: oldest, tasks: [{
+          id: 'task_check', workspaceId: tree.id, status: 'blocked', title: '人工验收'
+        }] }
+        if (query.kind === 'gates' && pending && query.id === oldest) return { runId: oldest, gates: [{
+          task_id: 'task_check', status: replied ? 'done' : 'pending', question: '[L3] Gate 1 人工验收'
+        }] }
+        if (query.kind === 'inbox' && query.id === oldest && mail !== 'none') {
+          const actor = `term_${oldest}`
+          const coordinator = `run:${oldest}`
+          const envelope = { run_id: oldest, thread_id: 'late_question', created_at: Date.now() - 100,
+            payload: { dispatchId: `dispatch_${oldest}` } }
+          return { messages: [
+            { ...envelope, sequence: 1, type: 'question', from_handle: actor, to_handle: coordinator, body: '请确认历史运行' },
+            ...(mail === 'reply' ? [{
+              ...envelope, created_at: Date.now(), sequence: 2, type: 'reply', from_handle: coordinator, to_handle: actor, body: '确认'
+            }] : [])
+          ] }
+        }
+        return page
+      } }) },
+      deactivate: () => stop?.()
+    }, { host })
+    const measure = async (name: string, input?: object): Promise<Snapshot> => {
+      calls.length = 0
+      return worker.request(name, input, caller)
+    }
+    const reads = (kind: CliQuery['kind']) => calls.filter((query) => query.kind === kind)
+    try {
+      const initial = await measure('swarm.refresh')
+      assert.equal(initial.runCount, 19)
+      assert.equal(reads('run').length, 0, 'complete list rows cover detail fields including explicit null coordinator')
+      const id = initial.runs.at(-1)!.id
+      const chosen = await measure('swarm.selectRun', { runId: id })
+      assert.equal(chosen.selectedRun, id)
+      assert.equal(chosen.at, initial.at, 'navigating must not reset the age seen by the UI')
+      assert.deepEqual(reads('tasks'), [{ kind: 'tasks', id: oldest }])
+      assert.deepEqual(reads('gates'), [{ kind: 'gates', id: oldest }])
+      assert.deepEqual(reads('inbox'), [{ kind: 'inbox', id: oldest }])
+      assert.ok(calls.findIndex(({ kind }) => kind === 'workers') < calls.findIndex(({ kind }) => kind === 'inbox'))
+      mail = 'question'
+      const asked = await measure('swarm.selectRun', { runId: id })
+      assert.deepEqual(openInterventions(asked).map(({ detail }) => detail), ['请确认历史运行'])
+      mail = 'reply'
+      const answered = await measure('swarm.selectRun', { runId: id })
+      assert.deepEqual(openInterventions(answered), [])
+      const all = await measure('swarm.selectRun', { runId: null })
+      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 24)
+      const batch = await measure('swarm.refresh', { historyStep: 'next', revision: all.revision })
+      assert.equal(reads('tasks').length, 8)
+      await measure('swarm.refresh', { historyStep: 'previous', revision: batch.revision })
+      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 24)
+
+      pending = true
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+      t.mock.timers.tick(21_000)
+      const gate = await measure('swarm.selectRun', { runId: id })
+      assert.equal(reads('tasks').length, 19)
+      assert.ok(gate.alerts.some(({ kind }) => kind === 'gate1'))
+      replied = true
+      const cleared = await measure('swarm.selectRun', { runId: id })
+      assert.ok(!cleared.alerts.some(({ kind }) => kind === 'gate1'))
+      t.mock.timers.reset()
+
+      detailFallback = oldest
+      const mismatch = await measure('swarm.selectRun', { runId: id })
+      assert.deepEqual(reads('run'), [{ kind: 'run', id: oldest }])
+      assert.equal(mismatch.orchestration, 'partial')
+      assert.doesNotMatch(JSON.stringify(mismatch), /外部详情/)
+
+      detailFallback = null
+      for (const request of ['swarm.selectRun', 'swarm.refresh']) {
+        revoked = false
+        await measure('swarm.refresh')
+        const before = await measure('swarm.selectRun', { runId: id })
+        const { promise: entered, resolve: enter } = Promise.withResolvers<void>()
+        const { promise: paused, resolve: release } = Promise.withResolvers<void>()
+        delayTreeRead = () => { enter(); return paused }
+        revoked = true
+        const update = measure(request, request === 'swarm.selectRun' ? { runId: id } : undefined)
+        await entered
+        onWatch()
+        release()
+        await update
+        let removed: Snapshot = await worker.request('swarm.get', undefined, caller)
+        for (let attempt = 0; removed.revision === before.revision && attempt < 100; attempt++) {
+          await delay(15)
+          removed = await worker.request('swarm.get', undefined, caller)
+        }
+        assert.equal(removed.runCount, 18, 'a replacement refresh must retry the interrupted navigation or force read')
+        assert.ok(!calls.some((query) => 'id' in query && query.id === oldest), 'revoked scope must not authorize further reads')
+      }
+    } finally {
+      t.mock.timers.reset()
+      await worker.deactivate()
+    }
+  }))
+
 test('child task ownership and retries survive selection, batch traversal, cache expiry and revocation', (t) =>
   fixture(async (home, alpha, bravo) => {
     const repo = project('github:demo/panel', alpha, '甲')
@@ -1880,6 +2024,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
   const runId = 'run_current'
   const parallelRun = 'run_parallel'
   let parallel = false
+  let finished = false
   const taskId = 'task_fixture'
   const dispatchContext = { tier: 'L3', run_id: runId, task_id: taskId }
   const writeContext = (data: object) => writeFile(join(audit, 'dispatch-context.json'), JSON.stringify(data))
@@ -1910,13 +2055,14 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       if (query.kind === 'inbox') return { messages }
       if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
         runId, taskId, dispatchId: 'ctx_fixture', resource: { worktreeId: id },
-        projection: { host: { id: local }, workspace: { id }, stage: { activity: parallel ? 'done' : 'working' } }
+        projection: { host: { id: local }, workspace: { id }, stage: { activity: parallel || finished ? 'done' : 'working' } }
       }, ...(parallel ? [{
         runId: parallelRun, dispatchId: 'ctx_parallel', resource: { worktreeId: cliWorktree(main).id },
         projection: { host: { id: local }, workspace: { id: cliWorktree(main).id }, stage: { activity: 'working' } }
       }] : [])] }
       if (query.kind === 'tasks') return { runId, tasks: [
-        { id: taskId, title: '实现', worktreeId: id }, { id: 'task_older', title: '旧任务', worktreeId: id }
+        { id: taskId, title: '实现', worktreeId: id, status: finished ? 'succeeded' : undefined },
+        { id: 'task_older', title: '旧任务', worktreeId: id, status: finished ? 'succeeded' : undefined }
       ] }
       return { runId, gates: questionTask ? [{ task_id: questionTask, status: 'pending', question: 'Gate 1 等待确认' }] : [] }
     } }) },
@@ -2085,6 +2231,25 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expectParallel()
     await writeContext({ ...dispatchContext, run_id: parallelRun })
     await expectParallel()
+
+    parallel = false
+    questionTask = null
+    await writeContext(dispatchContext)
+    await writeWatch('armed')
+    finished = true
+    messages = [notify(3, 'ci-blocked', 'CI 检查失败')]
+    const blockedHistory = await read()
+    const run = blockedHistory.snapshot.runs[0].id
+    assert.equal(blockedHistory.slice.ci?.status, 'unconfirmed')
+    assert.ok(openInterventions(blockedHistory.snapshot).some(({ label }) => label === 'CI 受阻'))
+    messages.push(notify(4, 'ready', `HEAD: ${head}`))
+    const greenHistory: Snapshot = await worker.request('swarm.selectRun', { runId: run }, caller)
+    assert.ok(greenHistory.alerts.some(({ kind }) => kind === 'gate2'))
+    assert.deepEqual(openInterventions(greenHistory), [])
+    messages.push(notify(5, 'ci-blocked', '重新检查失败'))
+    const newlyBlocked: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+    assert.ok(!newlyBlocked.alerts.some(({ kind }) => kind === 'gate2'))
+    assert.ok(openInterventions(newlyBlocked).some(({ label }) => label === 'CI 受阻'))
   } finally {
     await worker.deactivate()
   }
