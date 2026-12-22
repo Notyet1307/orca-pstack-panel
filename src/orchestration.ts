@@ -104,9 +104,10 @@ async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Prom
     const scope = asRecord(page?.scope)
     if (!id && index === 0 && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
     if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
-    const workers = recordList(page.workers)
-    if (workers.length !== page.workers.length || (id && workers.some((row) => row.runId !== id))) break
+    const workers = page.workers.filter((row): row is Record<string, unknown> => asRecord(row) === row)
+    if (id && workers.some((row) => row.runId !== id)) break
     rows.push(...workers)
+    if (workers.length !== page.workers.length) break
     const paging = asRecord(page.page)
     if (!paging.nextCursor) return { rows, state: listIncomplete(page, rows.length) ? 'partial' : 'available' }
     if (typeof paging.nextCursor !== 'string' || seen.has(paging.nextCursor)) break
@@ -255,10 +256,9 @@ export async function readOrchestration(
     const read = async (kind: 'tasks' | 'gates') => {
       if (!membershipComplete || signal.aborted) return null
       const page = await cli({ kind, id }, signal).catch(() => null)
-      if (page?.runId !== id || !Array.isArray(page[kind])) return null
+      if (page?.runId !== id || !Array.isArray(page[kind]) || page[kind].some((row) => asRecord(row) !== row)) return null
       const rows = recordList(page[kind])
-      return rows.length === page[kind].length &&
-        rows.every((row) => belongsToRun(id, row) && (kind === 'gates' || typeof row.id === 'string')) &&
+      return rows.every((row) => belongsToRun(id, row) && (kind === 'gates' || typeof row.id === 'string')) &&
         !listIncomplete(page, rows.length) ? rows : null
     }
     const taskRows = await read('tasks')
@@ -318,7 +318,7 @@ export async function readOrchestration(
   const refreshIds = previous ? ids.filter((id) => reuse!.refreshRuns.has(id) || !settledRun(previous.get(id)!)) : ids
   const refreshed = new Map((await readInBatches(refreshIds, readRun)).map((run) => [run.id, run]))
   const factsKey = ({ members, ...run }: RunObservation) => JSON.stringify(run)
-  const reused = !!previous && reuse!.fresh() && [...refreshed].every(([id, run]) =>
+  const reused = !!previous && refreshed.size < ids.length && reuse!.fresh() && [...refreshed].every(([id, run]) =>
     factsKey(run) === factsKey(previous.get(id)!))
   if (previous && !reused) {
     for (const run of await readInBatches(ids.filter((id) => !refreshed.has(id)), readRun)) refreshed.set(run.id, run)

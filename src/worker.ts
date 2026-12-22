@@ -8,7 +8,7 @@ import type { ReadApplicability } from './kit.ts'
 import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
 import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, MODELS, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
-import { agentState, configuredReviewer, githubRepository, matchesAgent, readInBatches, readOrchestration, readRunDetails, safeModel, sessionUuid, settledRun, taskRole, watchPrReadiness, withHistoryPage } from './orchestration.ts'
+import { agentState, configuredReviewer, githubRepository, matchesAgent, readInBatches, readOrchestration, readRunDetails, safeModel, sessionUuid, taskRole, watchPrReadiness, withHistoryPage } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
@@ -37,7 +37,8 @@ type Observation = {
   at: number
   scope: string
   facts: Orchestration
-  inbox: Map<string, { run: RunObservation; rows: Record<string, unknown>[] }>
+  view: Orchestration
+  inbox: Map<string, Record<string, unknown>[]>
   stale: boolean
 }
 
@@ -194,6 +195,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let focused: string | undefined
   let stopping = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  // The requested read survives events that supersede an in-progress refresh.
+  let queuedForce = false
+  let queuedNavigation = false
   let watchController = new AbortController()
   let controller = new AbortController()
   let status = ''
@@ -387,6 +391,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const nextPostSources = new Map<string, InboxPostSource>()
     const nextWorkspaceIds = new Set<string>()
     let nextObservation: Observation | null = null
+    let reusedObservation = false
     if (project && mainRoot && next.availability === 'ready') {
       const checkAdmission = async () => {
         const admitted = await stillAdmitted(mainRoot)
@@ -464,15 +469,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           Date.now() >= previous.at && Date.now() - previous.at < ORCHESTRATION_INTERVAL
         const cachedFacts = previous && fresh() ? withHistoryPage(previous.facts, historyPage) : null
         const planned = cachedFacts ? historyInboxRuns(cachedFacts, selected, verifiedGates(cachedFacts.runs, gateTrees).runs) : []
-        const refreshRuns = new Set(planned.filter((run) => !previous?.inbox.has(run.id)).map(({ id }) => id))
-        // A navigation may reuse complete reads. Any newly requested inbox must follow a current
-        // member read and a current task read, including when the window is still fresh.
-        let reuseView = cachedFacts && !navigate && refreshRuns.size === 0
-        let facts = reuseView ? cachedFacts : await readOrchestration(read, project.id, signal, identities, selected, historyPage,
+        const refreshRuns = new Set(planned.map(({ id }) => id))
+        // Completed tasks do not imply an unchanged inbox. On navigation, read the requested
+        // inboxes with current membership and task evidence even if the view was visited before.
+        let reusableView = cachedFacts && !navigate && planned.every(({ id }) => previous?.inbox.has(id)) ? previous : null
+        let facts = reusableView?.facts ?? await readOrchestration(read, project.id, signal, identities, selected, historyPage,
           cachedFacts ? { source: cachedFacts, refreshRuns, fresh } : undefined)
         if (!current() || !await checkAdmission()) return
-        if ((reuseView || facts.reused) && !fresh()) {
-          reuseView = false
+        if ((reusableView || facts.reused) && !fresh()) {
+          reusableView = null
           facts = await readOrchestration(read, project.id, signal, identities, selected, historyPage)
           if (!current() || !await checkAdmission()) return
         }
@@ -483,32 +488,21 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         historyPage = facts.history?.page ?? 0
         const gates = verifiedGates(facts.runs, gateTrees)
         const inboxRuns = historyInboxRuns(facts, selected, gates.runs)
-        const reuse = !!previous && (reuseView || facts.reused) && fresh()
-        const loaded = reuse ? new Map(previous.inbox) : new Map<string, { run: RunObservation; rows: Record<string, unknown>[] }>()
-        const missing = inboxRuns.filter((run) => !loaded.has(run.id) || (!reuseView && !settledRun(run)))
-        const details = await readRunDetails(read, signal, facts, missing)
+        const orchestration = reusableView?.view ?? await readRunDetails(read, signal, facts, inboxRuns)
         if (!current()) return
-        next.orchestration = details.state
+        next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
         next.metricsReason = metrics.reason
-        const inboxRows = await readInBatches(missing, async ({ id }) =>
-          [id, await readInbox(read, id, signal)] as const)
+        const inbox = reusableView?.inbox ?? new Map((await readInBatches(inboxRuns, async ({ id }) => {
+          const rows = await readInbox(read, id, signal)
+          return rows ? [[id, rows] as const] : []
+        })).flat())
         if (!current()) return
-        for (const [id, rows] of inboxRows) {
-          if (rows) loaded.set(id, { run: details.runs.find((run) => run.id === id)!, rows })
-          else loaded.delete(id)
-        }
-        const inbox = new Map(inboxRuns.flatMap(({ id }) => {
-          const entry = loaded.get(id)
-          return entry ? [[id, entry.rows] as const] : []
-        }))
-        const orchestration = { ...details, runs: details.runs.map((run) => {
-          const detail = inbox.has(run.id) ? loaded.get(run.id)?.run : undefined
-          return detail ? { ...run, at: detail.at, goal: detail.goal, coordinator: detail.coordinator } : run
-        }) }
-        nextObservation = { at: reuse ? previous.at : startedAt, facts, scope, inbox: loaded,
-          stale: incompleteInventory || details.state !== 'available' || inboxRows.some(([, rows]) => !rows) }
+        reusedObservation = !!(reusableView || facts.reused)
+        nextObservation = { at: reusedObservation && previous ? previous.at : startedAt, facts, scope, inbox, view: orchestration,
+          stale: incompleteInventory || orchestration.state !== 'available' || inbox.size !== inboxRuns.length }
+        next.at = nextObservation.at
         const handoffs = orchestration.runs.flatMap((run) => (inbox.get(run.id) ?? []).flatMap((row) => {
           const handoff = watchPrHandoff(run, row, prRepository)
           return handoff ? [handoff] : []
@@ -806,14 +800,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       }
     }
     if (!current()) return
-    if (nextObservation && nextObservation.at < startedAt && Date.now() - nextObservation.at >= ORCHESTRATION_INTERVAL) {
-      return refresh(generation, true, false, signal)
-    }
     const nextWatch = new AbortController()
     await sources.watch(targets, () => schedule(false), nextWatch.signal)
     if (!current()) {
       nextWatch.abort()
       return
+    }
+    if (reusedObservation && nextObservation && Date.now() - nextObservation.at >= ORCHESTRATION_INTERVAL) {
+      nextWatch.abort()
+      return refresh(generation, true, false, signal)
     }
     watchController.abort()
     watchController = nextWatch
@@ -823,6 +818,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     postSources = nextPostSources
     workspaceIds = nextWorkspaceIds
     observation = nextObservation
+    queuedForce = false
+    queuedNavigation = false
     publish(next)
     const alerts = new Set(next.alerts.map(({ kind, slice }) => `${slice}:${kind}`))
     const notify = alertsFor === selectedId && [...alerts].some((alert) => !previousAlerts.has(alert))
@@ -837,7 +834,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   }
 
   let inFlight: Promise<void> | undefined
-  function run(generation: number, force: boolean, navigate = false) {
+  function run(generation: number) {
+    const force = queuedForce
+    const navigate = queuedNavigation
     if (force) sources.readApplicability?.invalidate?.()
     const signal = controller.signal
     const request = refresh(generation, force, navigate, signal).catch(() => {
@@ -847,6 +846,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       reportTargets.clear()
       postSources.clear()
       observation = null
+      listCache = null
+      queuedForce = false
+      queuedNavigation = false
       publish({ ...emptySnapshot(), projects: snapshot.projects, pinned: snapshot.pinned, availability: 'unavailable' })
     }).finally(() => {
       if (inFlight === request) inFlight = undefined
@@ -855,7 +857,6 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     return request
   }
 
-  let queuedForce = false
   function supersede() {
     controller.abort()
     controller = new AbortController()
@@ -868,9 +869,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     if (timer) clearTimeout(timer)
     timer = setTimeout(() => {
       timer = undefined
-      const reload = queuedForce
-      queuedForce = false
-      void run(generation, reload)
+      void run(generation)
     }, DEBOUNCE)
   }
 
@@ -878,16 +877,16 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     await pinReady
     if (timer) clearTimeout(timer)
     timer = undefined
-    force ||= queuedForce
-    queuedForce = false
-    await run(supersede(), force, navigate)
+    queuedForce ||= force
+    queuedNavigation ||= navigate
+    await run(supersede())
     return snapshot
   }
 
   async function softRefresh() {
     await pinReady
     if (!inFlight && !stopping && !timer &&
-        (snapshot.at === null || Date.now() - (observation?.at ?? snapshot.at) >= ORCHESTRATION_INTERVAL)) run(supersede(), false)
+        (snapshot.at === null || Date.now() - snapshot.at >= ORCHESTRATION_INTERVAL)) run(supersede())
     await inFlight
     return snapshot
   }
