@@ -298,6 +298,7 @@ export function swarmView(
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
+  view.runCount = orchestration.runCount
   view.runs = runs.map((run, index) => ({
     id: key(run.id), label: redact(run.goal, 100) || `运行 ${runs.length - index}`, at: run.at,
     retired: completeInventory && !run.members.some((member) => trees.has(member.workspace))
@@ -305,7 +306,7 @@ export function swarmView(
   const selectedRun = runs.find((run) => run.id === selected)
   view.selectedRun = selectedRun ? key(selectedRun.id) : null
   view.goal = redact(selectedRun?.goal, 512) || null
-  const totalRuns = selectedRun ? 1 : orchestration.runCount
+  const totalRuns = selectedRun ? 1 : view.runCount
   view.inboxScope = { loadedRuns: inbox.size, totalRuns, truncated: inbox.size < totalRuns }
   const visible = selectedRun ? [selectedRun] : runs
   const members = visible.flatMap((run) => run.members)

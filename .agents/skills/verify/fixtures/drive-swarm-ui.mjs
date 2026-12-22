@@ -1935,6 +1935,57 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   }
 }
 
+report.runCoverage = []
+for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
+  await navigate(surface === 'sidebar' ? URL : `${URL}canvas`)
+  const scale = await setViewport(width, 760)
+  await page.waitForFunction(() => document.querySelector('#run')?.value === 'active')
+  for (const [scenario, expected, warning] of [
+    ['16', '', ''],
+    ['17', '已加载最近 16 / 17 次运行', ''],
+    ['18', '已加载最近 16 / 18 次运行', ''],
+    ['fault', '', '数据不完整：编排部分可见'],
+    ['paged', '', '数据不完整：编排部分可见'],
+    ['missing-list', '', '数据不完整：编排部分可见'],
+    ['worker-page', '', '数据不完整：编排部分可见'],
+    ['sources', '已加载最近 16 / 18 次运行', '数据不完整：工作树清单不完整 · 指标含无效行'],
+    ['all', '已加载最近 16 / 18 次运行', '数据不完整：仅载入 4 / 18 次运行消息'],
+    ['other', '', ''],
+    ['18', '已加载最近 16 / 18 次运行', ''],
+    ['16', '', '']
+  ]) {
+    const result = await page.evaluate((name) => {
+      window.showRunHistory(name)
+      const notice = (id) => {
+        const el = document.getElementById(id)
+        return {
+          text: el.textContent,
+          hidden: el.hidden,
+          clipped: el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
+        }
+      }
+      return { range: notice('run-coverage'), warning: notice('source-notice') }
+    }, scenario)
+    const label = `${surface}-run-history-${scenario}`
+    assert(result.range.text === expected && result.range.hidden === !expected && !result.range.clipped,
+      `${label}: unexpected run coverage ${JSON.stringify(result.range)}`)
+    assert(result.warning.text === warning && result.warning.hidden === !warning && !result.warning.clipped,
+      `${label}: unexpected source warning ${JSON.stringify(result.warning)}`)
+    if (scenario === '18') {
+      await page.selectOption('#run', 'run_history_16')
+      await page.waitForFunction(() => {
+        const run = document.querySelector('#run')
+        return run?.value === 'run_history_16' && !run.disabled
+      })
+      assert(await page.evaluate(() => document.querySelector('#run-coverage').textContent) === expected,
+        `${label}: run selection changed the project total`)
+    }
+    await assertCleanLayout(label)
+    report.runCoverage.push({ surface, width, scenario, ...result })
+    if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
+  }
+}
+
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
 console.log(`Swarm UI passed ${report.checks.length} checks`)

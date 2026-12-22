@@ -111,6 +111,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const refreshBtn = document.querySelector<HTMLButtonElement>('#refresh')!
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
   const sourceNoticeEl = document.querySelector<HTMLElement>('#source-notice')
+  const runCoverageEl = document.querySelector<HTMLElement>('#run-coverage')
   const feedbackEl = document.querySelector<HTMLElement>('#feedback')!
   const stripEl = document.querySelector<HTMLElement>('#situation-strip')
   const workbenchEl = document.querySelector<HTMLElement>('#canvas-workbench')
@@ -166,6 +167,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function syncSourceNotice() {
+    if (runCoverageEl) {
+      const { availability, orchestration, runs, runCount } = ctx.snapshot
+      const coverage = availability === 'ready' && orchestration === 'available' && runs.length < runCount
+        ? `已加载最近 ${runs.length} / ${runCount} 次运行` : ''
+      if (runCoverageEl.textContent !== coverage) runCoverageEl.textContent = coverage
+      runCoverageEl.hidden = !coverage
+    }
     if (sourceNoticeEl) {
       const compact = renderSourceNotice(ctx.snapshot, true)
       if (!compact) {

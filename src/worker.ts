@@ -140,7 +140,8 @@ function summary(data: Snapshot) {
   }
   const gates = data.alerts.filter((alert) => alert.kind !== 'circuit').length
   const circuit = data.alerts.some((alert) => alert.kind === 'circuit')
-  const complete = data.availability === 'ready' && data.orchestration === 'available'
+  const complete = data.availability === 'ready' && data.orchestration === 'available' &&
+    !data.inventoryTruncated && data.runs.length === data.runCount
   const slices = data.slices.filter((slice) => !data.selectedRun || slice.runScope === 'current')
   const unconfirmed = slices.filter((slice) => slice.ci?.status === 'unconfirmed').length
   const circuitSlices = slices.length ? slices : data.slices
@@ -454,7 +455,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const orchestration = reuseMembers ? cachedMembers.source : await readOrchestration(sources.cli, project.id, signal, identities)
         if (!current() || !await checkAdmission()) return
         if (!reuseMembers) memberCache = { at: Date.now(), source: orchestration, dispatches, stale: false }
-        next.orchestration = list.partial && orchestration.state === 'available' ? 'partial' : orchestration.state
+        next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
         next.metricsReason = metrics.reason
