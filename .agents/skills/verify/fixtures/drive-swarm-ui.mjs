@@ -1940,26 +1940,25 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(surface === 'sidebar' ? URL : `${URL}canvas`)
   const scale = await setViewport(width, 760)
   await page.waitForFunction(() => document.querySelector('#run')?.value === 'active')
-  for (const [scenario, expected, warning] of [
-    ['16', '', ''],
-    ['17', '已加载最近 16 / 17 次运行', ''],
-    ['18', '已加载最近 16 / 18 次运行', ''],
-    ['fault', '', '数据不完整：编排部分可见'],
-    ['paged', '', '数据不完整：编排部分可见'],
-    ['missing-list', '', '数据不完整：编排部分可见'],
-    ['worker-page', '', '数据不完整：编排部分可见'],
-    ['sources', '已加载最近 16 / 18 次运行', '数据不完整：工作树清单不完整 · 指标含无效行'],
-    ['all', '已加载最近 16 / 18 次运行', '数据不完整：仅载入 4 / 18 次运行消息'],
-    ['other', '', ''],
-    ['18', '已加载最近 16 / 18 次运行', ''],
-    ['16', '', '']
+  for (const [scenario, selectable, gates, messages, warning] of [
+    ['16', 16, 16, 8, ''],
+    ['17', 17, 17, 8, ''],
+    ['18', 18, 18, 8, ''],
+    ['fault', 18, 18, 7, '数据不完整：编排部分可见'],
+    ['paged', 18, 18, 8, '数据不完整：编排部分可见'],
+    ['missing-list', 18, 18, 8, '数据不完整：编排部分可见'],
+    ['worker-page', 18, 18, 8, '数据不完整：编排部分可见'],
+    ['sources', 18, 18, 8, '数据不完整：工作树清单不完整 · 指标含无效行'],
+    ['all', 18, 18, 8, ''],
+    ['other', 1, 1, 1, ''],
+    ['18', 18, 18, 8, '']
   ]) {
     const result = await page.evaluate((name) => {
       window.showRunHistory(name)
       const notice = (id) => {
         const el = document.getElementById(id)
         return {
-          text: el.textContent,
+          text: (el.id === 'run-coverage' ? el.querySelector('span') : el)?.textContent,
           hidden: el.hidden,
           clipped: el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
         }
@@ -1967,7 +1966,8 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       return { range: notice('run-coverage'), warning: notice('source-notice') }
     }, scenario)
     const label = `${surface}-run-history-${scenario}`
-    assert(result.range.text === expected && result.range.hidden === !expected && !result.range.clipped,
+    const expected = `可选 ${selectable} 次 · 关卡已查 ${gates} · 消息已查 ${messages}`
+    assert(result.range.text?.startsWith(expected) && !result.range.hidden && !result.range.clipped,
       `${label}: unexpected run coverage ${JSON.stringify(result.range)}`)
     assert(result.warning.text === warning && result.warning.hidden === !warning && !result.warning.clipped,
       `${label}: unexpected source warning ${JSON.stringify(result.warning)}`)
@@ -1977,13 +1977,50 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
         const run = document.querySelector('#run')
         return run?.value === 'run_history_16' && !run.disabled
       })
-      assert(await page.evaluate(() => document.querySelector('#run-coverage').textContent) === expected,
+      assert(await page.evaluate(() => document.querySelector('#run-coverage span').textContent.startsWith('可选 18 次')),
         `${label}: run selection changed the project total`)
     }
     await assertCleanLayout(label)
     report.runCoverage.push({ surface, width, scenario, ...result })
     if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
   }
+
+  await page.evaluate(() => window.showRunHistory('attention'))
+  await page.waitForFunction(() => document.querySelector('#content')?.textContent.includes('请确认历史待办'))
+  assert(await page.evaluate(() => document.querySelector('#run').options.length) === 20, `${surface}: missing historical options`)
+  await capture(`${surface}-history-pending`, width, 760, scale)
+  await page.selectOption('#run', 'run_history_0')
+  await page.waitForFunction(() => document.querySelector('#run')?.value === 'run_history_0' && !document.querySelector('#run').disabled)
+  await page.click('#tab-board')
+  await page.click('.board-mode-seg .seg-btn[data-mode="all"]')
+  await page.waitForFunction(() => {
+    const content = document.querySelector('#content')?.textContent ?? ''
+    return content.includes('最早运行的验收任务') && content.includes('最早运行的验收消息')
+  })
+  assert(!await page.evaluate(() => document.querySelector('#content')?.textContent.includes('请确认历史待办')),
+    `${surface}: selected history leaked another run's mail`)
+  await assertCleanLayout(`${surface}-oldest-run`)
+  await capture(`${surface}-oldest-run`, width, 760, scale)
+  await page.selectOption('#run', '')
+  await page.waitForFunction(() => document.querySelector('#run')?.value === '' && !document.querySelector('#run').disabled)
+  await page.click('#tab-progress')
+  await page.waitForFunction(() => document.querySelector('#content')?.textContent.includes('请确认历史待办'))
+
+  await page.evaluate(() => window.showRunHistory('batch'))
+  await page.waitForFunction(() => document.querySelector('#run-coverage span')?.textContent.includes('第 1 / 5 批'))
+  assert(await page.evaluate(() => document.querySelector('#run')?.value &&
+    document.querySelector('#live-pill')?.textContent.includes('待办部分可见')),
+    `${surface}: an automatic selection concealed incomplete project coverage`)
+  await page.click('#run-coverage button:has-text("检查下一批")')
+  await page.waitForFunction(() => document.querySelector('#run-coverage span')?.textContent.includes('第 2 / 5 批'))
+  await page.waitForFunction(() => document.querySelector('#content')?.textContent.includes('请确认历史待办'))
+  await assertCleanLayout(`${surface}-history-next-batch`)
+  await capture(`${surface}-history-next-batch`, width, 760, scale)
+  await page.click('#run-coverage button:has-text("上一批")')
+  await page.waitForFunction(() => document.querySelector('#run-coverage span')?.textContent.includes('第 1 / 5 批'))
+  assert(!await page.evaluate(() => document.querySelector('#content')?.textContent.includes('请确认历史待办')),
+    `${surface}: previous batch retained later batch mail`)
+  report.runCoverage.push({ surface, width, oldestRun: true, pending: true, nextBatch: true })
 }
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})

@@ -555,7 +555,7 @@ type RawTaskChain = {
   firstIndex: number
 }
 
-function partitionTaskAttemptChains(
+export function partitionTaskAttemptChains(
   tasks: readonly SwarmTask[],
   roster: readonly RosterMember[],
   slices?: readonly Slice[]
@@ -618,11 +618,11 @@ function partitionTaskAttemptChains(
   }
 
   rawChains.sort((a, b) => a.firstIndex - b.firstIndex)
-  const priorTaskIds = new Set<string>()
+  const priorTaskIds = new Set(tasks.filter((task) => task.superseded).map((task) => task.id))
   for (const chain of rawChains) {
     for (let i = 0; i < chain.tasks.length - 1; i += 1) {
       const attempt = chain.tasks[i]!
-      if (taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
+      if (attempt.superseded !== false && taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
     }
   }
   return { chains: rawChains, priorTaskIds }
@@ -646,14 +646,13 @@ export function resolveEffectiveTaskState(
 ): TaskStateBadge {
   const base = taskStateBadge(task)
   if (base.kind !== 'blocked') return base
+  if (task.superseded) return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const taskMembers = task.members
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
-  const { priorTaskIds } = partitionTaskAttemptChains(tasks, roster, slices)
-
-  if (priorTaskIds.has(task.id)) {
+  if (task.superseded === undefined && partitionTaskAttemptChains(tasks, roster, slices).priorTaskIds.has(task.id)) {
     return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
   }
 
@@ -1587,6 +1586,14 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   return { label: '空闲', tone: 'idle', done: 0, total }
 }
 
+export function partialProjectAttention(snapshot: Snapshot): boolean {
+  const { historyScope } = snapshot
+  return Boolean(historyScope && (!snapshot.selectedRun || historyScope.batch) && (
+    snapshot.orchestration !== 'available' || snapshot.inventoryTruncated ||
+    historyScope.gatesChecked < snapshot.runCount || historyScope.messagesChecked < snapshot.runCount
+  ))
+}
+
 export function visibleSlices(snapshot: Snapshot) {
   return snapshot.selectedRun ? snapshot.slices.filter((slice) => slice.runScope === 'current') : snapshot.slices
 }
@@ -1924,9 +1931,10 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     blockedTasks.length === 0 &&
     snapshot.alerts.length === 0 &&
     openChildSlices.length === 0
-  const isRetiredRun = selectedRun?.retired === true ||
+  const attentionPartial = partialProjectAttention(snapshot)
+  const isRetiredRun = !attentionPartial && (selectedRun?.retired === true ||
     (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0) ||
-    runConcluded
+    runConcluded)
 
   if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
     const blockedTask = blockedTasks[0] ?? null
@@ -2043,14 +2051,14 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     groups.every((g) => g.closed || g.executionBadge.palette === 'submitted')
   const primarySlice = pendingVerification[0]?.ownedSlice ?? preferNonMainSlice(visibleSlices(snapshot))
   const explore = primarySlice?.explore
-  const idleTitle = explore ? '探索模式' : allClosed
+  const idleTitle = explore ? '探索模式' : attentionPartial ? '待办部分可见' : allClosed
     ? '全部完成'
     : allSubmittedOrClosed && pendingVerifyCount > 0
       ? `已全部交卷 · ${pendingVerifyCount} 项待验审`
       : allSubmittedOrClosed
         ? '全部完成'
         : '当前空闲'
-  const idleBody = explore ? EXPLORE_LABEL : allClosed
+  const idleBody = explore ? EXPLORE_LABEL : attentionPartial ? '已检查范围内暂无待处理提醒。可继续检查或切换运行。' : allClosed
     ? `本次 ${groups.length} 项派工均已完成，可核对证据或发起下一步。`
     : allSubmittedOrClosed && pendingVerifyCount > 0
       ? `本次 ${groups.length} 项派工均已交卷，其中 ${pendingVerifyCount} 项尚待本地验证或跨家族终审。`
@@ -2153,7 +2161,7 @@ function ciBlockedPost(post: BoardPost) {
   return post.kind === 'inbox' && /^handoff$/i.test(post.type) && isHandoffWithPrefix(post, /^\[ci-blocked\]/i)
 }
 
-function interventionPost(post: BoardPost) {
+export function interventionPost(post: BoardPost) {
   return post.kind === 'inbox' && (/^(question|ask|escalation)$/i.test(post.type) || ciBlockedPost(post))
 }
 
@@ -2287,7 +2295,7 @@ export function buildBoardThreads(
     const nodes: BoardThreadNode[] = []
     if (key.startsWith('singleton:')) {
       const single = group.visiblePosts[0]!
-      const openQuestionIds = interventionPost(single)
+      const openQuestionIds = (single.pending ?? interventionPost(single))
         ? [single.id]
         : []
       nodes.push({ post: single, depth: 0, parentId: null })
@@ -2409,7 +2417,7 @@ export function buildBoardThreads(
       }
     }
 
-    const openQuestionIds = openQuestions
+    const inferredOpenIds = openQuestions
       .filter((q) => {
         const tKind = q.parent.taskId ? effectiveTaskKind.get(q.parent.taskId) : undefined
         if (tKind === 'superseded' || tKind === 'cancelled' || tKind === 'archived-failed') return false
@@ -2428,6 +2436,8 @@ export function buildBoardThreads(
         return true
       })
       .map((q) => q.parent.id)
+    const openQuestionIds = [...inferredOpenIds.filter((id) => fullPostsById.get(id)?.pending === undefined),
+      ...fullSorted.filter((post) => post.pending && !(post.taskId && priorTaskIds.has(post.taskId))).map((post) => post.id)]
 
     const isSupersededPost = (post: BoardPost): boolean =>
       Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
@@ -2968,7 +2978,7 @@ export function headerStatus(snapshot: Snapshot): { text: string; tone: Semantic
     case 'retired':
       return { text: '已结束', tone: 'neutral' }
     case 'idle':
-      return { text: '空闲', tone: 'neutral' }
+      return { text: partialProjectAttention(snapshot) ? '待办部分可见' : '空闲', tone: 'neutral' }
   }
 }
 
@@ -3028,7 +3038,8 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
   const incomplete = snapshot.availability === 'unavailable' ||
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||
-    snapshot.inboxScope.truncated ||
+    (!snapshot.historyScope && snapshot.inboxScope.truncated) ||
+    Boolean(snapshot.inboxScope.failedRuns) ||
     snapshot.inventoryTruncated
   if (!incomplete) return null
 
@@ -3042,7 +3053,9 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
         : snapshot.metrics !== 'available'
           ? `指标${SOURCE_LABELS[snapshot.metrics]}`
           : null,
-    snapshot.inboxScope.truncated ? `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息` : null
+    snapshot.inboxScope.failedRuns ? `${snapshot.inboxScope.failedRuns} 次运行消息读取失败` :
+      !snapshot.historyScope && snapshot.inboxScope.truncated
+        ? `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息` : null
   ].filter(Boolean)
 
   if (compact) {

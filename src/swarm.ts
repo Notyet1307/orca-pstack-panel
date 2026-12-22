@@ -3,11 +3,12 @@ import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
-import { idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
+import { activeMember, activeRun, idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
-import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
+import { asRecord, emptySnapshot, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
+import { interventionPost, openInterventions, partitionTaskAttemptChains, taskStateBadge } from './views/format.ts'
 
 export type ReviewProvider = { engine: unknown; model: unknown }
 export type WorktreeView = {
@@ -21,7 +22,7 @@ export type WorktreeView = {
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
 }
 type Key = (value: string) => string
-type Post = BoardPost & { thread: string; source?: InboxPostSource }
+type Post = BoardPost & { thread: string; run?: string; source?: InboxPostSource }
 export type InboxPostSource = {
   runId: string
   sequence: number
@@ -37,6 +38,7 @@ function effectiveRole(member: MemberObservation, trees: Map<string, WorktreeVie
   return tree?.roles?.get(member) ?? member.role
 }
 
+const MAX_INBOX_ROWS = 200
 const MAX_TASKS = 48
 const MAX_POSTS = 40
 const MAX_ROSTER = 64
@@ -72,7 +74,30 @@ function actorsFor(run: RunObservation) {
 
 export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) {
   const page = await cli({ kind: 'inbox', id: run }, signal).catch(() => null)
-  return Array.isArray(page?.messages) ? recordList(page.messages).slice(0, 200) : null
+  return Array.isArray(page?.messages) && (page.runId == null || page.runId === run)
+    ? recordList(page.messages).slice(0, MAX_INBOX_ROWS) : null
+}
+
+export function historyInboxRuns(orchestration: Orchestration, selection: string | null | undefined) {
+  const { runs } = orchestration
+  const selected = runs.find(({ id }) => id === selection)
+  if (selected) return selected.tasksLoaded && selected.membershipComplete ? [selected] : []
+  const byId = new Map(runs.map((run) => [run.id, run]))
+  const automatic = runs.find(activeRun) ?? runs.find((run) => run.waitingGate1.length) ?? runs[0]
+  const ids = new Set(orchestration.history?.inboxIds)
+  if (automatic) ids.add(automatic.id)
+  return [...ids].flatMap((id) => {
+    const run = byId.get(id)
+    return run?.tasksLoaded && run.membershipComplete ? [run] : []
+  })
+}
+
+export function automaticRun(orchestration: Orchestration, gates: ReadonlySet<string>, pending: ReadonlySet<string>) {
+  const { runs } = orchestration
+  const preferred = runs.find(activeRun) ?? runs.find((run) => gates.has(run.id))
+  const attention = runs.filter((run) => gates.has(run.id) || pending.has(run.id))
+  if (attention.length > 1 || (preferred && attention.some((run) => run !== preferred))) return undefined
+  return preferred ?? attention[0] ?? runs.find((run) => run.membershipComplete !== false) ?? runs[0]
 }
 
 function inboxEnvelope(run: RunObservation, row: Record<string, unknown>) {
@@ -114,7 +139,7 @@ export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>
     at: envelope.at, sequence: envelope.sequence, subject, body }
 }
 
-type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[] }
+type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[]; evidence?: Slice[] }
 
 function inboxPosts(
   run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
@@ -138,7 +163,7 @@ function inboxPosts(
 
   const posts = rows.flatMap((row): Post[] => {
     const envelope = inboxEnvelope(run, row)
-    if (!envelope || seen.has(envelope.sequence)) return []
+    if (!envelope || seen.has(envelope.sequence) || run.membershipComplete === false || run.tasksLoaded === false) return []
     const { at, sequence, from, to } = envelope
     const watch = watchPrHandoff(run, row, pullRequests?.repository ?? null)
     const payload = typeof row.payload === 'string' ? json(row.payload) : asRecord(row.payload)
@@ -146,9 +171,11 @@ function inboxPosts(
     const dispatch = idOrNull(payload.dispatchId)
     const sender = actors.get(from)
     const recipient = actors.get(to)
-    if ((task && !taskIds.has(task)) || (dispatch && (!dispatches.has(dispatch) || run.foreignHandles.has(`dispatch:${dispatch}`)))) return []
-    const scoped = Boolean(task || dispatch)
     const forDispatch = dispatch ? dispatches.get(dispatch) : undefined
+    if (foreignHandle(run, from) || foreignHandle(run, to) || (task && !taskIds.has(task)) ||
+        (dispatch && (!forDispatch || run.foreignHandles.has(`dispatch:${dispatch}`) ||
+          (task && forDispatch.task && task !== forDispatch.task)))) return []
+    const scoped = Boolean(task || dispatch)
     if (row.type === 'worker_done' && forDispatch && (!task || task === forDispatch.task) &&
         !foreignHandle(run, from) && !foreignHandle(run, to) && (recipient || onRun(to, scoped)) &&
         (sender === forDispatch || (!sender && run.exclusive && forDispatch.state === 'done' && task && task === forDispatch.task))) {
@@ -182,6 +209,7 @@ function inboxPosts(
       kind: 'inbox', truncated: subject.truncated || body.truncated, reasonCode: null,
       round: null, sliceKey: slices?.length === 1 ? slices[0].key : null, head: null, tamperKind: null, unlock: null,
       source: typeof detail === 'string' ? { runId: run.id, sequence, body: detail, role: postRole, rows, recheck } : undefined,
+      run: run.id,
       thread: key(`thread:${run.id}:${thread}`)
     }]
   })
@@ -291,25 +319,41 @@ function taskResultSummary(value: unknown): string {
   return firstSentence(result.body) || firstSentence(result.subject)
 }
 
+function threadsOf(rows: Post[]) {
+  const threads = new Map<string, SwarmView['threads'][number]>()
+  for (const { thread, id, subject } of rows) {
+    const grouped = threads.get(thread) ?? { id: thread, subject, posts: [] }
+    grouped.posts.push(id)
+    threads.set(thread, grouped)
+  }
+  return [...threads.values()]
+}
+
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
-  detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests
+  detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests, pendingRuns?: Set<string>
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
   view.runCount = orchestration.runCount
-  view.runs = runs.map((run, index) => ({
-    id: key(run.id), label: redact(run.goal, 100) || `运行 ${runs.length - index}`, at: run.at,
-    retired: completeInventory && !run.members.some((member) => trees.has(member.workspace))
+  view.runs = runs.map((run) => ({
+    id: key(run.id), label: redact(run.goal, 100) || (run.at === null ? `运行 ${key(run.id).slice(-8)}`
+      : `运行 ${new Date(run.at).toLocaleString('zh-CN', { hour12: false })}`), at: run.at,
+    retired: completeInventory && run.membershipComplete !== false && !run.members.some((member) => trees.has(member.workspace))
   }))
+  const retiredIds = new Set(view.runs.filter((run) => run.retired).map((run) => run.id))
   const selectedRun = runs.find((run) => run.id === selected)
   view.selectedRun = selectedRun ? key(selectedRun.id) : null
   view.goal = redact(selectedRun?.goal, 512) || null
   const totalRuns = selectedRun ? 1 : view.runCount
-  view.inboxScope = { loadedRuns: inbox.size, totalRuns, truncated: inbox.size < totalRuns }
   const visible = selectedRun ? [selectedRun] : runs
-  const members = visible.flatMap((run) => run.members)
+  const loaded = visible.flatMap(({ id }) => inbox.has(id) ? [inbox.get(id)!] : [])
+  const limitedRuns = [...inbox.values()].filter((rows) => rows.length >= MAX_INBOX_ROWS).length
+  view.inboxScope = { loadedRuns: loaded.length, totalRuns,
+    truncated: loaded.length < totalRuns || loaded.some((rows) => rows.length >= MAX_INBOX_ROWS),
+    ...(limitedRuns ? { limitedRuns } : {}) }
+  const members = runs.flatMap((run) => run.members)
   const paths = new Map<string, string>()
   for (const [id, tree] of trees) {
     if (tree.path && (!selectedRun || tree.runScope === 'current' ||
@@ -321,7 +365,7 @@ export function swarmView(
     const shared = selectedRun && orchestration.members.some((other) =>
       other.workspace === member.workspace && other.run !== selectedRun.id && other.state !== 'done')
     const path = !tree && !shared ? workspacePath(member.workspace) : null
-    if (path) paths.set(path, member.workspace)
+    if (path && (!selectedRun || member.run === selectedRun.id)) paths.set(path, member.workspace)
     const id = rosterKey(key, member)
     const reviewProvider = tree?.reviewDispatches?.get(member.dispatch)
     const role = effectiveRole(member, trees)
@@ -333,16 +377,17 @@ export function swarmView(
     })
   }
 
-  const tasks: SwarmTask[] = []
-  const posts: Post[] = []
-  for (const run of visible) {
+  const allTasks: SwarmTask[] = []
+  const allPosts: Post[] = []
+  const visibleTaskIds = new Set<string>()
+  for (const run of runs) {
     const actors = actorsFor(run)
     const role = (value: string) => {
       const actor = actors.get(value)
       return handle(actor ? effectiveRole(actor, trees) : 'member')
     }
     const allowed = new Set<string>()
-    for (const task of run.tasks.slice(0, MAX_TASKS)) if (typeof task.id === 'string') allowed.add(task.id)
+    for (const task of run.tasks) if (typeof task.id === 'string') allowed.add(task.id)
     const { posts: runPosts, models } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests)
     runPosts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0))
     for (const [member, { model }] of models) {
@@ -356,8 +401,8 @@ export function swarmView(
       assigned.push(rosterKey(key, member))
       byTask.set(member.task, assigned)
     }
-    for (const task of run.tasks.slice(0, MAX_TASKS)) {
-      if (typeof task.id !== 'string' || tasks.length >= MAX_TASKS) continue
+    for (const task of run.tasks) {
+      if (typeof task.id !== 'string') continue
       const id = taskKey(key, run.id, task.id)
       const state = publicLabel(task.status, 'unknown')
       const completedAt = timestamp(task.completed_at)
@@ -368,29 +413,69 @@ export function swarmView(
         : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
       const summary = firstSentence(message?.body) || (complete ? taskResultSummary(task.result) : '') ||
         firstSentence(message?.subject) || action || title
-      tasks.push({
+      if (!selectedRun || run === selectedRun) visibleTaskIds.add(id)
+      allTasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
         members: (byTask.get(task.id) ?? []).slice(0, 4),
         dependsOn: deps(task.deps).filter((id) => allowed.has(id)).map((id) => taskKey(key, run.id, id)).slice(0, 6),
         at: timestamp(task.created_at), completedAt
       })
     }
-    posts.push(...runPosts)
+    allPosts.push(...runPosts)
   }
-  posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, roster, key))
-  const recent = posts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)).slice(0, MAX_POSTS)
-  const threads = new Map<string, SwarmView['threads'][number]>()
-  for (const { thread, source, ...post } of recent) {
-    const grouped = threads.get(thread) ?? { id: thread, subject: post.subject, posts: [] }
-    grouped.posts.push(post.id)
-    threads.set(thread, grouped)
+  const slices = pullRequests?.evidence ?? []
+  const allRoster = [...roster.values()]
+  const blocked = allTasks.filter((task) => taskStateBadge(task).kind === 'blocked')
+  if (blocked.length) {
+    const { priorTaskIds } = partitionTaskAttemptChains(allTasks, allRoster, slices)
+    for (const task of blocked) task.superseded = priorTaskIds.has(task.id)
+  }
+  if (allPosts.some(interventionPost)) {
+    const pending = new Set(openInterventions({
+      ...emptySnapshot(), tasks: allTasks, board: allPosts, threads: threadsOf(allPosts), roster: allRoster, slices
+    }).map(({ post }) => post.id))
+    for (const post of allPosts) {
+      if (!interventionPost(post) || !post.run) continue
+      post.pending = pending.has(post.id) && !retiredIds.has(key(post.run))
+      if (post.pending) pendingRuns?.add(post.run)
+    }
+  }
+  const visibleRoster = selectedRun
+    ? new Map(selectedRun.members.flatMap((member) => {
+      const id = rosterKey(key, member)
+      const row = roster.get(id)
+      return row ? [[id, row] as const] : []
+    }))
+    : roster
+  const tasks = allTasks.filter((task) => visibleTaskIds.has(task.id))
+  const posts = allPosts.filter((post) => !selectedRun || selectedRun.id === post.run)
+  posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, visibleRoster, key))
+  const byTime = (a: Post, b: Post) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)
+  const recent = posts.sort((a, b) => Number(b.pending === true) - Number(a.pending === true) || byTime(a, b))
+    .slice(0, MAX_POSTS).sort(byTime)
+  const attentionTasks = new Set(recent.filter((post) => post.pending).map((post) => post.taskId))
+  const priority = (task: SwarmTask) => attentionTasks.has(task.id) ? 2 :
+    taskOutcome(task) === 'active' || (!task.superseded && taskStateBadge(task).kind === 'blocked') ? 1 : 0
+  for (const { source, thread: _thread, run: _run, ...post } of recent) {
     view.board.push(post)
     if (source && post.truncated) detailSources?.set(post.id, source)
   }
-  const important = new Set(recent.flatMap(({ member, recipient }) => [member, recipient]).filter(Boolean))
-  view.roster = [...roster.values()].sort((a, b) => Number(important.has(b.key)) - Number(important.has(a.key))).slice(0, MAX_ROSTER)
+  const retainedTasks = new Set([...tasks].sort((a, b) => priority(b) - priority(a)).slice(0, MAX_TASKS))
+  view.tasks = tasks.filter((task) => retainedTasks.has(task))
+  const important = new Set(recent.flatMap(({ member, recipient }) => [member, recipient]))
+  const assigned = new Set(view.tasks.flatMap(({ members }) => members))
+  const attentionMembers = new Set(recent.filter((post) => post.pending).flatMap(({ member, recipient }) => [member, recipient]))
+  const rosterPriority = (member: RosterMember) => attentionMembers.has(member.key) ? 4 :
+    activeMember(member.state) ? 3 : important.has(member.key) ? 2 : assigned.has(member.key) ? 1 : 0
+  view.roster = [...visibleRoster.values()].sort((a, b) => rosterPriority(b) - rosterPriority(a)).slice(0, MAX_ROSTER)
   const memberIds = new Set(view.roster.map(({ key }) => key))
-  view.tasks = tasks.slice(0, MAX_TASKS)
+  if (orchestration.history) view.historyScope = {
+    gatesChecked: orchestration.history.gatesChecked, messagesChecked: inbox.size - limitedRuns,
+    displayLimited: tasks.length > MAX_TASKS || posts.length > MAX_POSTS || visibleRoster.size > MAX_ROSTER,
+    batch: orchestration.history.discovering
+      ? { index: orchestration.history.page, ...(orchestration.history.page + 1 < orchestration.history.pages ? { more: true as const } : {}) }
+      : { index: orchestration.history.page, total: orchestration.history.pages }
+  }
   const taskIds = new Set(view.tasks.map(({ id }) => id))
   for (const task of view.tasks) {
     task.members = task.members.filter((id) => memberIds.has(id))
@@ -399,7 +484,7 @@ export function swarmView(
   for (const post of view.board) {
     if (post.taskId && !taskIds.has(post.taskId)) post.taskId = null
   }
-  view.threads = [...threads.values()]
+  view.threads = threadsOf(recent)
   view.graph = graphOf(view.roster, view.tasks, view.board)
   return view
 }

@@ -47,6 +47,7 @@ import {
   statusGlyphForTone,
   verifyBadgeLabel,
   verifyBadgeTone,
+  partialProjectAttention,
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
@@ -1374,7 +1375,8 @@ function renderProgressSummaryBar(
       : `progress-summary-num is-${stat.tone}`
     btn.append(
       element('span', stat.label, 'progress-summary-label'),
-      element('strong', String(stat.count), numClass)
+      element('strong', stat.key === 'pending' && partialProjectAttention(ctx.snapshot)
+        ? (stat.count ? `≥${stat.count}` : '未知') : String(stat.count), numClass)
     )
     btn.addEventListener('click', () => {
       if (ctx.progressFilter === stat.key) return
@@ -1671,7 +1673,8 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     if (emptyCount === 0) {
       const emptyLabels = { pending: '待处理', active: '进行中', passed: '已交卷' } as const
       const emptyBox = element('div', undefined, 'progress-filter-empty muted')
-      emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[filter]}项。`))
+      emptyBox.append(element('span', filter === 'pending' && partialProjectAttention(ctx.snapshot)
+        ? '已检查范围内暂无待处理项。' : `当前筛选下暂无${emptyLabels[filter]}项。`))
       const resetBtn = element('button', '查看全部', 'link-btn')
       resetBtn.type = 'button'
       resetBtn.dataset.action = 'reset-progress-filter'

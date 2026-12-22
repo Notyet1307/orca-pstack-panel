@@ -6,6 +6,8 @@ import type { CliQuery } from './local.ts'
 import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
 import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
+import { emptySnapshot } from './protocol.ts'
+import { openInterventions } from './views/format.ts'
 
 const at = Date.now() - 10_000
 const project = 'repo-a'
@@ -325,7 +327,8 @@ for (const source of ['bound', 'all'] as const) {
       assert.equal(observation?.coordinator, null)
     }
     const queried = calls.flatMap((query) => query.kind === 'workers' && query.id ? [query.id] : [])
-    assert.deepEqual(queried, source === 'bound' ? listed.slice(0, 16).map(({ id }) => id) : [run, incomplete, mixed])
+    assert.deepEqual(queried, listed.map(({ id }) => id))
+    assert.ok(calls.every((query) => !('id' in query) || query.kind === 'workers' || !foreignIds.includes(query.id ?? '')))
     const inbox = new Map([[run, [
       { sequence: 1, run_id: run, created_at: at, from_handle: `run:${run}`, to_handle: 'structworker_active', body: 'Run reply' },
       { sequence: 2, run_id: run, created_at: at, from_handle: coordinator, to_handle: 'structworker_active', body: 'Coordinator reply' }
@@ -470,4 +473,55 @@ test('worker.md preamble task_title falls back to clean Markdown heading or sent
     '任务'
   ])
   assert.doesNotMatch(JSON.stringify(view), /worker\.md|before anything else|\/Users/)
+})
+
+test('reused-worktree supersession survives retention and focused historical mail', async () => {
+  const old = 'run_attempt_old'
+  const latest = 'run_attempt_new'
+  const docs = (id: string, isOld: boolean) => ({
+    id, created_at: at + (isOld ? 0 : 5000)
+  })
+  const result = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [
+      { ...worker(old, main, 'old'), dispatchStatus: 'failed' },
+      { ...worker(latest, main, 'new'), dispatchStatus: 'released' }
+    ] }
+    if (query.kind === 'runs') return { runs: [docs(latest, false), docs(old, true)] }
+    if (query.kind === 'run') return { run: docs(query.id, query.id === old) }
+    if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === old
+      ? [{ id: 'task_old', status: 'failed', created_at: at, completed_at: at + 1000 }]
+      : [{ id: 'task_new', status: 'done', created_at: at + 5000, completed_at: at + 6000 }] }
+    return { runId: 'id' in query ? query.id : null, gates: [] }
+  }, project, signal)
+  const inbox = new Map([[old, [{ sequence: 1, type: 'escalation', created_at: at + 500,
+    body: '旧尝试受阻上报', from_handle: 'structworker_old', to_handle: `run:${old}`, payload: { taskId: 'task_old' }
+  }]]])
+  const trees = new Map([[main, { label: 'reused', path: null, jump: null }]])
+  for (const selection of [null, old]) {
+    const pending = new Set<string>()
+    const snapshot = { ...emptySnapshot(), ...swarmView(result, selection, trees, parseMetrics(null),
+      inbox, key, true, undefined, undefined, pending) }
+    assert.equal(snapshot.board[0]?.pending, false)
+    assert.equal(snapshot.tasks.find(({ state }) => state === 'failed')?.superseded, true)
+    assert.deepEqual(openInterventions(snapshot), [])
+    assert.equal(pending.size, 0)
+  }
+})
+
+test('failed tasks survive the display cap behind completed tasks', async () => {
+  const result = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [
+      { ...worker(run, main, 'failed'), dispatchStatus: 'failed' }
+    ] }
+    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }] }
+    if (query.kind === 'run') return { run: { id: run, created_at: at } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [
+      ...Array.from({ length: 48 }, (_, index) => ({ id: `task_done_${index}`, workspaceId: main, status: 'done' })),
+      { id: 'task_failed', workspaceId: main, status: 'failed', completed_at: at }
+    ] }
+    return { runId: run, gates: [] }
+  }, project, signal)
+  const view = swarmView(result, run, new Map(), parseMetrics(null), new Map(), key, false)
+  assert.equal(view.tasks.length, 48)
+  assert.ok(view.tasks.some(({ state }) => state === 'failed'))
 })

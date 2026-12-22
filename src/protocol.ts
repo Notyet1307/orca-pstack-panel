@@ -108,6 +108,7 @@ export type SwarmRunSummary = { id: string; label: string; at: number | null; re
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
+  superseded?: boolean
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'
 
@@ -130,6 +131,7 @@ export type BoardPost = {
   round: number | null; sliceKey: string | null; head: string | null
   tamperKind: string | null; unlock: CircuitReset | null
   attribution?: ReviewAttribution | null
+  pending?: boolean
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -142,7 +144,8 @@ export type SwarmView = {
   runs: SwarmRunSummary[]
   runCount: number
   selectedRun: string | null
-  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean }
+  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean; failedRuns?: number; limitedRuns?: number }
+  historyScope?: { gatesChecked: number; messagesChecked: number; displayLimited: boolean; batch?: { index: number; total?: number; more?: true } }
   goal: string | null
   tasks: SwarmTask[]
   threads: SwarmThread[]
@@ -194,7 +197,7 @@ export function unlockReason(value: unknown): string | null {
 declare module 'orca' {
   interface PluginRequests {
     'swarm.get': { output: Snapshot }
-    'swarm.refresh': { input: { force?: boolean } | undefined; output: Snapshot }
+    'swarm.refresh': { input: { force?: boolean } | { historyStep: 'previous' | 'next'; revision: number } | undefined; output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
     'swarm.selectRun': { input: { runId: string | null }; output: Snapshot }
     'swarm.openCanvas': { input: CanvasIntent; output: { opened: boolean } }

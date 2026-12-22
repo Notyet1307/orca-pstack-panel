@@ -16,4 +16,4 @@ Run `node scripts/verify-drive.mjs` for rendered verification. It checks zero ho
 
 ## Gotchas
 
-The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.
+The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The selector lists confirmed project Runs. The panel checks gates and inboxes in bounded batches, starting with active Runs. Use `检查下一批` in the coverage line to inspect more history, or select a Run to read its gates, tasks, and inbox. The Drive journey checks the oldest of 19 Runs and later-batch questions in the 240 px sidebar and full-width canvas. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.
