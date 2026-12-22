@@ -1,6 +1,6 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, taskOutcome } from '../protocol.ts'
+import { blockedTaskStatus, CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -386,7 +386,7 @@ export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): 
   if (/^waiting$/.test(state)) return { label: '等待中', tone: 'neutral', kind: 'waiting' }
   if (/^(running|working|in_progress|started|open)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
   if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已交卷', tone: 'neutral', kind: 'reported' }
-  if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
+  if (blockedTaskStatus(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
   if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
   return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
 }
@@ -537,7 +537,7 @@ function canFoldAttempt(
   originalOrder: ReadonlyMap<string, number>
 ): boolean {
   const prev = chain.at(-1)!
-  if (prev.id === curr.id) return false
+  if (prev.id === curr.id || prev.superseded === false || prev.superseded === null) return false
   if (taskOutcome(prev) === 'active') return false
   const prevKind = taskStateBadge(prev).kind
   const currKind = taskStateBadge(curr).kind
@@ -622,7 +622,7 @@ export function partitionTaskAttemptChains(
   for (const chain of rawChains) {
     for (let i = 0; i < chain.tasks.length - 1; i += 1) {
       const attempt = chain.tasks[i]!
-      if (attempt.superseded !== false && taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
+      if (taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
     }
   }
   return { chains: rawChains, priorTaskIds }
@@ -638,6 +638,10 @@ function areAllTaskMembersWaiting(
   return members.length > 0 && members.every((m) => !m.retired && m.state === 'waiting')
 }
 
+export function taskMembersRetired(task: SwarmTask, roster: ReadonlyMap<string, RosterMember>): boolean {
+  return task.members.length > 0 && task.members.every((id) => roster.get(id)?.retired)
+}
+
 export function resolveEffectiveTaskState(
   task: SwarmTask,
   tasks: readonly SwarmTask[],
@@ -647,17 +651,10 @@ export function resolveEffectiveTaskState(
   const base = taskStateBadge(task)
   if (base.kind !== 'blocked') return base
   if (task.superseded === null) return { label: '重试未知', tone: 'neutral', kind: 'unknown' }
-  if (task.superseded) return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
-
-  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const taskMembers = task.members
-    .map((id) => rosterByKey.get(id))
-    .filter((m): m is RosterMember => Boolean(m))
-  if (task.superseded === undefined && partitionTaskAttemptChains(tasks, roster, slices).priorTaskIds.has(task.id)) {
+  if (task.superseded ?? partitionTaskAttemptChains(tasks, roster, slices).priorTaskIds.has(task.id)) {
     return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
   }
-
-  if (taskMembers.length > 0 && taskMembers.length === task.members.length && taskMembers.every((m) => m.retired)) {
+  if (task.archived ?? taskMembersRetired(task, new Map(roster.map((m) => [m.key, m])))) {
     return { label: '已归档·未完成', tone: 'neutral', kind: 'archived-failed' }
   }
 
@@ -2440,7 +2437,7 @@ export function buildBoardThreads(
       })
       .map((q) => q.parent.id)
     const openQuestionIds = [...inferredOpenIds.filter((id) => fullPostsById.get(id)?.pending === undefined),
-      ...fullSorted.filter((post) => post.pending && !(post.taskId && priorTaskIds.has(post.taskId))).map((post) => post.id)]
+      ...fullSorted.filter((post) => post.pending).map((post) => post.id)]
 
     const isSupersededPost = (post: BoardPost): boolean =>
       Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
@@ -2539,18 +2536,17 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   const roster = normalizedRoster(snapshot)
   const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]))
   const members = new Map(roster.map((member) => [member.key, member]))
-  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const interventions = buildBoardThreads(snapshot, snapshot.board, roster).flatMap((thread) => {
-    if (thread.sliceKey && !thread.slice && snapshot.slices.some((slice) => slice.key === thread.sliceKey)) return []
+    const unowned = thread.sliceKey && !thread.slice && snapshot.slices.some((slice) => slice.key === thread.sliceKey)
     return thread.openQuestionIds.flatMap((id) => {
       const post = posts.get(id)!
+      const ciBlocked = ciBlockedPost(post)
+      if (unowned && (!post.pending || ciBlocked)) return []
       const task = post.taskId ? tasks.get(post.taskId) ?? null : null
-      if (task && (task.superseded === null || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
-          ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
+      if (task && (task.superseded === null || taskOutcome(task) === 'passed')) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired) return []
-      const ciBlocked = ciBlockedPost(post)
       if (ciBlocked && thread.slice?.ci?.status === 'ready') return []
       const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
       const blocked = ciBlocked || /^escalation$/i.test(post.type) || blockedTask !== null

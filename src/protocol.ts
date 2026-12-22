@@ -109,12 +109,15 @@ export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
   superseded?: boolean | null
+  archived?: boolean
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'
 
+export const blockedTaskStatus = (state: string) => /^(failed|fail|blocked|rejected|error|timed_out|timeout)$/i.test(state.trim())
+
 export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskOutcome {
   const state = task.state.trim()
-  if (/^(fail|failed|rejected|blocked|error|abandoned|cancelled|canceled|timed_out|timeout)$/i.test(state)) return 'failed'
+  if (blockedTaskStatus(state) || /^(abandoned|cancelled|canceled)$/i.test(state)) return 'failed'
   if (/^(done|complete|completed|succeeded|verified|pass|passed)$/i.test(state)) return 'passed'
   if (/^(running|working|started|pending|queued|in_progress|open|waiting|circuit_unlock|circuit_ack)$/i.test(state)) {
     return 'active'

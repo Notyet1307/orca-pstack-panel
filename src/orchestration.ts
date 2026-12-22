@@ -1,6 +1,6 @@
 import { gitHash, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
-import { asRecord, recordList, taskOutcome, timestamp } from './protocol.ts'
+import { asRecord, blockedTaskStatus, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { AgentState, Role, Slice } from './protocol.ts'
 import { safeLabel } from './evidence.ts'
 
@@ -8,6 +8,7 @@ export type MemberObservation = {
   workspace: string
   dispatch: string
   task: string | null
+  currentFailure?: boolean
   run: string
   session: string | null
   terminal: string | null
@@ -247,7 +248,11 @@ export async function readOrchestration(
     const taskById = new Map(tasks.map((task) => [task.id, task]))
     const taskWorkspaces = new Set(tasks.flatMap((task) => projectWorkspace(projectId, ...workspacesOf(task)) ?? []))
     for (const member of members) {
-      if (member.role === 'member') member.role = taskRole(taskTitle(taskById.get(member.task) ?? {}))
+      const task = taskById.get(member.task)
+      if (member.role === 'member') member.role = taskRole(taskTitle(task ?? {}))
+      const current = dispatches?.get(member.workspace)?.[0]
+      if (task && current?.run === id && current.task === member.task && (!current.dispatch || current.dispatch === member.dispatch) &&
+          blockedTaskStatus(String(task.status))) member.currentFailure = true
     }
     const waitingGate1: RunObservation['waitingGate1'] = []
     const pending = gates?.filter((gate) => ['pending', 'open'].includes(String(gate.status)) &&
@@ -274,7 +279,8 @@ export async function readOrchestration(
   })
   const pages = Math.max(1, Math.ceil(runs.length / INBOX_RUNS_PER_BATCH))
   const page = Math.min(historyPage, pages - 1)
-  const inboxIds = [...runs].sort((a, b) => Number(activeRun(b)) - Number(activeRun(a)))
+  const inboxRank = (run: RunObservation) => activeRun(run) ? 2 : Number(run.members.some((member) => member.currentFailure))
+  const inboxIds = [...runs].sort((a, b) => inboxRank(b) - inboxRank(a))
     .slice(page * INBOX_RUNS_PER_BATCH, (page + 1) * INBOX_RUNS_PER_BATCH).map(({ id }) => id)
   const gatesChecked = runs.filter((run) => run.gatesLoaded).length
   const tasksComplete = membershipKnown && runs.every((run) => run.tasksLoaded)

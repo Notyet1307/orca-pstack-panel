@@ -15,7 +15,7 @@ import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './proto
 import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
-import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
+import { buildBoardThreads, buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, resolveEffectiveTaskState, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 import { attentionHistory, runHistory } from './fixtures/run-history.ts'
 import type { HistoryFault } from './fixtures/run-history.ts'
@@ -2164,9 +2164,10 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     }
   }
   const state = { assignments: [] as ReturnType<typeof assignment>[],
+    extraWorkers: [] as ReturnType<typeof assignment>['row'][], fault: null as 'paged' | 'timeout' | null,
     agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, treeReads: 0, inboxReads: 0,
     childPresent: true, inventoryTruncated: false, completionSettings: new Map<string, object>(),
-    evidenceReads: 0, followup: null as 'question' | 'worker_done' | null }
+    evidenceReads: 0, followup: null as 'question' | 'escalation' | 'worker_done' | null }
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main, child], truncated: false },
@@ -2184,9 +2185,13 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     }
     if (query.kind === 'workers') {
       state.workerReads++
-      return { scope: { source: 'all' }, workers: state.assignments.map(({ row }) => row), page: { total: state.assignments.length } }
+      if (state.fault === 'paged' && !query.id) return { scope: { source: 'bound' }, workers: [] }
+      const workers = [...state.assignments.map(({ row }) => row), ...state.extraWorkers]
+        .filter((row) => !query.id || query.id === row.runId)
+      return { scope: query.id ? { source: 'flag', run: query.id } : { source: 'all' }, workers, page: { total: workers.length } }
     }
-    if (query.kind === 'runs') return { runs: [] }
+    if (query.kind === 'runs') return state.fault === 'paged' ? { runs: [{ id: runId }], page: { hasMore: true } } : { runs: [] }
+    if (query.kind === 'tasks' && state.fault === 'timeout' && query.id === 'run_unrelated') throw new Error('task-list timeout')
     if (query.kind === 'run') return { run: { id: query.id, objective: query.id === runId ? '启动 Run' : '其他 Run', created_at: at } }
     const assignments = state.assignments.filter(({ row }) => row.runId === query.id)
     if (query.kind === 'tasks') return { runId: query.id, tasks: assignments.map(({ task }) => task) }
@@ -2339,6 +2344,141 @@ test('completed dispatch members retain context and reported settings through wo
   await rm(metrics)
   await f.refresh()
   assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
+}))
+
+for (const [fault, activity, mail] of [
+  ['paged', 'waiting', 'question'], ['timeout', 'blocked', 'escalation'], ['timeout', 'done', 'escalation']
+] as const) test(`partial ${fault} keeps ${activity} task and ${mail} in automatic, manual and project views`, () => startupFixture(async (f) => {
+  const failed = activity === 'done'
+  const target = f.assignment('target', '需要处理', { done: failed })
+  target.row.projection.stage.activity = activity
+  Object.assign(target.task, { status: failed ? 'failed' : 'blocked', completed_at: failed ? f.at : null })
+  f.state.fault = fault
+  f.state.followup = mail
+  f.state.assignments = [target, f.assignment('other', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
+  if (activity !== 'blocked') await f.writeDispatch({ run_id: f.runId, task_id: target.task.id, dispatch_id: target.row.dispatchId })
+  const auto = await f.refresh()
+  const manual = await f.selectRun(auto.runs[0].id)
+  assert.equal(manual.selectedRun, auto.runs[0].id)
+  if (activity === 'blocked') assert.equal(f.slice(manual).runScope, 'shared')
+  for (const snap of [auto, manual, await f.selectRun(null)]) {
+    assert.equal(snap.orchestration, 'partial')
+    assert.equal(snap.tasks[0].superseded, false)
+    assert.equal(buildDispatchGroups(snap)[0].needsAttention, true)
+    assert.deepEqual(openInterventions(snap).map(({ post }) => post.type), [mail])
+    assert.equal(buildBoardThreads(snap, snap.board, snap.roster).flatMap((t) => t.openQuestionIds).length, 1)
+    assert.equal(headerStatus(snap).text, '受阻')
+    assert.equal(buildProgressLedger(snap).pending.length, 1)
+  }
+  if (failed) {
+    await f.writeDispatch({ run_id: f.runId, task_id: 'another', dispatch_id: 'another',
+      dispatch_history: [{ run_id: f.runId, task_id: target.task.id, dispatch_id: target.row.dispatchId }] })
+    f.state.extraWorkers = [f.assignment('foreign', '外部项目', { workspace: 'foreign::/other' }).row]
+    const historical = await f.refresh()
+    assert.equal(historical.tasks[0].superseded, null)
+    assert.deepEqual(openInterventions(historical), [])
+    assert.equal(buildProgressLedger(historical).pending.length, 0)
+  }
+}))
+
+test('partial project coverage cannot bury a live blocker behind 48 finished tasks', () => startupFixture(async (f) => {
+  f.state.fault = 'paged'
+  const target = f.assignment('target', '仍在等答复')
+  target.task.status = 'blocked'
+  target.row.projection.stage.activity = 'waiting'
+  f.state.assignments = [...Array.from({ length: 48 }, (_, i) => f.assignment(`done${i}`, '已完成', { workspace: f.mainId, done: true })), target]
+  const snap = await f.refresh()
+  for (const view of [snap, await f.selectRun(snap.runs[0].id), await f.selectRun(null)]) {
+    assert.equal(view.tasks.length, 48)
+    assert.ok(view.tasks.some((task) => task.title === target.task.title))
+    assert.equal(pickPrimarySituation(view).kind, 'blocked')
+    assert.equal(buildProgressLedger(view).pending.length, 1)
+  }
+}))
+
+test('a later job on the same child cannot supersede a still blocked worker', () => startupFixture(async (f) => {
+  const active = f.assignment('old', '仍在等待', { run: 'run_old' })
+  const later = f.assignment('other', '独立作业', { done: true })
+  Object.assign(active.task, { status: 'blocked', created_at: f.at - 5000 })
+  Object.assign(later.task, { created_at: f.at - 3000, completed_at: f.at - 1000 })
+  f.state.fault = 'timeout'
+  f.state.followup = 'question'
+  f.state.assignments = [later, active, f.assignment('timeout', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
+  const auto = await f.refresh()
+  assert.deepEqual(openInterventions(auto).map(({ task }) => task?.title), [active.task.title])
+  assert.deepEqual(buildDispatchGroups(auto).filter((g) => g.needsAttention).map((g) => g.latest.title), [active.task.title])
+  active.row.dispatchStatus = 'released'
+  const previous = await f.selectRun(auto.runs[1].id)
+  assert.equal(previous.tasks[0].superseded, true, 'the finished worker can now be matched to the later retry')
+  assert.deepEqual(openInterventions(previous), [])
+  assert.equal(buildProgressLedger(previous).pending.length, 0)
+}))
+
+test('the first inbox batch includes a confirmed current failure behind 16 finished runs', () => startupFixture(async (f) => {
+  const target = f.assignment('target', '当前失败', { done: true })
+  target.task.status = 'failed'
+  f.state.fault = 'timeout'
+  f.state.followup = 'escalation'
+  f.state.assignments = [
+    ...Array.from({ length: 16 }, (_, i) => f.assignment(`done${i}`, '已完成', { workspace: f.mainId, run: `run_${i}`, done: true })),
+    target, f.assignment('timeout', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })
+  ]
+  await f.writeDispatch({ run_id: f.runId, task_id: target.task.id })
+  const snap = await f.refresh()
+  for (const view of [snap, await f.selectRun(null)]) {
+    assert.equal(view.historyScope?.messagesChecked, 8)
+    assert.deepEqual(openInterventions(view).map(({ task }) => task?.title), [target.task.title])
+    assert.equal(buildProgressLedger(view).pending.length, 1)
+  }
+}))
+
+test('automatic selection cannot hide a shared verification failure when other tasks time out', () => startupFixture(async (f) => {
+  f.state.fault = 'timeout'
+  f.state.assignments = [f.assignment('finished', '已交卷', { done: true }),
+    f.assignment('other', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
+  await writeFile(join(f.child.path, '.audit/verify-receipt.json'), JSON.stringify({
+    generator: 'orca-kit verify', status: 'FAIL', verified_at: new Date(f.at).toISOString(), product_head: head,
+    checks: [{ name: 'doctor', status: 'FAIL', exit_code: 1, duration_ms: 100 }]
+  }))
+  const verification = await f.refresh()
+  assert.equal(pickPrimarySituation(verification).kind, 'verify-fail')
+  assert.equal(buildProgressLedger(verification).pending.length, 1)
+}))
+
+test('roster clipping preserves archived failures and the current blocker in project history', () => startupFixture(async (f) => {
+  await f.refresh()
+  await f.selectRun(null)
+  for (const [count, size] of [[19, 4], [25, 3]]) {
+    f.state.extraWorkers = []
+    f.state.assignments = Array.from({ length: count }, (_, i) => {
+      const run = `run_${i}`
+      const archived = i === count - 1
+      const item = f.assignment(`job${i}`, `任务 ${i}`, { run, workspace: archived ? f.archivedId : f.mainId, done: true })
+      if (archived) item.task.status = 'failed'
+      for (let j = 1; j < size; j++) {
+        const { row } = f.assignment(`extra${i}_${j}`, '成员', { run, workspace: f.mainId, done: true })
+        row.taskId = archived ? null : item.task.id
+        f.state.extraWorkers.push(row)
+      }
+      return item
+    })
+    const history = await f.refresh()
+    assert.equal(history.roster.length, 64)
+    assert.equal(history.historyScope?.displayLimited, true)
+    const old = history.tasks.at(-1)!
+    assert.deepEqual(old.members, [], 'the removed child is outside the roster cap')
+    assert.equal(resolveEffectiveTaskState(old, history.tasks, history.roster, history.slices).kind, 'archived-failed')
+    assert.equal(buildDispatchGroups(history).some((group) => group.needsAttention), false)
+    assert.notEqual(headerStatus(history).text, '受阻')
+    assert.equal(buildProgressLedger(history).pending.length, 0)
+    const current = f.assignment('current', '当前失败', { run: 'run_current', done: true })
+    current.task.status = 'failed'
+    f.state.assignments.push(current)
+    const withBlocker = await f.refresh()
+    assert.deepEqual(buildDispatchGroups(withBlocker).filter((g) => g.needsAttention).map((g) => g.latest.title), ['当前失败'])
+    assert.equal(headerStatus(withBlocker).text, '受阻')
+    assert.equal(buildProgressLedger(withBlocker).pending.length, 1)
+  }
 }))
 
 test('an archived child failure with a live main workspace never steals automatic focus', () => startupFixture(async (f) => {

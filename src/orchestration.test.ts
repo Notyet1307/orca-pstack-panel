@@ -7,7 +7,7 @@ import { githubRepository, projectWorkspace, readOrchestration, readRunDetails, 
 import { historyInboxRuns, readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 import { emptySnapshot } from './protocol.ts'
-import { openInterventions } from './views/format.ts'
+import { buildDispatchGroups, openInterventions } from './views/format.ts'
 
 const at = Date.now() - 10_000
 const project = 'repo-a'
@@ -536,13 +536,39 @@ test('reused-worktree supersession survives retention and focused historical mai
   const trees = new Map([[main, { label: 'reused', path: null, jump: null }]])
   for (const selection of [null, old]) {
     const pending = new Set<string>()
+    const pendingSlices = new Set<string>()
     const snapshot = { ...emptySnapshot(), ...swarmView(result, selection, trees, parseMetrics(null),
-      inbox, key, true, undefined, undefined, pending) }
+      inbox, key, true, undefined, undefined, pending, pendingSlices) }
     assert.equal(snapshot.board[0]?.pending, false)
     assert.equal(snapshot.tasks.find(({ state }) => state === 'failed')?.superseded, true)
     assert.deepEqual(openInterventions(snapshot), [])
     assert.equal(pending.size, 0)
+    assert.equal(pendingSlices.size, 0)
   }
+})
+
+test('a join beyond the task and dependency display caps keeps its two parent jobs independent', async () => {
+  const done = Array.from({ length: 46 }, (_, i) => ({ id: `done_${i}`, workspaceId: main, status: 'done' }))
+  const result = await readOrchestration(async (q) => {
+    if (q.kind === 'workers') return { scope: { source: 'all' }, workers: [
+      { ...worker(run, main, 'first'), dispatchStatus: 'failed' },
+      { ...worker(run, main, 'second'), dispatchStatus: 'released' }
+    ] }
+    if (q.kind === 'runs') return { runs: [{ id: run }] }
+    if (q.kind === 'tasks') return { runId: run, tasks: [
+      { id: 'task_first', title: '独立失败', status: 'failed', created_at: at, completed_at: at + 100 },
+      { id: 'task_second', status: 'done', created_at: at + 200, completed_at: at + 300 }, ...done,
+      { id: 'join', workspaceId: main, status: 'done', deps: [...done.slice(0, 6).map((t) => t.id), 'task_first', 'task_second'] }
+    ] }
+    return { runId: run, gates: [] }
+  }, project, signal)
+  const inbox = new Map([[run, [{ sequence: 1, type: 'escalation', created_at: at + 50,
+    from_handle: 'structworker_first', to_handle: `run:${run}`, payload: { taskId: 'task_first' } }]]])
+  const trees = new Map([[main, { label: 'child', path: null, jump: null }]])
+  const snapshot = { ...emptySnapshot(), ...swarmView(result, null, trees, parseMetrics(null), inbox, key, true) }
+  assert.equal(snapshot.tasks.length, 48)
+  assert.deepEqual(openInterventions(snapshot).map(({ task }) => task?.title), ['独立失败'])
+  assert.deepEqual(buildDispatchGroups(snapshot).filter((g) => g.needsAttention).map((g) => g.latest.title), ['独立失败'])
 })
 
 test('failed tasks survive the display cap behind completed tasks', async () => {

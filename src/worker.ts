@@ -17,7 +17,6 @@ import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from '
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
 import { automaticRun, historyInboxRuns, readInbox, rosterKey, swarmView, verifiedGates, watchPrHandoff } from './swarm.ts'
 import type { InboxPostSource, WorktreeView } from './swarm.ts'
-import { openInterventions } from './views/format.ts'
 
 type ProjectRow = { id: string; name: string; path: string }
 
@@ -490,24 +489,23 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         if (selected === undefined) {
           const previewTrees = new Map(checkedTrees.map(({ tree, evidence }) =>
             [tree.id, { path: null, label: '', jump: null, reviewDispatches: evidence?.reviewDispatches }]))
-          const sliceOf = (run?: RunObservation) => checkedTrees.map(({ tree, key, main, linked, readiness, evidence }) => ({
+          const slices = checkedTrees.map(({ key, main, linked, readiness }) => ({
             ...emptyEvidence(), key, main, pr: linked,
-            runScope: worktreeScope(tree.id, orchestration.members.filter((m) => m.workspace === tree.id),
-              orchestration, main ? null : evidence?.dispatch ?? null, run),
             ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined
           }) as Slice)
           const pendingRuns = new Set<string>()
-          const countOpen = (run: RunObservation | undefined, slices = sliceOf(run)) => openInterventions({
-            ...next, ...swarmView(orchestration, run?.id ?? null, previewTrees, metrics, inbox, opaque, !list.partial,
-              undefined, { repository: prRepository, slices }, run ? undefined : pendingRuns), slices
-          }).length
-          const openCount = countOpen(undefined)
+          const pendingSlices = new Set<string>()
+          swarmView(orchestration, null, previewTrees, metrics, inbox, opaque, !list.partial,
+            undefined, { repository: prRepository, slices }, pendingRuns, pendingSlices)
           const candidate = automaticRun(orchestration, gates.runs, pendingRuns)
-          const scopes = candidate && sliceOf(candidate)
-          if (candidate && inbox.has(candidate.id) && scopes && !checkedTrees.some(({ tree, evidence, readiness }, i) =>
-              scopes[i].runScope !== 'current' && (gates.byTree.get(tree.id)?.has(candidate.id) ||
-                (!facts.tasksComplete && (evidence?.circuitOpen || readiness?.status === 'ready')))) &&
-              (!pendingRuns.has(candidate.id) || countOpen(candidate, scopes) >= openCount)) visibleRun = candidate
+          if (candidate && inbox.has(candidate.id) && !checkedTrees.some(({ tree, key, main, evidence, consistent, readiness }) => {
+            const projectAlert = !facts.tasksComplete && (evidence?.circuitOpen || readiness?.status === 'ready' ||
+              readiness?.status === 'unconfirmed' || readiness?.mergeRestriction || (consistent && !evidence?.explore &&
+                (evidence?.verify === 'fail' || evidence?.verify === 'invalid' || evidence?.crossReview === 'fail')))
+            if (!projectAlert && !pendingSlices.has(key) && !gates.byTree.get(tree.id)?.has(candidate.id)) return false
+            return worktreeScope(tree.id, orchestration.members.filter((m) => m.workspace === tree.id),
+              orchestration, main ? null : evidence?.dispatch ?? null, candidate) !== 'current'
+          })) visibleRun = candidate
         }
 
         const rows = await Promise.all(checkedTrees.map(async ({
