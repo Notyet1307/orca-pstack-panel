@@ -18,7 +18,7 @@ import type { TabId, UiAction, UiState } from './graph-state.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { BoardPost, PostDetail, RosterMember, RunScope, Slice, Snapshot, SwarmTask } from './protocol.ts'
 import { swarmView } from './swarm.ts'
-import { formatCompactActiveStage, formatProgressTime } from './views/progress.ts'
+import { formatCompactActiveStage, formatPendingAuditHint, formatProgressTime } from './views/progress.ts'
 import { refreshWhileVisible } from './views/app.ts'
 import { tokenizeInline, tokenizeMessage } from './safe-text.ts'
 import {
@@ -1067,6 +1067,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     retiredExpanded: false,
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
+    progressFilter: 'all',
     boardFiltersOpen: false,
     boardHandoffMode: 'all',
     boardQuery: '',
@@ -1075,6 +1076,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     boardTaskFilter: null,
     boardKindFilter: 'all',
     inspectorMode: 'default',
+    inspectorPinned: false,
     inspectorSliceKey: null,
     inspectorDrawerOpen: false,
     drawerReturnFocus: null,
@@ -1086,10 +1088,20 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     progressMount: null,
     boardMount: null,
     membersMount: null,
+    isDrawerViewport: () => false,
     setStatus() {},
     dispatch() {},
     renderActiveTab() {},
     renderInspector() {},
+    selectProgressSlice(sliceKey: string) {
+      this.inspectorSliceKey = sliceKey
+      if (!this.isDrawerViewport()) {
+        this.inspectorMode = 'default'
+        this.inspectorPinned = false
+      }
+      this.renderInspector()
+      if (this.ui.tab === 'progress') renderProgress(this)
+    },
     inspectSliceEvidence() {},
     openInspectorDefault() {},
     closeInspectorDrawer() {},
@@ -1787,7 +1799,7 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
 
   withStubDocument(() => {
     const inspector = new StubDomNode('aside')
-    const ctx = makeStubCtx(rescuedSnapshot)
+    const ctx = makeStubCtx(rescuedSnapshot, { ui: initialUiState('board') })
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     assert.match(inspector.textContent, /前序失败/)
     assert.match(inspector.textContent, /✓ 已收尾/)
@@ -1833,6 +1845,7 @@ test('situation strip never attributes an unowned failed task to another visible
     const inspectedSlices: Array<string | null> = []
     let defaultOpened = 0
     const ctx = makeStubCtx(orphanBlockedSnapshot, {
+      ui: initialUiState('board'),
       inspectSliceEvidence(sliceKey) { inspectedSlices.push(sliceKey) },
       openInspectorDefault() { defaultOpened += 1 }
     })
@@ -3364,7 +3377,7 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
   withStubDocument(() => {
     const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
     const inspector = new StubDomNode('aside')
-    const ctx = makeStubCtx(rescueRunningSnap)
+    const ctx = makeStubCtx(rescueRunningSnap, { ui: initialUiState('board') })
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     const nodes = walk(inspector)
     assert.match(inspector.textContent, /0 \/ 1 完成 · 含 1 次接替/)
@@ -4690,7 +4703,7 @@ test('redline invariant (b) each rendered row has at most one colored status bad
   checkRows(board.contentEl, 'Board', ['post-head'])
 
   for (const slice of slices) {
-    const ctx = makeStubCtx({ ...snapshot, slices: [slice] }, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+    const ctx = makeStubCtx({ ...snapshot, slices: [slice] }, { ui: initialUiState('board'), inspectorMode: 'evidence', inspectorSliceKey: slice.key })
     const inspector = new StubDomNode('aside')
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     checkRows(inspector, `Evidence inspector for ${slice.label}`, ['inspector-slice-title-row'])
@@ -4699,7 +4712,7 @@ test('redline invariant (b) each rendered row has at most one colored status bad
     checkRows(strip, `Situation strip for ${slice.label}`, ['situation-strip'])
   }
   const dispatchInspector = new StubDomNode('aside')
-  renderCanvasInspector(makeStubCtx(snapshot), dispatchInspector as unknown as HTMLElement, null, null)
+  renderCanvasInspector(makeStubCtx(snapshot, { ui: initialUiState('board') }), dispatchInspector as unknown as HTMLElement, null, null)
   checkRows(dispatchInspector, 'Dispatch inspector', ['inspector-slice-title-row', 'inspector-task-row'])
 }))
 
@@ -4804,7 +4817,7 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
   assert.match(failedPost.textContent, /A 报错退出/)
   assert.ok(redlineNodes(failedPost).some((node) => node.dataset.palette === 'danger'), 'unrescued A must keep its failure color')
   const inspector = new StubDomNode('aside')
-  renderCanvasInspector(makeStubCtx(snapshot), inspector as unknown as HTMLElement, null, null)
+  renderCanvasInspector(makeStubCtx(snapshot, { ui: initialUiState('board') }), inspector as unknown as HTMLElement, null, null)
   const failedRow = redlineNodes(inspector).find((node) => node.dataset.taskId === 'A')
   assert.ok(failedRow, 'unrescued A must keep its own dispatch row')
   assert.match(failedRow.textContent, /受阻/)
@@ -4997,8 +5010,10 @@ test('active review and pending verification keep their proof badges', () => wit
     renderProgress(ctx)
     const compactRow = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-row-active'))
     assert.ok(compactRow, 'active slice must render as compact row by default')
-    assert.match(compactRow.textContent, /终审中 · 已等待/)
-    compactRow.click()
+    assert.match(compactRow.textContent, /终审中 R2 \(codex\) · 已等待/)
+    const expandBtn = redlineNodes(compactRow).find((node) => node.dataset.action === 'expand-active-slice')
+    assert.ok(expandBtn, 'active row must expose dedicated expand button')
+    expandBtn.click()
     const proof = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))
     assert.ok(proof)
     const badge = redlineNodes(proof).find((node) => redlineHasClass(node, 'proof-chip'))
@@ -5165,12 +5180,20 @@ test('unanswered mail is actionable across dispatch, home, progress and both ins
         const ctx = makeStubCtx(snapshot)
         renderProgress(ctx)
         assert.ok(ctx.contentEl.textContent?.includes(body))
+        const progressStrip = new StubDomNode('div')
+        renderSituationStrip(ctx, progressStrip as unknown as HTMLElement)
+        assert.equal(progressStrip.hidden, true, 'progress tab with items must hide duplicate situation strip')
         const strip = new StubDomNode('div')
-        renderSituationStrip(ctx, strip as unknown as HTMLElement)
+        renderSituationStrip(makeStubCtx(snapshot, { ui: initialUiState('board') }), strip as unknown as HTMLElement)
+        assert.equal(strip.hidden, false)
         assert.ok(strip.textContent.includes(body))
         for (const mode of mapped ? ['default', 'evidence'] as const : ['default'] as const) {
           const inspector = new StubDomNode('aside')
-          const evidenceCtx = makeStubCtx(snapshot, { inspectorMode: mode, inspectorSliceKey: mapped ? redlineSlice.key : null })
+          const evidenceCtx = makeStubCtx(snapshot, {
+            ui: initialUiState('board'),
+            inspectorMode: mode,
+            inspectorSliceKey: mapped ? redlineSlice.key : null
+          })
           renderCanvasInspector(evidenceCtx, inspector as unknown as HTMLElement, null, null)
           assert.ok(inspector.textContent.includes(body), mode)
         }
@@ -5413,7 +5436,18 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   const nodes = redlineNodes(ctx.contentEl)
   const summaryBar = nodes.find((n) => redlineHasClass(n, 'progress-summary-bar'))
   assert.ok(summaryBar, 'summary bar must render when totalCount > 0')
-  assert.equal(summaryBar.textContent, '待处理 4 · 进行中 4 · 已交卷 1')
+  const filterPills = redlineNodes(summaryBar).filter((n) => redlineHasClass(n, 'progress-filter-pill'))
+  assert.deepEqual(
+    filterPills.map((p) => [p.dataset.progressFilter, p.textContent, p.attributes['aria-pressed']]),
+    [
+      ['all', '全部10', 'true'],
+      ['pending', '待处理4', 'false'],
+      ['active', '进行中4', 'false'],
+      ['passed', '已交卷1', 'false']
+    ]
+  )
+  assert.equal(nodes.some((n) => redlineHasClass(n, 'progress-tier-count')), false,
+    'tier headers must not repeat count bubbles')
 
   assert.equal(nodes.some((n) => redlineHasClass(n, 'unlock-offer')), false, 'home must never render unlock-offer')
 
@@ -5448,12 +5482,14 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   const revRow = nodes.find((n) => n.dataset.sliceKey === activeReviewSlice.key && redlineHasClass(n, 'progress-row-active'))
   const ciWaitRow = nodes.find((n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-row-active'))
   const noTimeRow = nodes.find((n) => n.dataset.sliceKey === activeNoTimeSlice.key && redlineHasClass(n, 'progress-row-active'))
-  assert.match(implRow?.textContent ?? '', /wt-impl实现中 · 最近进展 3 分钟前/)
-  assert.match(revRow?.textContent ?? '', /wt-review终审中 · 已等待 18 分钟/)
-  assert.match(ciWaitRow?.textContent ?? '', /wt-ci-wait等待 CI · 已等待 26 分钟/)
-  assert.equal(noTimeRow?.textContent, '●wt-notime实现中')
+  assert.match(implRow?.textContent ?? '', /wt-impl实现派工实现中 \(codex\) · 提交 dddd4444 · 最近进展 3 分钟前/)
+  assert.match(revRow?.textContent ?? '', /wt-review终审中 R1 · 已等待 18 分钟/)
+  assert.match(ciWaitRow?.textContent ?? '', /wt-ci-wait等待 CI · 提交 ffff6666 · 已等待 26 分钟/)
+  assert.equal(noTimeRow?.textContent, '●wt-notime实现中 (codex)')
 
-  ciWaitRow!.click()
+  const ciWaitExpand = ciWaitRow ? redlineNodes(ciWaitRow).find((n) => n.dataset.action === 'expand-active-slice') : null
+  assert.ok(ciWaitExpand, 'active row must expose expand button')
+  ciWaitExpand.click()
   assert.equal(ctx.expandedActiveSlices.has(activeCiWaitSlice.key), true)
   const expandedCiCard = redlineNodes(ctx.contentEl).find(
     (n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-card')
@@ -5543,4 +5579,199 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   const closedProof = redlineNodes(closedCtx.contentEl).find((n) => redlineHasClass(n, 'progress-proof-bar'))?.textContent ?? ''
   assert.doesNotMatch(closedProof, /CI 就绪/)
   assert.match(closedProof, /PR 已关联/)
+}))
+
+test('issue #38 single-screen control: Master-Detail evidence sync, clickable filters, baseline indicators, PR #N, pending audit hints, and active micro-events + terminal shortcut', () => withStubDocument(() => {
+  const now = Date.now()
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })
+  const pendingBlocked = mkSlice({
+    key: 's-blocked', label: 'wt-blocked', tier: 'L3', stage: 3, head: 'aaa11111', pr: 38, runScope: 'current',
+    verify: 'pass', crossReview: 'fail', failures: 2,
+    blockingFindings: ['主从联动缺少选中态同步', '缺少窄栏抽屉焦点恢复'],
+    implicitDecisions: ['沿用单选高亮左边框', '复用外部提醒折叠态'],
+    notCovered: ['多宿主并发切换']
+  })
+  const pendingAsk = mkSlice({
+    key: 's-ask', label: 'wt-ask', tier: 'L2', stage: 1, head: 'bbb22222', runScope: 'current'
+  })
+  const activeRescue = mkSlice({
+    key: 's-active', label: 'wt-rescue', tier: 'L2', stage: 1, head: 'ccc33333', pr: 41, runScope: 'current',
+    verify: 'pending',
+    verifyChecks: [{ name: 'drive', status: 'RUNNING', exitCode: null, durationMs: null, head: 'ccc33333', startedAt: now - 4 * 60_000 }]
+  })
+  const activeImplRescue = mkSlice({
+    key: 's-impl-rescue', label: 'wt-impl-2', tier: 'L2', stage: 1, head: 'eee55555', runScope: 'current'
+  })
+  const passedPr = mkSlice({
+    key: 's-done', label: 'wt-done', tier: 'L2', stage: 5, head: 'ddd44444', pr: 39, runScope: 'current',
+    verify: 'pass', crossReview: 'pass', verifyHead: 'ddd44444', receiptHead: 'ddd44444',
+    ci: { status: 'ready', at: now - 10 * 60_000, armedAt: null }
+  })
+
+  const askPost: BoardPost = {
+    ...postFields, id: 'p-ask', sequence: 1, at: now - 6 * 60_000, type: 'question',
+    subject: '确认窄栏行为', body: '窄栏下点击行主体是否直接展开？', from: '@implementer', to: '@main',
+    member: 'm-ask', recipient: 'm-main', taskId: 't-ask', dispatchId: 'd-ask', outcome: null
+  }
+  const snapshot = redlineSnapshot({
+    at: now,
+    slices: [mainSlice, pendingBlocked, pendingAsk, activeRescue, activeImplRescue, passedPr],
+    members: [
+      { key: 'm-main', slice: 's-main', role: 'main', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: now - 30 * 60_000, jump: 'terminal' }
+    ],
+    roster: [
+      { ...redlineMember(pendingAsk, 'm-ask', 'waiting'), jump: null },
+      { ...redlineMember(activeRescue, 'm-try1', 'done'), retired: true, engine: 'antigravity', jump: null },
+      { ...redlineMember(activeRescue, 'm-try2', 'working'), engine: 'codex', jump: 'terminal' },
+      { ...redlineMember(activeImplRescue, 'm-i1', 'done'), retired: true, engine: 'antigravity', jump: null },
+      { ...redlineMember(activeImplRescue, 'm-i2', 'working'), engine: 'codex', jump: 'terminal' }
+    ],
+    tasks: [
+      redlineTask('t-ask', 'waiting', { title: '确认窄栏行为', members: ['m-ask'], at: now - 15 * 60_000 }),
+      redlineTask('t-r1', 'failed', { title: '初版实现', members: ['m-try1'], at: now - 25 * 60_000, completedAt: now - 20 * 60_000 }),
+      redlineTask('t-r2', 'running', { title: '接替实现紧凑微动态', members: ['m-try2'], at: now - 12 * 60_000 }),
+      redlineTask('t-i1', 'failed', { title: '初版样式', members: ['m-i1'], at: now - 22 * 60_000, completedAt: now - 18 * 60_000 }),
+      redlineTask('t-i2', 'running', { title: '二版样式收口', members: ['m-i2'], at: now - 8 * 60_000 })
+    ],
+    board: [askPost],
+    externalAlerts: [{ slice: 's-ext', kind: 'gate2', label: 'issue-99', reason: 'other-run' }]
+  })
+
+  assert.equal(formatPendingAuditHint({ implicitDecisions: ['a', 'b'], notCovered: ['c'] }), '含 2 项隐含决策 · 1 项未覆盖')
+  assert.equal(formatPendingAuditHint({ implicitDecisions: ['a'], notCovered: [] }), '含 1 项隐含决策')
+  assert.equal(formatPendingAuditHint({ implicitDecisions: [], notCovered: ['c'] }), '含 1 项未覆盖')
+  assert.equal(formatPendingAuditHint({ implicitDecisions: [], notCovered: [] }), null)
+
+  const focusCalls: Array<{ revision: number; key: string }> = []
+  const prevOrca = (globalThis as Record<string, unknown>).orca
+  ;(globalThis as Record<string, unknown>).orca = {
+    plugin: {
+      async request(name: string, input: { revision: number; key: string }) {
+        if (name === 'swarm.focus') {
+          focusCalls.push(input)
+          return { result: 'terminal' }
+        }
+        throw new Error(`unexpected request: ${name}`)
+      }
+    }
+  }
+  try {
+    const inspector = new StubDomNode('aside')
+    const strip = new StubDomNode('div')
+    const ctx = makeStubCtx(snapshot, {
+      renderInspector() {
+        renderSituationStrip(this, strip as unknown as HTMLElement)
+        renderCanvasInspector(this, inspector as unknown as HTMLElement, null, null)
+      },
+      renderActiveTab() {
+        renderProgress(this)
+        this.renderInspector()
+      }
+    })
+    ctx.renderActiveTab()
+
+    assert.equal(strip.hidden, true, 'progress tab with items must hide #situation-strip')
+    assert.match(inspector.textContent, /← 返回派工列表/, 'wide progress tab defaults right inspector to evidence detail')
+    assert.match(inspector.textContent, /wt-blocked/, 'wide progress tab defaults to primary pending slice')
+    assert.match(inspector.textContent, /PR #38/, 'evidence inspector displays PR #N')
+
+    const progressNodes = redlineNodes(ctx.contentEl)
+    const assertNoNestedButtons = (root: StubDomNode) => {
+      const check = (node: StubDomNode, insideButton: boolean) => {
+        const isBtn = node.tagName === 'BUTTON'
+        assert.equal(insideButton && isBtn, false, `nested <button> forbidden: ${node.className}`)
+        for (const child of node.childNodes) check(child, insideButton || isBtn)
+      }
+      check(root, false)
+    }
+    assertNoNestedButtons(ctx.contentEl as unknown as StubDomNode)
+
+    const blockedCard = progressNodes.find((n) => n.dataset.sliceKey === 's-blocked' && redlineHasClass(n, 'progress-card'))!
+    assert.ok(redlineHasClass(blockedCard, 'is-selected'), 'primary pending card highlighted .is-selected')
+    assert.match(blockedCard.textContent, /PR #38/)
+    assert.match(blockedCard.textContent, /（共 2 项阻塞）/)
+    assert.match(blockedCard.textContent, /含 2 项隐含决策 · 1 项未覆盖/)
+    const blockedProof = redlineNodes(blockedCard).find((n) => redlineHasClass(n, 'progress-proof-bar'))!
+    assert.match(blockedProof.textContent, /PR #38/)
+
+    const askCard = progressNodes.find((n) => n.dataset.sliceKey === 's-ask' && redlineHasClass(n, 'progress-card'))!
+    assert.doesNotMatch(askCard.textContent, /PR #/, 'slices without PR must not render PR placeholder')
+    assert.ok(redlineNodes(askCard).some((n) => redlineHasClass(n, 'progress-summary') && redlineHasClass(n, 'is-quote')),
+      'unanswered question summary must carry quote left border class')
+
+    const activeRow = progressNodes.find((n) => n.dataset.sliceKey === 's-active' && redlineHasClass(n, 'progress-row-active'))!
+    assert.match(activeRow.textContent, /wt-rescue/)
+    assert.match(activeRow.textContent, /接替实现紧凑微动态/)
+    assert.match(activeRow.textContent, /验证中 \(codex · 第2次\) · PR #41 · 运行中 drive · 已等待 4 分钟/)
+
+    const activeImplRow = progressNodes.find((n) => n.dataset.sliceKey === 's-impl-rescue' && redlineHasClass(n, 'progress-row-active'))!
+    assert.match(activeImplRow.textContent, /wt-impl-2/)
+    assert.match(activeImplRow.textContent, /二版样式收口/)
+    assert.match(activeImplRow.textContent, /实现中 \(codex · 第2次\)/)
+    assert.equal(formatSliceStageSummary(activeImplRescue, snapshot), '实现 / 修复')
+
+    const jumpBtn = redlineNodes(activeRow).find((n) => n.dataset.action === 'progress-row-jump')!
+    assert.equal(jumpBtn.textContent, '>_')
+    jumpBtn.click()
+    assert.deepEqual(focusCalls, [{ revision: snapshot.revision, key: 'm-try2' }])
+    assert.equal(ctx.expandedActiveSlices.has('s-active'), false, 'clicking >_ terminal shortcut must not expand row')
+
+    const activeMain = redlineNodes(activeRow).find((n) => n.dataset.action === 'select-progress-slice')!
+    activeMain.click()
+    assert.equal(ctx.inspectorSliceKey, 's-active')
+    assert.match(inspector.textContent, /wt-rescue/)
+    assert.match(inspector.textContent, /PR #41/)
+    assert.ok(
+      redlineHasClass(
+        redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 's-active' && redlineHasClass(n, 'progress-row-active'))!,
+        'is-selected'
+      ),
+      'clicking active row highlights .is-selected and syncs right evidence'
+    )
+
+    const passedRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 's-done' && redlineHasClass(n, 'progress-row-passed'))!
+    assert.match(passedRow.textContent, /PR #39/)
+    redlineNodes(passedRow).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+    assert.match(inspector.textContent, /wt-done/)
+    assert.match(inspector.textContent, /PR #39/)
+
+    const backBtn = redlineNodes(inspector).find((n) => n.dataset.action === 'inspector-back')!
+    backBtn.click()
+    assert.equal(ctx.inspectorPinned, true)
+    assert.match(inspector.textContent, /本次派工/)
+    assert.match(inspector.textContent, /1 次前序尝试/)
+
+    const summaryBar = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'progress-summary-bar'))!
+    assert.match(summaryBar.textContent, /main 主控在线/)
+    const extBtn = redlineNodes(summaryBar).find((n) => n.dataset.action === 'toggle-external-alerts')!
+    assert.equal(extBtn.textContent, '! 外部提醒 1')
+    extBtn.click()
+    assert.match(ctx.contentEl.textContent ?? '', /issue-99 · CI 已就绪，待 Gate 2 放行（不属于本运行）/)
+
+    const passedFilter = redlineNodes(ctx.contentEl).find((n) => n.dataset.progressFilter === 'passed')!
+    passedFilter.click()
+    assert.equal(ctx.progressFilter, 'passed')
+    assert.equal(redlineNodes(ctx.contentEl).some((n) => n.dataset.tier === 'pending'), false)
+    assert.equal(redlineNodes(ctx.contentEl).some((n) => n.dataset.tier === 'passed'), true)
+
+    const emptyPassedSnap = { ...snapshot, slices: [mainSlice, pendingBlocked] }
+    ctx.snapshot = emptyPassedSnap
+    renderProgress(ctx)
+    assert.match(ctx.contentEl.textContent ?? '', /当前筛选下暂无已交卷项/)
+    const resetBtn = redlineNodes(ctx.contentEl).find((n) => n.dataset.action === 'reset-progress-filter')!
+    resetBtn.click()
+    assert.equal(ctx.progressFilter, 'all')
+
+    const emptyStrip = new StubDomNode('div')
+    renderSituationStrip(makeStubCtx({ ...snapshot, slices: [mainSlice], board: [], tasks: [] }), emptyStrip as unknown as HTMLElement)
+    assert.equal(emptyStrip.hidden, false, 'progress tab with totalCount === 0 keeps #situation-strip visible')
+
+    const narrowInspector = new StubDomNode('aside')
+    const narrowCtx = makeStubCtx(snapshot, { isDrawerViewport: () => true })
+    renderCanvasInspector(narrowCtx, narrowInspector as unknown as HTMLElement, null, null)
+    assert.match(narrowInspector.textContent, /本次派工/, 'narrow closed drawer must not auto-render evidence/unlock')
+  } finally {
+    if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
+    else (globalThis as Record<string, unknown>).orca = prevOrca
+  }
 }))

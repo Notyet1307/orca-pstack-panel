@@ -16,10 +16,11 @@ const load = async (scenario, canvas = false) => {
 const text = (selector) => page.evaluate((selector) => document.querySelector(selector)?.textContent ?? '', selector)
 
 await load('quota')
-await page.click('[data-action="strip-inspect-evidence"]')
+assert(await page.evaluate(() => document.querySelector('#situation-strip')?.hidden === true), 'narrow progress with items hides duplicate situation strip')
+await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
 await page.waitForSelector('.inspector-evidence-card')
 const evidence = await text('.inspector-evidence-card')
-assert(evidence.includes('面板验证 · 退出码 0 · 耗时 42 ms') &&
+assert(evidence.includes('面板验证 · 退出码 0 · 耗时 42 ms') && evidence.includes('PR #38') &&
   evidence.includes('先复核工作树归属与当前 HEAD。') && evidence.includes('只打开当前项目报告'), 'sidebar evidence excerpts')
 await page.click('.inspector-evidence-actions button:text-is("打开终审报告")')
 assert(await page.evaluate(() => window.proof.reports === 1), 'report opened using slice key and revision')
@@ -54,8 +55,8 @@ for (const [scenario, verifyStatus, expected] of applicabilityCases) {
     })
     assert(ledger.tier === 'pending' && ledger.section === 'pending' && ledger.tone === 'warn' && ledger.text.includes('ENV_BLOCKED') &&
       !ledger.text.includes('已验审') && !ledger.text.includes('验审已通过'), 'pre-PR delivery gap needs attention and warns')
-    await page.click('.progress-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
-  } else await page.click('[data-action="strip-inspect-evidence"]')
+  }
+  await page.click('.progress-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
   await page.waitForSelector('.inspector-evidence-card')
   const card = await text('.inspector-evidence-card')
   assert(card.includes('doctor · PASS') && card.includes('drive · ' + verifyStatus) &&
@@ -94,7 +95,7 @@ for (const [scenario, gap, extra] of checkGapCases) {
 }
 
 await load('long')
-await page.click('[data-action="strip-inspect-evidence"]')
+await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
 await page.waitForSelector('[data-action="inspector-back"]')
 await page.click('[data-action="inspector-back"]')
 await page.waitForSelector('.inspector-task-row[data-task-id="task-1"]')
@@ -121,7 +122,7 @@ assert((await text('.post-detail-dialog')).includes('仅载入已缓存片段'),
 
 const scenarios = new Map([
   ['empty', '未聚焦本机 Git 项目'], ['non-pstack', '当前项目未启用 pstack'],
-  ['tree-only', '暂无派工'], ['active', '正在推进'], ['local', '本次派工'],
+  ['tree-only', '暂无派工'], ['active', '实现中'], ['local', '本次派工'],
   ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '终审未通过'],
   ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '本次派工'],
   ['old-head', '旧 HEAD'], ['shared', '本次派工'], ['external', '其他工作树'],
@@ -132,6 +133,10 @@ for (const [scenario, expected] of scenarios) {
   await load(scenario)
   const body = await text('body')
   assert(body.includes(expected), scenario + ' missing ' + expected)
+  if (scenario === 'tree-only') {
+    assert(await page.evaluate(() => document.querySelector('#situation-strip')?.hidden === false),
+      'tree-only empty ledger must keep #situation-strip visible')
+  }
   if (scenario === 'ci-unconfirmed') {
     const proof = await text('.progress-card[data-slice-key="slice-ci-old"] .progress-proof-bar')
     assert(proof.includes('CI 曾就绪，待核实') && !proof.includes('✓ 已验审') && !proof.includes('CI 就绪'),
@@ -143,7 +148,7 @@ for (const [scenario, expected] of scenarios) {
       'ci-unconfirmed evidence details must downgrade stale ready state: ' + card)
   }
   if (scenario === 'unknown-quota') {
-    await page.click('[data-action="strip-inspect-evidence"]')
+    await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
     assert(await page.evaluate(() => document.querySelector('.unlock-offer')?.disabled === true &&
       document.querySelector('.inspector-evidence-card').textContent.includes('缺：阻塞项摘要')), 'unknown quota blocks unlock')

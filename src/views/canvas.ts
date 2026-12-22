@@ -11,6 +11,7 @@ import {
   formatDecision,
   formatDispatchHeaderCounter,
   formatEngineModel,
+  formatSlicePr,
   formatSliceStageSummary,
   formatUnlockQuota,
   headerStatus,
@@ -20,12 +21,13 @@ import {
   isSliceCircuitOpen,
   nextStepSuggestion,
   pickPrimarySituation,
-  preferNonMainSlice,
   reconcileKeyedChildren,
   renderReviewExcerpts,
   renderStatusBadge,
   renderVerifySummary,
+  resolveEffectiveInspectorMode,
   resolveEffectiveTaskState,
+  resolveFocusedSlice,
   resolveReviewBadgePalette,
   resolveReviewDescPalette,
   resolveSituationTargetSlice,
@@ -38,6 +40,7 @@ import {
   visibleSlices
 } from './format.ts'
 import type { DispatchGroup, StatusBadgeOptions } from './format.ts'
+import { buildProgressLedger } from './progress.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
@@ -128,23 +131,8 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
   return parts.join(' · ')
 }
 
-function resolveFocusedSlice(ctx: SwarmViewContext): Slice | null {
-  const slices = visibleSlices(ctx.snapshot)
-  if (!slices.length) return null
-  if (ctx.inspectorSliceKey) {
-    const picked = slices.find((s) => s.key === ctx.inspectorSliceKey)
-    if (picked) return picked
-  }
-  const hasChildSlice = slices.some((s) => !isReadOnlyMainSlice(s))
-  const situation = pickPrimarySituation(ctx.snapshot)
-  if (
-    situation.slice &&
-    slices.some((s) => s.key === situation.slice!.key) &&
-    (!hasChildSlice || !isReadOnlyMainSlice(situation.slice))
-  ) {
-    return situation.slice
-  }
-  return preferNonMainSlice(slices)
+function focusedSlice(ctx: SwarmViewContext): Slice | null {
+  return resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
@@ -212,6 +200,7 @@ function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLEle
   select.addEventListener('change', () => {
     ctx.inspectorSliceKey = select.value
     ctx.renderInspector()
+    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
   })
   return select
 }
@@ -219,7 +208,7 @@ function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLEle
 function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
   host.replaceChildren()
   const situation = pickPrimarySituation(ctx.snapshot)
-  const slice = resolveFocusedSlice(ctx)
+  const slice = focusedSlice(ctx)
 
   const head = element('div', undefined, 'inspector-section-head')
   head.append(element('h2', '焦点工作树', 'inspector-heading'))
@@ -247,6 +236,10 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     )
     if (slice.tier) {
       titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
+    }
+    const prLabel = formatSlicePr(slice)
+    if (prLabel) {
+      titleRow.append(element('span', prLabel, 'pr-tag mono'))
     }
     const stagePill = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette })
     titleRow.append(stagePill)
@@ -298,7 +291,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     inspectBtn.addEventListener('click', () => {
       ctx.inspectorSliceKey = slice.key
       ctx.inspectorMode = 'evidence'
+      ctx.inspectorPinned = true
       ctx.renderInspector()
+      if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
     })
     actions.append(inspectBtn)
     card.append(actions)
@@ -505,10 +500,11 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
 }
 
 function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
-  const slice = resolveFocusedSlice(ctx)
+  const slice = focusedSlice(ctx)
   if (!slice) {
     ctx.inspectorSliceKey = null
     ctx.inspectorMode = 'default'
+    ctx.inspectorPinned = false
     updateDefaultInspector(ctx, inspectorEl, state)
     return
   }
@@ -535,10 +531,12 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
   const decisionTotal = Math.max(slice.decisions, decisionRows.length)
   const nextStep = nextStepSuggestion(slice, ctx.snapshot)
+  const prLabel = formatSlicePr(slice)
   const nextSig = JSON.stringify({
     key: slice.key,
     label: slice.label,
     head: slice.head,
+    pr: slice.pr ?? null,
     tier: slice.tier,
     stage: slice.stage,
     stagePalette,
@@ -612,7 +610,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   backBtn.dataset.action = 'inspector-back'
   backBtn.addEventListener('click', () => {
     ctx.inspectorMode = 'default'
+    ctx.inspectorPinned = !ctx.isDrawerViewport() && ctx.ui.tab === 'progress'
     ctx.renderInspector()
+    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
   })
   const topRight = element('div', undefined, 'inspector-topbar-right')
   topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx))
@@ -634,6 +634,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
+  if (prLabel) {
+    titleRow.append(element('span', prLabel, 'pr-tag mono'))
+  }
   const stageBadge = renderStatusBadge({ label: stageSummary, palette: stagePalette })
   titleRow.append(stageBadge)
   card.append(titleRow)
@@ -641,6 +644,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const dl = element('dl', undefined, 'inspector-dl')
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
+    if (prLabel) {
+      dd.append(document.createTextNode(' · '), element('span', prLabel, 'mono'))
+    }
   })
 
   if (!readOnly && vTone && rTone && rPalette) {
@@ -772,7 +778,7 @@ export function renderCanvasInspector(
   if (backdropEl) backdropEl.hidden = !ctx.inspectorDrawerOpen
 
   const state = getInspectorState(inspectorEl)
-  if (ctx.inspectorMode === 'evidence') {
+  if (resolveEffectiveInspectorMode(ctx) === 'evidence') {
     renderEvidenceInspector(ctx, inspectorEl, state)
   } else {
     updateDefaultInspector(ctx, inspectorEl, state)
@@ -793,6 +799,10 @@ const stripStates = new WeakMap<HTMLElement, StripState>()
 export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement | null) {
   if (!stripEl) return
   if (ctx.snapshot.availability !== 'ready') {
+    stripEl.hidden = true
+    return
+  }
+  if (ctx.ui.tab === 'progress' && buildProgressLedger(ctx.snapshot).totalCount > 0) {
     stripEl.hidden = true
     return
   }

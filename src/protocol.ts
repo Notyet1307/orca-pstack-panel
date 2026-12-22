@@ -69,6 +69,7 @@ export type Slice = EvidenceSummary & {
   label: string
   main: boolean
   head: string | null
+  pr?: number | null
   tier: Tier | null
   stage: number | null
   ci?: { status: 'waiting' | 'unconfirmed' | 'restricted' | 'ready' | 'closed'; at: number | null; armedAt: number | null }

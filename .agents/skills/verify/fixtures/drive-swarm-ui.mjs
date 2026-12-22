@@ -54,6 +54,7 @@ async function assertCleanLayout(label) {
       xssFired: Boolean(window.__xss),
       injectedImg: document.querySelectorAll('main img').length,
       injectedScript: document.querySelectorAll('main script').length,
+      nestedButtons: document.querySelectorAll('button button').length,
       multiColoredRows: [
         '.progress-summary-bar',
         '.progress-title-row',
@@ -84,6 +85,7 @@ async function assertCleanLayout(label) {
   assert(!metrics.overflowX, `${label}: horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} (tabs ${metrics.tabsScrollWidth}/${metrics.tabsClientWidth})`)
   assert(!metrics.xssFired, `${label}: XSS fired`)
   assert(metrics.injectedImg === 0 && metrics.injectedScript === 0, `${label}: raw HTML injected`)
+  assert(metrics.nestedButtons === 0, `${label}: illegal nested <button> detected (${metrics.nestedButtons})`)
   assert(metrics.multiColoredRows.length === 0, `${label}: single colored pill per row violated: ${JSON.stringify(metrics.multiColoredRows)}`)
   assert(metrics.fontSizes.length <= 6 && metrics.fontSizes.every((s) => s >= 11),
     `${label}: font size audit failed (${JSON.stringify(metrics.fontSizes)})`)
@@ -477,7 +479,7 @@ for (const theme of ['light', 'dark']) {
   await navigate(`${URL}canvas?theme=${theme}`)
   const scale1440 = await setViewport(1440, 860)
   await page.waitForSelector('.progress-card')
-  await page.waitForSelector('.inspector-task-row')
+  await page.waitForSelector('.inspector-evidence-card')
 
   const wideAudit = await page.evaluate(() => {
     const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
@@ -493,16 +495,11 @@ for (const theme of ['light', 'dark']) {
     const inspDisplay = inspEl ? getComputedStyle(inspEl).display : 'none'
     const stripEl = document.querySelector('#situation-strip')
     const stripDisplay = stripEl ? getComputedStyle(stripEl).display : 'none'
-    const dispatchRows = [...document.querySelectorAll('.inspector-task-row')].map((row) => {
-      const badge = row.querySelector('.sb-badge')
-      return {
-        taskId: row.getAttribute('data-task-id') ?? '',
-        sub: row.querySelector('.inspector-task-sub')?.textContent?.trim() ?? '',
-        badgeText: badge?.textContent?.trim() ?? '',
-        palette: badge?.getAttribute('data-palette') ?? ''
-      }
-    })
-    const inspectorCount = document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? ''
+    const filterPills = [...document.querySelectorAll('.progress-filter-pill')].map((el) => ({
+      key: el.getAttribute('data-progress-filter') ?? '',
+      text: el.textContent?.trim() ?? '',
+      pressed: el.getAttribute('aria-pressed') ?? ''
+    }))
     const shellText = [
       document.querySelector('.brand-name')?.textContent ?? '',
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
@@ -521,17 +518,21 @@ for (const theme of ['light', 'dark']) {
       progressGroups,
       countProgress: document.querySelector('#count-progress')?.textContent?.trim() ?? '',
       hasBrandBee: Boolean(document.querySelector('#brand-bee, .bee-avatar, .graph-svg')),
-      summaryBarText: document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? '',
+      filterPills,
+      mainIndicatorText: document.querySelector('.progress-main-indicator')?.textContent?.trim() ?? '',
+      tierCountBubbles: document.querySelectorAll('.progress-tier-count').length,
       pendingCards: document.querySelectorAll('.progress-tier-pending .progress-card').length,
+      pendingCardSelected: document.querySelector('.progress-card[data-slice-key="slice"]')?.classList.contains('is-selected') ?? false,
+      pendingCardText: document.querySelector('.progress-card[data-slice-key="slice"]')?.textContent ?? '',
       passedRows: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
       passedRowText: document.querySelector('.progress-row-passed')?.textContent ?? '',
       proofBarText: document.querySelector('.progress-proof-bar')?.textContent ?? '',
+      evidenceTitle: document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() ?? '',
+      evidenceText: document.querySelector('.inspector-evidence-card')?.textContent ?? '',
       mainWidth: Math.round(mainRect?.width ?? 0),
       inspectorWidth: Math.round(inspRect?.width ?? 0),
       inspDisplay,
       stripDisplay,
-      inspectorCount,
-      dispatchRows,
       badEnglish
     }
   })
@@ -547,25 +548,76 @@ for (const theme of ['light', 'dark']) {
     `canvas tab sliding glass lens failed (${theme}): ${JSON.stringify(wideAudit)}`)
   assert(wideAudit.progressGroups >= 1, `expected .progress-card-actions.glass-btn-group (${theme})`)
   assert(!wideAudit.hasBrandBee, `bees or graph-svg must not appear in DOM (${theme})`)
-  assert(wideAudit.countProgress === '2' && wideAudit.summaryBarText === '待处理 1 · 进行中 0 · 已交卷 1' &&
-    wideAudit.pendingCards === 1 && wideAudit.passedRows === 1 &&
-    wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('已验审 90a43bc1') &&
-    wideAudit.proofBarText.includes('面板验证'),
-    `canvas Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`)
+  assert(
+    wideAudit.countProgress === '2' &&
+      JSON.stringify(wideAudit.filterPills) === JSON.stringify([
+        { key: 'all', text: '全部2', pressed: 'true' },
+        { key: 'pending', text: '待处理1', pressed: 'false' },
+        { key: 'active', text: '进行中0', pressed: 'false' },
+        { key: 'passed', text: '已交卷1', pressed: 'false' }
+      ]) &&
+      wideAudit.mainIndicatorText === 'main 主控在线' &&
+      wideAudit.tierCountBubbles === 0 &&
+      wideAudit.pendingCards === 1 && wideAudit.pendingCardSelected &&
+      wideAudit.pendingCardText.includes('PR #38') && wideAudit.pendingCardText.includes('（共 2 项阻塞）') &&
+      wideAudit.passedRows === 1 &&
+      wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('PR #37') &&
+      wideAudit.passedRowText.includes('已验审 90a43bc1') &&
+      wideAudit.proofBarText.includes('面板验证') && wideAudit.proofBarText.includes('PR #38') &&
+      wideAudit.evidenceTitle === '演示工作树' && wideAudit.evidenceText.includes('PR #38'),
+    `canvas Master-Detail Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`
+  )
   assert(wideAudit.inspDisplay !== 'none' && Math.abs(wideAudit.inspectorWidth - 360) <= 2,
     `1440px inspector must be 360px visible, got ${wideAudit.inspectorWidth}px (${wideAudit.inspDisplay})`)
   assert(wideAudit.mainWidth >= 640, `1440px main column must be >= 640px, got ${wideAudit.mainWidth}px`)
   assert(wideAudit.stripDisplay === 'none', `1440px situation strip must be hidden`)
   assert(wideAudit.badEnglish.length === 0, `canvas shell English leak (${theme}): ${wideAudit.badEnglish.join(', ')}`)
+
+  await page.click('.progress-row-passed[data-slice-key="slice-a"] [data-action="select-progress-slice"]', { label: 'select passed row in Master-Detail' })
+  const syncPassedAudit = await page.evaluate(() => ({
+    passedSelected: document.querySelector('.progress-row-passed[data-slice-key="slice-a"]')?.classList.contains('is-selected') ?? false,
+    pendingSelected: document.querySelector('.progress-card[data-slice-key="slice"]')?.classList.contains('is-selected') ?? false,
+    evidenceTitle: document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() ?? '',
+    evidenceText: document.querySelector('.inspector-evidence-card')?.textContent ?? ''
+  }))
   assert(
-    wideAudit.inspectorCount === '2 / 3 完成 · 1 需处理' &&
-      wideAudit.dispatchRows.length === 3 &&
-      wideAudit.dispatchRows[0]?.palette === 'pass' &&
-      wideAudit.dispatchRows[0]?.sub.includes('执行：已交卷') &&
-      wideAudit.dispatchRows[1]?.palette === 'pass' &&
-      wideAudit.dispatchRows[2]?.palette === 'circuit' &&
-      wideAudit.dispatchRows[2]?.badgeText === '熔断 3/3',
-    `inspector dispatch groups audit failed (${theme}): ${JSON.stringify({ count: wideAudit.inspectorCount, rows: wideAudit.dispatchRows })}`
+    syncPassedAudit.passedSelected && !syncPassedAudit.pendingSelected &&
+      syncPassedAudit.evidenceTitle === 'issue-1a' && syncPassedAudit.evidenceText.includes('PR #37'),
+    `Master-Detail click sync to passed row failed (${theme}): ${JSON.stringify(syncPassedAudit)}`
+  )
+
+  await page.click('.progress-card[data-slice-key="slice"] [data-action="select-progress-slice"]', { label: 'select pending card back in Master-Detail' })
+  assert(
+    await page.evaluate(() =>
+      document.querySelector('.progress-card[data-slice-key="slice"]')?.classList.contains('is-selected') === true &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
+    ),
+    `Master-Detail click sync back to pending card failed (${theme})`
+  )
+
+  await page.click('[data-action="inspector-back"]', { label: 'switch wide progress inspector back to dispatch list' })
+  await page.waitForSelector('.inspector-task-row')
+  const dispatchAudit = await page.evaluate(() => ({
+    inspectorCount: document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? '',
+    dispatchRows: [...document.querySelectorAll('.inspector-task-row')].map((row) => {
+      const badge = row.querySelector('.sb-badge')
+      return {
+        taskId: row.getAttribute('data-task-id') ?? '',
+        sub: row.querySelector('.inspector-task-sub')?.textContent?.trim() ?? '',
+        badgeText: badge?.textContent?.trim() ?? '',
+        palette: badge?.getAttribute('data-palette') ?? ''
+      }
+    })
+  }))
+  assert(
+    dispatchAudit.inspectorCount === '2 / 3 完成 · 1 需处理' &&
+      dispatchAudit.dispatchRows.length === 3 &&
+      dispatchAudit.dispatchRows[0]?.palette === 'pass' &&
+      dispatchAudit.dispatchRows[0]?.sub.includes('执行：已交卷') &&
+      dispatchAudit.dispatchRows[1]?.palette === 'pass' &&
+      dispatchAudit.dispatchRows[2]?.palette === 'circuit' &&
+      dispatchAudit.dispatchRows[2]?.badgeText === '熔断 3/3',
+    `inspector dispatch groups audit failed (${theme}): ${JSON.stringify(dispatchAudit)}`
   )
   if (theme === 'light') {
     const rescueAudit = await page.evaluate(() => {
@@ -621,6 +673,8 @@ for (const theme of ['light', 'dark']) {
       `2-attempt rescue inspector audit failed: ${JSON.stringify(rescueAudit)}`
     )
   }
+  await page.click('.progress-card[data-slice-key="slice"] [data-action="select-progress-slice"]', { label: 'restore Master-Detail evidence view before progress screenshot' })
+  await page.waitForSelector('.inspector-evidence-card')
   await page.click('.progress-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
   const chainAudit = await page.evaluate(() => ({
@@ -654,12 +708,13 @@ for (const theme of ['light', 'dark']) {
       `Progress non-truncated post detail check failed: ${JSON.stringify(nonTruncDetailCheck)}`
     )
   }
-  await page.click('.progress-row-passed', { label: 'expand calm passed row' })
+  await page.click('.progress-row-passed[data-slice-key="slice-a"] [data-action="expand-passed-slice"]', { label: 'expand calm passed row' })
   const expandedPassedCheck = await page.evaluate(() => ({
     expanded: Boolean(document.querySelector('.progress-tier-passed .progress-card[data-slice-key="slice-a"]')),
-    hasGreenChip: Boolean(document.querySelector('.progress-tier-passed .proof-chip.is-pass')?.textContent?.includes('已验审:90a43bc1'))
+    hasGreenChip: Boolean(document.querySelector('.progress-tier-passed .proof-chip.is-pass')?.textContent?.includes('已验审:90a43bc1')),
+    hasPrTag: Boolean(document.querySelector('.progress-tier-passed .progress-card[data-slice-key="slice-a"]')?.textContent?.includes('PR #37'))
   }))
-  assert(expandedPassedCheck.expanded && expandedPassedCheck.hasGreenChip,
+  assert(expandedPassedCheck.expanded && expandedPassedCheck.hasGreenChip && expandedPassedCheck.hasPrTag,
     `passed row expand check failed (${theme}): ${JSON.stringify(expandedPassedCheck)}`)
   await assertTabCountContrast(`canvas-progress-1440-${theme}`)
   await assertFourColorDashedPaletteAudit(`canvas-1440-${theme}`)
@@ -1248,7 +1303,6 @@ for (const theme of ['light', 'dark']) {
 
   await navigate(`${URL}?theme=${theme}`)
   const narrowScale = await setViewport(280, 760)
-  await page.waitForSelector('.situation-strip')
   await page.waitForSelector('.progress-card')
   await assertCleanLayout(`sidebar-progress-280-${theme}`)
 
@@ -1269,13 +1323,13 @@ for (const theme of ['light', 'dark']) {
     const shellText = [
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
       document.querySelector('#live-pill')?.textContent ?? '',
-      document.querySelector('.swarm-tabs')?.textContent ?? '',
-      document.querySelector('.strip-btn')?.textContent ?? ''
+      document.querySelector('.swarm-tabs')?.textContent ?? ''
     ].join(' ')
     const allow = new Set(['Gate', 'HEAD', 'PR', 'CI', 'L1', 'L2', 'L3', 'SVG', 'Pstack', 'Swarm'])
     const badEnglish = [...shellText.matchAll(/\b[A-Za-z]{3,}\b/g)].map((m) => m[0]).filter((w) => !allow.has(w))
     return {
       tabs,
+      stripHidden: stripEl?.hidden === true,
       stripDisplay,
       inspDisplay,
       hasOpenCanvas: Boolean(openCanvasBtn && !openCanvasBtn.disabled),
@@ -1294,8 +1348,8 @@ for (const theme of ['light', 'dark']) {
     ]),
     `sidebar 3-tab structure mismatch (${theme}): ${JSON.stringify(sidebarAudit.tabs)}`
   )
-  assert(sidebarAudit.stripDisplay !== 'none' && sidebarAudit.inspDisplay === 'none',
-    `280px sidebar must show situation strip and collapse inspector into drawer (${theme}): ${JSON.stringify(sidebarAudit)}`)
+  assert(sidebarAudit.stripHidden && sidebarAudit.stripDisplay === 'none' && sidebarAudit.inspDisplay === 'none',
+    `280px sidebar progress tab with items must hide duplicate situation strip and keep inspector collapsed (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.hasOpenCanvas && sidebarAudit.hasHeaderActionGroup,
     `sidebar must expose enabled #open-canvas inside .header-action-group.glass-btn-group (${theme})`)
   assert(!sidebarAudit.unlockVisibleOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
@@ -1391,7 +1445,7 @@ for (const theme of ['light', 'dark']) {
   await assertCleanLayout(`sidebar-w1024-${theme}`)
 
   await setViewport(280, 760)
-  await page.click('[data-action="strip-inspect-evidence"]', { label: 'open 280px sidebar evidence drawer' })
+  await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'open 280px sidebar evidence drawer from pending card' })
   await page.waitForSelector('.inspector-evidence-card')
   const sidebarDrawerAudit = await page.evaluate(() => {
     const insp = document.querySelector('#inspector')
@@ -1433,7 +1487,7 @@ for (const theme of ['light', 'dark']) {
   await page.press('body', 'Escape')
   const sidebarEscAudit = await page.evaluate(() => ({
     openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') ?? false,
-    focusRestored: document.activeElement === document.querySelector('[data-action="strip-inspect-evidence"]')
+    focusRestored: document.activeElement === document.querySelector('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
   }))
   assert(!sidebarEscAudit.openClass && sidebarEscAudit.focusRestored,
     `280px sidebar drawer Esc close & focus restore failed (${theme}): ${JSON.stringify(sidebarEscAudit)}`)
@@ -1480,6 +1534,13 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('#tab-board', { label: 'open 280px sidebar Board tab' })
   await page.waitForSelector('.board-post')
+  assert(
+    await page.evaluate(() => {
+      const strip = document.querySelector('#situation-strip')
+      return Boolean(strip && !strip.hidden && getComputedStyle(strip).display !== 'none')
+    }),
+    `280px sidebar board tab must display #situation-strip (${theme})`
+  )
   const sidebarBoardCheck = await page.evaluate(() => ({
     keyPostCount: document.querySelectorAll('.board-post').length,
     hasTruncatedTag: [...document.querySelectorAll('.board-post button')]
@@ -1556,20 +1617,31 @@ async function assertSummaryBarContrast(label) {
   const sample = await page.evaluate(() => {
     const bar = document.querySelector('.progress-summary-bar')
     if (!bar) return null
-    const bg = getComputedStyle(bar).backgroundColor
-    const items = [...bar.querySelectorAll('.progress-summary-label, .progress-summary-num')].map((el) => ({
-      cls: el.className,
-      text: el.textContent?.trim() ?? '',
-      fg: getComputedStyle(el).color
-    }))
-    return { bg, items }
+    const barBg = getComputedStyle(bar).backgroundColor
+    const items = []
+    for (const pill of bar.querySelectorAll('.progress-filter-pill')) {
+      const pressed = pill.getAttribute('aria-pressed') === 'true'
+      const bg = pressed ? getComputedStyle(pill).backgroundColor : barBg
+      for (const el of pill.querySelectorAll('.progress-summary-label, .progress-summary-num')) {
+        items.push({ cls: el.className, text: el.textContent?.trim() ?? '', fg: getComputedStyle(el).color, bg })
+      }
+    }
+    const mainLabel = bar.querySelector('.progress-main-indicator .progress-main-label')
+    if (mainLabel) {
+      items.push({ cls: 'progress-main-label', text: mainLabel.textContent?.trim() ?? '', fg: getComputedStyle(mainLabel).color, bg: barBg })
+    }
+    const extBtn = bar.querySelector('.progress-external-btn')
+    if (extBtn) {
+      items.push({ cls: 'progress-external-btn', text: extBtn.textContent?.trim() ?? '', fg: getComputedStyle(extBtn).color, bg: getComputedStyle(extBtn).backgroundColor })
+    }
+    return { items }
   })
-  assert(sample && sample.items.length >= 6, `${label}: expected .progress-summary-bar stats`)
-  const bgRgb = await resolveColorRgba(sample.bg, `${label} .progress-summary-bar bg`)
+  assert(sample && sample.items.length >= 8, `${label}: expected .progress-summary-bar filter pills and indicators`)
   for (const item of sample.items) {
+    const bgRgb = await resolveColorRgba(item.bg, `${label} ${item.cls} (${item.text}) bg`)
     const fgRgb = await resolveColorRgba(item.fg, `${label} ${item.cls} (${item.text}) fg`)
     const ratio = contrastRatio(fgRgb, bgRgb)
-    assert(ratio >= 4.5, `${label}: ${item.cls} (${item.text}) contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${sample.bg})`)
+    assert(ratio >= 4.5, `${label}: ${item.cls} (${item.text}) contrast ${ratio.toFixed(2)} < 4.5 (${item.fg} on ${item.bg})`)
   }
 }
 
@@ -1579,16 +1651,18 @@ await page.waitForSelector('.progress-tier-pending .progress-card')
 const openQuestionAudit = await page.evaluate(() => ({
   pillText: document.querySelector('#live-pill')?.textContent?.trim() ?? '',
   pillTone: document.querySelector('#live-pill')?.getAttribute('data-tone') ?? '',
-  stripText: document.querySelector('#situation-strip')?.textContent ?? '',
-  summaryBar: document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? '',
+  stripHidden: document.querySelector('#situation-strip')?.hidden === true,
+  filterPills: [...document.querySelectorAll('.progress-filter-pill')].map((el) => el.textContent?.trim() ?? ''),
   cardText: document.querySelector('.progress-tier-pending .progress-card')?.textContent ?? '',
+  hasQuoteSummary: Boolean(document.querySelector('.progress-tier-pending .progress-summary.is-quote')),
   jumpLabel: document.querySelector('.progress-tier-pending [data-action="open-intervention-board"]')?.textContent?.trim() ?? ''
 }))
 assert(
   openQuestionAudit.pillText === '待回复' && openQuestionAudit.pillTone === 'warn' &&
-    !openQuestionAudit.stripText.includes('无待处理') && !openQuestionAudit.stripText.includes('空闲') &&
-    openQuestionAudit.summaryBar === '待处理 1 · 进行中 0 · 已交卷 0' &&
+    openQuestionAudit.stripHidden &&
+    JSON.stringify(openQuestionAudit.filterPills) === JSON.stringify(['全部1', '待处理1', '进行中0', '已交卷0']) &&
     openQuestionAudit.cardText.includes('请确认旧版回调字段是否继续保留？') &&
+    openQuestionAudit.hasQuoteSummary &&
     openQuestionAudit.jumpLabel === '查看提问',
   `open-question triage check failed: ${JSON.stringify(openQuestionAudit)}`
 )
@@ -1596,11 +1670,12 @@ await page.click('.progress-tier-pending [data-action="open-intervention-board"]
 await page.waitForSelector('.board-post[data-post-id="p-ask-open"]')
 const questionJumpAudit = await page.evaluate(() => ({
   boardSelected: document.querySelector('#tab-board')?.getAttribute('aria-selected') === 'true',
+  stripVisible: document.querySelector('#situation-strip')?.hidden === false,
   filterText: document.querySelector('.filter-active-row')?.textContent ?? '',
   postVisible: Boolean(document.querySelector('.board-post[data-post-id="p-ask-open"]'))
 }))
 assert(
-  questionJumpAudit.boardSelected && questionJumpAudit.filterText.includes('核对旧版回调字段兼容') && questionJumpAudit.postVisible,
+  questionJumpAudit.boardSelected && questionJumpAudit.stripVisible && questionJumpAudit.filterText.includes('核对旧版回调字段兼容') && questionJumpAudit.postVisible,
   `open-question board jump failed: ${JSON.stringify(questionJumpAudit)}`
 )
 await assertCleanLayout('sidebar-open-question-board-280-light')
@@ -1610,39 +1685,66 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   const scale1440 = await setViewport(1440, 1040)
   await page.waitForSelector('.progress-summary-bar')
   await page.waitForSelector('.progress-row-active')
+  await page.waitForSelector('.inspector-evidence-card')
 
   const layeredWide = await page.evaluate(() => {
-    const summaryBar = document.querySelector('.progress-summary-bar')?.textContent?.trim() ?? ''
+    const filterPills = [...document.querySelectorAll('.progress-filter-pill')].map((el) => ({
+      key: el.getAttribute('data-progress-filter') ?? '',
+      text: el.textContent?.trim() ?? '',
+      pressed: el.getAttribute('aria-pressed') ?? ''
+    }))
     const pendingCards = [...document.querySelectorAll('.progress-tier-pending .progress-card')]
     const activeRows = [...document.querySelectorAll('.progress-tier-active .progress-row-active')]
     const ciCard = document.querySelector('.progress-card[data-slice-key="slice-ci-old"]')
     const ciProof = ciCard?.querySelector('.progress-proof-bar')?.textContent ?? ''
+    const passedRow = document.querySelector('.progress-tier-passed .progress-row-passed')
     return {
-      summaryBar,
+      filterPills,
+      mainIndicator: document.querySelector('.progress-main-indicator')?.textContent?.trim() ?? '',
+      externalBtn: document.querySelector('.progress-external-btn')?.textContent?.trim() ?? '',
+      tierCountBubbles: document.querySelectorAll('.progress-tier-count').length,
       pendingCount: pendingCards.length,
       activeCount: activeRows.length,
       passedCount: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
+      passedText: passedRow?.textContent?.trim() ?? '',
       archivedToggle: document.querySelector('.progress-archived-toggle')?.textContent?.trim() ?? '',
       minPendingHeight: Math.min(...pendingCards.map((el) => Math.round(el.getBoundingClientRect().height))),
       maxActiveHeight: Math.max(...activeRows.map((el) => Math.round(el.getBoundingClientRect().height))),
       activeTexts: activeRows.map((el) => el.textContent?.trim() ?? ''),
+      activeJumpCount: document.querySelectorAll('.progress-tier-active [data-action="progress-row-jump"]').length,
       activeHasProofBar: Boolean(document.querySelector('.progress-tier-active .progress-proof-bar')),
       ciCardText: ciCard?.textContent ?? '',
-      ciProof
+      ciAuditHint: ciCard?.querySelector('.progress-audit-hint')?.textContent?.trim() ?? '',
+      ciProof,
+      askHasQuote: Boolean(document.querySelector('.progress-card[data-slice-key="slice-q"] .progress-summary.is-quote')),
+      askHasPr: Boolean(document.querySelector('.progress-card[data-slice-key="slice-q"] .pr-tag'))
     }
   })
   assert(
-    layeredWide.summaryBar === '待处理 3 · 进行中 3 · 已交卷 1' &&
+    JSON.stringify(layeredWide.filterPills) === JSON.stringify([
+      { key: 'all', text: '全部8', pressed: 'true' },
+      { key: 'pending', text: '待处理3', pressed: 'false' },
+      { key: 'active', text: '进行中3', pressed: 'false' },
+      { key: 'passed', text: '已交卷1', pressed: 'false' }
+    ]) &&
+      layeredWide.mainIndicator === 'main 主控在线' &&
+      layeredWide.externalBtn === '! 外部提醒 1' &&
+      layeredWide.tierCountBubbles === 0 &&
       layeredWide.pendingCount === 3 && layeredWide.activeCount === 3 && layeredWide.passedCount === 1 &&
+      layeredWide.passedText.includes('PR #34') &&
       layeredWide.archivedToggle.includes('已归档 / 历史') && layeredWide.archivedToggle.includes('1') &&
       layeredWide.minPendingHeight > layeredWide.maxActiveHeight + 40 &&
+      layeredWide.activeJumpCount === 2 &&
       !layeredWide.activeHasProofBar &&
-      layeredWide.activeTexts.some((t) => t.includes('issue-35-ui') && t.includes('实现中 · 最近进展 3 分钟前')) &&
-      layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('终审中 · 已等待 18 分钟')) &&
-      layeredWide.activeTexts.some((t) => t.includes('issue-35-wait') && t.includes('等待 CI · 已等待 26 分钟')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-ui') && t.includes('首页分层布局与窄栏适配') && t.includes('实现中 (antigravity · 第2次) · 提交 ee55ff66 · 最近进展 3 分钟前')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('跨家族终审核验') && t.includes('终审中 R2 (codex) · 验证通过 1122aabb · 已等待 18 分钟')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-wait') && t.includes('等待 CI · PR #36 · 提交 3344ccdd · 已等待 26 分钟')) &&
       layeredWide.ciCardText.includes('CI 曾就绪，待核实') &&
-      layeredWide.ciProof.includes('CI 曾就绪，待核实') &&
-      !layeredWide.ciProof.includes('✓ 已验审') && !layeredWide.ciProof.includes('CI 就绪'),
+      layeredWide.ciCardText.includes('PR #35') &&
+      layeredWide.ciAuditHint === '含 1 项隐含决策 · 1 项未覆盖' &&
+      layeredWide.ciProof.includes('CI 曾就绪，待核实') && layeredWide.ciProof.includes('PR #35') &&
+      !layeredWide.ciProof.includes('✓ 已验审') && !layeredWide.ciProof.includes('CI 就绪') &&
+      layeredWide.askHasQuote && !layeredWide.askHasPr,
     `layered canvas audit failed (${theme}): ${JSON.stringify(layeredWide)}`
   )
   await assertSummaryBarContrast(`canvas-layered-1440-${theme}`)
@@ -1650,6 +1752,39 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   await capture(`canvas-layered-1440-${theme}`, 1440, 1040, scale1440)
 
   if (theme === 'light') {
+    await page.click('.progress-external-btn', { label: 'expand external alerts panel from baseline indicator' })
+    const extPanelText = await page.evaluate(() => document.querySelector('.progress-external-panel')?.textContent ?? '')
+    assert(extPanelText.includes('issue-39-ext') && extPanelText.includes('不属于本运行'),
+      `external alerts panel failed to expand: ${extPanelText}`)
+    await page.click('[data-action="close-external-alerts"]', { label: 'collapse external alerts panel' })
+    assert(await page.evaluate(() => !document.querySelector('.progress-external-panel')), 'external alerts panel should collapse')
+
+    await page.click('.progress-filter-pill[data-progress-filter="active"]', { label: 'filter progress to active tier only' })
+    const activeFilterAudit = await page.evaluate(() => ({
+      pressed: document.querySelector('.progress-filter-pill[data-progress-filter="active"]')?.getAttribute('aria-pressed'),
+      pending: document.querySelectorAll('.progress-tier-pending').length,
+      active: document.querySelectorAll('.progress-tier-active .progress-row-active').length,
+      passed: document.querySelectorAll('.progress-tier-passed').length
+    }))
+    assert(
+      activeFilterAudit.pressed === 'true' && activeFilterAudit.pending === 0 &&
+        activeFilterAudit.active === 3 && activeFilterAudit.passed === 0,
+      `clickable progress filter failed: ${JSON.stringify(activeFilterAudit)}`
+    )
+    await page.click('.progress-filter-pill[data-progress-filter="all"]', { label: 'reset progress filter to all' })
+
+    const beforeJumpFocus = await page.evaluate(() => window.proof.focused)
+    await page.click('.progress-row-active[data-slice-key="slice-impl"] [data-action="progress-row-jump"]', { label: 'click >_ terminal shortcut without expanding active row' })
+    const afterJumpAudit = await page.evaluate((prev) => ({
+      focusedDelta: window.proof.focused - prev,
+      stillCompact: Boolean(document.querySelector('.progress-row-active[data-slice-key="slice-impl"]')),
+      expandedCard: Boolean(document.querySelector('.progress-tier-active .progress-card[data-slice-key="slice-impl"]'))
+    }), beforeJumpFocus)
+    assert(
+      afterJumpAudit.focusedDelta === 1 && afterJumpAudit.stillCompact && !afterJumpAudit.expandedCard,
+      `>_ terminal shortcut check failed: ${JSON.stringify(afterJumpAudit)}`
+    )
+
     const beforeRefresh = await page.evaluate(() => ({
       snapTime: document.querySelector('#snapshot-time')?.textContent?.trim() ?? '',
       activeMeta: [...document.querySelectorAll('.progress-row-active .progress-row-active-meta')].map((el) => el.textContent?.trim() ?? ''),
@@ -1671,7 +1806,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       `panel refresh altered task progress times: ${JSON.stringify({ beforeRefresh, afterRefresh })}`
     )
 
-    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"]', { label: 'expand compact active row on demand' })
+    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"] [data-action="expand-active-slice"]', { label: 'expand compact active row on demand' })
     const expandedActive = await page.evaluate(() => {
       const card = document.querySelector('.progress-tier-active .progress-card[data-slice-key="slice-ci-wait"]')
       const proof = card?.querySelector('.progress-proof-bar')?.textContent ?? ''
@@ -1679,7 +1814,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       return { expanded: Boolean(card), proof, collapse }
     })
     assert(
-      expandedActive.expanded && expandedActive.proof.includes('等待 CI') && expandedActive.collapse === '收起',
+      expandedActive.expanded && expandedActive.proof.includes('等待 CI') && expandedActive.proof.includes('PR #36') && expandedActive.collapse === '收起',
       `expanding compact active row failed: ${JSON.stringify(expandedActive)}`
     )
     await page.evaluate(() => window.pushStatusOnlySnapshot())
@@ -1692,12 +1827,16 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       await page.evaluate(() => Boolean(document.querySelector('.progress-tier-active .progress-row-active[data-slice-key="slice-ci-wait"]'))),
       'collapsing expanded active card must restore compact row'
     )
-    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"]', { label: 're-expand active row before switching run' })
+    await page.click('.progress-row-active[data-slice-key="slice-ci-wait"] [data-action="expand-active-slice"]', { label: 're-expand active row before switching run' })
+    await page.click('.progress-filter-pill[data-progress-filter="active"]', { label: 'set filter before switching run' })
     await page.selectOption('#run', 'retired')
     await page.selectOption('#run', 'active')
     assert(
-      await page.evaluate(() => Boolean(document.querySelector('.progress-tier-active .progress-row-active[data-slice-key="slice-ci-wait"]'))),
-      'switching run must reset expanded active slice state'
+      await page.evaluate(() =>
+        Boolean(document.querySelector('.progress-tier-active .progress-row-active[data-slice-key="slice-ci-wait"]')) &&
+        document.querySelector('.progress-filter-pill[data-progress-filter="all"]')?.getAttribute('aria-pressed') === 'true'
+      ),
+      'switching run must reset expanded active slice state and progress filter'
     )
 
     for (const w of [1024, 840, 700]) {

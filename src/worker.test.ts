@@ -219,6 +219,7 @@ test('project-bound Gate 1, PR readiness and an early premise-conflict breaker p
     const snapshot = await worker.request('swarm.refresh', undefined, caller)
     assert.deepEqual(snapshot.alerts.map((alert) => alert.kind).sort(), ['circuit', 'gate1', 'gate2'])
     assert.equal(snapshot.slices[0].tier, 'L3')
+    assert.equal(snapshot.slices[0].pr, 2)
     assert.equal(snapshot.slices[0].implementation, 1)
     assert.equal(snapshot.slices[0].failures, 2)
     assert.equal(snapshot.slices[0].circuitOpen, true)
@@ -1112,12 +1113,14 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await writeContext(dispatchContext)
     const gate = await read()
     assert.equal(gate.slice.stage, 0)
+    assert.equal(gate.slice.pr, null)
     assert.deepEqual(gate.alerts, ['gate1'])
     questionTask = 'task_older'
     assert.ok(!(await read()).alerts.includes('gate1'))
     questionTask = null
 
     linkedPR = 30
+    assert.equal((await read()).slice.pr, 30)
     const ready = '[ready] demo/alpha#30 CI green; awaiting Gate 2'
     const checkedAt = Date.now() - 10_000
     const green = { pr_ref: 'https://github.com/DEMO/alpha/pull/30', worktree: root, status: 'already_settled', checked_at: checkedAt,

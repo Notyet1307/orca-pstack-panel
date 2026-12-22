@@ -9,18 +9,21 @@ for (const theme of ['light', 'dark']) {
   await viewport(1)
   const scale = 280 / await page.evaluate(() => innerWidth)
   if (scale !== 1) await viewport(scale)
-  await page.waitForSelector('[data-action="strip-inspect-evidence"]')
+  await page.waitForSelector('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
   const home = await page.evaluate(() => ({
     unlockVisibleOnHome: [...document.querySelectorAll('.unlock-offer')].some((el) => {
       const r = el.getBoundingClientRect()
       return r.width > 0 && r.height > 0
     }),
-    situation: document.querySelector('#situation-strip')?.textContent ?? '',
+    stripHidden: document.querySelector('#situation-strip')?.hidden === true,
+    cardText: document.querySelector('.progress-card[data-slice-key="slice"]')?.textContent ?? '',
     width: innerWidth
   }))
-  assert(!home.unlockVisibleOnHome && home.situation.includes('存在共享前提冲突，已提前熔断') && home.width === 280, 'sidebar home must route unlock via evidence drawer')
-  await page.click('[data-action="strip-inspect-evidence"]', { label: 'open evidence drawer' })
+  assert(!home.unlockVisibleOnHome && home.stripHidden && home.cardText.includes('熔断 · 前提冲突') && home.width === 280, 'sidebar home must hide duplicate strip and route unlock via evidence drawer')
+  await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'open evidence drawer' })
   await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
+  assert(await page.evaluate(() => document.querySelector('.inspector-evidence-card')?.textContent?.includes('存在共享前提冲突，已提前熔断') ?? false),
+    'evidence drawer must display early premise-conflict breaker reason')
   await page.click('.inspector-evidence-actions .unlock-offer', { label: 'open synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
   await page.selectOption('#unlock-action', 'continue')
@@ -57,7 +60,7 @@ for (const theme of ['light', 'dark']) {
   evidence.push({ theme, ...await page.evaluate(() => window.proof), home, dialog })
 }
 await navigate(URL + '?scenario=early-quota')
-await page.click('[data-action="strip-inspect-evidence"]', { label: 'inspect exhausted unlock quota' })
+await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'inspect exhausted unlock quota' })
 await page.waitForSelector('.inspector-evidence-actions .unlock-offer[disabled]')
 assert(await page.evaluate(() => document.querySelector('.unlock-offer[disabled]')?.textContent === '额度已用尽'),
   'an early breaker with exhausted quota disables unlock')
