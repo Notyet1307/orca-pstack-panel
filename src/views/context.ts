@@ -13,6 +13,8 @@ export type DrawerFocusTarget = {
   sliceKey: string | null
 }
 
+export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed'
+
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId
   readonly canOpenCanvas: boolean
@@ -23,6 +25,7 @@ export type SwarmViewContext = {
   retiredExpanded: boolean
   externalAlertsExpanded: boolean
   archivedProgressExpanded: boolean
+  progressFilter: ProgressFilter
   boardFiltersOpen: boolean
   boardHandoffMode: 'key' | 'all'
   boardQuery: string
@@ -31,6 +34,7 @@ export type SwarmViewContext = {
   boardTaskFilter: { ids: string[]; label: string } | null
   boardKindFilter: BoardKindFilter
   inspectorMode: 'default' | 'evidence'
+  inspectorPinned: boolean
   inspectorSliceKey: string | null
   inspectorDrawerOpen: boolean
   drawerReturnFocus: DrawerFocusTarget | null
@@ -42,10 +46,12 @@ export type SwarmViewContext = {
   progressMount: ProgressMount | null
   boardMount: BoardMount | null
   membersMount: MembersMount | null
+  isDrawerViewport(): boolean
   setStatus(text: string): void
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
   renderInspector(): void
+  selectProgressSlice(sliceKey: string): void
   inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null): void
   openInspectorDefault(triggerEl?: HTMLElement | null): void
   closeInspectorDrawer(restoreFocus?: boolean): void

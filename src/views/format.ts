@@ -32,6 +32,57 @@ export function preferNonMainSlice(slices: readonly Slice[]): Slice | null {
   return slices.find((s) => !isReadOnlyMainSlice(s)) ?? slices[0] ?? null
 }
 
+export function formatSlicePr(slice: Pick<Slice, 'pr'>): string | null {
+  return typeof slice.pr === 'number' && Number.isSafeInteger(slice.pr) && slice.pr > 0
+    ? `PR #${slice.pr}`
+    : null
+}
+
+export function resolveFocusedSlice(snapshot: Snapshot, inspectorSliceKey: string | null): Slice | null {
+  const slices = visibleSlices(snapshot)
+  if (!slices.length) return null
+  if (inspectorSliceKey) {
+    const picked = slices.find((s) => s.key === inspectorSliceKey)
+    if (picked) return picked
+  }
+  const hasChildSlice = slices.some((s) => !isReadOnlyMainSlice(s))
+  const situation = pickPrimarySituation(snapshot)
+  if (
+    situation.slice &&
+    slices.some((s) => s.key === situation.slice!.key) &&
+    (!hasChildSlice || !isReadOnlyMainSlice(situation.slice))
+  ) {
+    return situation.slice
+  }
+  if (situation.nextPendingSliceKey) {
+    const nextPending = slices.find((s) => s.key === situation.nextPendingSliceKey)
+    if (nextPending && (!hasChildSlice || !isReadOnlyMainSlice(nextPending))) {
+      return nextPending
+    }
+  }
+  return preferNonMainSlice(slices)
+}
+
+export function resolveEffectiveInspectorMode(ctx: {
+  snapshot: Snapshot
+  ui: { tab: 'progress' | 'board' | 'members' }
+  inspectorMode: 'default' | 'evidence'
+  inspectorPinned: boolean
+  inspectorSliceKey: string | null
+  inspectorDrawerOpen: boolean
+  isDrawerViewport(): boolean
+}): 'default' | 'evidence' {
+  if (ctx.isDrawerViewport()) {
+    return ctx.inspectorDrawerOpen && ctx.inspectorMode === 'evidence' ? 'evidence' : 'default'
+  }
+  if (ctx.inspectorMode === 'evidence') return 'evidence'
+  if (ctx.ui.tab === 'progress' && !ctx.inspectorPinned) {
+    const focused = resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
+    if (focused && !isReadOnlyMainSlice(focused)) return 'evidence'
+  }
+  return 'default'
+}
+
 export function statusGlyphForTone(tone: SemanticTone | 'blocked' | 'idle'): string {
   if (tone === 'pass') return '✓'
   if (tone === 'danger' || tone === 'blocked' || tone === 'warn') return '!'

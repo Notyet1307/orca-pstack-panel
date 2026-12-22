@@ -486,7 +486,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             explore, mergeRestriction: readiness?.mergeRestriction ?? null,
             ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined,
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
-            head: consistent ? head.slice(0, 8) : null, tier: tier ?? null, stage: null,
+            head: consistent ? head.slice(0, 8) : null, pr: linked, tier: tier ?? null, stage: null,
             implementation: null,
             review: consistent ? evidence?.review ?? null : null, failures: evidence?.failures ?? null,
             circuitOpen: evidence?.circuitOpen ?? false,

@@ -90,16 +90,16 @@ const snapshot = {
     },
     {
       ...evidenceDefaults,
-      key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), tier:'L3', stage:3,
+      key:'slice', label:'演示工作树', main:false, head:head.slice(0,8), pr:38, tier:'L3', stage:3,
       implementation:2, review:3, failures:3, circuitOpen:true, verify:'pass', crossReview:'fail', decisions:5,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:3, head:head.slice(0,8), status:'REJECTED', verdict:'FAIL', reasonCode:'FAIL', at:base+54_000 }, receiptHead:null, verifyHead:head.slice(0,8), unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'fail', independent:true, decisions:true, gaps:true }, unlockable:true,
       verifySummary:{ name:'面板验证',exitCode:0,durationMs:42,head:head.slice(0,8) },
-      reportRef:{ head,reviewId:'aa11bb22cc33' }, blockingFindings:['先复核工作树归属与当前 HEAD。']
+      reportRef:{ head,reviewId:'aa11bb22cc33' }, blockingFindings:['先复核工作树归属与当前 HEAD。', '核对跨运行外部工作树边界与提交摘要。']
     },
     {
       ...evidenceDefaults,
-      key:'slice-a', label:'issue-1a', main:false, head:'90a43bc1', tier:'L3', stage:5,
+      key:'slice-a', label:'issue-1a', main:false, head:'90a43bc1', pr:37, tier:'L3', stage:5,
       implementation:1, review:1, failures:0, verify:'pass', crossReview:'pass', decisions:3,
       runScope:'current', failuresLowerBound:null, lastRound:{ round:1, head:'90a43bc1', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:base+46_000 }, receiptHead:'90a43bc1', verifyHead:'90a43bc1', unlocksUsed:0, unlockLimit:2,
       report:{ verdict:'pass', independent:true, decisions:true, gaps:true }, unlockable:false,
@@ -336,44 +336,46 @@ switch (scenario) {
     noAlert()
     const nowTs = Date.now()
     const qSlice = {
-      ...failed, ...ordinary, key:'slice-q', label:'issue-35-ask', head:'aa11bb22', tier:'L2', stage:1, runScope:'current'
+      ...failed, ...ordinary, key:'slice-q', label:'issue-35-ask', head:'aa11bb22', pr:null, tier:'L2', stage:1, runScope:'current'
     }
     const ciOldSlice = {
       ...passed,
-      key:'slice-ci-old', label:'issue-35-ci', head:'cc33dd44', tier:'L2', stage:4, runScope:'current',
+      key:'slice-ci-old', label:'issue-35-ci', head:'cc33dd44', pr:35, tier:'L2', stage:4, runScope:'current',
       verify:'pass', crossReview:'pass', verifyHead:'cc33dd44', receiptHead:'cc33dd44',
       ci:{ status:'unconfirmed', at:nowTs - 14 * 60_000, armedAt:null },
       lastRound:{ round:1, head:'cc33dd44', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 16 * 60_000 }
     }
     const implSlice = {
-      ...failed, ...ordinary, key:'slice-impl', label:'issue-35-ui', head:'ee55ff66', tier:'L2', stage:1, runScope:'current'
+      ...failed, ...ordinary, key:'slice-impl', label:'issue-35-ui', head:'ee55ff66', pr:null, tier:'L2', stage:1, runScope:'current'
     }
     const revSlice = {
-      ...failed, ...ordinary, key:'slice-review', label:'issue-35-rev', head:'1122aabb', tier:'L3', stage:3, runScope:'current',
+      ...failed, ...ordinary, key:'slice-review', label:'issue-35-rev', head:'1122aabb', pr:null, tier:'L3', stage:3, runScope:'current',
       verify:'pass', crossReview:'pending', verifyHead:'1122aabb',
       lastRound:{ round:2, head:'1122aabb', status:'STARTED', verdict:'PENDING', reasonCode:null, at:nowTs - 18 * 60_000 }
     }
     const ciWaitSlice = {
       ...passed,
-      key:'slice-ci-wait', label:'issue-35-wait', head:'3344ccdd', tier:'L2', stage:4, runScope:'current',
+      key:'slice-ci-wait', label:'issue-35-wait', head:'3344ccdd', pr:36, tier:'L2', stage:4, runScope:'current',
       verify:'pass', crossReview:'pass', verifyHead:'3344ccdd', receiptHead:'3344ccdd',
       ci:{ status:'waiting', at:nowTs - 26 * 60_000, armedAt:nowTs - 26 * 60_000 },
       lastRound:{ round:1, head:'3344ccdd', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 28 * 60_000 }
     }
     const doneSlice = {
       ...passed,
-      key:'slice-done', label:'issue-35-done', head:'90a43bc1', tier:'L2', stage:5, runScope:'current',
+      key:'slice-done', label:'issue-35-done', head:'90a43bc1', pr:34, tier:'L2', stage:5, runScope:'current',
       verify:'pass', crossReview:'pass', verifyHead:'90a43bc1', receiptHead:'90a43bc1',
       ci:{ status:'ready', at:nowTs - 40 * 60_000, armedAt:null }
     }
     const archSlice = {
-      ...failed, ...ordinary, key:'slice-arch', label:'issue-34-old', head:'77889900', tier:null, stage:null, runScope:'current'
+      ...failed, ...ordinary, key:'slice-arch', label:'issue-34-old', head:'77889900', pr:null, tier:null, stage:null, runScope:'current'
     }
     snapshot.at = nowTs
     snapshot.goal = '多任务并发交付：待处理优先分层与紧凑进展视图验收'
     snapshot.slices = [{ ...mainSlice }, qSlice, ciOldSlice, implSlice, revSlice, ciWaitSlice, doneSlice, archSlice]
+    snapshot.externalAlerts = [{ slice:'slice-ext', kind:'gate2', label:'issue-39-ext', reason:'other-run' }]
     snapshot.roster = [
       { key:'m-q', slice:'slice-q', label:'issue-35-ask', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'waiting', since:nowTs - 20 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-impl-1', slice:'slice-impl', label:'issue-35-ui', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 40 * 60_000, retired:true, jump:null },
       { key:'m-impl', slice:'slice-impl', label:'issue-35-ui', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 25 * 60_000, retired:false, jump:'terminal' },
       { key:'m-rev-live', slice:'slice-review', label:'issue-35-rev', role:'reviewer', engine:'codex', model:'gpt-6.3-astra', state:'working', since:nowTs - 18 * 60_000, retired:false, jump:'terminal' },
       { key:'m-done', slice:'slice-done', label:'issue-35-done', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 50 * 60_000, retired:true, jump:null }
@@ -381,6 +383,7 @@ switch (scenario) {
     snapshot.tasks = [
       { id:'t-q', title:'确认旧版回调字段兼容', summary:'等待主管答复接口范围', state:'waiting', members:['m-q'], dependsOn:[], at:nowTs - 20 * 60_000, completedAt:null },
       { id:'t-unmapped', title:'预发镜像容器拉取受阻', summary:'预发镜像源返回 503', state:'blocked', members:[], dependsOn:[], at:nowTs - 15 * 60_000, completedAt:null },
+      { id:'t-impl-1', title:'初版首页分层布局', summary:'窄栏校验未通过', state:'failed', members:['m-impl-1'], dependsOn:[], at:nowTs - 40 * 60_000, completedAt:nowTs - 30 * 60_000 },
       { id:'t-impl', title:'首页分层布局与窄栏适配', summary:'正在完成紧凑进行中行与窄栏验证', state:'running', members:['m-impl'], dependsOn:[], at:nowTs - 25 * 60_000, completedAt:null },
       { id:'t-rev', title:'跨家族终审核验', summary:'独立终审进行中', state:'running', members:['m-rev-live'], dependsOn:[], at:nowTs - 18 * 60_000, completedAt:null },
       { id:'t-done', title:'协议与证据底座收口', summary:'已完成本地验证与终审', state:'done', members:['m-done'], dependsOn:[], at:nowTs - 50 * 60_000, completedAt:nowTs - 40 * 60_000 }
@@ -530,7 +533,7 @@ window.orca = { plugin: {
       listeners.get('swarm.snapshot')(result)
       return result
     }
-    if (name === 'swarm.focus' && data.revision === snapshot.revision && (data.key === 'member' || data.key === 'm-main')) {
+    if (name === 'swarm.focus' && data.revision === snapshot.revision && ['member', 'm-main', 'm-impl', 'm-rev-live'].includes(data.key)) {
       window.proof.focused += 1
       return { result:'terminal' }
     }
