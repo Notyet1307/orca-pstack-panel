@@ -5,7 +5,6 @@ import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../pro
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
-  ASSESSMENT_LABELS,
   buildDispatchGroups,
   buildPendingCandidates,
   clipPathLine,
@@ -46,6 +45,7 @@ import {
   statusGlyphForPalette,
   StatusBadgeKind,
   statusGlyphForTone,
+  verifyBadgeLabel,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
@@ -830,9 +830,11 @@ function renderProofBar(item: ProgressItem): HTMLElement {
   const checks = slice.verifyChecks.length
     ? slice.verifyChecks.map(({ name, status }) => `${name ?? '验证'} ${status}`).join(' · ')
     : slice.verifySummary?.name
-  const verifyParts = [`验证 ${ASSESSMENT_LABELS[slice.verify]}`, checks,
+  const verifyLabel = verifyBadgeLabel(slice)
+  const verifyParts = [verifyLabel === '未验证' ? verifyLabel : `验证 ${verifyLabel}`, checks,
     slice.verifyReusedFrom ? `同树复用 ${slice.verifyReusedFrom}` : null].filter(Boolean).join(' · ')
   const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
+  const reviewLabel = judgment.badgeLabel === '未终审' ? judgment.badgeLabel : `终审 ${roundTag}${judgment.badgeLabel}`
   const reviewTone = reviewBadgeTone(slice)
   const reviewPalette = resolveReviewBadgePalette(slice)
   const isCircuit = isSliceCircuitOpen(slice)
@@ -843,7 +845,7 @@ function renderProofBar(item: ProgressItem): HTMLElement {
       ? { id: 'head', text: `✓ 已验审:${slice.head ?? 'HEAD'}`, palette: 'pass', tone: 'pass' }
       : { id: 'head', text: `HEAD ${slice.head ?? '未知'}`, palette: 'neutral', tone: 'neutral' },
     { id: 'verify', text: verifyParts, palette: vTone, tone: vTone },
-    { id: 'review', text: `终审 ${roundTag}${judgment.badgeLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
+    { id: 'review', text: `${reviewLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
   ]
 
   if (!slice.explore && slice.deliveryGaps.length && (slice.verify === 'fail' || hasBlockingDeliveryGap(slice))) {
@@ -1385,14 +1387,17 @@ function renderProgressSummaryBar(
   const indicators = element('div', undefined, 'progress-baseline-indicators')
   const attachedMains = attachedMainMembers(ctx.snapshot)
   const mainAttached = attachedMains.length > 0
-  const mainEl = element('span', undefined, `progress-main-indicator${mainAttached ? ' is-online' : ' is-unattached'}`)
+  const botManaged = ctx.snapshot.slices.some((slice) => !slice.main && slice.botManaged) ||
+    visibleSlices(ctx.snapshot).some((slice) => slice.botManaged)
+  const online = mainAttached || botManaged
+  const mainEl = element('span', undefined, `progress-main-indicator${online ? ' is-online' : ''}`)
   mainEl.dataset.mainAttached = String(mainAttached)
-  const mainDot = element('span', undefined, `main-status-dot${mainAttached ? ' is-online' : ' is-unattached'}`)
+  const mainDot = element('span', undefined, `main-status-dot${online ? ' is-online' : ' is-unattached'}`)
   mainDot.setAttribute('aria-hidden', 'true')
-  mainEl.append(mainDot, element('span', mainAttached ? 'main 主控在线' : 'main 未附着', 'progress-main-label'))
+  mainEl.append(mainDot, element('span', mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读', 'progress-main-label'))
   mainEl.title = mainAttached
     ? `main 主控在线 · ${formatEngineModel(attachedMains[0]!)}`
-    : 'main 主控会话未附着'
+    : botManaged ? '由 Orca Bot 托管协调，main 保持只读' : 'main 只读协调'
   indicators.append(mainEl)
 
   const extBtn = renderExternalAlertButton(ctx, onRerender)

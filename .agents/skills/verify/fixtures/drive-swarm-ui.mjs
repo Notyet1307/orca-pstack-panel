@@ -1794,6 +1794,12 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       `>_ terminal shortcut check failed: ${JSON.stringify(afterJumpAudit)}`
     )
 
+    await page.click('.progress-row-active[data-slice-key="slice-impl"] [data-action="expand-active-slice"]', { label: 'inspect an implementation before its checks start' })
+    const initialProof = await page.evaluate(() =>
+      document.querySelector('.progress-card[data-slice-key="slice-impl"] .progress-proof-bar')?.textContent ?? '')
+    assert(initialProof.includes('未验证') && initialProof.includes('未终审'), `initial evidence labels: ${initialProof}`)
+    await page.click('.progress-card[data-slice-key="slice-impl"] [data-action="collapse-progress-card"]', { label: 'collapse the implementation card' })
+
     const beforeRefresh = await page.evaluate(() => ({
       snapTime: document.querySelector('#snapshot-time')?.textContent?.trim() ?? '',
       activeMeta: [...document.querySelectorAll('.progress-row-active .progress-row-active-meta')].map((el) => el.textContent?.trim() ?? ''),

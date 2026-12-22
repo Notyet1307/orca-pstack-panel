@@ -155,7 +155,9 @@ export function normalizeIssueRef(value: unknown): string {
   return typeof value === 'string' ? value.trim().replace(/^#/, '').trim().toLowerCase() : ''
 }
 
-export type DispatchIdentity = { run: string | null; task: string | null; dispatch: string | null }
+export type DispatchIdentity = {
+  run: string | null; task: string | null; dispatch: string | null; agent?: unknown; model?: unknown
+}
 
 function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | null {
   const { run_id, task_id, dispatch_id } = data
@@ -163,7 +165,10 @@ function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | nul
   if ((run_id != null && run_id !== '' && !runId(run_id)) ||
       (task_id != null && task_id !== '' && !validId(task_id)) ||
       (dispatch_id != null && dispatch_id !== '' && !validId(dispatch_id))) return null
-  return { run: runId(run_id) ? run_id : null, task: validId(task_id) ? task_id : null, dispatch: validId(dispatch_id) ? dispatch_id : null }
+  return {
+    run: runId(run_id) ? run_id : null, task: validId(task_id) ? task_id : null,
+    dispatch: validId(dispatch_id) ? dispatch_id : null, agent: data.agent, model: data.model
+  }
 }
 
 export async function readDispatchContext(root: string) {

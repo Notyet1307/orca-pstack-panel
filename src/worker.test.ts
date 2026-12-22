@@ -15,7 +15,7 @@ import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './proto
 import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
-import { buildDispatchGroups, formatSliceStageSummary, headerStatus, pickPrimarySituation, visibleSlices } from './views/format.ts'
+import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 
 const local = 'local'
@@ -829,9 +829,11 @@ test('main emits live agents.list coordinator across selected runs without leaki
     const childWs = { ...workspace('identity:wt2:local:child', repo), name: 'issue-12', path: child, branch: 'issue-12' }
     const runId = 'run_child_only'
     const now = Date.now()
-    let mainAgents: { agent: string; state: string; sessionId: string; terminalId: string; title: null; stateStartedAt: number }[] = [
-      { agent: 'antigravity', state: 'working', sessionId: 'main-live-session', terminalId: 'tty-main-live', title: null, stateStartedAt: now }
+    let mainAgents: { agent: string; state: string; sessionId: string; terminalId: string; title: string; stateStartedAt: number; task?: { title: string } }[] = [
+      { agent: 'antigravity', state: 'working', sessionId: 'main-live-session', terminalId: 'tty-main-live', title: '修复交付状态', stateStartedAt: now }
     ]
+    let rosterError = false
+    const botOwner = { botId: 'private-fixture-bot', installationId: 'private-fixture-installation', originChatSessionId: 'private-fixture-origin' }
     const host = mockHost({
       capabilities,
       results: {
@@ -840,7 +842,10 @@ test('main emits live agents.list coordinator across selected runs without leaki
         'workspace.readContext': context(mainWs.id),
         'agents.list': (input: { workspaceId?: string }) => {
           const id = asRecord(input).workspaceId
-          if (!id || id === mainWs.id) return { agents: mainAgents }
+          if (!id || id === mainWs.id) {
+            if (rosterError) throw new Error('temporary agents.list failure')
+            return { agents: mainAgents }
+          }
           if (id === childWs.id) {
             return {
               agents: [{ agent: 'codex', state: 'working', sessionId: 'child-session', terminalId: 'tty-child', title: null, stateStartedAt: now }]
@@ -862,8 +867,8 @@ test('main emits live agents.list coordinator across selected runs without leaki
           cli: async (query) => {
             if (query.kind === 'trees') {
               return reply([
-                { ...cliWorktree(mainWs), isMainWorktree: true, linkedPR: 99, comment: '[ready] alpha#99' },
-                { ...cliWorktree(childWs), isMainWorktree: false, displayName: 'issue-12' }
+                { ...cliWorktree(mainWs), identity: { key: 'unknown-main-identity' }, isMainWorktree: true, linkedPR: 99, comment: '[ready] alpha#99' },
+                { ...cliWorktree(childWs), isMainWorktree: false, displayName: 'issue-12', botOwner }
               ])
             }
             if (query.kind === 'runs') return { runs: [{ id: runId, objective: 'Child Run', createdAt: Date.now() }] }
@@ -918,10 +923,15 @@ test('main emits live agents.list coordinator across selected runs without leaki
       assert.equal(snap.alerts.some((a) => a.slice === mainSlice.key), false)
       assert.equal(snap.timeline.some((e) => e.slice === mainSlice.key), false)
       assert.equal(snap.decisions.some((d) => d.slice === mainSlice.key), false)
+      assert.equal(snap.slices.find((s) => !s.main)?.botManaged, true)
+      assert.doesNotMatch(JSON.stringify(snap), /botId|installationId|originChatSessionId|private-fixture-/)
 
-      mainAgents = [
-        { agent: 'antigravity', state: 'done', sessionId: 'main-live-session', terminalId: 'tty-main-live', title: null, stateStartedAt: now }
-      ]
+      const refresh = () => worker.request('swarm.refresh', undefined, caller)
+      for (const title of ['实现看板', 'Fix the proof', 'Implement the panel']) {
+        mainAgents = [{ ...mainAgents[0], title }]
+        assert.equal(attachedMainMembers(await refresh())[0]?.key, liveMain.key)
+      }
+      mainAgents = [{ ...mainAgents[0], state: 'done' }]
       const doneMainSnap = await worker.request('swarm.refresh', undefined, caller)
       const doneAttached = attachedMainMembers(doneMainSnap)
       assert.equal(doneAttached.length, 1, 'attached agents.list main in done state must remain attached')
@@ -933,11 +943,18 @@ test('main emits live agents.list coordinator across selected runs without leaki
         (await worker.request('swarm.focus', { revision: doneMainSnap.revision, key: doneAttached[0].key }, caller)).result,
         'terminal'
       )
+      rosterError = true
+      assert.equal(attachedMainMembers(await refresh())[0]?.state, 'done')
+      rosterError = false
+      mainAgents = [{ ...mainAgents[0], task: { title: 'Implement explicit task' } }]
+      assert.deepEqual(attachedMainMembers(await refresh()), [])
 
       mainAgents = []
       const unattached = await worker.request('swarm.refresh', undefined, caller)
       assert.equal(unattached.members.some((m) => m.role === 'main'), false)
       assert.deepEqual(attachedMainMembers(unattached), [])
+      rosterError = true
+      assert.deepEqual(attachedMainMembers(await refresh()), [])
     } finally {
       await worker.deactivate()
     }
@@ -1078,6 +1095,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
   let linkedPR: number | null = null
   let workspaceStatus = 'in-review'
   let comment = ''
+  let messages: Record<string, unknown>[] = []
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main, ws], truncated: false },
@@ -1091,6 +1109,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       ])
       if (query.kind === 'runs') return { runs: [{ id: runId }] }
       if (query.kind === 'run') return { run: { id: runId } }
+      if (query.kind === 'inbox') return { messages }
       if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: 1 }, workers: [{
         runId, taskId, dispatchId: 'ctx_fixture', resource: { worktreeId: id },
         projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } }
@@ -1107,7 +1126,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       const snapshot = await worker.request('swarm.refresh', undefined, caller)
       const slice = snapshot.slices.find((row) => !row.main)
       assert.ok(slice)
-      return { slice, alerts: snapshot.alerts.filter((a) => a.slice === slice.key).map(({ kind }) => kind),
+      return { slice, snapshot, alerts: snapshot.alerts.filter((a) => a.slice === slice.key).map(({ kind }) => kind),
         events: snapshot.timeline.filter((e) => e.slice === slice.key).map(({ kind }) => kind) }
     }
     await writeContext(dispatchContext)
@@ -1190,6 +1209,47 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expectUnconfirmed('URL comment on unbound armed generation')
     await write({ status: 'armed', armed_at: checkedAt })
     await expect(5, 'URL comment on armed generation')
+
+    const watcher = 'orca_session_id:abc00001-0000-0000-0000-000000000001'
+    const armedAt = Math.floor(checkedAt / 1000) * 1000 + 500
+    const notifiedAt = Math.floor(armedAt / 1000) * 1000
+    const notify = (sequence: number, status: string, body: string) => ({
+      sequence, created_at: new Date(notifiedAt).toISOString().slice(0, 19).replace('T', ' '), type: 'handoff',
+      from_handle: watcher, to_handle: `run:${runId}`, subject: `[${status}] demo/alpha#30 CI green`, body, payload: null
+    })
+    const writeWatch = (status: 'armed' | 'cancelled', at = armedAt) => writeFile(path, JSON.stringify({
+      pr_ref: green.pr_ref, worktree: root, status, generation: ++generation, armed_at: new Date(at).toISOString()
+    }))
+    await writeWatch('armed')
+    await expectUnconfirmed('real armed receipt before the Bot handoff')
+    messages = [notify(1, 'ready', `HEAD: \`${head.slice(0, 12)}\` · ${watcher}`)]
+    for (const status of ['armed', 'cancelled'] as const) {
+      await writeWatch(status)
+      assert.equal((await expect(5, status)).ci?.at, notifiedAt)
+      const { snapshot, slice } = await read()
+      assert.deepEqual(snapshot.board.map(({ from, sliceKey }) => [from, sliceKey]), [['@watch-pr', slice.key]])
+      assert.equal(snapshot.timeline.find(({ kind }) => kind === 'ci-ready')?.at, notifiedAt)
+      assert.doesNotMatch(JSON.stringify(snapshot), /abc00001-0000-0000-0000-000000000001/)
+    }
+    comment = ''
+    assert.equal((await expect(4, 'cancelled before a ready comment')).ci?.status, 'waiting')
+    comment = ready
+    await writeFile(join(checkout, 'HEAD'), 'b'.repeat(40))
+    await expectUnconfirmed('new HEAD with previous Bot handoff and comment')
+    await writeWatch('armed', armedAt + 1_000)
+    await expectUnconfirmed('rearmed after updating HEAD with no new Bot handoff')
+    await writeFile(join(checkout, 'HEAD'), head)
+    await expectUnconfirmed('later generation cannot reuse the previous handoff even on the same HEAD')
+    await writeWatch('armed')
+    messages.push(notify(2, 'ci-blocked', 'CI 检查失败'))
+    await expectUnconfirmed('later blocked handoff overrides green')
+    const blocked = await read()
+    assert.equal(openInterventions(blocked.snapshot)[0]?.slice?.key, blocked.slice.key)
+    messages[1] = notify(2, 'watch-timeout', '等待超时')
+    await expectUnconfirmed('later timeout handoff overrides green')
+    messages = []
+    await write({ status: 'armed', armed_at: checkedAt })
+
     await rm(config)
     await expectUnconfirmed('cannot establish local repository identity')
     await writeFile(config, '[remote "origin"]\n  url = https://github.com/demo/alpha.git\n')
@@ -1268,16 +1328,16 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
   const runId = 'run_startup'
   const at = Date.now()
   const assignment = (dispatchId: string, title: string, options: {
-    run?: string; workspace?: string; taskFromContext?: boolean; done?: boolean
+    run?: string; workspace?: string; taskFromContext?: boolean; done?: boolean; noHandle?: boolean
   } = {}) => {
     const owner = options.run ?? runId
     const worktreeId = options.workspace ?? id
     const taskId = `task_${dispatchId}`
     return {
       row: { runId: owner, dispatchId, taskId: options.taskFromContext ? null : taskId,
-        dispatchStatus: options.done ? 'released' : 'active', agentTerminalHandle: `tty_${dispatchId}`,
+        dispatchStatus: options.done ? 'released' : 'active', agentTerminalHandle: options.noHandle ? null : `tty_${dispatchId}`,
         resource: { worktreeId }, projection: {
-          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' }
+          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' }, provider: null
         } },
       task: { id: taskId, title, status: options.done ? 'succeeded' : 'running' },
       agent: { terminalId: `tty_${dispatchId}`, state: options.done ? 'done' : 'working',
@@ -1286,6 +1346,7 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
   }
   const state = { assignments: [] as ReturnType<typeof assignment>[],
     agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, treeReads: 0, inboxReads: 0,
+    childPresent: true, inventoryTruncated: false, completionSettings: new Map<string, object>(),
     evidenceReads: 0, followup: null as 'question' | 'worker_done' | null }
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
@@ -1297,10 +1358,10 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
   const cli = async (query: CliQuery) => {
     if (query.kind === 'trees') {
       state.treeReads++
-      return reply([
+      return { ...reply([
         { ...cliWorktree(main), isMainWorktree: true },
-        { ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }
-      ])
+        ...(state.childPresent ? [{ ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }] : [])
+      ]), truncated: state.inventoryTruncated }
     }
     if (query.kind === 'workers') {
       state.workerReads++
@@ -1312,11 +1373,14 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     if (query.kind === 'tasks') return { runId: query.id, tasks: assignments.map(({ task }) => task) }
     if (query.kind === 'gates') return { runId: query.id, gates: [] }
     state.inboxReads++
-    const messages = assignments.map(({ row, task }, index) => ({
-      sequence: index + 1, created_at: at + index, type: 'handoff',
-      from_handle: row.agentTerminalHandle, to_handle: `run:${query.id}`,
-      subject: task.title, body: '进度', payload: { dispatchId: row.dispatchId, taskId: task.id }
-    }))
+    const messages = assignments.map(({ row, task }, index) => {
+      const workerSettings = state.completionSettings.get(row.dispatchId)
+      return {
+        sequence: index + 1, created_at: at + index, type: workerSettings ? 'worker_done' : 'handoff',
+        from_handle: row.agentTerminalHandle ?? `tty_${row.dispatchId}`, to_handle: `run:${query.id}`,
+        subject: task.title, body: '进度', payload: { dispatchId: row.dispatchId, taskId: task.id, workerSettings }
+      }
+    })
     if (state.followup && messages[0]) {
       messages.push({ ...messages[0], sequence: 10, created_at: at + 10,
         type: state.followup, subject: state.followup === 'question' ? '需要答复' : '已交卷' })
@@ -1346,7 +1410,7 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     throw new Error('Expected a matching snapshot from the workspace or agent event')
   }
   return { worker, state, assignment, slice, refresh, selectRun, writeDispatch, writeHead, updateAfter,
-    child, mainId: cliWorktree(main).id, runId, at, contextPath, archivedId: `${repo.id}::${join(home, 'archived-review')}` }
+    child, mainId: cliWorktree(main).id, runId, at, contextPath, home, host, archivedId: `${repo.id}::${join(home, 'archived-review')}` }
 }
 
 test('startup distinguishes an idle, unavailable, dispatched and locally active child worktree', () => startupFixture(async (f) => {
@@ -1403,6 +1467,11 @@ test('startup distinguishes an idle, unavailable, dispatched and locally active 
   assert.equal(child.implementation, null)
   assert.equal(formatSliceStageSummary(child), '实现 / 修复')
   assert.ok(!JSON.stringify(snapshot).match(/ctx_delayed|task_delayed|run_startup|swarm-worker-/))
+  await writeFile(malformedVerify, 'invalid')
+  child = f.slice(await f.refresh())
+  assert.equal(child.stage, null)
+  assert.equal(formatSliceStageSummary(child), '阶段未知')
+  await rm(malformedVerify)
   f.state.assignments = [coordinator]
   snapshot = await f.refresh()
   snapshot = await f.selectRun(snapshot.runs[0].id)
@@ -1412,6 +1481,45 @@ test('startup distinguishes an idle, unavailable, dispatched and locally active 
 
   await f.writeDispatch({ ...dispatch, tier: 'explore' })
   assert.match(formatSliceStageSummary(f.slice(await f.refresh())), /^探索模式/)
+}))
+
+test('completed dispatch members retain context and reported settings through worktree cleanup', () => startupFixture(async (f) => {
+  const old = f.assignment('ctx_old', '修复历史派工', { done: true })
+  const current = f.assignment('ctx_current', '修复当前派工', { done: true })
+  const archived = f.assignment('ctx_report', '修复归档派工', { done: true, noHandle: true })
+  f.state.assignments = [old, current, archived]
+  f.state.completionSettings.set(current.row.dispatchId, { requested: { model: 'requested-model' } })
+  f.state.completionSettings.set(archived.row.dispatchId, {
+    requested: { model: 'requested-model' }, configured: { model: 'configured-model' }, runtime: { model: 'runtime-model' }
+  })
+  await f.writeDispatch({ run_id: f.runId, tier: 'L2', dispatch_id: current.row.dispatchId, task_id: current.task.id, agent: 'codex',
+    dispatch_history: [{ run_id: f.runId, dispatch_id: old.row.dispatchId, task_id: old.task.id, agent: 'pi', model: 'gemini-pro' }] })
+  const snapshot = await f.refresh()
+  for (const rows of [snapshot.members, snapshot.roster]) {
+    assert.ok(rows.some((row) => row.engine === 'pi' && row.model === 'gemini-pro' && row.state === 'done'))
+    assert.ok(rows.some((row) => row.engine === 'codex' && row.model === 'requested-model' && row.state === 'done'))
+    assert.ok(rows.some((row) => row.model === 'runtime-model' && row.state === 'done'))
+  }
+  assert.doesNotMatch(JSON.stringify(snapshot), /workerSettings|ctx_current|tty_ctx_report/)
+
+  f.state.childPresent = false
+  await rm(f.child.path, { recursive: true })
+  const cache = join(f.home, '.cache/orca-pstack-kit')
+  await mkdir(cache, { recursive: true })
+  const metrics = join(cache, 'review-metrics.jsonl')
+  await writeFile(metrics, '')
+  const retired = await f.refresh()
+  assert.ok(retired.selectedRun && retired.slices.length === 1 && retired.slices[0].main)
+  assert.equal(retired.metrics, 'available')
+  assert.equal(retired.roster.find(({ model }) => model === 'runtime-model')?.retired, true)
+  assert.match(f.host.callsOf('statusBar.update').at(-1).text, /未熔断/)
+  f.state.inventoryTruncated = true
+  await f.refresh()
+  assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
+  f.state.inventoryTruncated = false
+  await rm(metrics)
+  await f.refresh()
+  assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
 }))
 
 test('agent events and dispatch reassignments refresh the member cache once per missing identity', () => startupFixture(async (f) => {

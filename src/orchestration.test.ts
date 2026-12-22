@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
 import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
-import { readInbox, swarmView } from './swarm.ts'
+import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 
 const at = Date.now() - 10_000
@@ -63,6 +63,85 @@ const worker = (runId: string, workspace: string, id: string) => ({
   runId, dispatchId: `ctx_${id}`, taskId: `task_${id}`, agentTerminalHandle: `structworker_${id}`,
   resource: { worktreeId: workspace },
   projection: { host: { id: 'local' }, workspace: { id: workspace }, provider: { id: 'codex', model: 'gpt-6' }, stage: { activity: 'working' } }
+})
+
+test('watch-pr accepts only project-scoped handoffs and binds unique child PRs', () => {
+  const repository = 'demo/panel'
+  const watcher = 'orca_session_id:abc00001-0000-0000-0000-000000000001'
+  const coordinator = 'term_fixture_coordinator'
+  const observedRun = {
+    id: run, exclusive: true, foreignHandles: new Set<string>(), coordinator, goal: null, at,
+    tasks: [], members: [], taskWorkspaces: new Set<string>(), waitingGate1: []
+  }
+  const mail = {
+    from_handle: watcher, to_handle: `run:${run}`, type: 'HANDOFF', created_at: at, sequence: 1,
+    subject: '[ready] DEMO/Panel#30 CI green', body: 'HEAD `abcdef0`', payload: null
+  }
+  const slices = [{ key: 'coord', main: true, pr: 30 }, { key: 'child', main: false, pr: 30 }]
+  const board = (row = mail, observation = observedRun, repo: string | null = repository, trees = slices) =>
+    swarmView({ state: 'available', runs: [observation], members: [], runCount: 1 }, run, new Map(), parseMetrics(null),
+      new Map([[run, [row]]]), key, true, undefined, { repository: repo, slices: trees }).board
+  assert.deepEqual(board().map(({ from, sliceKey }) => [from, sliceKey]), [['@watch-pr', 'child']])
+  assert.equal(board({ ...mail, to_handle: coordinator, subject: '', body: '[ready-no-ci] https://github.com/demo/panel/pull/30' })[0]?.sliceKey, 'child')
+  assert.equal(board(mail, observedRun, repository, [...slices, { ...slices[1], key: 'duplicate' }])[0]?.sliceKey, null)
+  for (const row of [
+    { ...mail, type: 'message' }, { ...mail, to_handle: 'run:another' }, { ...mail, subject: 'Unrecognized handoff' },
+    { ...mail, run_id: 'run_foreign' }, { ...mail, subject: '[ready] other/panel#30' },
+    { ...mail, body: '[ready] other/panel#30' }
+  ]) assert.deepEqual(board(row), [])
+  assert.deepEqual(board(mail, observedRun, null), [])
+  assert.deepEqual(board(mail, { ...observedRun, exclusive: false }), [])
+  for (const handle of [watcher, watcher.slice('orca_session_id:'.length), mail.to_handle]) {
+    assert.deepEqual(board(mail, { ...observedRun, foreignHandles: new Set([handle]) }), [])
+  }
+})
+
+test('unbound watch receipts require a current SHA in the latest status handoff', () => {
+  const repo = 'demo/panel'
+  const head = 'abcdef0123456789012345678901234567890123'
+  const receipt = { pr_ref: `${repo}#30`, generation: 1, status: 'armed' }
+  const comment = `[ready] ${repo}#30 CI green; awaiting Gate 2`
+  const observation = { id: run, exclusive: true, coordinator: null, at, goal: null,
+    foreignHandles: new Set<string>(), tasks: [], members: [], taskWorkspaces: new Set<string>(), waitingGate1: [] }
+  const message = (body: string, sequence = 1, tag = 'ready', pr = 30) => watchPrHandoff(observation, {
+    from_handle: 'orca_session_id:abc00001-0000-0000-0000-000000000001', to_handle: `run:${run}`, type: 'handoff',
+    sequence, created_at: at, subject: `[${tag}] ${repo}#${pr}`, body
+  }, repo)!
+  const read = (...messages: ReturnType<typeof message>[]) => watchPrReadiness(receipt, comment, 30, repo, head, messages)
+  const green = message('提交： `ABCDEF01`')
+  assert.equal(read(green).status, 'ready')
+  assert.equal(read(message(`Verified ${head}`)).status, 'ready')
+  for (const body of ['HEAD abcdef', 'verified abcdef0 in prose', `HEAD abcdef0; old commit ${'b'.repeat(40)}`,
+    'HEAD abcdef0 and 提交: ffffffff']) {
+    assert.equal(read(message(body)).status, 'unconfirmed', body)
+  }
+  assert.equal(read(message(`HEAD ${head}`, 1, 'ready', 31)).status, 'unconfirmed')
+  assert.equal(read(green, message('No CI', 2, 'ready-no-ci')).status, 'ready')
+  assert.equal(read(green, message('timed out', 2, 'watch-timeout')).status, 'unconfirmed')
+  assert.equal(read(green, message('blocked', 2, 'ci-blocked')).status, 'unconfirmed')
+  assert.equal(watchPrReadiness({ ...receipt, status: 'cancelled' }, comment, 30, repo, head, [green]).status, 'unconfirmed')
+  assert.equal(watchPrReadiness({ ...receipt, head_sha: 'f'.repeat(40) }, comment, 30, repo, head, [green]).status, 'unconfirmed')
+})
+
+test('worker stage fallback preserves explicit activity and maps startup, queue and blocked states', async () => {
+  const rows = [
+    ['dispatched', {}, 'working'], ['starting', {}, 'working'], ['launching', {}, 'working'],
+    ['queued', {}, 'waiting'], ['pending', {}, 'waiting'], ['dispatched', { worker: 'waiting' }, 'waiting'],
+    ['dispatched', { dispatch: 'blocked' }, 'blocked'], ['running', { activity: 'waiting' }, 'waiting'],
+    ['failed', { activity: 'working' }, 'done'], ['unknown', {}, 'unknown']
+  ] as const
+  const workers = rows.map(([dispatchStatus, stage], index) => {
+    const row = worker(run, main, String(index))
+    return { ...row, dispatchStatus, projection: { ...row.projection, provider: null, stage } }
+  })
+  const result = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return {}
+  }, project, signal)
+  assert.deepEqual(result.members.map(({ state }) => state), rows.map(([, , expected]) => expected))
 })
 
 test('worker pagination retains retired project Runs and rejects foreign rows, summaries and mail', async () => {

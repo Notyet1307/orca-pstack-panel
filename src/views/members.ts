@@ -5,7 +5,6 @@ import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
-  ASSESSMENT_LABELS,
   clipPathLine,
   disambiguateMemberLabels,
   EVENT_LABELS,
@@ -36,6 +35,7 @@ import {
   statusGlyphForPalette,
   StatusBadgeKind,
   statusGlyphForTone,
+  verifyBadgeLabel,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
@@ -322,9 +322,12 @@ function renderMainRootCard(
     const judgment = resolveSliceReviewJudgment(mainSlice)
     const vTone = verifyBadgeTone(mainSlice)
     const rPalette = resolveReviewBadgePalette(mainSlice)
+    const verifyLabel = verifyBadgeLabel(mainSlice)
+    const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
+    const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
     const mainSlots: Array<{ id: string; palette: BadgePalette; prefix: string; badgeText: string; plainText: string }> = [
-      { id: 'verify', palette: vTone, prefix: '验证 ', badgeText: ASSESSMENT_LABELS[mainSlice.verify], plainText: `验证 ${ASSESSMENT_LABELS[mainSlice.verify]}` },
-      { id: 'review', palette: rPalette, prefix: '终审 ', badgeText: judgment.badgeLabel, plainText: `终审 ${judgment.badgeLabel}` }
+      { id: 'verify', palette: vTone, prefix: verifyPrefix, badgeText: verifyLabel, plainText: verifyPrefix + verifyLabel },
+      { id: 'review', palette: rPalette, prefix: reviewPrefix, badgeText: judgment.badgeLabel, plainText: reviewPrefix + judgment.badgeLabel }
     ]
     const primaryId = selectPrimaryProofSlot(mainSlots)
     if (mainSlice.head) metaRow.append(document.createTextNode(' · '))
@@ -421,6 +424,9 @@ function renderWorktreeCard(
   } else {
     const vTone = verifyBadgeTone(slice)
     const rPalette = resolveReviewBadgePalette(slice)
+    const verifyLabel = verifyBadgeLabel(slice)
+    const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
+    const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
     type MetaSlot = {
       id: string
       palette: BadgePalette
@@ -450,16 +456,16 @@ function renderWorktreeCard(
       {
         id: 'verify',
         palette: vTone,
-        prefix: '验证 ',
-        badgeText: ASSESSMENT_LABELS[slice.verify],
-        plainText: `验证 ${ASSESSMENT_LABELS[slice.verify]}`
+        prefix: verifyPrefix,
+        badgeText: verifyLabel,
+        plainText: verifyPrefix + verifyLabel
       },
       {
         id: 'review',
         palette: rPalette,
-        prefix: '终审 ',
+        prefix: reviewPrefix,
         badgeText: judgment.badgeLabel,
-        plainText: `终审 ${judgment.badgeLabel}`
+        plainText: reviewPrefix + judgment.badgeLabel
       }
     ]
     if (isCircuit) {
