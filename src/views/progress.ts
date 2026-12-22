@@ -481,21 +481,54 @@ export function formatPendingAuditHint(slice: Pick<Slice, 'implicitDecisions' | 
   return parts.length ? `含 ${parts.join(' · ')}` : null
 }
 
-function resolveSliceLatestGroup(slice: Slice, groups: readonly DispatchGroup[]): DispatchGroup | null {
+function resolveSliceLatestGroup(
+  slice: Slice,
+  groups: readonly DispatchGroup[],
+  tasks: readonly SwarmTask[],
+  roster: readonly RosterMember[],
+  slices: readonly Slice[]
+): DispatchGroup | null {
   const matching = groups.filter((group) => group.sliceKey === slice.key)
   if (!matching.length) return null
-  const inFlight = matching.find((group) => !group.closed)
-  if (inFlight) return inFlight
-  return [...matching].sort(
-    (a, b) => (b.latest.completedAt ?? b.latest.at ?? -1) - (a.latest.completedAt ?? a.latest.at ?? -1)
-  )[0] ?? null
+  const rankOf = (group: DispatchGroup): number => {
+    const eff = resolveEffectiveTaskState(group.latest, tasks, roster, slices)
+    if (eff.kind === 'active') return 0
+    if (eff.kind === 'waiting' || eff.kind === 'pending' || eff.kind === 'blocked') return 1
+    if (!group.closed) return 2
+    return 3
+  }
+  const timeOf = (task: SwarmTask) => task.at ?? task.completedAt ?? -1
+  const endOf = (task: SwarmTask) => task.completedAt ?? task.at ?? -1
+  return matching
+    .map((group, idx) => ({ group, idx, rank: rankOf(group) }))
+    .sort((a, b) =>
+      a.rank - b.rank ||
+      timeOf(b.group.latest) - timeOf(a.group.latest) ||
+      endOf(b.group.latest) - endOf(a.group.latest) ||
+      b.idx - a.idx
+    )[0]?.group ?? null
 }
 
-function resolveActiveTaskTitle(item: ProgressItem, latestGroup: DispatchGroup | null): string | null {
+function resolveActiveTaskTitle(
+  item: ProgressItem,
+  latestGroup: DispatchGroup | null,
+  tasks: readonly SwarmTask[],
+  roster: readonly RosterMember[],
+  slices: readonly Slice[]
+): string | null {
   const groupTitle = latestGroup?.latest.title.trim()
   if (groupTitle) return groupTitle
+  const rankOf = (task: SwarmTask): number => {
+    const eff = resolveEffectiveTaskState(task, tasks, roster, slices)
+    if (eff.kind === 'active') return 0
+    if (eff.kind === 'waiting' || eff.kind === 'pending' || eff.kind === 'blocked') return 1
+    return 2
+  }
   const latestTask = [...item.tasks].sort(
-    (a, b) => (b.completedAt ?? b.at ?? -1) - (a.completedAt ?? a.at ?? -1)
+    (a, b) =>
+      rankOf(a) - rankOf(b) ||
+      (b.at ?? b.completedAt ?? -1) - (a.at ?? a.completedAt ?? -1) ||
+      (b.completedAt ?? -1) - (a.completedAt ?? -1)
   )[0]
   return latestTask?.title.trim() || null
 }
@@ -613,6 +646,12 @@ function openInterventionInBoard(
   ctx.dispatch({ type: 'switchTab', tab: 'board' })
 }
 
+function appendBlockingCount(summary: string, slice: Pick<Slice, 'blockingFindings'>): string {
+  if (slice.blockingFindings.length <= 1) return summary
+  const suffix = `（共 ${slice.blockingFindings.length} 项阻塞）`
+  return summary.endsWith(suffix) ? summary : `${summary}${suffix}`
+}
+
 function buildProgressSummary(
   slice: Slice,
   chain: readonly CausalChainItem[],
@@ -628,8 +667,7 @@ function buildProgressSummary(
       isSliceCircuitOpen(slice)) &&
     slice.blockingFindings[0]
   ) {
-    const suffix = slice.blockingFindings.length > 1 ? `（共 ${slice.blockingFindings.length} 项阻塞）` : ''
-    return `${clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 220)}${suffix}`
+    return clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 220)
   }
   if (slice.verify === 'fail') {
     const failedCheck = chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head)
@@ -738,6 +776,9 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const waitingSince = intervention?.tone === 'warn' ? intervention.post.at
       : tier === 'active' ? stageWaitingSince(slice, sliceEvents) : null
 
+    const rawSummary = intervention?.detail
+      ? clipPathLine(intervention.detail, 220)
+      : buildProgressSummary(slice, chain, tasks)
     const item: ProgressItem = {
       slice,
       tier,
@@ -746,7 +787,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       verifiedPass,
       reportedOnly,
       hasReportedEvidence,
-      summaryLine: intervention?.detail ?? buildProgressSummary(slice, chain, tasks),
+      summaryLine: tier === 'pending' ? appendBlockingCount(rawSummary, slice) : rawSummary,
       latestAt: latestAt >= 0 ? latestAt : null,
       waitingSince,
       members,
@@ -1190,6 +1231,7 @@ function renderCompactActiveRow(
   ctx: SwarmViewContext,
   item: ProgressItem,
   latestGroup: DispatchGroup | null,
+  roster: readonly RosterMember[],
   selectedKey: string | null,
   onExpand: () => void
 ): HTMLElement {
@@ -1210,7 +1252,7 @@ function renderCompactActiveRow(
   glyph.setAttribute('aria-hidden', 'true')
   const name = element('strong', slice.label, 'progress-row-label')
   head.append(glyph, name)
-  const taskTitle = resolveActiveTaskTitle(item, latestGroup)
+  const taskTitle = resolveActiveTaskTitle(item, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
   if (taskTitle) {
     const titleEl = element('span', taskTitle, 'progress-row-task-title muted')
     titleEl.title = taskTitle
@@ -1281,6 +1323,21 @@ function renderCompactActiveRow(
   return row
 }
 
+function renderExternalAlertButton(ctx: SwarmViewContext, onRerender: () => void): HTMLButtonElement | null {
+  const extCount = ctx.snapshot.externalAlerts.length
+  if (extCount === 0) return null
+  const extBtn = element('button', `! 外部提醒 ${extCount}`, 'progress-external-btn')
+  extBtn.type = 'button'
+  extBtn.dataset.action = 'toggle-external-alerts'
+  extBtn.setAttribute('aria-expanded', String(ctx.externalAlertsExpanded))
+  extBtn.title = `查看 ${extCount} 项跨运行外部工作树提醒`
+  extBtn.addEventListener('click', () => {
+    ctx.externalAlertsExpanded = !ctx.externalAlertsExpanded
+    onRerender()
+  })
+  return extBtn
+}
+
 function renderProgressSummaryBar(
   ctx: SwarmViewContext,
   ledger: ProgressLedger,
@@ -1338,19 +1395,8 @@ function renderProgressSummaryBar(
     : 'main 主控会话未附着'
   indicators.append(mainEl)
 
-  const extCount = ctx.snapshot.externalAlerts.length
-  if (extCount > 0) {
-    const extBtn = element('button', `! 外部提醒 ${extCount}`, 'progress-external-btn')
-    extBtn.type = 'button'
-    extBtn.dataset.action = 'toggle-external-alerts'
-    extBtn.setAttribute('aria-expanded', String(ctx.externalAlertsExpanded))
-    extBtn.title = `查看 ${extCount} 项跨运行外部工作树提醒`
-    extBtn.addEventListener('click', () => {
-      ctx.externalAlertsExpanded = !ctx.externalAlertsExpanded
-      onRerender()
-    })
-    indicators.append(extBtn)
-  }
+  const extBtn = renderExternalAlertButton(ctx, onRerender)
+  if (extBtn) indicators.append(extBtn)
 
   bar.append(filterGroup, indicators)
   return bar
@@ -1505,6 +1551,14 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   const rerender = () => renderProgressList(ctx, host)
 
   if (ledger.totalCount === 0) {
+    const extBtn = renderExternalAlertButton(ctx, rerender)
+    if (extBtn) {
+      const extBar = element('div', undefined, 'progress-empty-external-bar')
+      extBar.append(extBtn)
+      host.append(extBar)
+      const extPanel = renderExternalAlertsPanel(ctx, rerender)
+      if (extPanel) host.append(extPanel)
+    }
     if (ledger.readOnlyMain) {
       host.append(renderReadOnlyMainCard(ctx, ledger.readOnlyMain))
       return
@@ -1520,6 +1574,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
 
   const selectedKey = activeSelectedSliceKey(ctx)
   const dispatchGroups = buildDispatchGroups(ctx.snapshot)
+  const roster = normalizedRoster(ctx.snapshot)
 
   const renderCollapsibleItem = (
     expanded: Set<string>,
@@ -1572,12 +1627,12 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     head.append(element('h2', '进行中', 'progress-tier-title'))
     const stack = element('div', undefined, 'progress-card-stack progress-active-stack')
     for (const item of ledger.active) {
-      const latestGroup = resolveSliceLatestGroup(item.slice, dispatchGroups)
+      const latestGroup = resolveSliceLatestGroup(item.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
       stack.append(renderCollapsibleItem(
         ctx.expandedActiveSlices,
         item,
         'expand-active-slice',
-        (onExpand) => renderCompactActiveRow(ctx, item, latestGroup, selectedKey, onExpand)
+        (onExpand) => renderCompactActiveRow(ctx, item, latestGroup, roster, selectedKey, onExpand)
       ))
     }
     section.append(head, stack)

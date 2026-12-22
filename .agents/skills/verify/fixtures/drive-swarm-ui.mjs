@@ -1273,6 +1273,12 @@ for (const theme of ['light', 'dark']) {
       retiredNoSlice.externalAlerts = [{ slice: 'slice', kind: 'circuit', label: '演示工作树', reason: 'other-run' }]
       snapshot.revision = retiredNoSlice.revision
       listeners.get('swarm.snapshot')(retiredNoSlice)
+      document.querySelector('#tab-progress')?.click()
+      const progressExtBtn = document.querySelector('#content [data-action="toggle-external-alerts"]')
+      const progressExtText = progressExtBtn?.textContent?.trim() ?? ''
+      progressExtBtn?.click()
+      const progressExtPanel = document.querySelector('.progress-external-panel')?.textContent ?? ''
+      document.querySelector('#content [data-action="close-external-alerts"]')?.click()
       const btn = document.querySelector('[data-action="strip-inspect-evidence"]')
       const btnText = btn?.textContent ?? ''
       const btnDisabled = Boolean(btn?.disabled)
@@ -1287,10 +1293,13 @@ for (const theme of ['light', 'dark']) {
       saved.revision = snapshot.revision + 1
       snapshot.revision = saved.revision
       listeners.get('swarm.snapshot')(saved)
-      return { btnText, btnDisabled, open, taskCount, hasEmptyFocus, hasForeignUnlock, closed, restored }
+      document.querySelector('#tab-members')?.click()
+      return { progressExtText, progressExtPanel, btnText, btnDisabled, open, taskCount, hasEmptyFocus, hasForeignUnlock, closed, restored }
     })
     assert(
-      retiredNoSliceDrawer.btnText === '查看派工' && !retiredNoSliceDrawer.btnDisabled &&
+      retiredNoSliceDrawer.progressExtText === '! 外部提醒 1' &&
+        retiredNoSliceDrawer.progressExtPanel.includes('演示工作树') &&
+        retiredNoSliceDrawer.btnText === '查看派工' && !retiredNoSliceDrawer.btnDisabled &&
         retiredNoSliceDrawer.open && retiredNoSliceDrawer.taskCount === 3 &&
         retiredNoSliceDrawer.hasEmptyFocus && !retiredNoSliceDrawer.hasForeignUnlock &&
         retiredNoSliceDrawer.closed && retiredNoSliceDrawer.restored,
@@ -1854,6 +1863,41 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   await capture(`sidebar-layered-280-${theme}`, 280, 760, scale280)
 
   if (theme === 'light') {
+    const clampAudit = await page.evaluate(() => {
+      const saved = structuredClone(snapshot)
+      const longSnap = structuredClone(snapshot)
+      longSnap.revision += 1
+      const askPost = longSnap.board.find((p) => p.id === 'p-layered-ask')
+      if (askPost) {
+        askPost.body = '这是一条用于实测待处理卡片三行自然折行与第三行截断效果的完整长提问，用于确认在窄侧边栏中不再强制单行截断，同时避免超长文本把首屏撑开影响下方条目扫描与确认操作。'
+      }
+      snapshot.revision = longSnap.revision
+      listeners.get('swarm.snapshot')(longSnap)
+      const el = document.querySelector('.progress-card[data-slice-key="slice-q"] .progress-summary')
+      const cs = el ? getComputedStyle(el) : null
+      const lh = cs ? parseFloat(cs.lineHeight) : 0
+      const rect = el ? el.getBoundingClientRect() : null
+      const res = {
+        clamp: cs?.webkitLineClamp ?? '',
+        lineHeight: lh,
+        visibleHeight: rect ? Math.round(rect.height * 10) / 10 : 0,
+        scrollHeight: el?.scrollHeight ?? 0,
+        clientHeight: el?.clientHeight ?? 0
+      }
+      saved.revision = snapshot.revision + 1
+      snapshot.revision = saved.revision
+      listeners.get('swarm.snapshot')(saved)
+      return res
+    })
+    assert(
+      clampAudit.clamp === '3' &&
+        clampAudit.lineHeight > 0 &&
+        clampAudit.visibleHeight > clampAudit.lineHeight * 2.2 &&
+        clampAudit.visibleHeight <= clampAudit.lineHeight * 3.3 &&
+        clampAudit.scrollHeight > clampAudit.clientHeight + 2,
+      `280px pending summary 3-line wrap & clamp check failed: ${JSON.stringify(clampAudit)}`
+    )
+
     await page.evaluate(() => {
       document.querySelector('.progress-tier-active')?.scrollIntoView({ block: 'end' })
     })

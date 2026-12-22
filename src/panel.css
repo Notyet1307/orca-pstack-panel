@@ -2464,6 +2464,14 @@ body.swarm-canvas .post-body-wrap.is-clamped::after {
   transition: background-color 0.16s ease-out, border-color 0.16s ease-out;
 }
 
+.progress-empty-external-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 @media (hover: hover) {
   .progress-external-btn:hover {
     border-color: var(--sw-amber);

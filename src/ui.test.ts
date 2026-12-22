@@ -5770,6 +5770,66 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const narrowCtx = makeStubCtx(snapshot, { isDrawerViewport: () => true })
     renderCanvasInspector(narrowCtx, narrowInspector as unknown as HTMLElement, null, null)
     assert.match(narrowInspector.textContent, /本次派工/, 'narrow closed drawer must not auto-render evidence/unlock')
+
+    const dagSlice = mkSlice({
+      key: 's-dag', label: 'wt-dag', tier: 'L2', stage: 3, head: '12ab34cd', runScope: 'current',
+      verify: 'pass', crossReview: 'pending',
+      lastRound: { round: 1, head: '12ab34cd', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now - 3 * 60_000 }
+    })
+    const dagSnap = redlineSnapshot({
+      at: now,
+      slices: [mainSlice, dagSlice],
+      roster: [
+        { ...redlineMember(dagSlice, 'm-dag-impl', 'done'), role: 'implementer', engine: 'codex', retired: true, jump: null },
+        { ...redlineMember(dagSlice, 'm-dag-rev', 'working'), role: 'reviewer', engine: 'antigravity', retired: false, jump: 'terminal' }
+      ],
+      tasks: [
+        redlineTask('t-dag-impl', 'done', { title: '派工 impl', members: ['m-dag-impl'], at: now - 20 * 60_000, completedAt: now - 10 * 60_000 }),
+        redlineTask('t-dag-rev', 'running', { title: '派工 review', members: ['m-dag-rev'], dependsOn: ['t-dag-impl'], at: now - 3 * 60_000, completedAt: null })
+      ]
+    })
+    const dagCtx = makeStubCtx(dagSnap)
+    renderProgress(dagCtx)
+    const dagRow = redlineNodes(dagCtx.contentEl).find((n) => n.dataset.sliceKey === 's-dag' && redlineHasClass(n, 'progress-row-active'))!
+    assert.match(dagRow.textContent, /派工 review/)
+    assert.doesNotMatch(dagRow.textContent, /派工 impl/)
+
+    const emptyExtSnap = redlineSnapshot({
+      at: now,
+      selectedRun: 'retired',
+      runs: [{ id: 'retired', label: '已结束运行', at: now - 60_000, retired: true }],
+      slices: [mainSlice, { ...pendingBlocked, runScope: 'other' }],
+      externalAlerts: [{ slice: 's-blocked', kind: 'circuit', label: 'wt-blocked', reason: 'other-run' }]
+    })
+    const emptyExtCtx = makeStubCtx(emptyExtSnap)
+    renderProgress(emptyExtCtx)
+    assert.equal(redlineNodes(emptyExtCtx.contentEl).some((n) => redlineHasClass(n, 'progress-summary-bar')), false)
+    const emptyExtBtn = redlineNodes(emptyExtCtx.contentEl).find((n) => n.dataset.action === 'toggle-external-alerts')!
+    assert.equal(emptyExtBtn.textContent, '! 外部提醒 1')
+    emptyExtBtn.click()
+    assert.match(emptyExtCtx.contentEl.textContent ?? '', /wt-blocked · 连续终审未通过已熔断（不属于本运行）/)
+
+    const askBlockedSlice = mkSlice({
+      key: 's-ask-blocked', label: 'wt-ask-blocked', tier: 'L2', stage: 3, head: '55aa66bb', runScope: 'current',
+      verify: 'pass', crossReview: 'fail', failures: 1,
+      blockingFindings: ['阻塞一：旧派工标题', '阻塞二：空账本外部提醒']
+    })
+    const askBlockedPost: BoardPost = {
+      ...postFields, id: 'p-ask-blocked', sequence: 9, at: now - 2 * 60_000, type: 'question',
+      subject: '确认修复方案', body: '请确认修复方案', from: '@implementer', to: '@main',
+      member: 'm-ab', recipient: 'm-main', taskId: 't-ab', dispatchId: 'd-ab', outcome: null
+    }
+    const askBlockedSnap = redlineSnapshot({
+      at: now,
+      slices: [mainSlice, askBlockedSlice],
+      roster: [{ ...redlineMember(askBlockedSlice, 'm-ab', 'waiting'), jump: null }],
+      tasks: [redlineTask('t-ab', 'waiting', { title: '修复终审问题', members: ['m-ab'], at: now - 5 * 60_000 })],
+      board: [askBlockedPost]
+    })
+    const askBlockedCtx = makeStubCtx(askBlockedSnap)
+    renderProgress(askBlockedCtx)
+    const askBlockedCard = redlineNodes(askBlockedCtx.contentEl).find((n) => n.dataset.sliceKey === 's-ask-blocked' && redlineHasClass(n, 'progress-card'))!
+    assert.match(askBlockedCard.textContent, /请确认修复方案（共 2 项阻塞）/)
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
     else (globalThis as Record<string, unknown>).orca = prevOrca
