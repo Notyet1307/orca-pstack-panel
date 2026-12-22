@@ -3,9 +3,9 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
-import { runHistory } from '../../../../src/fixtures/run-history.ts'
-import { readOrchestration } from '../../../../src/orchestration.ts'
-import { readInbox, swarmView } from '../../../../src/swarm.ts'
+import { attentionHistory, runHistory } from '../../../../src/fixtures/run-history.ts'
+import { readOrchestration, readRunDetails } from '../../../../src/orchestration.ts'
+import { automaticRun, historyInboxRuns, readInbox, swarmView, verifiedGates } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
 
@@ -47,7 +47,6 @@ async function checkGapFixtures() {
 }
 
 async function runCoverageFixtures() {
-  const signal = new AbortController().signal
   const cases = [
     ['16', 16], ['17', 17], ['18', 18], ['fault', 18, 'tasks'], ['paged', 18, 'run-page'],
     ['missing-list', 18, 'run-list'], ['worker-page', 18, 'worker-page'], ['sources', 18],
@@ -55,19 +54,55 @@ async function runCoverageFixtures() {
   ]
   return Object.fromEntries(await Promise.all(cases.map(async ([name, count, fault]) => {
     const project = name === 'other' ? 'other' : 'demo'
+    const workspace = `${project}::/fixture/${project}`
     const { cli } = runHistory(count, 'demo::/fixture/demo', 'other::/fixture/other', fault)
-    const source = await readOrchestration(cli, project, signal)
-    const selected = name === 'all' ? null : source.runs[0].id
-    const inboxRuns = selected ? [selected] : source.runs.slice(0, 4).map(({ id }) => id)
-    const inbox = new Map(await Promise.all(inboxRuns.map(async (id) => [id, await readInbox(cli, id, signal)])))
-    const inventoryTruncated = name === 'sources'
-    const metrics = parseMetrics({ text: inventoryTruncated ? 'invalid metric\n' : '', partial: false })
-    const view = swarmView(source, selected, new Map(), metrics, inbox, (id) => id, !inventoryTruncated)
-    return [name, {
-      ...view, project, orchestration: source.state,
-      inventoryTruncated, metrics: metrics.state, metricsReason: metrics.reason
-    }]
+    return [name, { initial: await historySnapshot(cli, workspace, name === 'all' ? null : undefined, name === 'sources'),
+      choices: name === '18' ? { run_history_16: await historySnapshot(cli, workspace, 'run_history_16') } : {} }]
   })))
+}
+
+async function historySnapshot(cli, workspace, selection, badSources = false, batch = 0) {
+  const signal = new AbortController().signal
+  const project = workspace.split('::')[0]
+  const trees = new Map([[workspace, { path: null, label: '历史工作树', jump: null }]])
+  const facts = await readOrchestration(cli, project, signal, undefined, selection, batch)
+  const gates = verifiedGates(facts.runs, [{ id: workspace }]).runs
+  const requested = historyInboxRuns(facts, selection, gates)
+  const source = await readRunDetails(cli, signal, facts, requested)
+  const inbox = new Map((await Promise.all(requested.map(async ({ id }) => [id, await readInbox(cli, id, signal)])))
+    .filter(([, rows]) => rows))
+  const metrics = parseMetrics({ text: badSources ? 'invalid metric\n' : '', partial: false })
+  const pendingRuns = new Set()
+  if (selection === undefined) swarmView(source, null, trees, metrics, inbox, (id) => id, !badSources, undefined, undefined, pendingRuns)
+  const selected = selection === undefined ? automaticRun(source, gates, pendingRuns)?.id ?? null : selection
+  const view = swarmView(source, selection === undefined && !inbox.has(selected) ? null : selected, trees, metrics, inbox, (id) => id, !badSources)
+  if (typeof selection === 'string') delete view.historyScope.batch
+  if (requested.length !== inbox.size) view.inboxScope.failedRuns = requested.length - inbox.size
+  return {
+    ...view, project, orchestration: source.state,
+    inventoryTruncated: badSources, metrics: metrics.state, metricsReason: metrics.reason,
+    slices: [], alerts: [], externalAlerts: [], timeline: [], decisions: [], members: []
+  }
+}
+
+async function historyAttentionFixtures() {
+  const workspace = 'demo::/fixture/demo'
+  const small = attentionHistory(workspace, 'other::/fixture/other')
+  const paged = attentionHistory(workspace, 'other::/fixture/other', { count: 33, questionIndex: 12, oldIndex: -1 })
+  return {
+    attention: {
+      initial: await historySnapshot(small.cli, workspace, undefined),
+      choices: {
+        [small.oldestRun]: await historySnapshot(small.cli, workspace, small.oldestRun),
+        [small.questionRun]: await historySnapshot(small.cli, workspace, small.questionRun),
+        '': await historySnapshot(small.cli, workspace, null)
+      }
+    },
+    batch: {
+      initial: await historySnapshot(paged.cli, workspace, undefined),
+      next: await historySnapshot(paged.cli, workspace, null, false, 1)
+    }
+  }
 }
 
 async function entry(name) {
@@ -79,8 +114,8 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps, coverageFixtures] = await Promise.all([
-  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures()
+const [panel, canvas, checkGaps, coverageFixtures, attentionFixtures] = await Promise.all([
+  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), historyAttentionFixtures()
 ])
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
@@ -191,11 +226,19 @@ const snapshot = {
   alerts:[{slice:'slice',kind:'circuit'}], externalAlerts:[]
 }
 const scenario = new URL(location).searchParams.get('scenario')
-const coverageFixtures = ${JSON.stringify(coverageFixtures)}
-window.showRunHistory = (name) => {
-  Object.assign(snapshot, structuredClone(coverageFixtures[name]))
+const coverageFixtures = ${JSON.stringify({ ...coverageFixtures, ...attentionFixtures })}
+let historyFixture
+function applyHistory(data) {
+  if (!data) throw new Error('Unknown history fixture selection')
+  Object.assign(snapshot, structuredClone(data))
   snapshot.revision += 1
-  listeners.get('swarm.snapshot')(structuredClone(snapshot))
+  const result = structuredClone(snapshot)
+  listeners.get('swarm.snapshot')(result)
+  return result
+}
+window.showRunHistory = (name) => {
+  historyFixture = coverageFixtures[name]
+  return applyHistory(historyFixture.initial)
 }
 const [mainSlice, failed, passed] = snapshot.slices
 const ordinary = { verify:'unknown', crossReview:'unknown', failures:0, lastRound:null, report:null, unlockable:false, ...evidenceDefaults }
@@ -522,6 +565,10 @@ window.orca = { plugin: {
   async request(name, data) {
     if (name === 'swarm.get') return structuredClone(snapshot)
     if (name === 'swarm.refresh') {
+      if (historyFixture?.next && data?.revision === snapshot.revision) {
+        if (data.historyStep === 'next') return applyHistory(historyFixture.next)
+        if (data.historyStep === 'previous') return applyHistory(historyFixture.initial)
+      }
       if (scenario === 'layered') {
         snapshot.revision += 1
         snapshot.at = (snapshot.at ?? Date.now()) + 120_000
@@ -561,6 +608,7 @@ window.orca = { plugin: {
       return result
     }
     if (name === 'swarm.selectRun') {
+      if (historyFixture) return applyHistory(historyFixture.choices?.[data.runId ?? ''])
       snapshot.selectedRun = data.runId
       snapshot.revision += 1
       snapshot.goal = data.runId === 'retired' ? '查看历史运行：Slice A 协议与脱敏边界' : '交付 Antigravity 风格的四视图 Swarm 面板并保持 L3 解锁与脱敏边界'

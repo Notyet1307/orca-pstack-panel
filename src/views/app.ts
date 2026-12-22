@@ -112,6 +112,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
   const sourceNoticeEl = document.querySelector<HTMLElement>('#source-notice')
   const runCoverageEl = document.querySelector<HTMLElement>('#run-coverage')
+  const coverageText = element('span')
+  const previousBatch = element('button', '上一批', 'history-batch-button')
+  const nextBatch = element('button', '检查下一批', 'history-batch-button')
+  previousBatch.type = nextBatch.type = 'button'
+  runCoverageEl?.append(coverageText, previousBatch, nextBatch)
   const feedbackEl = document.querySelector<HTMLElement>('#feedback')!
   const stripEl = document.querySelector<HTMLElement>('#situation-strip')
   const workbenchEl = document.querySelector<HTMLElement>('#canvas-workbench')
@@ -168,10 +173,19 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   function syncSourceNotice() {
     if (runCoverageEl) {
-      const { availability, orchestration, runs, runCount } = ctx.snapshot
-      const coverage = availability === 'ready' && orchestration === 'available' && runs.length < runCount
-        ? `已加载最近 ${runs.length} / ${runCount} 次运行` : ''
-      if (runCoverageEl.textContent !== coverage) runCoverageEl.textContent = coverage
+      const { availability, historyScope, runCount, inboxScope } = ctx.snapshot
+      const batch = historyScope?.batch
+      const hasNext = batch && batch.index + 1 < batch.total
+      const coverage = availability === 'ready' && historyScope && (runCount > 0 || hasNext || batch?.index)
+        ? `可选 ${runCount} 次 · 关卡已查 ${historyScope.gatesChecked} · 消息已查 ${historyScope.messagesChecked}` +
+          (inboxScope.limitedRuns ? ' · 消息达到读取上限，完整记录见 Orca' :
+            historyScope.displayLimited ? ' · 展示有上限，可切换运行或在 Orca 查看' :
+            historyScope.messagesChecked < runCount || historyScope.gatesChecked < runCount ? ' · 可切换运行查看' : '')
+        : ''
+      coverageText.textContent = coverage
+      if (batch && batch.total > 1) coverageText.textContent += ` · 第 ${batch.index + 1} / ${batch.total} 批`
+      previousBatch.hidden = !batch || batch.index === 0
+      nextBatch.hidden = !hasNext
       runCoverageEl.hidden = !coverage
     }
     if (sourceNoticeEl) {
@@ -617,6 +631,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (pending) return
     pending = true
     refreshBtn.disabled = true
+    previousBatch.disabled = nextBatch.disabled = true
     runSelect.disabled = true
     if (projectSelect) projectSelect.disabled = true
     if (openCanvasBtn) openCanvasBtn.disabled = true
@@ -630,6 +645,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     } finally {
       pending = false
       refreshBtn.disabled = false
+      previousBatch.disabled = nextBatch.disabled = false
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false
       if (openCanvasBtn) openCanvasBtn.disabled = ctx.snapshot.availability !== 'ready'
@@ -638,6 +654,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   refreshBtn.addEventListener('click', () => void request(() => orca.plugin.request('swarm.refresh')))
+  for (const [button, historyStep] of [[previousBatch, 'previous'], [nextBatch, 'next']] as const) {
+    button.addEventListener('click', () => void request(() =>
+      orca.plugin.request('swarm.refresh', { historyStep, revision: ctx.snapshot.revision })))
+  }
   runSelect.addEventListener('change', () => {
     const runId = runSelect.value || null
     void request(() => orca.plugin.request('swarm.selectRun', { runId }))
