@@ -539,7 +539,8 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
         assert.equal(inboxReads, reads + 1)
       } finally { Date.now = clock }
 
-      const open = { revision: all.revision, key: slice.key }
+      const afterDetail: Snapshot = await worker.request('swarm.get', undefined, caller)
+      const open = { revision: afterDetail.revision, key: slice.key }
       await assert.rejects(worker.request('swarm.openReport', { ...open, path: reportPath } as never, caller))
       await assert.rejects(worker.request('swarm.openReport', open, { panel: 'foreign' }))
       assert.deepEqual(await worker.request('swarm.openReport', { ...open, revision: selected.revision }, caller), { opened: false })
@@ -1272,6 +1273,102 @@ test('bound worker inventory retains 12 healthy runs across batch steps and cach
       assert.equal(recovered.selectedRun, third)
       assert.deepEqual(openInterventions(recovered).map(({ detail }) => detail), ['深层待办提问'])
     } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('history navigation rechecks ownership and only fills missing settled observations', (t) =>
+  fixture(async (home, alpha, bravo) => {
+    const repo = project('alpha', alpha, '甲')
+    const main = workspace('identity:main', repo)
+    const tree = { ...cliWorktree(main), isMainWorktree: true }
+    const history = runHistory(19, tree.id, `bravo::${bravo}`)
+    const oldest = history.newest.at(-1)!
+    const calls: CliQuery[] = []
+    let revoked = false
+    let pending = false
+    let replied = false
+    let observedAt = Date.now()
+    let detailFallback: string | null = null
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main], truncated: false },
+      'workspace.readContext': context(main.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => { stop = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        calls.push(query)
+        if (query.kind === 'trees') return reply([tree])
+        const page = await history.cli(query)
+        if (query.kind === 'runs') return { runs: (page.runs as Record<string, unknown>[]).map((run) => ({
+          ...run, objective: `目标 ${run.id}`, updated_at: 100,
+          ...(run.id === detailFallback ? {} : { coordinator_handle: null })
+        })) }
+        if (query.kind === 'workers') {
+          observedAt += 100
+          return { ...page, workers: (page.workers as Record<string, unknown>[])
+            .filter((row) => !revoked || row.runId !== oldest)
+            .map((row) => ({ ...row, projection: { ...asRecord(row.projection), liveness: { observedAt } } })) }
+        }
+        if (query.kind === 'run' && detailFallback) return { run: { id: 'run_other', objective: '外部详情' } }
+        if (query.kind === 'tasks' && pending && query.id === oldest) return { runId: oldest, tasks: [{
+          id: 'task_check', workspaceId: tree.id, status: 'blocked', title: '人工验收'
+        }] }
+        if (query.kind === 'gates' && pending && query.id === oldest) return { runId: oldest, gates: [{
+          task_id: 'task_check', status: replied ? 'done' : 'pending', question: '[L3] Gate 1 人工验收'
+        }] }
+        return page
+      } }) },
+      deactivate: () => stop?.()
+    }, { host })
+    const measure = async (name: string, input?: object): Promise<Snapshot> => {
+      calls.length = 0
+      return worker.request(name, input, caller)
+    }
+    const reads = (kind: CliQuery['kind']) => calls.filter((query) => query.kind === kind)
+    try {
+      const initial = await measure('swarm.refresh')
+      assert.equal(initial.runCount, 19)
+      assert.equal(reads('run').length, 0, 'complete list rows cover detail fields including explicit null coordinator')
+      const id = initial.runs.at(-1)!.id
+      const chosen = await measure('swarm.selectRun', { runId: id })
+      assert.equal(chosen.selectedRun, id)
+      assert.deepEqual(reads('tasks'), [{ kind: 'tasks', id: oldest }])
+      assert.deepEqual(reads('gates'), [{ kind: 'gates', id: oldest }])
+      assert.deepEqual(reads('inbox'), [{ kind: 'inbox', id: oldest }])
+      assert.ok(calls.findIndex(({ kind }) => kind === 'workers') < calls.findIndex(({ kind }) => kind === 'inbox'))
+      const all = await measure('swarm.selectRun', { runId: null })
+      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 0)
+      const batch = await measure('swarm.refresh', { historyStep: 'next', revision: all.revision })
+      assert.equal(reads('tasks').length, 8)
+      await measure('swarm.refresh', { historyStep: 'previous', revision: batch.revision })
+      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 0)
+
+      pending = true
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+      t.mock.timers.tick(21_000)
+      const gate = await measure('swarm.selectRun', { runId: id })
+      assert.equal(reads('tasks').length, 19)
+      assert.ok(gate.alerts.some(({ kind }) => kind === 'gate1'))
+      replied = true
+      const cleared = await measure('swarm.selectRun', { runId: id })
+      assert.ok(!cleared.alerts.some(({ kind }) => kind === 'gate1'))
+      t.mock.timers.reset()
+
+      detailFallback = oldest
+      const mismatch = await measure('swarm.selectRun', { runId: id })
+      assert.deepEqual(reads('run'), [{ kind: 'run', id: oldest }])
+      assert.equal(mismatch.orchestration, 'partial')
+      assert.doesNotMatch(JSON.stringify(mismatch), /外部详情/)
+      revoked = true
+      const removed = await measure('swarm.selectRun', { runId: id })
+      assert.equal(removed.runCount, 18)
+      assert.ok(!calls.some((query) => 'id' in query && query.id === oldest), 'revoked scope must not authorize further reads')
+    } finally {
+      t.mock.timers.reset()
       await worker.deactivate()
     }
   }))

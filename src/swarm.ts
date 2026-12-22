@@ -24,12 +24,8 @@ export type WorktreeView = {
 type Key = (value: string) => string
 type Post = BoardPost & { thread: string; run?: string; source?: InboxPostSource }
 export type InboxPostSource = {
-  runId: string
-  sequence: number
-  body: unknown
+  body: string
   role: (value: string) => string
-  rows: Record<string, unknown>[]
-  recheck: (rows: Record<string, unknown>[], sequence: number) => InboxPostSource | undefined
 }
 
 function effectiveRole(member: MemberObservation, trees: Map<string, WorktreeView>): Role {
@@ -172,9 +168,6 @@ function inboxPosts(
   const onRun = (endpoint: string, taskScoped: boolean) => !run.foreignHandles.has(endpoint) &&
     (endpoint === run.coordinator || ((run.exclusive || taskScoped) && endpoint === `run:${run.id}`) ||
       (run.exclusive && (endpoint === 'system' || endpoint === 'orca')))
-  const recheck: InboxPostSource['recheck'] = (rows, sequence) =>
-    inboxPosts(run, rows, taskIds, trees, key, pullRequests).posts.find((post) => post.sequence === sequence)?.source
-
   const posts = rows.flatMap((row): Post[] => {
     const envelope = inboxEnvelope(run, row)
     if (!envelope || seen.has(envelope.sequence) || run.membershipComplete === false || run.tasksLoaded === false) return []
@@ -221,7 +214,7 @@ function inboxPosts(
       outcome: publicLabel(payload.outcome, '') || null,
       kind: 'inbox', truncated: subject.truncated || body.truncated, reasonCode: null,
       round: null, sliceKey: slices?.length === 1 ? slices[0].key : null, head: null, tamperKind: null, unlock: null,
-      source: typeof detail === 'string' ? { runId: run.id, sequence, body: detail, role: postRole, rows, recheck } : undefined,
+      source: typeof detail === 'string' ? { body: detail, role: postRole } : undefined,
       run: run.id,
       thread: key(`thread:${run.id}:${thread}`)
     }]
