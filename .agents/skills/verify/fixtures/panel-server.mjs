@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { attentionHistory, runHistory } from '../../../../src/fixtures/run-history.ts'
 import { readOrchestration } from '../../../../src/orchestration.ts'
-import { automaticRun, historyInboxRuns, readInbox, swarmView } from '../../../../src/swarm.ts'
+import { automaticRun, historyInboxRuns, readInbox, swarmView, verifiedGates } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
 
@@ -66,14 +66,13 @@ async function historySnapshot(cli, workspace, selection, badSources = false, ba
   const project = workspace.split('::')[0]
   const trees = new Map([[workspace, { path: null, label: '历史工作树', jump: null }]])
   const source = await readOrchestration(cli, project, signal, undefined, selection, batch)
-  const requested = historyInboxRuns(source, selection)
+  const gates = verifiedGates(source.runs, [{ id: workspace }]).runs
+  const requested = historyInboxRuns(source, selection, gates)
   const inbox = new Map((await Promise.all(requested.map(async ({ id }) => [id, await readInbox(cli, id, signal)])))
     .filter(([, rows]) => rows))
   const metrics = parseMetrics({ text: badSources ? 'invalid metric\n' : '', partial: false })
   const pendingRuns = new Set()
   if (selection === undefined) swarmView(source, null, trees, metrics, inbox, (id) => id, !badSources, undefined, undefined, pendingRuns)
-  const gates = new Set(source.runs.filter((run) => run.waitingGate1.some((gate) => gate.explicitL3 && trees.has(gate.workspace)))
-    .map(({ id }) => id))
   const selected = selection === undefined ? automaticRun(source, gates, pendingRuns)?.id ?? null : selection
   const view = swarmView(source, selected, trees, metrics, inbox, (id) => id, !badSources)
   if (typeof selection === 'string') delete view.historyScope.batch

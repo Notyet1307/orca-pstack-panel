@@ -2,11 +2,11 @@ import { basename, isAbsolute, normalize } from 'node:path'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
-import type { ReadCli } from './local.ts'
+import type { DispatchIdentity, ReadCli } from './local.ts'
 import { activeMember, activeRun, idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
 import { asRecord, emptySnapshot, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
-import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
+import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView, Tier } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 import { interventionPost, openInterventions, partitionTaskAttemptChains, taskStateBadge } from './views/format.ts'
 
@@ -78,14 +78,36 @@ export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) 
     ? recordList(page.messages).slice(0, MAX_INBOX_ROWS) : null
 }
 
-export function historyInboxRuns(orchestration: Orchestration, selection: string | null | undefined) {
+export function verifiedGates(
+  runs: readonly RunObservation[],
+  trees: readonly { id: string; explore?: boolean; tier?: Tier | null; dispatch?: Pick<DispatchIdentity, 'run' | 'task'> | null }[]
+) {
+  const byTree = new Map<string, Set<string>>()
+  const all = new Set<string>()
+  for (const { id, explore, tier, dispatch } of trees) {
+    if (explore || (tier && tier !== 'L3')) continue
+    const matched = new Set(runs.filter((run) => (!dispatch?.run || dispatch.run === run.id) &&
+      run.waitingGate1.some((gate) => gate.workspace === id && (!dispatch?.task || dispatch.task === gate.task) &&
+        (tier === 'L3' || gate.explicitL3))).map((run) => run.id))
+    if (matched.size) byTree.set(id, matched)
+    for (const run of matched) all.add(run)
+  }
+  return { byTree, runs: all }
+}
+
+export function historyInboxRuns(
+  orchestration: Orchestration, selection: string | null | undefined, gateRuns?: ReadonlySet<string>
+) {
   const { runs } = orchestration
   const selected = runs.find(({ id }) => id === selection)
   if (selected) return selected.tasksLoaded && selected.membershipComplete ? [selected] : []
   const byId = new Map(runs.map((run) => [run.id, run]))
-  const automatic = runs.find(activeRun) ?? runs.find((run) => run.waitingGate1.length) ?? runs[0]
+  const hasGate = (run: RunObservation) => gateRuns ? gateRuns.has(run.id) : run.waitingGate1.length > 0
   const ids = new Set(orchestration.history?.inboxIds)
-  if (automatic) ids.add(automatic.id)
+  for (const run of runs.filter(hasGate).slice(0, 8)) ids.add(run.id)
+  const preferred = runs.find(activeRun) ?? runs.find(hasGate) ??
+    (selection === undefined ? runs.find((run) => run.membershipComplete !== false) ?? runs[0] : undefined)
+  if (preferred) ids.add(preferred.id)
   return [...ids].flatMap((id) => {
     const run = byId.get(id)
     return run?.tasksLoaded && run.membershipComplete ? [run] : []
@@ -139,7 +161,7 @@ export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>
     at: envelope.at, sequence: envelope.sequence, subject, body }
 }
 
-type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[]; evidence?: Slice[] }
+type PullRequests = { repository: string | null; slices: readonly (Pick<Slice, 'pr' | 'main' | 'key'> & Partial<Slice>)[] }
 
 function inboxPosts(
   run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
@@ -176,8 +198,7 @@ function inboxPosts(
         (dispatch && (!forDispatch || run.foreignHandles.has(`dispatch:${dispatch}`) ||
           (task && forDispatch.task && task !== forDispatch.task)))) return []
     const scoped = Boolean(task || dispatch)
-    if (row.type === 'worker_done' && forDispatch && (!task || task === forDispatch.task) &&
-        !foreignHandle(run, from) && !foreignHandle(run, to) && (recipient || onRun(to, scoped)) &&
+    if (row.type === 'worker_done' && forDispatch && (!task || task === forDispatch.task) && (recipient || onRun(to, scoped)) &&
         (sender === forDispatch || (!sender && run.exclusive && forDispatch.state === 'done' && task && task === forDispatch.task))) {
       const settings = asRecord(payload.workerSettings)
       const model = safeModel(asRecord(settings.runtime).model) ?? safeModel(asRecord(settings.configured).model) ??
@@ -423,7 +444,7 @@ export function swarmView(
     }
     allPosts.push(...runPosts)
   }
-  const slices = pullRequests?.evidence ?? []
+  const slices = (pullRequests?.slices ?? []) as Slice[]
   const allRoster = [...roster.values()]
   const blocked = allTasks.filter((task) => taskStateBadge(task).kind === 'blocked')
   if (blocked.length) {
@@ -440,13 +461,8 @@ export function swarmView(
       if (post.pending) pendingRuns?.add(post.run)
     }
   }
-  const visibleRoster = selectedRun
-    ? new Map(selectedRun.members.flatMap((member) => {
-      const id = rosterKey(key, member)
-      const row = roster.get(id)
-      return row ? [[id, row] as const] : []
-    }))
-    : roster
+  const selectedKeys = selectedRun && new Set(selectedRun.members.map((member) => rosterKey(key, member)))
+  const visibleRoster = selectedKeys ? new Map([...roster].filter(([id]) => selectedKeys.has(id))) : roster
   const tasks = allTasks.filter((task) => visibleTaskIds.has(task.id))
   const posts = allPosts.filter((post) => !selectedRun || selectedRun.id === post.run)
   posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, visibleRoster, key))

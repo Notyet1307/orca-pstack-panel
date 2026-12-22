@@ -900,7 +900,7 @@ test('confirmed history remains selectable and actionable before display limits'
       ]) await assert.rejects(() => worker.request('swarm.refresh', input, caller))
       const batch: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: initial.revision }, caller)
       assert.equal(batch.historyScope?.batch?.index, 1)
-      assert.equal(batch.historyScope?.gatesChecked, 10)
+      assert.equal(batch.historyScope?.gatesChecked, 33)
       assert.ok(batch.alerts.some(({ kind }) => kind === 'gate1'))
       assert.ok(batch.tasks.some(({ title }) => title === '第 33 次运行的验收任务'))
 
@@ -973,6 +973,244 @@ for (const scope of ['bound', 'partial'] as const) {
       }
     }))
 }
+
+test('verified Gate 1 inbox target ignores invalid raw gates and matches manual CI readiness', () =>
+  fixture(async (home, alpha) => {
+    const repo = project('github:demo/alpha', alpha, '甲')
+    const childPath = join(home, 'child')
+    const badPath = join(home, 'bad')
+    for (const [name, dir] of [['child', childPath], ['bad', badPath]] as const) {
+      const gitDir = join(alpha, '.git/worktrees', name)
+      await mkdir(gitDir, { recursive: true })
+      await mkdir(join(dir, '.audit'), { recursive: true })
+      await writeFile(join(dir, '.git'), `gitdir: ${gitDir}\n`)
+      await writeFile(join(gitDir, 'HEAD'), head + '\n')
+      await writeFile(join(gitDir, 'gitdir'), join(dir, '.git'))
+      await writeFile(join(gitDir, 'commondir'), '../..\n')
+    }
+    const main = workspace('identity:main', repo)
+    const childWs = workspace('identity:child', { ...repo, path: childPath })
+    const badWs = workspace('identity:bad', { ...repo, path: badPath })
+    const mainTree = { ...cliWorktree(main), isMainWorktree: true }
+    const childTree = {
+      ...cliWorktree(childWs), isArchived: false, isBare: false, displayName: 'child-l3',
+      linkedPR: 42, workspaceStatus: 'in-review', comment: '[ready] demo/alpha#42 CI green; awaiting Gate 2'
+    }
+    const badTree = { ...cliWorktree(badWs), isArchived: false, isBare: false, displayName: 'bad-gate' }
+    await writeFile(join(childPath, '.audit/dispatch-context.json'),
+      JSON.stringify({ tier: 'L3', run_id: 'run_0', task_id: 'task_run_0' }))
+    await writeFile(join(childPath, '.audit/watch-pr-receipt.json'),
+      JSON.stringify({ generation: 1, pr_ref: 'demo/alpha#42', status: 'armed', armed_at: Date.now() - 50_000 }))
+
+    const now = Date.now() - 30_000
+    let count = 9
+    let badWorkspace = `${repo.id}::${alpha}-removed`
+    let includeBadTree = false
+    const inboxCalls: string[] = []
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main, childWs, badWs], truncated: false },
+      'workspace.readContext': context(main.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        const runs = Array.from({ length: count }, (_, i) => ({ id: `run_${i}`, created_at: now + i * 1000 }))
+        const badRuns = new Set([`run_${count - 1}`, ...(count === 10 ? ['run_1'] : [])])
+        const wsOf = (id: string) => badRuns.has(id) ? badWorkspace : id === 'run_0' ? childTree.id : mainTree.id
+        if (query.kind === 'trees') return reply([mainTree, childTree, ...(includeBadTree ? [badTree] : [])])
+        if (query.kind === 'runs') return { runs }
+        if (query.kind === 'workers') return { scope: { source: 'all' }, workers: runs.map(({ id }) => ({
+          runId: id, taskId: `task_${id}`, dispatchId: `disp_${id}`, dispatchStatus: 'released',
+          agentTerminalHandle: `term_${id}`, resource: { worktreeId: wsOf(id) },
+          projection: { host: { id: local }, workspace: { id: wsOf(id) } }
+        })) }
+        if (query.kind === 'run') return { run: { ...runs.find(({ id }) => id === query.id), objective: `Obj ${query.id}` } }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: [{
+          id: `task_${query.id}`, workspaceId: wsOf(query.id),
+          status: badRuns.has(query.id) || query.id === 'run_0' ? 'pending' : 'done'
+        }] }
+        if (query.kind === 'gates') return { runId: query.id, gates: badRuns.has(query.id) || query.id === 'run_0'
+          ? [{ task_id: `task_${query.id}`, status: 'pending', question: '[L3] Gate 1 请审批' }] : [] }
+        if (query.kind === 'inbox') {
+          inboxCalls.push(query.id)
+          return { messages: query.id === 'run_0' ? [
+            { sequence: 1, run_id: 'run_0', type: 'question', created_at: now + 10_000, body: '关键审批问题',
+              from_handle: 'term_run_0', to_handle: 'run:run_0', thread_id: 'task_run_0', payload: { taskId: 'task_run_0' } },
+            { sequence: 2, run_id: 'run_0', type: 'handoff', created_at: now + 11_000,
+              subject: `[ready] demo/alpha#42 HEAD ${head}`, body: `HEAD: ${head}`,
+              from_handle: 'watch_pr_handle', to_handle: 'run:run_0' }
+          ] : [] }
+        }
+        throw new Error('unexpected CLI query')
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      for (const variant of ['removed', 'explore', 'l2', 'reassigned'] as const) {
+        includeBadTree = variant !== 'removed'
+        badWorkspace = includeBadTree ? badTree.id : `${repo.id}::${alpha}-removed`
+        if (includeBadTree) {
+          const ctx = variant === 'explore' ? { tier: 'L3', explore: true }
+            : variant === 'l2' ? { tier: 'L2' }
+            : { tier: 'L3', run_id: 'run_2', task_id: 'task_run_2' }
+          await writeFile(join(badPath, '.audit/dispatch-context.json'), JSON.stringify(ctx))
+        }
+        count = 9
+        inboxCalls.length = 0
+        const auto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+        const target = auto.runs.find((run) => run.label === 'Obj run_0')!
+        assert.equal(auto.selectedRun, target.id, variant)
+        assert.ok(inboxCalls.includes('run_0'), variant)
+        assert.equal(auto.board.length, 2, variant)
+        assert.deepEqual(openInterventions(auto).map(({ detail }) => detail), ['关键审批问题'], variant)
+        assert.deepEqual(auto.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false }, variant)
+        const autoChild = auto.slices.find(({ label }) => label === 'child-l3')
+        assert.equal(autoChild?.ci?.status, 'ready', variant)
+        assert.deepEqual(auto.alerts.map(({ kind }) => kind).sort(), ['gate1', 'gate2'], variant)
+      }
+      const latestAuto: Snapshot = await worker.request('swarm.get', undefined, caller)
+      const targetId = latestAuto.runs.find((run) => run.label === 'Obj run_0')!.id
+      const manual: Snapshot = await worker.request('swarm.selectRun', { runId: targetId }, caller)
+      assert.equal(manual.slices.find(({ label }) => label === 'child-l3')?.ci?.status, 'ready')
+      await worker.request('swarm.selectRun', { runId: null }, caller)
+      count = 10
+      const freshAutoWorkerCalls: string[] = []
+      includeBadTree = false
+      badWorkspace = `${repo.id}::${alpha}-removed`
+      inboxCalls.length = 0
+      await worker.request('swarm.refresh', undefined, caller)
+      freshAutoWorkerCalls.push(...inboxCalls)
+      assert.ok(freshAutoWorkerCalls.includes('run_0'))
+      assert.ok(!freshAutoWorkerCalls.includes('run_1'), 'invalid gate outside batch must not consume an inbox read')
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('bound worker inventory retains 12 healthy runs across batch steps and cache invalidation without permanent cache auth', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repo = project('alpha', alpha, '甲')
+    const main = workspace('identity:main-alpha', repo)
+    const tree = { ...cliWorktree(main), isMainWorktree: true }
+    const now = Date.now() - 30_000
+    let count = 12
+    let foreignPrefix = 0
+    let revokedFirst = false
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main], truncated: false },
+      'workspace.readContext': context(main.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        if (query.kind === 'trees') return reply([tree])
+        const foreignRuns = Array.from({ length: foreignPrefix }, (_, i) => ({
+          id: `run_foreign_${i}`, created_at: now + 50_000 + i * 100, objective: `外部 ${i}`
+        }))
+        const localRuns = Array.from({ length: count }, (_, i) => ({
+          id: `run_${i}`, created_at: now + i * 1000, objective: `目标 ${i}`
+        }))
+        const allRuns = [...foreignRuns, ...localRuns]
+        if (query.kind === 'runs') return { runs: allRuns }
+        if (query.kind === 'workers' && !query.id) return { scope: { source: 'bound' }, workers: [] }
+        if (query.kind === 'workers' && query.id) {
+          const isForeign = query.id.startsWith('run_foreign_') || (revokedFirst && query.id === `run_${count - 1}`)
+          const ws = isForeign ? `bravo::${bravo}` : tree.id
+          const working = !isForeign && query.id === 'run_10' && count === 12
+          return { scope: { source: 'flag', run: query.id }, workers: [{
+            runId: query.id, taskId: `task_${query.id}`, dispatchId: `disp_${query.id}`,
+            dispatchStatus: working ? 'active' : 'released', agentTerminalHandle: `term_${query.id}`,
+            resource: { worktreeId: ws },
+            projection: { host: { id: local }, workspace: { id: ws }, stage: { activity: working ? 'working' : 'done' } }
+          }] }
+        }
+        if (query.kind === 'run') return { run: allRuns.find(({ id }) => id === query.id) }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: [{
+          id: `task_${query.id}`, workspaceId: tree.id,
+          status: query.id === 'run_2' || query.id === 'run_0' || query.id === 'run_10' ? 'pending' : 'done'
+        }] }
+        if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        if (query.kind === 'inbox') return { messages: (count === 12 ? query.id === 'run_2' : query.id === 'run_0') ? [{
+          sequence: 1, run_id: query.id, type: 'question', created_at: now + 5000, body: '深层待办提问',
+          from_handle: `term_${query.id}`, to_handle: `run:${query.id}`, payload: { taskId: `task_${query.id}` }
+        }] : [] }
+        throw new Error('unexpected CLI query')
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const p0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(p0.orchestration, 'available')
+      assert.equal(p0.runCount, 12)
+      assert.equal(p0.runs.length, 12)
+      assert.deepEqual(p0.historyScope?.batch, { index: 0, total: 2 })
+      assert.equal(p0.runs.find(({ id }) => id === p0.selectedRun)?.label, '目标 10')
+      assert.equal(p0.roster.filter(({ state }) => state === 'working').length, 1)
+
+      const p1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: p0.revision }, caller)
+      assert.equal(p1.orchestration, 'available')
+      assert.equal(p1.runCount, 12)
+      assert.equal(p1.runs.length, 12)
+      assert.deepEqual(p1.historyScope?.batch, { index: 1, total: 2 })
+      assert.equal(p1.selectedRun, null)
+      assert.equal(p1.roster.filter(({ state }) => state === 'working').length, 1)
+      assert.deepEqual(openInterventions(p1).map(({ detail }) => detail), ['深层待办提问'])
+
+      await worker.emit('agent.status.changed', {
+        workspaceId: main.id, paneKey: 't1',
+        sessionId: '11111111-1111-1111-1111-111111111111', state: 'working', receivedAt: Date.now()
+      })
+      const p1AfterStale: Snapshot = await worker.request('swarm.refresh', { force: false }, caller)
+      assert.equal(p1AfterStale.orchestration, 'available')
+      assert.equal(p1AfterStale.runCount, 12)
+      assert.equal(p1AfterStale.runs.length, 12)
+      assert.equal(p1AfterStale.roster.filter(({ state }) => state === 'working').length, 1)
+      assert.deepEqual(openInterventions(p1AfterStale).map(({ detail }) => detail), ['深层待办提问'])
+
+      const p1Forced: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(p1Forced.orchestration, 'available')
+      assert.equal(p1Forced.runCount, 12)
+      assert.equal(p1Forced.runs.length, 12)
+      assert.equal(p1Forced.roster.filter(({ state }) => state === 'working').length, 1)
+
+      count = 35
+      await worker.request('swarm.selectRun', { runId: null }, caller)
+      while ((await worker.request('swarm.get', undefined, caller)).historyScope?.batch?.index) {
+        const cur: Snapshot = await worker.request('swarm.get', undefined, caller)
+        await worker.request('swarm.refresh', { historyStep: 'previous', revision: cur.revision }, caller)
+      }
+      const large0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      const newestId = large0.runs[0]!.id
+      const large1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: large0.revision }, caller)
+      assert.ok(large1.runs.some(({ id }) => id === newestId))
+      revokedFirst = true
+      const afterRevoke: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.ok(!afterRevoke.runs.some(({ id }) => id === newestId), 'revoked run must drop once cache is refreshed')
+
+      revokedFirst = false
+      count = 3
+      foreignPrefix = 32
+      while ((await worker.request('swarm.get', undefined, caller)).historyScope?.batch?.index) {
+        const cur: Snapshot = await worker.request('swarm.get', undefined, caller)
+        await worker.request('swarm.refresh', { historyStep: 'previous', revision: cur.revision }, caller)
+      }
+      let cursor: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(cursor.runs.length, 0)
+      assert.equal(headerStatus(cursor).text, '待办部分可见')
+      while (cursor.historyScope?.batch?.more) {
+        cursor = await worker.request('swarm.refresh', { historyStep: 'next', revision: cursor.revision }, caller)
+      }
+      assert.equal(cursor.runs.length, 3)
+      assert.deepEqual(openInterventions(cursor).map(({ detail }) => detail), ['深层待办提问'])
+      await assert.rejects(() => worker.request('swarm.refresh', { historyStep: 'next', revision: cursor.revision }, caller))
+    } finally {
+      await worker.deactivate()
+    }
+  }))
 
 test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
   fixture(async (home, alpha) => {

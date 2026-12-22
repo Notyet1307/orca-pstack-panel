@@ -87,13 +87,8 @@ export async function readInBatches<T, R>(items: readonly T[], read: (item: T) =
   return result
 }
 
-export function activeMember(state: AgentState) {
-  return state === 'working' || state === 'waiting' || state === 'blocked'
-}
-
-export function activeRun(run: RunObservation) {
-  return run.members.some(({ state }) => activeMember(state))
-}
+export const activeMember = (state: AgentState) => state === 'working' || state === 'waiting' || state === 'blocked'
+export const activeRun = (run: RunObservation) => run.members.some(({ state }) => activeMember(state))
 const newestFirst = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1)
 type WorkerPages = { rows: Record<string, unknown>[]; state: Orchestration['state']; bound?: true }
 
@@ -168,7 +163,7 @@ export function taskTitle(task: Record<string, unknown>) {
 export async function readOrchestration(
   cli: ReadCli, projectId: string, signal: AbortSignal,
   dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>, selected?: string | null, historyPage = 0,
-  previouslyConfirmed: readonly string[] = []
+  previous?: Orchestration
 ): Promise<Orchestration> {
   const [globalPage, runPage] = await Promise.all([
     workerPages(cli, signal),
@@ -179,26 +174,28 @@ export async function readOrchestration(
   const ordered = (ids: string[]) => ids.sort((a, b) => newestFirst(
     timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
   ))
+  const currentRuns = [...dispatches?.values() ?? []].flatMap(([identity]) => identity?.run ? [identity.run] : [])
   const discovering = globalPage.bound === true || globalPage.state === 'partial'
   const localIds = ordered([...new Set(observed.map((member) => member.run))])
-  const activeIds = new Set(observed.filter((member) => activeMember(member.state)).map((member) => member.run))
+  const activeIds = new Set([...observed.filter((m) => activeMember(m.state)).map((m) => m.run),
+    ...(previous?.runs.filter(activeRun).map((run) => run.id) ?? [])])
   const candidates = [...new Set([...localIds.filter((id) => activeIds.has(id)), ...localIds,
     ...(discovering ? ordered([...listed.keys()]) : [])])]
   const pages = Math.max(1, Math.ceil(candidates.length / INBOX_RUNS_PER_BATCH))
   const page = Math.min(historyPage, pages - 1)
   const inboxBatch = candidates.slice(page * INBOX_RUNS_PER_BATCH, (page + 1) * INBOX_RUNS_PER_BATCH)
-  const gateBatch = candidates.slice(page * MAX_SCOPE_CHECKS, (page + 1) * MAX_SCOPE_CHECKS)
-  const activeBatch = [...activeIds].slice(0, INBOX_RUNS_PER_BATCH)
-  const batchTargets = [...new Set([...(selected ? [selected] : []), ...activeBatch,
-    ...gateBatch, ...inboxBatch, ...candidates.slice(0, 1)])]
+  const scopeStart = Math.max(0, Math.min(page * INBOX_RUNS_PER_BATCH, candidates.length - MAX_SCOPE_CHECKS))
+  const gateBatch = candidates.slice(scopeStart, scopeStart + MAX_SCOPE_CHECKS)
+  const batchTargets = [...new Set([...(selected ? [selected] : []), ...[...activeIds].slice(0, INBOX_RUNS_PER_BATCH),
+    ...currentRuns.slice(0, INBOX_RUNS_PER_BATCH), ...gateBatch, ...inboxBatch])]
   const scoped = discovering ? await readInBatches(batchTargets.filter((id) => candidates.includes(id)),
     async (id) => ({ id, ...await workerPages(cli, signal, id) })) : []
+  const queriedRuns = new Set(scoped.map(({ id }) => id))
   const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
   let state = globalPage.state
   if (globalPage.bound && candidates.length) {
     state = candidates.length === completeRuns.size ? 'available' : 'partial'
   }
-  const currentRuns = [...dispatches?.values() ?? []].flatMap(([identity]) => identity?.run ? [identity.run] : [])
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
@@ -224,7 +221,8 @@ export async function readOrchestration(
     members.push(member)
     grouped.set(member.run, members)
   }
-  const known = discovering ? previouslyConfirmed.filter((id) => listed.has(id) && !completeRuns.has(id)) : []
+  const known = discovering && previous
+    ? previous.runs.map(({ id }) => id).filter((id) => listed.has(id) && !queriedRuns.has(id)) : []
   const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...known])]
     .filter((id) => grouped.has(id) || known.includes(id)))
   const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
@@ -236,10 +234,16 @@ export async function readOrchestration(
       .filter((value) => value != null)
   const gateQuestion = /^(?:\[L3\]\s*)?Gate\s*1\b/i
   const inspectable = (id: string) => grouped.has(id) && (globalPage.state === 'available' || completeRuns.has(id))
-  const priority = (candidates: string[]) => [...new Set(candidates)].filter(inspectable)
+  const priority = (list: string[]) => [...new Set(list)].filter(inspectable)
   const active = ids.filter((id) => grouped.get(id)?.some(({ state }) => activeMember(state)))
-  const inboxIds = priority([...inboxBatch, ...active, ...gateBatch]).slice(0, INBOX_RUNS_PER_BATCH)
-  const targets = batchTargets.filter(inspectable)
+  const stillDiscovering = discovering && completeRuns.size !== candidates.length
+  const historyPages = stillDiscovering ? pages : Math.max(1, Math.ceil(ids.length / INBOX_RUNS_PER_BATCH))
+  const clampedPage = stillDiscovering ? page : Math.min(historyPage, historyPages - 1)
+  const pageRuns = stillDiscovering ? inboxBatch
+    : [...new Set([...active, ...ids])].slice(clampedPage * INBOX_RUNS_PER_BATCH, (clampedPage + 1) * INBOX_RUNS_PER_BATCH)
+  const firstInspectable = ids.filter(inspectable).slice(0, 1)
+  const inboxIds = priority([...pageRuns, ...active, ...gateBatch]).slice(0, INBOX_RUNS_PER_BATCH)
+  const targets = priority([...batchTargets, ...pageRuns, ...active.slice(0, INBOX_RUNS_PER_BATCH), ...firstInspectable])
   const gateChecks = new Map(await readInBatches(targets, async (id) => {
     const page = await cli({ kind: 'gates', id }, signal).catch(() => null)
     const rows = recordList(page?.gates)
@@ -253,7 +257,7 @@ export async function readOrchestration(
   }))
   const withGate = ids.filter((id) => gateChecks.get(id)?.length)
   const detailed = new Set([...withGate, ...inboxIds,
-    ...priority([...(selected ? [selected] : []), ...active, ...currentRuns, ...ids.slice(0, 1)]).slice(0, MAX_PRIORITY_DETAILS)])
+    ...priority([...(selected ? [selected] : []), ...active, ...currentRuns, ...firstInspectable]).slice(0, MAX_PRIORITY_DETAILS)])
 
   result.runs = await readInBatches(ids, async (id): Promise<RunObservation> => {
     const members = grouped.get(id) ?? []
@@ -316,7 +320,7 @@ export async function readOrchestration(
       coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
     }
   })
-  result.history = { page, pages, inboxIds, gatesChecked, discovering: discovering && completeRuns.size !== candidates.length }
+  result.history = { page: clampedPage, pages: historyPages, inboxIds, gatesChecked, discovering: stillDiscovering }
   result.runs.sort((a, b) => newestFirst(a.at, b.at))
   if (incomplete && result.state === 'available') result.state = 'partial'
   return result
