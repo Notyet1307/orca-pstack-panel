@@ -17,6 +17,8 @@ import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
+import { runHistory } from './fixtures/run-history.ts'
+import type { HistoryFault } from './fixtures/run-history.ts'
 
 const local = 'local'
 const capabilities = ['workspace:read', 'workspace:write', 'agent:read', 'storage:own', 'settings:own', 'notifications:show']
@@ -701,6 +703,86 @@ test('non-pstack and canonically ignored projects never reach CLI, audit reads, 
     }
   }))
 
+test('run history coverage is project-wide and independent of orchestration read failures', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repos = [project('alpha', alpha, '甲'), project('bravo', bravo, '乙')]
+    const spaces = repos.map((repo) => workspace(`identity:main-${repo.id}`, repo))
+    const trees = spaces.map((space) => ({ ...cliWorktree(space), isMainWorktree: true }))
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: repos, truncated: false },
+      'workspace.list': { workspaces: spaces, truncated: false },
+      'workspace.readContext': context(spaces[0].id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    let input = runHistory(18, trees[0].id, trees[1].id)
+    const calls: CliQuery[] = []
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, {
+        home, watch: async () => {}, cli: async (query) => {
+          if (query.kind === 'trees') return reply(trees.filter(({ path }) => path === query.projectPath))
+          calls.push(query)
+          return input.cli(query)
+        }
+      }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const capped: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(capped.orchestration, 'available', '18 runs with complete reads')
+      for (const count of [16, 17, 18]) {
+        input = runHistory(count, trees[0].id, trees[1].id)
+        const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+        assert.equal(snapshot.orchestration, 'available', `${count} runs with complete reads`)
+        assert.equal(snapshot.runCount, count)
+        assert.equal(snapshot.runs.length, 16)
+        assert.deepEqual(snapshot.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false })
+        assert.match(host.callsOf('statusBar.update').at(-1).text, count === 16 ? /待 Gate 0/ : /待 Gate 未知/)
+      }
+
+      calls.length = 0
+      const latest: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      for (const kind of ['run', 'tasks', 'gates'] as const) {
+        assert.deepEqual(calls.flatMap((query) => query.kind === kind ? [query.id] : []), input.newest.slice(0, 16))
+      }
+      assert.equal(calls.filter((query) => query.kind === 'workers').length, 1)
+      const selected: Snapshot = await worker.request('swarm.selectRun', { runId: latest.runs[1].id }, caller)
+      assert.equal(selected.selectedRun, latest.runs[1].id)
+      assert.equal(selected.runCount, 18)
+      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
+      const all: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+      assert.equal(all.runCount, 18)
+      assert.deepEqual(all.inboxScope, { loadedRuns: 4, totalRuns: 18, truncated: true })
+
+      for (const fault of ['worker-page', 'run-page', 'run-list', 'run-order', 'run-detail', 'tasks', 'gates'] satisfies HistoryFault[]) {
+        input = runHistory(18, trees[0].id, trees[1].id, fault)
+        calls.length = 0
+        const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+        assert.equal(snapshot.orchestration, 'partial', fault)
+        assert.equal(snapshot.runCount, 18, fault)
+        assert.equal(snapshot.runs.length, 16, fault)
+        assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
+        if (fault === 'run-list') {
+          const queried = calls.flatMap((query) => query.kind === 'run' ? [query.id] : [])
+          assert.deepEqual(queried, input.newest.slice(2).reverse())
+        }
+      }
+
+      input = runHistory(18, trees[0].id, trees[1].id)
+      const other: Snapshot = await worker.request('swarm.select', { key: latest.projects[1].key }, caller)
+      assert.equal(other.runCount, 1)
+      assert.equal(other.runs.length, 1)
+      await worker.request('swarm.select', { key: latest.projects[0].key }, caller)
+      input = runHistory(16, trees[0].id, trees[1].id)
+      const complete: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(complete.runCount, 16)
+      assert.equal(complete.runs.length, 16)
+      assert.equal(complete.orchestration, 'available')
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
 test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
   fixture(async (home, alpha) => {
     const repo = project('github:demo/alpha', alpha, '甲')
@@ -774,7 +856,8 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       const auto = await worker.request('swarm.refresh', undefined, caller)
       assert.equal(auto.availability, 'ready')
       assert.equal(auto.inventoryTruncated, true)
-      assert.equal(auto.orchestration, 'partial')
+      assert.equal(auto.orchestration, 'available')
+      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate ≥2/)
       assert.deepEqual(auto.runs.map(({ label }) => label), ['Run 1', 'Run 2', 'Run 3', 'Run 4', 'Run 5', 'Run 6'])
       assert.equal(auto.selectedRun, auto.runs[1].id)
       assert.deepEqual(queriedInboxes, [ids[1]])

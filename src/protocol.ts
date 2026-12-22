@@ -140,6 +140,7 @@ export type SwarmGraph = {
 }
 export type SwarmView = {
   runs: SwarmRunSummary[]
+  runCount: number
   selectedRun: string | null
   inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean }
   goal: string | null
@@ -229,7 +230,7 @@ export function timestamp(value: unknown): number | null {
 
 export function emptySwarm(): SwarmView {
   return {
-    runs: [], selectedRun: null, inboxScope: { loadedRuns: 0, totalRuns: 0, truncated: false },
+    runs: [], runCount: 0, selectedRun: null, inboxScope: { loadedRuns: 0, totalRuns: 0, truncated: false },
     goal: null, tasks: [], threads: [], board: [], roster: [],
     graph: { nodes: [], edges: [], posts: [], spanMs: 0 }
   }

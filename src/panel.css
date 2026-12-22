@@ -3495,9 +3495,7 @@ dialog dd {
   color: var(--sw-fg-muted);
   font-size: var(--fs-sub);
   line-height: 1.4;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .canvas-source-notice.is-error {

@@ -3,6 +3,9 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
+import { runHistory } from '../../../../src/fixtures/run-history.ts'
+import { readOrchestration } from '../../../../src/orchestration.ts'
+import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
 
@@ -43,6 +46,30 @@ async function checkGapFixtures() {
   }
 }
 
+async function runCoverageFixtures() {
+  const signal = new AbortController().signal
+  const cases = [
+    ['16', 16], ['17', 17], ['18', 18], ['fault', 18, 'tasks'], ['paged', 18, 'run-page'],
+    ['missing-list', 18, 'run-list'], ['worker-page', 18, 'worker-page'], ['sources', 18],
+    ['all', 18], ['other', 18]
+  ]
+  return Object.fromEntries(await Promise.all(cases.map(async ([name, count, fault]) => {
+    const project = name === 'other' ? 'other' : 'demo'
+    const { cli } = runHistory(count, 'demo::/fixture/demo', 'other::/fixture/other', fault)
+    const source = await readOrchestration(cli, project, signal)
+    const selected = name === 'all' ? null : source.runs[0].id
+    const inboxRuns = selected ? [selected] : source.runs.slice(0, 4).map(({ id }) => id)
+    const inbox = new Map(await Promise.all(inboxRuns.map(async (id) => [id, await readInbox(cli, id, signal)])))
+    const inventoryTruncated = name === 'sources'
+    const metrics = parseMetrics({ text: inventoryTruncated ? 'invalid metric\n' : '', partial: false })
+    const view = swarmView(source, selected, new Map(), metrics, inbox, (id) => id, !inventoryTruncated)
+    return [name, {
+      ...view, project, orchestration: source.state,
+      inventoryTruncated, metrics: metrics.state, metricsReason: metrics.reason
+    }]
+  })))
+}
+
 async function entry(name) {
   const result = await Bun.build({ entrypoints: [`src/${name}.ts`], target: 'browser', format: 'esm', write: false })
   if (!result.success) throw new Error(`Build failed for ${name}`)
@@ -52,7 +79,9 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps] = await Promise.all([entry('panel'), entry('swarm-canvas'), checkGapFixtures()])
+const [panel, canvas, checkGaps, coverageFixtures] = await Promise.all([
+  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures()
+])
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
 const themeParam = new URL(location).searchParams.get('theme')
@@ -162,6 +191,12 @@ const snapshot = {
   alerts:[{slice:'slice',kind:'circuit'}], externalAlerts:[]
 }
 const scenario = new URL(location).searchParams.get('scenario')
+const coverageFixtures = ${JSON.stringify(coverageFixtures)}
+window.showRunHistory = (name) => {
+  Object.assign(snapshot, structuredClone(coverageFixtures[name]))
+  snapshot.revision += 1
+  listeners.get('swarm.snapshot')(structuredClone(snapshot))
+}
 const [mainSlice, failed, passed] = snapshot.slices
 const ordinary = { verify:'unknown', crossReview:'unknown', failures:0, lastRound:null, report:null, unlockable:false, ...evidenceDefaults }
 const noAlert = () => { snapshot.alerts = [] }

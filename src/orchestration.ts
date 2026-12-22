@@ -82,7 +82,7 @@ async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Prom
   for (let index = 0; index < 5; index++) {
     const page = await cli({ kind: 'workers', ...(id ? { id } : {}), ...(cursor ? { cursor } : {}) }, signal).catch(() => null)
     const scope = asRecord(page?.scope)
-    if (!id && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
+    if (!id && index === 0 && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
     if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
     const workers = recordList(page.workers)
     if (id && workers.some((row) => row.runId !== id)) break
@@ -167,7 +167,7 @@ export async function readOrchestration(
   const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
   let state = globalPage.state
   if (globalPage.bound && scopeIds.length) {
-    state = scopeIds.length === completeRuns.size && !runPage?.nextCursor ? 'available' : 'partial'
+    state = scopeIds.length === completeRuns.size ? 'available' : 'partial'
   }
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
@@ -195,7 +195,8 @@ export async function readOrchestration(
   }
   const ids = ordered([...new Set([...listed.keys(), ...grouped.keys()])].filter((id) => grouped.has(id)))
   const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
-  let incomplete = ids.length > MAX_RUNS
+  const orderUnknown = ids.length > MAX_RUNS && ids.some((id) => timestamp(listed.get(id)?.created_at) === null)
+  let incomplete = !Array.isArray(runPage?.runs) || Boolean(runPage.nextCursor) || orderUnknown
   result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
     const members = grouped.get(id) ?? []
     const others = foreign.get(id) ?? []
@@ -210,12 +211,14 @@ export async function readOrchestration(
     const foreignTasks = new Set(others.map((row) => row.taskId))
     const taskIds = new Set(members.map((member) => member.task))
     const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
+    const gateRows = gates?.runId === id ? recordList(gates.gates) : []
+    const belongsToRun = (row: Record<string, unknown>) => row.run_id == null || row.run_id === id
     const workspacesOf = (task: Record<string, unknown>) =>
       [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
         .filter((value) => value != null)
     const taskWorkspaces = new Set<string>()
     const tasks = taskRows.filter((task) => {
-      if (typeof task.id !== 'string' || foreignTasks.has(task.id) || (task.run_id != null && task.run_id !== id)) return false
+      if (typeof task.id !== 'string' || foreignTasks.has(task.id) || !belongsToRun(task)) return false
       const workspaces = workspacesOf(task)
       return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
     })
@@ -232,14 +235,14 @@ export async function readOrchestration(
     for (const member of members) {
       if (member.role === 'member') member.role = taskRole(titles.get(member.task))
     }
-    if (!metadata || gates?.runId !== id || !Array.isArray(gates.gates) ||
-        taskPage?.runId !== id || !Array.isArray(taskPage.tasks)) incomplete = true
+    if (found.id !== id || gates?.runId !== id || !Array.isArray(gates.gates) || !gateRows.every(belongsToRun) ||
+        taskPage?.runId !== id || !Array.isArray(taskPage.tasks) || !taskRows.every(belongsToRun)) incomplete = true
     const waitingGate1: RunObservation['waitingGate1'] = []
-    for (const gate of gates?.runId === id ? recordList(gates.gates) : []) {
+    for (const gate of gateRows) {
       const question = typeof gate.question === 'string' ? gate.question.trim() : ''
       const task = tasks.find(({ id }) => id === gate.task_id)
       if (!['pending', 'open'].includes(String(gate.status)) || typeof gate.task_id !== 'string' || !task ||
-          (gate.run_id != null && gate.run_id !== id) ||
+          !belongsToRun(gate) ||
           !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
       const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
       const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
