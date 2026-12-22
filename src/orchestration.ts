@@ -178,7 +178,7 @@ export async function readOrchestration(
   const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
   const allWorkers = globalPage.state === 'available'
   const membershipKnown = allWorkers || (needsScope && listComplete && completeRuns.size === candidates.size)
-  const state = globalPage.bound && scoped.length ? (membershipKnown ? 'available' : 'partial') : globalPage.state
+  const state = globalPage.bound && runPage ? (membershipKnown ? 'available' : 'partial') : globalPage.state
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
@@ -283,7 +283,7 @@ export async function readOrchestration(
     state: incomplete && state === 'available' ? 'partial' : state,
     members: runs.flatMap((run) => run.members), runs, runCount: runs.length, tasksComplete,
     revokedRun: selected && !grouped.has(selected) && (allWorkers || completeRuns.has(selected) ||
-      (globalPage.bound && listComplete && !listed.has(selected))) ? selected : undefined,
+      (needsScope && listComplete && !listed.has(selected))) ? selected : undefined,
     history: { page, pages, inboxIds, gatesChecked }
   }
 }

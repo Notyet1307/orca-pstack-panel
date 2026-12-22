@@ -262,6 +262,17 @@ test('partial inventories cannot erase observed foreign members, authorize mixed
   assert.equal(partial, null)
 })
 
+test('only a complete run list can confirm removal when global workers are incomplete', async () => {
+  for (const bound of [false, true]) for (const hasMore of [false, true]) {
+    const result = await readOrchestration(async (q) => q.kind === 'runs'
+      ? { runs: [], hasMore }
+      : { scope: { source: bound ? 'bound' : 'all' }, workers: [], page: { hasMore: true } },
+    project, signal, undefined, history)
+    assert.equal(result.revokedRun, hasMore ? undefined : history)
+    assert.equal(result.state, bound && !hasMore ? 'available' : 'partial')
+  }
+})
+
 test('query args and pagination failure remain bounded and do not claim completeness', async () => {
   assert.deepEqual(cliArguments({ kind: 'inbox', id: run }), [
     'orchestration', 'inbox', '--run', run, '--limit', '200', '--full', '--environment', 'local', '--json'

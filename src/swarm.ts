@@ -8,7 +8,7 @@ import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff }
 import { asRecord, emptySnapshot, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView, Tier } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
-import { interventionPost, openInterventions, partitionTaskAttemptChains, taskStateBadge } from './views/format.ts'
+import { interventionPost, openInterventions, partitionTaskAttemptChains, resolveEffectiveTaskState, taskStateBadge } from './views/format.ts'
 
 export type ReviewProvider = { engine: unknown; model: unknown }
 export type WorktreeView = {
@@ -436,13 +436,16 @@ export function swarmView(
   }
   const slices = (pullRequests?.slices ?? []) as Slice[]
   const allRoster = [...roster.values()]
+  const blocked = new Set<string>()
   if (allTasks.some((task) => taskStateBadge(task).kind === 'blocked')) {
     const { chains, priorTaskIds } = partitionTaskAttemptChains(allTasks, allRoster, slices)
     for (const { tasks, sliceKey } of chains) for (const task of tasks) {
       if (taskStateBadge(task).kind !== 'blocked') continue
       const owner = taskRuns.get(task.id)!
       task.superseded = priorTaskIds.has(task.id) ? true : sliceKey && orchestration.tasksComplete === false ? null : false
-      if (task.superseded === false && !retiredIds.has(key(owner.id))) pendingRuns?.add(owner.id)
+      if (resolveEffectiveTaskState(task, allTasks, allRoster, slices).kind !== 'blocked' || retiredIds.has(key(owner.id))) continue
+      blocked.add(task.id)
+      pendingRuns?.add(owner.id)
     }
   }
   if (allPosts.some(interventionPost)) {
@@ -463,7 +466,7 @@ export function swarmView(
     .slice(0, MAX_POSTS).sort(byTime)
   const attentionTasks = new Set(recent.filter((post) => post.pending).map((post) => post.taskId))
   const priority = (task: SwarmTask) => attentionTasks.has(task.id) ? 2 :
-    taskOutcome(task) === 'active' || (!task.superseded && taskStateBadge(task).kind === 'blocked') ? 1 : 0
+    taskOutcome(task) === 'active' || blocked.has(task.id) ? 1 : 0
   for (const { source, thread: _thread, run: _run, ...post } of recent) {
     view.board.push(post)
     if (source && post.truncated) detailSources?.set(post.id, source)
