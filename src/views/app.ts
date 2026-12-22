@@ -175,7 +175,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (runCoverageEl) {
       const { availability, historyScope, runCount, inboxScope } = ctx.snapshot
       const batch = historyScope?.batch
-      const hasNext = batch && (batch.more || (batch.total !== undefined && batch.index + 1 < batch.total))
+      const hasNext = batch && batch.index + 1 < batch.total
       const coverage = availability === 'ready' && historyScope && (runCount > 0 || hasNext || batch?.index)
         ? `可选 ${runCount} 次 · 关卡已查 ${historyScope.gatesChecked} · 消息已查 ${historyScope.messagesChecked}` +
           (inboxScope.limitedRuns ? ' · 消息达到读取上限，完整记录见 Orca' :
@@ -183,8 +183,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
             historyScope.messagesChecked < runCount || historyScope.gatesChecked < runCount ? ' · 可切换运行查看' : '')
         : ''
       coverageText.textContent = coverage
-      if (batch?.total && batch.total > 1) coverageText.textContent += ` · 第 ${batch.index + 1} / ${batch.total} 批`
-      else if (batch && (batch.more || batch.index)) coverageText.textContent += ` · 第 ${batch.index + 1} 批`
+      if (batch && batch.total > 1) coverageText.textContent += ` · 第 ${batch.index + 1} / ${batch.total} 批`
       previousBatch.hidden = !batch || batch.index === 0
       nextBatch.hidden = !hasNext
       runCoverageEl.hidden = !coverage

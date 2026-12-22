@@ -40,7 +40,9 @@ export type Orchestration = {
   members: MemberObservation[]
   runs: RunObservation[]
   runCount: number
-  history?: { page: number; pages: number; inboxIds: string[]; gatesChecked: number; discovering: boolean }
+  tasksComplete?: boolean
+  revokedRun?: string
+  history?: { page: number; pages: number; inboxIds: string[]; gatesChecked: number }
 }
 
 export function agentState(value: unknown): AgentState {
@@ -75,8 +77,6 @@ export function projectWorkspace(projectId: string, ...values: unknown[]): strin
     ids.every((value) => value === id) ? id : null
 }
 
-const MAX_SCOPE_CHECKS = 32
-const MAX_PRIORITY_DETAILS = 16
 const INBOX_RUNS_PER_BATCH = 8
 
 export async function readInBatches<T, R>(items: readonly T[], read: (item: T) => Promise<R>): Promise<R[]> {
@@ -104,9 +104,7 @@ async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Prom
     if (id && workers.some((row) => row.runId !== id)) break
     rows.push(...workers)
     const paging = asRecord(page.page)
-    if (!paging.nextCursor) {
-      return { rows, state: paging.hasMore === true || Number(paging.total) > rows.length ? 'partial' : 'available' } as const
-    }
+    if (!paging.nextCursor) return { rows, state: listIncomplete(page, rows.length) ? 'partial' : 'available' }
     if (typeof paging.nextCursor !== 'string' || seen.has(paging.nextCursor)) break
     cursor = paging.nextCursor
     seen.add(cursor)
@@ -160,44 +158,33 @@ export function taskTitle(task: Record<string, unknown>) {
 
 export async function readOrchestration(
   cli: ReadCli, projectId: string, signal: AbortSignal,
-  dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>, selected?: string | null, historyPage = 0,
-  previous?: Orchestration, mainWorkspace?: string
+  dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>, selected?: string | null, historyPage = 0
 ): Promise<Orchestration> {
   const [globalPage, runPage] = await Promise.all([
     workerPages(cli, signal),
     cli({ kind: 'runs' }, signal).catch(() => null)
   ])
   const listed = new Map(recordList(runPage?.runs).flatMap((row) => runId(row.id) ? [[row.id, row] as const] : []))
-  const observed = globalPage.rows.flatMap((row) => localWorker(row, projectId) ?? [])
-  const ordered = (ids: string[]) => ids.sort((a, b) => newestFirst(
-    timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
-  ))
-  const currentRuns = [...dispatches?.values() ?? []].flatMap(([identity]) => identity?.run ? [identity.run] : [])
-  const discovering = globalPage.bound === true || globalPage.state === 'partial'
-  const localIds = ordered([...new Set(observed.map((member) => member.run))])
-  const priorKeep = (previous?.runs ?? []).filter((r) => activeRun(r) ||
-    (mainWorkspace !== undefined && r.members.some((m) => m.workspace !== mainWorkspace))).map((r) => r.id)
-  const activeIds = new Set(observed.filter((m) => activeMember(m.state)).map((m) => m.run))
-  const candidates = [...new Set([...localIds.filter((id) => activeIds.has(id)), ...localIds, ...(discovering ? ordered([...listed.keys()]) : [])])]
-  const pages = Math.max(1, Math.ceil(candidates.length / INBOX_RUNS_PER_BATCH))
-  const page = Math.min(historyPage, pages - 1)
-  const inboxBatch = candidates.slice(page * INBOX_RUNS_PER_BATCH, (page + 1) * INBOX_RUNS_PER_BATCH)
-  const scopeStart = Math.max(0, Math.min(page * INBOX_RUNS_PER_BATCH, candidates.length - MAX_SCOPE_CHECKS))
-  const gateBatch = candidates.slice(scopeStart, scopeStart + MAX_SCOPE_CHECKS)
-  const batchTargets = [...new Set([...(selected ? [selected] : []), ...[...new Set([...activeIds, ...priorKeep])].slice(0, INBOX_RUNS_PER_BATCH),
-    ...currentRuns.slice(0, INBOX_RUNS_PER_BATCH), ...gateBatch, ...inboxBatch])]
-  const scoped = discovering ? await readInBatches(batchTargets.filter((id) => candidates.includes(id)),
-    async (id) => ({ id, ...await workerPages(cli, signal, id) })) : []
-  const queriedRuns = new Set(scoped.map(({ id }) => id))
-  const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
-  let state = globalPage.state
-  if (globalPage.bound && candidates.length) {
-    state = candidates.length === completeRuns.size ? 'available' : 'partial'
+  const listComplete = Array.isArray(runPage?.runs) && runPage.runs.every((row) => runId(asRecord(row).id)) &&
+    !listIncomplete(runPage, runPage.runs.length)
+  // Only current worker evidence grants access. A partial global page cannot rule out mixed runs.
+  const candidates = new Set(listed.keys())
+  if (globalPage.state === 'partial') for (const row of globalPage.rows) {
+    const member = localWorker(row, projectId)
+    if (member) candidates.add(member.run)
   }
+  const needsScope = globalPage.bound === true || globalPage.state === 'partial'
+  const scoped = needsScope ? await readInBatches([...candidates], async (id) => ({ id, ...await workerPages(cli, signal, id) })) : []
+  const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
+  const allWorkers = globalPage.state === 'available'
+  const membershipKnown = allWorkers || (needsScope && listComplete && completeRuns.size === candidates.size)
+  const state = globalPage.bound && scoped.length ? (membershipKnown ? 'available' : 'partial') : globalPage.state
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
-  const unverifiedRows = globalPage.rows.filter((row) => !runId(row.runId) || !completeRuns.has(row.runId))
+  // Verified local rows replace partial observations; foreign handles always remain excluded.
+  const unverifiedRows = globalPage.rows.filter((row) => runId(row.runId) &&
+    (!completeRuns.has(row.runId) || !localWorker(row, projectId)))
   for (const row of [...unverifiedRows, ...scoped.flatMap(({ rows }) => rows)]) {
     if (!runId(row.runId)) continue
     const member = localWorker(row, projectId)
@@ -219,70 +206,42 @@ export async function readOrchestration(
     members.push(member)
     grouped.set(member.run, members)
   }
-  const known = discovering && previous ? previous.runs.map(({ id }) => id).filter((id) => listed.has(id) && !queriedRuns.has(id)) : []
-  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...known])].filter((id) => grouped.has(id) || known.includes(id)))
-  const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
-  let incomplete = !Array.isArray(runPage?.runs) || listIncomplete(runPage, runPage.runs.length)
-  let gatesChecked = 0
-  const belongsToRun = (id: string, row: Record<string, unknown>) => row.run_id == null || row.run_id === id
+  const ids = [...grouped.keys()].sort((a, b) => newestFirst(
+    timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
+  ))
+  const belongsToRun = (id: string, row: Record<string, unknown>) =>
+    (row.run_id == null || row.run_id === id) && (row.runId == null || row.runId === id)
   const workspacesOf = (task: Record<string, unknown>) =>
     [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
       .filter((value) => value != null)
   const gateQuestion = /^(?:\[L3\]\s*)?Gate\s*1\b/i
-  const inspectable = (id: string) => grouped.has(id) && (globalPage.state === 'available' || completeRuns.has(id))
-  const priority = (list: string[]) => [...new Set(list)].filter(inspectable)
-  const active = ids.filter((id) => grouped.get(id)?.some(({ state }) => activeMember(state)))
-  const stillDiscovering = discovering && completeRuns.size !== candidates.length
-  const historyPages = stillDiscovering ? pages : Math.max(1, Math.ceil(ids.length / INBOX_RUNS_PER_BATCH))
-  const clampedPage = stillDiscovering ? page : Math.min(historyPage, historyPages - 1)
-  const pageRuns = stillDiscovering ? inboxBatch
-    : [...new Set([...active, ...ids])].slice(clampedPage * INBOX_RUNS_PER_BATCH, (clampedPage + 1) * INBOX_RUNS_PER_BATCH)
-  const firstInspectable = ids.filter(inspectable).slice(0, 1)
-  const inboxIds = priority([...pageRuns, ...active, ...gateBatch]).slice(0, INBOX_RUNS_PER_BATCH)
-  const targets = priority([...batchTargets, ...pageRuns, ...active.slice(0, INBOX_RUNS_PER_BATCH), ...firstInspectable])
-  const gateChecks = new Map(await readInBatches(targets, async (id) => {
-    const page = await cli({ kind: 'gates', id }, signal).catch(() => null)
-    const rows = recordList(page?.gates)
-    if (page?.runId !== id || !Array.isArray(page.gates) || !rows.every((row) => belongsToRun(id, row)) || listIncomplete(page, rows.length)) {
-      incomplete = true
-      return [id, null] as const
-    }
-    return [id, rows.filter((gate) => ['pending', 'open'].includes(String(gate.status)) &&
-      typeof gate.question === 'string' && gateQuestion.test(gate.question.trim()))] as const
-  }))
-  const withGate = ids.filter((id) => gateChecks.get(id)?.length)
-  const detailed = new Set([...withGate, ...inboxIds,
-    ...priority([...(selected ? [selected] : []), ...active, ...currentRuns, ...firstInspectable]).slice(0, MAX_PRIORITY_DETAILS)])
-  if (mainWorkspace) {
-    const childSpaces = new Set([...detailed].flatMap((id) => grouped.get(id) ?? [])
-      .map((m) => m.workspace).filter((ws) => ws !== mainWorkspace))
-    for (const id of priority(ids.filter((id) => !detailed.has(id) &&
-        (grouped.get(id) ?? []).some((m) => childSpaces.has(m.workspace)))).slice(0, MAX_PRIORITY_DETAILS)) detailed.add(id)
-  }
-
-  result.runs = await readInBatches(ids, async (id): Promise<RunObservation> => {
-    const members = grouped.get(id) ?? []
+  const runs = await readInBatches(ids, async (id): Promise<RunObservation> => {
+    const members = grouped.get(id)!
     const others = foreign.get(id) ?? []
-    const membershipComplete = globalPage.state === 'available' || completeRuns.has(id)
-    const gates = gateChecks.get(id)
-    const [detail, taskPage] = detailed.has(id) ? await Promise.all([
-      cli({ kind: 'run', id }, signal).catch(() => null),
-      cli({ kind: 'tasks', id }, signal).catch(() => null)
-    ]) : [null, null]
-    const found = asRecord(detail?.run)
-    const metadata = found.id === id ? found : listed.get(id)
+    const membershipComplete = allWorkers || completeRuns.has(id)
+    const read = async (kind: 'tasks' | 'gates') => {
+      if (!membershipComplete || signal.aborted) return null
+      const page = await cli({ kind, id }, signal).catch(() => null)
+      if (page?.runId !== id || !Array.isArray(page[kind])) return null
+      const rows = recordList(page[kind])
+      return rows.every((row) => belongsToRun(id, row) && (kind === 'gates' || typeof row.id === 'string')) &&
+        !listIncomplete(page, rows.length) ? rows : null
+    }
+    const taskRows = await read('tasks')
+    const gates = await read('gates')
+    const tasksLoaded = taskRows !== null
+    const metadata = listed.get(id)
     const foreignHandles = new Set(others.flatMap((row) => workerHandles(row)))
     const taskIds = new Set(members.map((member) => member.task))
-    const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
-    const tasksLoaded = taskPage?.runId === id && Array.isArray(taskPage.tasks) &&
-      taskRows.every((row) => belongsToRun(id, row)) && !listIncomplete(taskPage, taskRows.length)
-    if (detailed.has(id) && (found.id !== id || !tasksLoaded)) incomplete = true
     const foreignTasks = new Set(others.map((row) => row.taskId))
-    for (const task of taskRows) if (workspacesOf(task).length && !projectWorkspace(projectId, ...workspacesOf(task))) foreignTasks.add(task.id)
-    const tasks = taskRows.filter((task) => {
-      if (typeof task.id !== 'string' || foreignTasks.has(task.id) || !belongsToRun(id, task)) return false
+    for (const task of taskRows ?? []) {
       const workspaces = workspacesOf(task)
-      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : membershipComplete && taskIds.has(task.id)
+      if (workspaces.length && !projectWorkspace(projectId, ...workspaces)) foreignTasks.add(task.id)
+    }
+    const tasks = (taskRows ?? []).filter((task) => {
+      if (typeof task.id !== 'string' || foreignTasks.has(task.id)) return false
+      const workspaces = workspacesOf(task)
+      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
     })
     const exclusive = membershipComplete && tasksLoaded && others.length === 0 && foreignTasks.size === 0
     const taskById = new Map(tasks.map((task) => [task.id, task]))
@@ -291,20 +250,19 @@ export async function readOrchestration(
       if (member.role === 'member') member.role = taskRole(taskTitle(taskById.get(member.task) ?? {}))
     }
     const waitingGate1: RunObservation['waitingGate1'] = []
-    const gatesLoaded = membershipComplete && Boolean(gates && (gates.length === 0 || tasksLoaded))
-    if (gatesLoaded && gates) {
-      gatesChecked++
-      for (const gate of gates) {
-        const task = taskById.get(gate.task_id)
-        if (!task || typeof gate.task_id !== 'string' || task.completed_at != null ||
-            (taskOutcome({ state: String(task.status ?? ''), completedAt: null }) !== 'active' &&
-              String(task.status).trim().toLowerCase() !== 'blocked')) continue
-        const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
-        const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
-        if (taskWorkspace) workspaces.add(taskWorkspace)
-        if (workspaces.size === 1) for (const workspace of workspaces) {
-          waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(String(gate.question)) })
-        }
+    const pending = gates?.filter((gate) => ['pending', 'open'].includes(String(gate.status)) &&
+      typeof gate.question === 'string' && gateQuestion.test(gate.question.trim()))
+    const gatesLoaded = Boolean(pending && (!pending.length || tasksLoaded))
+    for (const gate of pending ?? []) {
+      const task = taskById.get(gate.task_id)
+      if (!task || typeof gate.task_id !== 'string' || task.completed_at != null ||
+          (taskOutcome({ state: String(task.status ?? ''), completedAt: null }) !== 'active' &&
+            String(task.status).trim().toLowerCase() !== 'blocked')) continue
+      const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
+      const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
+      if (taskWorkspace) workspaces.add(taskWorkspace)
+      if (workspaces.size === 1) for (const workspace of workspaces) {
+        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(String(gate.question)) })
       }
     }
     return {
@@ -314,15 +272,42 @@ export async function readOrchestration(
       coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
     }
   })
-  result.history = { page: clampedPage, pages: historyPages, inboxIds, gatesChecked, discovering: stillDiscovering }
-  result.runs.sort((a, b) => newestFirst(a.at, b.at))
-  if (incomplete && result.state === 'available') result.state = 'partial'
-  return result
+  const pages = Math.max(1, Math.ceil(runs.length / INBOX_RUNS_PER_BATCH))
+  const page = Math.min(historyPage, pages - 1)
+  const inboxIds = [...runs].sort((a, b) => Number(activeRun(b)) - Number(activeRun(a)))
+    .slice(page * INBOX_RUNS_PER_BATCH, (page + 1) * INBOX_RUNS_PER_BATCH).map(({ id }) => id)
+  const gatesChecked = runs.filter((run) => run.gatesLoaded).length
+  const tasksComplete = membershipKnown && runs.every((run) => run.tasksLoaded)
+  const incomplete = !listComplete || !tasksComplete || gatesChecked < runs.length
+  return {
+    state: incomplete && state === 'available' ? 'partial' : state,
+    members: runs.flatMap((run) => run.members), runs, runCount: runs.length, tasksComplete,
+    revokedRun: selected && !grouped.has(selected) && (allWorkers || completeRuns.has(selected) ||
+      (globalPage.bound && listComplete && !listed.has(selected))) ? selected : undefined,
+    history: { page, pages, inboxIds, gatesChecked }
+  }
 }
 
-function listIncomplete(page: Record<string, unknown>, length: number) {
+export async function readRunDetails(cli: ReadCli, signal: AbortSignal, source: Orchestration, targets: RunObservation[]) {
+  const details = new Map(await readInBatches(targets.filter((run) => run.exclusive), async ({ id }) => {
+    const page = await cli({ kind: 'run', id }, signal).catch(() => null)
+    const detail = asRecord(page?.run)
+    return [id, detail.id === id ? detail : null] as const
+  }))
+  const runs = source.runs.map((run) => {
+    const row = details.get(run.id)
+    if (!row) return run
+    return { ...run, at: run.at ?? timestamp(row.created_at), goal: row.objective ?? run.goal,
+      coordinator: idOrNull(row.coordinator_handle) ?? run.coordinator }
+  })
+  const state = source.state === 'available' && [...details.values()].includes(null) ? 'partial' : source.state
+  return { ...source, runs, state }
+}
+
+export function listIncomplete(page: Record<string, unknown>, length: number) {
   const p = asRecord(page.page)
-  return Boolean(page.nextCursor || page.truncated || page.hasMore || p.nextCursor || p.hasMore || Number(page.count) > length || Number(p.total) > length)
+  return Boolean(page.nextCursor || page.truncated || page.hasMore || p.nextCursor || p.truncated || p.hasMore ||
+    Number(page.count) > length || Number(page.total) > length || Number(p.total) > length)
 }
 
 export function safeModel(value: unknown): string | null {

@@ -646,6 +646,7 @@ export function resolveEffectiveTaskState(
 ): TaskStateBadge {
   const base = taskStateBadge(task)
   if (base.kind !== 'blocked') return base
+  if (task.superseded === null) return { label: '重试未知', tone: 'neutral', kind: 'unknown' }
   if (task.superseded) return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
@@ -1588,9 +1589,11 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
 
 export function partialProjectAttention(snapshot: Snapshot): boolean {
   const { historyScope } = snapshot
-  return Boolean(historyScope && (!snapshot.selectedRun || historyScope.batch) && (
-    snapshot.orchestration !== 'available' || snapshot.inventoryTruncated ||
-    historyScope.gatesChecked < snapshot.runCount || historyScope.messagesChecked < snapshot.runCount
+  return Boolean(historyScope && (
+    snapshot.orchestration !== 'available' || snapshot.inventoryTruncated || historyScope.displayLimited ||
+    snapshot.inboxScope.truncated || (historyScope.batch && (
+      historyScope.gatesChecked < snapshot.runCount || historyScope.messagesChecked < snapshot.runCount
+    ))
   ))
 }
 
@@ -2543,7 +2546,7 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
     return thread.openQuestionIds.flatMap((id) => {
       const post = posts.get(id)!
       const task = post.taskId ? tasks.get(post.taskId) ?? null : null
-      if (task && (priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
+      if (task && (task.superseded === null || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
           ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired) return []
@@ -2758,7 +2761,6 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     const governed = Boolean(ownedSlice && !ownedSlice.explore && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
     const worktreeRemoved = Boolean(sliceKey !== null && snapshot.slices.every((s) => s.key !== sliceKey))
 
-    const latestRaw = taskStateBadge(latest)
     const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, snapshot.slices)
     const intervention = interventions.find(({ post, slice }) => post.taskId === latest.id ||
       (post.taskId === null && (post.member !== null ? latest.members.includes(post.member) : slice?.key === sliceKey)))
@@ -2781,7 +2783,7 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     } else if (latestEffective.kind === 'archived-failed') {
       executionBadge = { label: '已归档·未完成', palette: 'neutral', tone: 'neutral', source: 'execution' }
     } else {
-      executionBadge = { label: latestRaw.label, palette: 'neutral', tone: 'neutral', source: 'execution' }
+      executionBadge = { label: latestEffective.label, palette: 'neutral', tone: 'neutral', source: 'execution' }
     }
 
     const authoritativeBadge = resolveAuthoritativeTrack(snapshot, ownedSlice, worktreeRemoved, latestEffective.kind)

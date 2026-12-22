@@ -3,7 +3,7 @@ import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
-import { activeMember, activeRun, idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
+import { activeMember, activeRun, idOrNull, listIncomplete, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
 import { asRecord, emptySnapshot, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView, Tier } from './protocol.ts'
@@ -74,8 +74,9 @@ function actorsFor(run: RunObservation) {
 
 export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) {
   const page = await cli({ kind: 'inbox', id: run }, signal).catch(() => null)
-  return Array.isArray(page?.messages) && (page.runId == null || page.runId === run)
-    ? recordList(page.messages).slice(0, MAX_INBOX_ROWS) : null
+  if (!Array.isArray(page?.messages) || (page.runId != null && page.runId !== run) ||
+      (page.messages.length < MAX_INBOX_ROWS && listIncomplete(page, page.messages.length))) return null
+  return recordList(page.messages).slice(0, MAX_INBOX_ROWS)
 }
 
 export function verifiedGates(runs: readonly RunObservation[], trees: readonly {
@@ -92,16 +93,16 @@ export function verifiedGates(runs: readonly RunObservation[], trees: readonly {
 }
 
 export function historyInboxRuns(
-  orchestration: Orchestration, selection: string | null | undefined, gateRuns?: ReadonlySet<string>
+  orchestration: Orchestration, selection: string | null | undefined, gateRuns: ReadonlySet<string> = new Set()
 ) {
   const { runs } = orchestration
   const selected = runs.find(({ id }) => id === selection)
   if (selected) return selected.tasksLoaded && selected.membershipComplete ? [selected] : []
-  const hasGate = (run: RunObservation) => gateRuns ? gateRuns.has(run.id) : run.waitingGate1.length > 0
-  const preferred = runs.find(activeRun) ?? runs.find(hasGate) ??
-    (selection === undefined ? runs.find((run) => run.membershipComplete !== false) ?? runs[0] : undefined)
-  const ids = new Set([...(orchestration.history?.inboxIds ?? []),
-    ...runs.filter(hasGate).slice(0, 8).map((r) => r.id), ...(preferred ? [preferred.id] : [])])
+  const verified = runs.filter((run) => gateRuns.has(run.id)).slice(0, 8)
+  const preferred = runs.find(activeRun) ?? verified[0] ??
+    (selection === undefined ? runs.find((run) => run.membershipComplete) : undefined)
+  const ids = new Set([...(orchestration.history?.inboxIds ?? []), ...verified.map((r) => r.id)])
+  if (preferred) ids.add(preferred.id)
   return runs.filter((run) => ids.has(run.id) && run.tasksLoaded && run.membershipComplete)
 }
 
@@ -119,7 +120,7 @@ function inboxEnvelope(run: RunObservation, row: Record<string, unknown>) {
   const from = idOrNull(row.from_handle)
   const to = idOrNull(row.to_handle)
   if (at === null || typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0 ||
-      !from || !to || (row.run_id != null && row.run_id !== run.id)) return null
+      !from || !to || (row.run_id != null && row.run_id !== run.id) || (row.runId != null && row.runId !== run.id)) return null
   return { at, sequence, from, to }
 }
 
@@ -389,7 +390,7 @@ export function swarmView(
 
   const allTasks: SwarmTask[] = []
   const allPosts: Post[] = []
-  const visibleTaskIds = new Set<string>()
+  const taskRuns = new Map<string, RunObservation>()
   for (const run of runs) {
     const actors = actorsFor(run)
     const role = (value: string) => {
@@ -423,7 +424,7 @@ export function swarmView(
         : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
       const summary = firstSentence(message?.body) || (complete ? taskResultSummary(task.result) : '') ||
         firstSentence(message?.subject) || action || title
-      if (!selectedRun || run === selectedRun) visibleTaskIds.add(id)
+      taskRuns.set(id, run)
       allTasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
         members: (byTask.get(task.id) ?? []).slice(0, 4),
@@ -435,9 +436,15 @@ export function swarmView(
   }
   const slices = (pullRequests?.slices ?? []) as Slice[]
   const allRoster = [...roster.values()]
-  const blocked = allTasks.filter((task) => taskStateBadge(task).kind === 'blocked')
-  const priorTasks = blocked.length ? partitionTaskAttemptChains(allTasks, allRoster, slices).priorTaskIds : null
-  if (priorTasks) for (const task of blocked) task.superseded = priorTasks.has(task.id)
+  if (allTasks.some((task) => taskStateBadge(task).kind === 'blocked')) {
+    const { chains, priorTaskIds } = partitionTaskAttemptChains(allTasks, allRoster, slices)
+    for (const { tasks, sliceKey } of chains) for (const task of tasks) {
+      if (taskStateBadge(task).kind !== 'blocked') continue
+      const owner = taskRuns.get(task.id)!
+      task.superseded = priorTaskIds.has(task.id) ? true : sliceKey && orchestration.tasksComplete === false ? null : false
+      if (task.superseded === false && !retiredIds.has(key(owner.id))) pendingRuns?.add(owner.id)
+    }
+  }
   if (allPosts.some(interventionPost)) {
     const pending = new Set(openInterventions({
       ...emptySnapshot(), tasks: allTasks, board: allPosts, threads: threadsOf(allPosts), roster: allRoster, slices
@@ -448,7 +455,7 @@ export function swarmView(
   }
   const selectedKeys = selectedRun && new Set(selectedRun.members.map((member) => rosterKey(key, member)))
   const visibleRoster = selectedKeys ? new Map([...roster].filter(([id]) => selectedKeys.has(id))) : roster
-  const tasks = allTasks.filter((task) => visibleTaskIds.has(task.id))
+  const tasks = selectedRun ? allTasks.filter((task) => taskRuns.get(task.id) === selectedRun) : allTasks
   const posts = allPosts.filter((post) => !selectedRun || selectedRun.id === post.run)
   posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, visibleRoster, key))
   const byTime = (a: Post, b: Post) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)
@@ -472,9 +479,7 @@ export function swarmView(
   if (orchestration.history) view.historyScope = {
     gatesChecked: orchestration.history.gatesChecked, messagesChecked: inbox.size - limitedRuns,
     displayLimited: tasks.length > MAX_TASKS || posts.length > MAX_POSTS || visibleRoster.size > MAX_ROSTER,
-    batch: orchestration.history.discovering
-      ? { index: orchestration.history.page, ...(orchestration.history.page + 1 < orchestration.history.pages ? { more: true as const } : {}) }
-      : { index: orchestration.history.page, total: orchestration.history.pages }
+    batch: { index: orchestration.history.page, total: orchestration.history.pages }
   }
   const taskIds = new Set(view.tasks.map(({ id }) => id))
   for (const task of view.tasks) {

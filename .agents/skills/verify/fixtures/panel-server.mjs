@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { attentionHistory, runHistory } from '../../../../src/fixtures/run-history.ts'
-import { readOrchestration } from '../../../../src/orchestration.ts'
+import { readOrchestration, readRunDetails } from '../../../../src/orchestration.ts'
 import { automaticRun, historyInboxRuns, readInbox, swarmView, verifiedGates } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
@@ -65,16 +65,17 @@ async function historySnapshot(cli, workspace, selection, badSources = false, ba
   const signal = new AbortController().signal
   const project = workspace.split('::')[0]
   const trees = new Map([[workspace, { path: null, label: '历史工作树', jump: null }]])
-  const source = await readOrchestration(cli, project, signal, undefined, selection, batch)
-  const gates = verifiedGates(source.runs, [{ id: workspace }]).runs
-  const requested = historyInboxRuns(source, selection, gates)
+  const facts = await readOrchestration(cli, project, signal, undefined, selection, batch)
+  const gates = verifiedGates(facts.runs, [{ id: workspace }]).runs
+  const requested = historyInboxRuns(facts, selection, gates)
+  const source = await readRunDetails(cli, signal, facts, requested)
   const inbox = new Map((await Promise.all(requested.map(async ({ id }) => [id, await readInbox(cli, id, signal)])))
     .filter(([, rows]) => rows))
   const metrics = parseMetrics({ text: badSources ? 'invalid metric\n' : '', partial: false })
   const pendingRuns = new Set()
   if (selection === undefined) swarmView(source, null, trees, metrics, inbox, (id) => id, !badSources, undefined, undefined, pendingRuns)
   const selected = selection === undefined ? automaticRun(source, gates, pendingRuns)?.id ?? null : selection
-  const view = swarmView(source, selected, trees, metrics, inbox, (id) => id, !badSources)
+  const view = swarmView(source, selection === undefined && !inbox.has(selected) ? null : selected, trees, metrics, inbox, (id) => id, !badSources)
   if (typeof selection === 'string') delete view.historyScope.batch
   if (requested.length !== inbox.size) view.inboxScope.failedRuns = requested.length - inbox.size
   return {
@@ -87,7 +88,7 @@ async function historySnapshot(cli, workspace, selection, badSources = false, ba
 async function historyAttentionFixtures() {
   const workspace = 'demo::/fixture/demo'
   const small = attentionHistory(workspace, 'other::/fixture/other')
-  const paged = attentionHistory(workspace, 'other::/fixture/other', { count: 33, questionIndex: 12, oldIndex: 32 })
+  const paged = attentionHistory(workspace, 'other::/fixture/other', { count: 33, questionIndex: 12, oldIndex: -1 })
   return {
     attention: {
       initial: await historySnapshot(small.cli, workspace, undefined),

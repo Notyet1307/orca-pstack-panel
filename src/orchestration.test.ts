@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
-import type { CliQuery } from './local.ts'
-import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
-import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
+import type { CliQuery, ReadCli } from './local.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readRunDetails, readyPr, watchPrReadiness } from './orchestration.ts'
+import { historyInboxRuns, readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 import { emptySnapshot } from './protocol.ts'
 import { openInterventions } from './views/format.ts'
@@ -146,6 +146,11 @@ test('worker stage fallback preserves explicit activity and maps startup, queue 
   assert.deepEqual(result.members.map(({ state }) => state), rows.map(([, , expected]) => expected))
 })
 
+async function readHistory(cli: ReadCli) {
+  const facts = await readOrchestration(cli, project, signal)
+  return readRunDetails(cli, signal, facts, historyInboxRuns(facts, null))
+}
+
 test('worker pagination retains retired project Runs and rejects foreign rows, summaries and mail', async () => {
   const firstPage = Array.from({ length: 100 }, (_, i) => worker('run_unrelated', foreign, `other_${i}`))
   const calls: CliQuery[] = []
@@ -183,7 +188,7 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
       { ...message, sequence: 5, subject: 'foreign recipient', to_handle: 'structworker_conflicting' }
     ] }
   }
-  const data = await readOrchestration(cli, project, signal)
+  const data = await readHistory(cli)
   assert.equal(data.state, 'available')
   assert.deepEqual(calls.filter(({ kind }) => kind === 'workers'), [{ kind: 'workers' }, { kind: 'workers', cursor: 'next-fixture' }])
   assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [{ workspace: main, task: 'task_active', explicitL3: true }])
@@ -234,6 +239,27 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   assert.equal(old.goal, 'Review ~/demo [已脱敏]')
   assert.ok(old.board.every(({ sequence }) => sequence === null))
   assert.ok(old.roster.every(({ retired }) => retired))
+})
+
+test('partial inventories cannot erase observed foreign members, authorize mixed summaries or expose unverified mail', async () => {
+  const queries: CliQuery[] = []
+  const data = await readHistory(async (query) => {
+    queries.push(query)
+    if (query.kind === 'runs') return { runs: [{ id: run, objective: 'private objective' }, { id: history }] }
+    if (query.kind === 'workers' && !query.id) return { scope: { source: 'all' }, page: { hasMore: true },
+      workers: [worker(run, foreign, 'foreign'), worker(history, main, 'old')] }
+    if (query.kind === 'workers') return { scope: { source: 'flag', run: query.id }, workers: [worker(query.id!, main, 'own')],
+      truncated: query.id === history }
+    if (query.kind === 'tasks') return { runId: run, tasks: [{ id: 'task_own' }] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return { run: { id: run, objective: 'private objective' } }
+  })
+  assert.equal(data.state, 'partial')
+  assert.ok(data.runs.every((row) => !row.exclusive && !row.goal))
+  assert.ok(!queries.some((q) => q.kind === 'run' || (q.kind !== 'workers' && 'id' in q && q.id === history)))
+  assert.deepEqual(historyInboxRuns(data, null).map(({ id }) => id), [run])
+  const partial = await readInbox(async () => ({ messages: [{ type: 'question' }], page: { total: 2 } }), run, signal)
+  assert.equal(partial, null)
 })
 
 test('query args and pagination failure remain bounded and do not claim completeness', async () => {
@@ -292,7 +318,7 @@ for (const source of ['bound', 'all'] as const) {
     const listed = [run, incomplete, mixed, ...foreignIds].map((id) => ({ id }))
     const calls: CliQuery[] = []
     let allPages = 0
-    const data = await readOrchestration(async (query) => {
+    const data = await readHistory(async (query) => {
       calls.push(query)
       if (query.kind === 'runs') return { runs: listed }
       if (query.kind === 'workers') {
@@ -315,7 +341,7 @@ for (const source of ['bound', 'all'] as const) {
       if (query.kind === 'tasks') return { runId: query.id, tasks: [] }
       if (query.kind === 'gates') return { runId: query.id, gates: [] }
       throw new Error('unexpected CLI query')
-    }, project, signal)
+    })
     assert.equal(data.state, 'partial')
     const complete = data.runs.find(({ id }) => id === run)
     assert.equal(complete?.exclusive, true)
@@ -401,14 +427,14 @@ test('task summaries use the latest scoped progress or completion and strip disp
     { id: 'task_array', title: '数组结果', status: 'completed', result: JSON.stringify([report]) }
   ]
   const workers = tasks.map((task) => worker(id, main, task.id.slice('task_'.length)))
-  const data = await readOrchestration(async (query) => {
+  const data = await readHistory(async (query) => {
     if (query.kind === 'workers') return { workers, scope: { source: 'all' }, page: { total: workers.length } }
     if (query.kind === 'runs') return { runs: [{ id }] }
     if (query.kind === 'run') return { run: { id, coordinator_handle: 'coordinator' } }
     if (query.kind === 'gates') return { runId: id, gates: [] }
     if (query.kind === 'tasks') return { runId: id, tasks }
     throw new Error('unexpected CLI query')
-  }, project, signal)
+  })
   const mail = (sequence: number, name: string, type: string, body: string) => ({
     sequence, created_at: at + sequence, from_handle: `structworker_${name}`, to_handle: 'coordinator',
     type, body, payload: { taskId: `task_${name}` }

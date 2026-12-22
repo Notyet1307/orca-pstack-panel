@@ -108,7 +108,7 @@ export type SwarmRunSummary = { id: string; label: string; at: number | null; re
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
-  superseded?: boolean
+  superseded?: boolean | null
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'
 
@@ -145,7 +145,7 @@ export type SwarmView = {
   runCount: number
   selectedRun: string | null
   inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean; failedRuns?: number; limitedRuns?: number }
-  historyScope?: { gatesChecked: number; messagesChecked: number; displayLimited: boolean; batch?: { index: number; total?: number; more?: true } }
+  historyScope?: { gatesChecked: number; messagesChecked: number; displayLimited: boolean; batch?: { index: number; total: number } }
   goal: string | null
   tasks: SwarmTask[]
   threads: SwarmThread[]
