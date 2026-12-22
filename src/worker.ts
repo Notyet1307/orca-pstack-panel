@@ -17,6 +17,7 @@ import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from '
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
 import { automaticRun, historyInboxRuns, readInbox, rosterKey, swarmView, verifiedGates, watchPrHandoff } from './swarm.ts'
 import type { InboxPostSource, WorktreeView } from './swarm.ts'
+import { openInterventions } from './views/format.ts'
 
 type ProjectRow = { id: string; name: string; path: string }
 
@@ -158,11 +159,12 @@ function summary(data: Snapshot) {
 
 function worktreeScope(
   workspace: string, members: MemberObservation[], runs: RunObservation[],
-  dispatch: DispatchIdentity | null, selected?: RunObservation
+  dispatch: DispatchIdentity | null, selected?: RunObservation, main = false
 ): RunScope {
   if (!selected) return 'project'
   if (dispatch?.run && dispatch.run !== selected.id) return 'other'
-  const explicit = runs.filter((run) => run.taskWorkspaces.has(workspace))
+  const explicit = runs.filter((run) => run.taskWorkspaces.has(workspace) ||
+    (!main && run.tasksLoaded === false && members.some((member) => member.run === run.id)))
   const active = new Set(members.filter((member) => member.state !== 'done').map((member) => member.run))
   if (dispatch?.run === selected.id) return [...active].some((id) => id !== selected.id) ? 'shared' : 'current'
   const current = explicit.includes(selected) || members.some((member) => member.run === selected.id)
@@ -454,27 +456,27 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (cachedMembers && cachedMembers.dispatches.get(tree.id) !== fingerprint &&
               missingDispatch(cachedMembers.source, tree.id, dispatch)) dispatchChanged = true
         }
-        const selected = runSelections.get(project.id)
+        let selected = runSelections.get(project.id)
         const selectionNeedsDetails = cachedMembers?.source.runs.some((run) =>
           run.id === selected && (!run.tasksLoaded || !run.gatesLoaded))
-        const reuseMembers = cachedMembers && !force && !cachedMembers.stale && !dispatchChanged && !selectionNeedsDetails &&
-          cachedMembers.source.history?.page === historyPage &&
-          Date.now() - cachedMembers.at < ORCHESTRATION_INTERVAL
-        const previous = cachedMembers && !force && !cachedMembers.stale && Date.now() - cachedMembers.at < ORCHESTRATION_INTERVAL
-          ? cachedMembers.source : undefined
-        const orchestration = reuseMembers ? cachedMembers.source : await readOrchestration((query, signal) =>
+        const freshCache = Boolean(cachedMembers && !force && !cachedMembers.stale && Date.now() - cachedMembers.at < ORCHESTRATION_INTERVAL)
+        const reuseMembers = freshCache && !dispatchChanged && !selectionNeedsDetails && cachedMembers?.source.history?.page === historyPage
+        const mainWorkspace = list.trees.find((tree) => tree.isMainWorktree)?.id
+        const orchestration = reuseMembers && cachedMembers ? cachedMembers.source : await readOrchestration((query, signal) =>
           current() ? sources.cli(query, signal) : Promise.reject(new Error('refresh superseded')),
-          project.id, signal, identities, selected, historyPage, previous)
+          project.id, signal, identities, selected, historyPage, freshCache ? cachedMembers?.source : undefined, mainWorkspace)
         if (!current() || !await checkAdmission()) return
+        if (typeof selected === 'string' && !orchestration.runs.some((run) => run.id === selected)) {
+          if (orchestration.state !== 'unknown') runSelections.delete(project.id)
+          selected = undefined
+        }
         historyPage = orchestration.history?.page ?? 0
         if (!reuseMembers) memberCache = { at: Date.now(), source: orchestration, dispatches, stale: false }
         next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
         next.metricsReason = metrics.reason
-        const gates = verifiedGates(orchestration.runs, checkouts.map(({ tree, evidence }) => ({
-          id: tree.id, explore: evidence?.explore, tier: evidence?.tier, dispatch: evidence?.dispatch
-        })))
+        const gates = verifiedGates(orchestration.runs, checkouts.map(({ tree, evidence }) => ({ id: tree.id, ...evidence })))
         const inboxRuns = historyInboxRuns(orchestration, selected, gates.runs)
         const inboxRows = await readInBatches(inboxRuns, async ({ id }) => {
           const cached = inboxCache.get(id)
@@ -505,14 +507,23 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         if (selected === undefined) {
           const previewTrees = new Map(checkedTrees.map(({ tree, evidence }) =>
             [tree.id, { path: null, label: '', jump: null, reviewDispatches: evidence?.reviewDispatches }]))
-          const previewSlices = checkedTrees.map(({ key, main, linked, readiness }) => ({
+          const sliceOf = (run?: RunObservation) => checkedTrees.map(({ tree, key, main, linked, readiness, evidence }) => ({
             ...emptyEvidence(), key, main, pr: linked,
+            runScope: worktreeScope(tree.id, orchestration.members.filter((m) => m.workspace === tree.id),
+              orchestration.runs, main ? null : evidence?.dispatch ?? null, run, main),
             ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined
           }) as Slice)
           const pendingRuns = new Set<string>()
-          swarmView(orchestration, null, previewTrees, metrics, inbox, opaque, !list.partial, undefined,
-            { repository: prRepository, slices: previewSlices }, pendingRuns)
-          visibleRun = automaticRun(orchestration, gates.runs, pendingRuns)
+          const countOpen = (run: RunObservation | undefined, slices = sliceOf(run)) => openInterventions({
+            ...next, ...swarmView(orchestration, run?.id ?? null, previewTrees, metrics, inbox, opaque, !list.partial,
+              undefined, { repository: prRepository, slices }, run ? undefined : pendingRuns), slices
+          }).length
+          const openCount = countOpen(undefined)
+          const candidate = automaticRun(orchestration, gates.runs, pendingRuns)
+          const scopes = candidate && sliceOf(candidate)
+          if (candidate && scopes && !checkedTrees.some(({ tree }, i) =>
+              gates.byTree.get(tree.id)?.has(candidate.id) && scopes[i].runScope !== 'current') &&
+              (!pendingRuns.has(candidate.id) || countOpen(candidate, scopes) >= openCount)) visibleRun = candidate
         }
 
         const rows = await Promise.all(checkedTrees.map(async ({
@@ -520,7 +531,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }) => {
           const dispatch = evidence?.dispatch ?? null
           const membersOfTree = orchestration.members.filter((member) => member.workspace === tree.id)
-          const runScope = worktreeScope(tree.id, membersOfTree, orchestration.runs, main ? null : dispatch, visibleRun)
+          const runScope = worktreeScope(tree.id, membersOfTree, orchestration.runs, main ? null : dispatch, visibleRun, main)
           const observed = visibleRun && runScope === 'current' ? membersOfTree.filter((member) => member.run === visibleRun.id) : membersOfTree
           const gateRuns = gates.byTree.get(tree.id)
           const gate1 = Boolean(gateRuns && (visibleRun && runScope === 'current' ? gateRuns.has(visibleRun.id) : gateRuns.size > 0))
@@ -701,7 +712,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
           { repository: prRepository, slices: rows.map(({ slice }) => slice) })
-        if (typeof selected === 'string' && view.historyScope) delete view.historyScope.batch
+        if (visibleRun && typeof selected === 'string' && view.historyScope) delete view.historyScope.batch
         const failedRuns = inboxRuns.length - inbox.size
         if (failedRuns) view.inboxScope.failedRuns = failedRuns
         Object.assign(next, view)

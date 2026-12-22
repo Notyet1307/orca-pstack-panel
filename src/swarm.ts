@@ -78,21 +78,17 @@ export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) 
     ? recordList(page.messages).slice(0, MAX_INBOX_ROWS) : null
 }
 
-export function verifiedGates(
-  runs: readonly RunObservation[],
-  trees: readonly { id: string; explore?: boolean; tier?: Tier | null; dispatch?: Pick<DispatchIdentity, 'run' | 'task'> | null }[]
-) {
-  const byTree = new Map<string, Set<string>>()
-  const all = new Set<string>()
-  for (const { id, explore, tier, dispatch } of trees) {
-    if (explore || (tier && tier !== 'L3')) continue
+export function verifiedGates(runs: readonly RunObservation[], trees: readonly {
+  id: string; explore?: boolean; tier?: Tier | null; dispatch?: Pick<DispatchIdentity, 'run' | 'task'> | null
+}[]) {
+  const byTree = new Map(trees.flatMap(({ id, explore, tier, dispatch }) => {
+    if (explore || (tier && tier !== 'L3')) return []
     const matched = new Set(runs.filter((run) => (!dispatch?.run || dispatch.run === run.id) &&
-      run.waitingGate1.some((gate) => gate.workspace === id && (!dispatch?.task || dispatch.task === gate.task) &&
-        (tier === 'L3' || gate.explicitL3))).map((run) => run.id))
-    if (matched.size) byTree.set(id, matched)
-    for (const run of matched) all.add(run)
-  }
-  return { byTree, runs: all }
+      run.waitingGate1.some((g) => g.workspace === id && (!dispatch?.task || dispatch.task === g.task) &&
+        (tier === 'L3' || g.explicitL3))).map((run) => run.id))
+    return matched.size ? [[id, matched] as const] : []
+  }))
+  return { byTree, runs: new Set([...byTree.values()].flatMap((set) => [...set])) }
 }
 
 export function historyInboxRuns(
@@ -101,17 +97,12 @@ export function historyInboxRuns(
   const { runs } = orchestration
   const selected = runs.find(({ id }) => id === selection)
   if (selected) return selected.tasksLoaded && selected.membershipComplete ? [selected] : []
-  const byId = new Map(runs.map((run) => [run.id, run]))
   const hasGate = (run: RunObservation) => gateRuns ? gateRuns.has(run.id) : run.waitingGate1.length > 0
-  const ids = new Set(orchestration.history?.inboxIds)
-  for (const run of runs.filter(hasGate).slice(0, 8)) ids.add(run.id)
   const preferred = runs.find(activeRun) ?? runs.find(hasGate) ??
     (selection === undefined ? runs.find((run) => run.membershipComplete !== false) ?? runs[0] : undefined)
-  if (preferred) ids.add(preferred.id)
-  return [...ids].flatMap((id) => {
-    const run = byId.get(id)
-    return run?.tasksLoaded && run.membershipComplete ? [run] : []
-  })
+  const ids = new Set([...(orchestration.history?.inboxIds ?? []),
+    ...runs.filter(hasGate).slice(0, 8).map((r) => r.id), ...(preferred ? [preferred.id] : [])])
+  return runs.filter((run) => ids.has(run.id) && run.tasksLoaded && run.membershipComplete)
 }
 
 export function automaticRun(orchestration: Orchestration, gates: ReadonlySet<string>, pending: ReadonlySet<string>) {
@@ -343,9 +334,7 @@ function taskResultSummary(value: unknown): string {
 function threadsOf(rows: Post[]) {
   const threads = new Map<string, SwarmView['threads'][number]>()
   for (const { thread, id, subject } of rows) {
-    const grouped = threads.get(thread) ?? { id: thread, subject, posts: [] }
-    grouped.posts.push(id)
-    threads.set(thread, grouped)
+    threads.set(thread, { id: thread, subject: threads.get(thread)?.subject ?? subject, posts: [...(threads.get(thread)?.posts ?? []), id] })
   }
   return [...threads.values()]
 }
@@ -447,18 +436,14 @@ export function swarmView(
   const slices = (pullRequests?.slices ?? []) as Slice[]
   const allRoster = [...roster.values()]
   const blocked = allTasks.filter((task) => taskStateBadge(task).kind === 'blocked')
-  if (blocked.length) {
-    const { priorTaskIds } = partitionTaskAttemptChains(allTasks, allRoster, slices)
-    for (const task of blocked) task.superseded = priorTaskIds.has(task.id)
-  }
+  const priorTasks = blocked.length ? partitionTaskAttemptChains(allTasks, allRoster, slices).priorTaskIds : null
+  if (priorTasks) for (const task of blocked) task.superseded = priorTasks.has(task.id)
   if (allPosts.some(interventionPost)) {
     const pending = new Set(openInterventions({
       ...emptySnapshot(), tasks: allTasks, board: allPosts, threads: threadsOf(allPosts), roster: allRoster, slices
     }).map(({ post }) => post.id))
-    for (const post of allPosts) {
-      if (!interventionPost(post) || !post.run) continue
-      post.pending = pending.has(post.id) && !retiredIds.has(key(post.run))
-      if (post.pending) pendingRuns?.add(post.run)
+    for (const post of allPosts) if (interventionPost(post) && post.run) {
+      if ((post.pending = pending.has(post.id) && !retiredIds.has(key(post.run)))) pendingRuns?.add(post.run)
     }
   }
   const selectedKeys = selectedRun && new Set(selectedRun.members.map((member) => rosterKey(key, member)))
@@ -480,10 +465,9 @@ export function swarmView(
   view.tasks = tasks.filter((task) => retainedTasks.has(task))
   const important = new Set(recent.flatMap(({ member, recipient }) => [member, recipient]))
   const assigned = new Set(view.tasks.flatMap(({ members }) => members))
-  const attentionMembers = new Set(recent.filter((post) => post.pending).flatMap(({ member, recipient }) => [member, recipient]))
-  const rosterPriority = (member: RosterMember) => attentionMembers.has(member.key) ? 4 :
-    activeMember(member.state) ? 3 : important.has(member.key) ? 2 : assigned.has(member.key) ? 1 : 0
-  view.roster = [...visibleRoster.values()].sort((a, b) => rosterPriority(b) - rosterPriority(a)).slice(0, MAX_ROSTER)
+  const attention = new Set(recent.filter((post) => post.pending).flatMap(({ member, recipient }) => [member, recipient]))
+  const rank = (m: RosterMember) => attention.has(m.key) ? 4 : activeMember(m.state) ? 3 : important.has(m.key) ? 2 : Number(assigned.has(m.key))
+  view.roster = [...visibleRoster.values()].sort((a, b) => rank(b) - rank(a)).slice(0, MAX_ROSTER)
   const memberIds = new Set(view.roster.map(({ key }) => key))
   if (orchestration.history) view.historyScope = {
     gatesChecked: orchestration.history.gatesChecked, messagesChecked: inbox.size - limitedRuns,

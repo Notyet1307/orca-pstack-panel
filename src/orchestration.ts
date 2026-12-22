@@ -81,9 +81,7 @@ const INBOX_RUNS_PER_BATCH = 8
 
 export async function readInBatches<T, R>(items: readonly T[], read: (item: T) => Promise<R>): Promise<R[]> {
   const result: R[] = []
-  for (let index = 0; index < items.length; index += 4) {
-    result.push(...await Promise.all(items.slice(index, index + 4).map(read)))
-  }
+  for (let i = 0; i < items.length; i += 4) result.push(...await Promise.all(items.slice(i, i + 4).map(read)))
   return result
 }
 
@@ -163,7 +161,7 @@ export function taskTitle(task: Record<string, unknown>) {
 export async function readOrchestration(
   cli: ReadCli, projectId: string, signal: AbortSignal,
   dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>, selected?: string | null, historyPage = 0,
-  previous?: Orchestration
+  previous?: Orchestration, mainWorkspace?: string
 ): Promise<Orchestration> {
   const [globalPage, runPage] = await Promise.all([
     workerPages(cli, signal),
@@ -177,16 +175,16 @@ export async function readOrchestration(
   const currentRuns = [...dispatches?.values() ?? []].flatMap(([identity]) => identity?.run ? [identity.run] : [])
   const discovering = globalPage.bound === true || globalPage.state === 'partial'
   const localIds = ordered([...new Set(observed.map((member) => member.run))])
-  const activeIds = new Set([...observed.filter((m) => activeMember(m.state)).map((m) => m.run),
-    ...(previous?.runs.filter(activeRun).map((run) => run.id) ?? [])])
-  const candidates = [...new Set([...localIds.filter((id) => activeIds.has(id)), ...localIds,
-    ...(discovering ? ordered([...listed.keys()]) : [])])]
+  const priorKeep = (previous?.runs ?? []).filter((r) => activeRun(r) ||
+    (mainWorkspace !== undefined && r.members.some((m) => m.workspace !== mainWorkspace))).map((r) => r.id)
+  const activeIds = new Set(observed.filter((m) => activeMember(m.state)).map((m) => m.run))
+  const candidates = [...new Set([...localIds.filter((id) => activeIds.has(id)), ...localIds, ...(discovering ? ordered([...listed.keys()]) : [])])]
   const pages = Math.max(1, Math.ceil(candidates.length / INBOX_RUNS_PER_BATCH))
   const page = Math.min(historyPage, pages - 1)
   const inboxBatch = candidates.slice(page * INBOX_RUNS_PER_BATCH, (page + 1) * INBOX_RUNS_PER_BATCH)
   const scopeStart = Math.max(0, Math.min(page * INBOX_RUNS_PER_BATCH, candidates.length - MAX_SCOPE_CHECKS))
   const gateBatch = candidates.slice(scopeStart, scopeStart + MAX_SCOPE_CHECKS)
-  const batchTargets = [...new Set([...(selected ? [selected] : []), ...[...activeIds].slice(0, INBOX_RUNS_PER_BATCH),
+  const batchTargets = [...new Set([...(selected ? [selected] : []), ...[...new Set([...activeIds, ...priorKeep])].slice(0, INBOX_RUNS_PER_BATCH),
     ...currentRuns.slice(0, INBOX_RUNS_PER_BATCH), ...gateBatch, ...inboxBatch])]
   const scoped = discovering ? await readInBatches(batchTargets.filter((id) => candidates.includes(id)),
     async (id) => ({ id, ...await workerPages(cli, signal, id) })) : []
@@ -221,10 +219,8 @@ export async function readOrchestration(
     members.push(member)
     grouped.set(member.run, members)
   }
-  const known = discovering && previous
-    ? previous.runs.map(({ id }) => id).filter((id) => listed.has(id) && !queriedRuns.has(id)) : []
-  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...known])]
-    .filter((id) => grouped.has(id) || known.includes(id)))
+  const known = discovering && previous ? previous.runs.map(({ id }) => id).filter((id) => listed.has(id) && !queriedRuns.has(id)) : []
+  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...known])].filter((id) => grouped.has(id) || known.includes(id)))
   const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
   let incomplete = !Array.isArray(runPage?.runs) || listIncomplete(runPage, runPage.runs.length)
   let gatesChecked = 0
@@ -247,8 +243,7 @@ export async function readOrchestration(
   const gateChecks = new Map(await readInBatches(targets, async (id) => {
     const page = await cli({ kind: 'gates', id }, signal).catch(() => null)
     const rows = recordList(page?.gates)
-    if (page?.runId !== id || !Array.isArray(page.gates) ||
-        !rows.every((row) => belongsToRun(id, row)) || listIncomplete(page, rows.length)) {
+    if (page?.runId !== id || !Array.isArray(page.gates) || !rows.every((row) => belongsToRun(id, row)) || listIncomplete(page, rows.length)) {
       incomplete = true
       return [id, null] as const
     }
@@ -258,6 +253,12 @@ export async function readOrchestration(
   const withGate = ids.filter((id) => gateChecks.get(id)?.length)
   const detailed = new Set([...withGate, ...inboxIds,
     ...priority([...(selected ? [selected] : []), ...active, ...currentRuns, ...firstInspectable]).slice(0, MAX_PRIORITY_DETAILS)])
+  if (mainWorkspace) {
+    const childSpaces = new Set([...detailed].flatMap((id) => grouped.get(id) ?? [])
+      .map((m) => m.workspace).filter((ws) => ws !== mainWorkspace))
+    for (const id of priority(ids.filter((id) => !detailed.has(id) &&
+        (grouped.get(id) ?? []).some((m) => childSpaces.has(m.workspace)))).slice(0, MAX_PRIORITY_DETAILS)) detailed.add(id)
+  }
 
   result.runs = await readInBatches(ids, async (id): Promise<RunObservation> => {
     const members = grouped.get(id) ?? []
@@ -277,10 +278,7 @@ export async function readOrchestration(
       taskRows.every((row) => belongsToRun(id, row)) && !listIncomplete(taskPage, taskRows.length)
     if (detailed.has(id) && (found.id !== id || !tasksLoaded)) incomplete = true
     const foreignTasks = new Set(others.map((row) => row.taskId))
-    for (const task of taskRows) {
-      const workspaces = workspacesOf(task)
-      if (workspaces.length && !projectWorkspace(projectId, ...workspaces)) foreignTasks.add(task.id)
-    }
+    for (const task of taskRows) if (workspacesOf(task).length && !projectWorkspace(projectId, ...workspacesOf(task))) foreignTasks.add(task.id)
     const tasks = taskRows.filter((task) => {
       if (typeof task.id !== 'string' || foreignTasks.has(task.id) || !belongsToRun(id, task)) return false
       const workspaces = workspacesOf(task)
@@ -288,11 +286,7 @@ export async function readOrchestration(
     })
     const exclusive = membershipComplete && tasksLoaded && others.length === 0 && foreignTasks.size === 0
     const taskById = new Map(tasks.map((task) => [task.id, task]))
-    const taskWorkspaces = new Set<string>()
-    for (const task of tasks) {
-      const workspace = projectWorkspace(projectId, ...workspacesOf(task))
-      if (workspace) taskWorkspaces.add(workspace)
-    }
+    const taskWorkspaces = new Set(tasks.flatMap((task) => projectWorkspace(projectId, ...workspacesOf(task)) ?? []))
     for (const member of members) {
       if (member.role === 'member') member.role = taskRole(taskTitle(taskById.get(member.task) ?? {}))
     }
@@ -327,9 +321,8 @@ export async function readOrchestration(
 }
 
 function listIncomplete(page: Record<string, unknown>, length: number) {
-  const paging = asRecord(page.page)
-  return Boolean(page.nextCursor || page.truncated || page.hasMore || paging.nextCursor || paging.hasMore ||
-    Number(page.count) > length || Number(paging.total) > length)
+  const p = asRecord(page.page)
+  return Boolean(page.nextCursor || page.truncated || page.hasMore || p.nextCursor || p.hasMore || Number(page.count) > length || Number(p.total) > length)
 }
 
 export function safeModel(value: unknown): string | null {

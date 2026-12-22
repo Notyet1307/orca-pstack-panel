@@ -1212,6 +1212,154 @@ test('bound worker inventory retains 12 healthy runs across batch steps and cach
     }
   }))
 
+test('shared child worktrees preserve cross-batch supersession, Gate 2 scope, pending visibility and revoked-selection batching', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repo = project('github:demo/panel', alpha, '甲')
+    const childPath = join(home, 'child')
+    const gitDir = join(alpha, '.git/worktrees/child')
+    await mkdir(gitDir, { recursive: true })
+    await mkdir(join(childPath, '.audit'), { recursive: true })
+    await writeFile(join(childPath, '.git'), `gitdir: ${gitDir}\n`)
+    await writeFile(join(gitDir, 'HEAD'), head + '\n')
+    await writeFile(join(gitDir, 'gitdir'), join(childPath, '.git'))
+    await writeFile(join(gitDir, 'commondir'), '../..\n')
+    await writeFile(join(childPath, '.audit/watch-pr-receipt.json'), JSON.stringify({
+      generation: 1, pr_ref: 'demo/panel#42', status: 'already_settled',
+      head_sha: head, ci_settled: true, required_checks_passed: true, merge_ready: true
+    }))
+    const main = workspace('identity:main', repo)
+    const child = workspace('identity:child', { ...repo, path: childPath })
+    const mainTree = { ...cliWorktree(main), isMainWorktree: true, displayName: 'main', head }
+    const childBase = { ...cliWorktree(child), isArchived: false, isBare: false, displayName: 'child', head }
+
+    const now = Date.now() - 150_000
+    let mode: 'retry' | 'pr' | 'shared5' | 'revoke33' = 'shared5'
+    let revokedFirst = false
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main, child], truncated: false },
+      'workspace.readContext': context(main.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        const count = mode === 'shared5' ? 6 : mode === 'revoke33' ? 33 : 9
+        const runs = Array.from({ length: count }, (_, i) => ({
+          id: `run_${i + 1}`, objective: `Run ${i + 1}`, created_at: now - (i + 1) * 5000
+        }))
+        const childTree = mode === 'pr' ? { ...childBase, linkedPR: 42, workspaceStatus: 'in-review' } : childBase
+        const rowOf = (n: number) => {
+          if (mode === 'retry') return n === 9
+            ? { ws: childTree.id, worker: 'failed', state: 'failed', mail: 'escalation for #9', type: 'escalation' }
+            : n === 8 ? { ws: childTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+            : { ws: mainTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+          if (mode === 'pr') return n === 8 || n === 9
+            ? { ws: childTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+            : { ws: mainTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+          if (mode === 'shared5') return n === 5
+            ? { ws: childTree.id, worker: 'released', state: 'pending', mail: 'question for #5', type: 'question' }
+            : n === 6 ? { ws: childTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+            : { ws: mainTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+          return n === 33
+            ? { ws: mainTree.id, worker: 'released', state: 'pending', mail: 'question for #33', type: 'question' }
+            : n === 1 && !revokedFirst
+              ? { ws: mainTree.id, worker: 'released', state: 'done', mail: '', type: '' }
+              : { ws: `bravo::${bravo}`, worker: 'released', state: 'done', mail: '', type: '' }
+        }
+        if (query.kind === 'trees') return reply([mainTree, childTree])
+        if (query.kind === 'runs') return { runs }
+        if (query.kind === 'workers') {
+          if (mode === 'revoke33' && !query.id) return { scope: { source: 'bound' }, workers: [] }
+          const indexes = query.id ? [Number(query.id.slice(4))] : runs.map((_, i) => i + 1)
+          return {
+            scope: query.id ? { source: 'flag', run: query.id } : { source: 'all' },
+            workers: indexes.map((n) => {
+              const row = rowOf(n)
+              return {
+                runId: `run_${n}`, dispatchId: `d_${n}`, taskId: `t_${n}`, dispatchStatus: row.worker,
+                agentTerminalHandle: `term_${n}`, resource: { worktreeId: row.ws },
+                projection: { host: { id: local }, workspace: { id: row.ws } }
+              }
+            })
+          }
+        }
+        const n = Number(('id' in query ? query.id : '')?.slice(4))
+        const r = runs[n - 1]!
+        const row = rowOf(n)
+        if (query.kind === 'run') return { run: r }
+        if (query.kind === 'tasks') return { runId: r.id, tasks: [{
+          id: `t_${n}`, workspaceId: row.ws, title: `Task ${n}`, status: row.state,
+          created_at: r.created_at, completed_at: ['done', 'failed'].includes(row.state) ? r.created_at + 3000 : null
+        }] }
+        if (query.kind === 'gates') return { runId: r.id, gates: [] }
+        if (query.kind === 'inbox') return { messages: row.mail ? [{
+          run_id: r.id, sequence: 1, type: row.type, body: row.mail, created_at: r.created_at + 1000,
+          from_handle: `term_${n}`, to_handle: `run:${r.id}`, thread_id: `t_${n}`,
+          payload: { taskId: `t_${n}`, dispatchId: `d_${n}` }
+        }] : [] }
+        throw new Error('unexpected CLI query')
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const sharedAuto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(sharedAuto.selectedRun, null)
+      assert.deepEqual(openInterventions(sharedAuto).map(({ detail }) => detail), ['question for #5'])
+
+      mode = 'retry'
+      const retry0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      const retry9Id = retry0.runs[8]!.id
+      const retrySel0: Snapshot = await worker.request('swarm.selectRun', { runId: retry9Id }, caller)
+      assert.equal(retrySel0.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
+      assert.deepEqual(openInterventions(retrySel0), [])
+      const retryAll0: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+      const retryAll1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: retryAll0.revision }, caller)
+      assert.deepEqual(openInterventions(retryAll1), [])
+      const retrySel1: Snapshot = await worker.request('swarm.selectRun', { runId: retry9Id }, caller)
+      const retryRefreshed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(retrySel1.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
+      assert.equal(retryRefreshed.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
+      assert.deepEqual(openInterventions(retryRefreshed), [])
+
+      mode = 'pr'
+      await worker.request('swarm.selectRun', { runId: null }, caller)
+      const prPrev: Snapshot = await worker.request('swarm.get', undefined, caller)
+      const prAll0: Snapshot = prPrev.historyScope?.batch?.index
+        ? await worker.request('swarm.refresh', { historyStep: 'previous', revision: prPrev.revision }, caller)
+        : await worker.request('swarm.refresh', undefined, caller)
+      const pr9Id = prAll0.runs[8]!.id
+      const prSel0: Snapshot = await worker.request('swarm.selectRun', { runId: pr9Id }, caller)
+      assert.equal(prSel0.slices.find(({ main }) => !main)?.runScope, 'shared')
+      assert.deepEqual(prSel0.alerts, [])
+      const prReset: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+      await worker.request('swarm.refresh', { historyStep: 'next', revision: prReset.revision }, caller)
+      const prSel1: Snapshot = await worker.request('swarm.selectRun', { runId: pr9Id }, caller)
+      const prRefreshed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(prSel1.slices.find(({ main }) => !main)?.runScope, 'shared')
+      assert.equal(prRefreshed.slices.find(({ main }) => !main)?.runScope, 'shared')
+      assert.deepEqual(prRefreshed.alerts, [])
+
+      mode = 'revoke33'
+      const beforeRev: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+      if (beforeRev.historyScope?.batch?.index) {
+        await worker.request('swarm.refresh', { historyStep: 'previous', revision: beforeRev.revision }, caller)
+      }
+      const rev0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      const rev1: Snapshot = await worker.request('swarm.selectRun', { runId: rev0.runs[0]!.id }, caller)
+      assert.equal(rev1.historyScope?.batch, undefined)
+      revokedFirst = true
+      const revAfter: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      assert.equal(revAfter.runCount, 0)
+      assert.equal(revAfter.historyScope?.batch?.more, true)
+      const revNext: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: revAfter.revision }, caller)
+      assert.equal(revNext.runCount, 1)
+      assert.deepEqual(openInterventions(revNext).map(({ detail }) => detail), ['question for #33'])
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
 test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
   fixture(async (home, alpha) => {
     const repo = project('github:demo/alpha', alpha, '甲')
