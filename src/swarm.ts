@@ -3,10 +3,10 @@ import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
-import { idOrNull, safeModel, taskTitle } from './orchestration.ts'
-import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
+import { idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
-import type { BoardPost, Role, RosterMember, RunScope, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
+import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 
 export type ReviewProvider = { engine: unknown; model: unknown }
@@ -75,13 +75,55 @@ export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) 
   return Array.isArray(page?.messages) ? recordList(page.messages).slice(0, 200) : null
 }
 
+function inboxEnvelope(run: RunObservation, row: Record<string, unknown>) {
+  const { sequence } = row
+  const at = timestamp(row.created_at)
+  const from = idOrNull(row.from_handle)
+  const to = idOrNull(row.to_handle)
+  if (at === null || typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0 ||
+      !from || !to || (row.run_id != null && row.run_id !== run.id)) return null
+  return { at, sequence, from, to }
+}
+
+function foreignHandle(run: RunObservation, handle: string) {
+  const session = sessionUuid(handle)
+  return run.foreignHandles.has(handle) || (session !== null &&
+    (run.foreignHandles.has(session) || run.foreignHandles.has(`orca_session_id:${session}`)))
+}
+
+function watchPrMarker(value: unknown) {
+  const prefix = typeof value === 'string' && /^\s*\[(ready|ready-no-ci|ci-blocked|watch-timeout)\]\s+(\S+)/i.exec(value)
+  const ref = prefix && parsePrRef(prefix[2])
+  return prefix && ref ? { ...ref, tag: prefix[1].toLowerCase() } : null
+}
+
+export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>, repository: string | null): WatchPrHandoff | null {
+  if (!run.exclusive || repository === null || typeof row.type !== 'string' || row.type.toLowerCase() !== 'handoff') return null
+  const envelope = inboxEnvelope(run, row)
+  if (!envelope || foreignHandle(run, envelope.from) || foreignHandle(run, envelope.to) ||
+      (envelope.to !== `run:${run.id}` && envelope.to !== run.coordinator)) return null
+  const { subject, body } = row
+  const inSubject = watchPrMarker(subject)
+  const inBody = watchPrMarker(body)
+  const marker = inSubject ?? inBody
+  if (!marker || marker.repo !== repository || (inSubject && inBody &&
+      (inSubject.repo !== inBody.repo || inSubject.number !== inBody.number))) return null
+  const blocked = inSubject?.tag === 'ci-blocked' || inBody?.tag === 'ci-blocked'
+  const timedOut = inSubject?.tag === 'watch-timeout' || inBody?.tag === 'watch-timeout'
+  return { ...marker, tag: blocked ? 'ci-blocked' : timedOut ? 'watch-timeout' : marker.tag,
+    at: envelope.at, sequence: envelope.sequence, subject, body }
+}
+
+type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[] }
+
 function inboxPosts(
   run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
-  trees: Map<string, WorktreeView>, key: Key
-): Post[] {
+  trees: Map<string, WorktreeView>, key: Key, pullRequests?: PullRequests
+) {
   const actors = actorsFor(run)
   const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
   const seen = new Set<number>()
+  const models = new Map<MemberObservation, { at: number; sequence: number; model: string }>()
   const role = (value: string) => {
     const canonical = value.replace(/^structured:/, 'orca_session_id:')
     const actor = actors.get(value) ?? actors.get(canonical)
@@ -92,15 +134,13 @@ function inboxPosts(
     (endpoint === run.coordinator || ((run.exclusive || taskScoped) && endpoint === `run:${run.id}`) ||
       (run.exclusive && (endpoint === 'system' || endpoint === 'orca')))
   const recheck: InboxPostSource['recheck'] = (rows, sequence) =>
-    inboxPosts(run, rows, taskIds, trees, key).find((post) => post.sequence === sequence)?.source
+    inboxPosts(run, rows, taskIds, trees, key, pullRequests).posts.find((post) => post.sequence === sequence)?.source
 
-  return rows.flatMap((row) => {
-    const { sequence } = row
-    const at = timestamp(row.created_at)
-    const from = idOrNull(row.from_handle)
-    const to = idOrNull(row.to_handle)
-    if (at === null || typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0 ||
-        seen.has(sequence) || !from || !to || (row.run_id != null && row.run_id !== run.id)) return []
+  const posts = rows.flatMap((row): Post[] => {
+    const envelope = inboxEnvelope(run, row)
+    if (!envelope || seen.has(envelope.sequence)) return []
+    const { at, sequence, from, to } = envelope
+    const watch = watchPrHandoff(run, row, pullRequests?.repository ?? null)
     const payload = typeof row.payload === 'string' ? json(row.payload) : asRecord(row.payload)
     const task = idOrNull(payload.taskId)
     const dispatch = idOrNull(payload.dispatchId)
@@ -108,28 +148,44 @@ function inboxPosts(
     const recipient = actors.get(to)
     if ((task && !taskIds.has(task)) || (dispatch && (!dispatches.has(dispatch) || run.foreignHandles.has(`dispatch:${dispatch}`)))) return []
     const scoped = Boolean(task || dispatch)
-    if ((!sender && !recipient && !scoped) || !(sender || onRun(from, scoped)) || !(recipient || onRun(to, scoped))) return []
+    const forDispatch = dispatch ? dispatches.get(dispatch) : undefined
+    if (row.type === 'worker_done' && forDispatch && (!task || task === forDispatch.task) &&
+        !foreignHandle(run, from) && !foreignHandle(run, to) && (recipient || onRun(to, scoped)) &&
+        (sender === forDispatch || (!sender && run.exclusive && forDispatch.state === 'done' && task && task === forDispatch.task))) {
+      const settings = asRecord(payload.workerSettings)
+      const model = safeModel(asRecord(settings.runtime).model) ?? safeModel(asRecord(settings.configured).model) ??
+        safeModel(asRecord(settings.requested).model)
+      const prior = models.get(forDispatch)
+      if (model && (!prior || at > prior.at || (at === prior.at && sequence > prior.sequence))) {
+        models.set(forDispatch, { model, at, sequence })
+      }
+    }
+    if (!watch && ((!sender && !recipient && !scoped) || !(sender || onRun(from, scoped)) ||
+        !(recipient || onRun(to, scoped)))) return []
     seen.add(sequence)
     const type = publicLabel(row.type, 'message')
     const id = key(`mail:${run.id}:${sequence}`)
     const thread = idOrNull(row.thread_id) ?? task ?? String(sequence)
     const relatedTask = task ?? (dispatch ? dispatches.get(dispatch)?.task : sender?.task)
-    const subject = redactText(row.subject, 144, role)
-    const body = redactText(row.body, 384, role)
+    const postRole = watch ? (value: string) => value === from ? '@watch-pr' : role(value) : role
+    const subject = redactText(row.subject, 144, postRole)
+    const body = redactText(row.body, 384, postRole)
     const detail = body.text ? row.body : row.subject
+    const slices = watch ? pullRequests?.slices.filter((slice) => !slice.main && slice.pr === watch.number) : null
     return [{
       id, sequence, at, type, subject: subject.text || type, body: body.text,
-      from: role(from), to: role(to), member: sender ? rosterKey(key, sender) : null,
+      from: postRole(from), to: role(to), member: sender ? rosterKey(key, sender) : null,
       recipient: recipient ? rosterKey(key, recipient) : null, taskId: relatedTask && taskIds.has(relatedTask)
         ? taskKey(key, run.id, relatedTask) : null,
       dispatchId: dispatch ? key(`dispatch:${run.id}:${dispatch}`) : null,
       outcome: publicLabel(payload.outcome, '') || null,
       kind: 'inbox', truncated: subject.truncated || body.truncated, reasonCode: null,
-      round: null, sliceKey: null, head: null, tamperKind: null, unlock: null,
-      source: typeof detail === 'string' ? { runId: run.id, sequence, body: detail, role, rows, recheck } : undefined,
+      round: null, sliceKey: slices?.length === 1 ? slices[0].key : null, head: null, tamperKind: null, unlock: null,
+      source: typeof detail === 'string' ? { runId: run.id, sequence, body: detail, role: postRole, rows, recheck } : undefined,
       thread: key(`thread:${run.id}:${thread}`)
     }]
   })
+  return { posts, models }
 }
 
 function reviewPosts(
@@ -238,7 +294,7 @@ function taskResultSummary(value: unknown): string {
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
-  detailSources?: Map<string, InboxPostSource>
+  detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
@@ -286,8 +342,12 @@ export function swarmView(
     }
     const allowed = new Set<string>()
     for (const task of run.tasks.slice(0, MAX_TASKS)) if (typeof task.id === 'string') allowed.add(task.id)
-    const runPosts = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key)
-      .sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0))
+    const { posts: runPosts, models } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests)
+    runPosts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0))
+    for (const [member, { model }] of models) {
+      const entry = roster.get(rosterKey(key, member))
+      if (entry) entry.model ??= model
+    }
     const byTask = new Map<string, string[]>()
     for (const member of run.members) {
       if (!member.task) continue

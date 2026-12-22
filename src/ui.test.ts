@@ -5341,6 +5341,68 @@ test('soft refresh timer pauses while hidden and on pagehide, then resumes on pa
   windowStub.dispatchEvent(new Event('pagehide'))
 })
 
+test('unstarted checks use neutral evidence labels across progress, inspectors and members', () => withStubDocument(() => {
+  const slice = mkSlice({ stage: 1, implementation: null })
+  const snapshot = redlineSnapshot({ slices: [slice], roster: [] })
+  const progress = makeStubCtx(snapshot, { expandedActiveSlices: new Set([slice.key]) })
+  renderProgress(progress)
+  const proof = redlineNodes(progress.contentEl).find((node) => redlineHasClass(node, 'progress-proof-bar'))
+  assert.ok(proof)
+  for (const text of ['未验证', '未终审']) {
+    const slot = proof.childNodes.find((node) => node.textContent === text)
+    assert.ok(slot && (slot.dataset.palette === 'neutral' || redlineHasClass(slot, 'proof-meta')), text)
+  }
+  const members = makeStubCtx(snapshot)
+  renderMembers(members)
+  const meta = redlineNodes(members.contentEl).find((node) => redlineHasClass(node, 'worktree-meta-row') && node.textContent.includes('未验证'))
+  assert.match(meta?.textContent ?? '', /未验证.*未终审/)
+
+  for (const inspectorMode of ['default', 'evidence'] as const) {
+    for (const head of [slice.head, null]) {
+      const inspector = new StubDomNode('aside')
+      const ctx = makeStubCtx({ ...snapshot, slices: [{ ...slice, head }] }, {
+        ui: initialUiState('board'), inspectorMode, inspectorSliceKey: slice.key
+      })
+      renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+      const labels = redlineNodes(inspector).filter((node) => node.dataset.palette === 'neutral').map((node) => node.textContent)
+      if (head !== null) {
+        assert.ok(labels.includes('未验证') && labels.includes('未终审'), inspectorMode)
+      } else {
+        assert.equal(labels.filter((label) => label === '未知').length, 2, inspectorMode)
+        assert.ok(!labels.includes('未验证') && !labels.includes('未终审'))
+      }
+    }
+  }
+  assert.equal(resolveSliceReviewJudgment(slice).label, '尚未终审')
+  assert.equal(formatCompactActiveStage(slice), '实现中')
+  const initial = { ...slice, stage: null }
+  assert.equal(formatSliceStageSummary(initial), '准备开始')
+  assert.equal(formatSliceStageSummary({ ...initial, tier: null, decisions: 1 }), '准备开始')
+  assert.equal(formatSliceStageSummary({ ...initial, verify: 'invalid' }), '阶段未知')
+  assert.equal(formatSliceStageSummary({ ...initial, head: null }), '阶段未知')
+}))
+
+test('progress indicator distinguishes attached main, Bot coordination and read-only main', () => withStubDocument(() => {
+  const child = mkSlice({ stage: 1, runScope: 'current' })
+  const bot = mkSlice({ key: 'bot-tree', botManaged: true, runScope: 'other' })
+  const main = mkSlice({ key: 'main', label: 'main', main: true, tier: null, stage: null })
+  const attached = { ...redlineMember(main, 'live-main', 'working', 'main'), jump: 'terminal' as const }
+  for (const [slices, members, label, online] of [
+    [[main, child], [], 'main 只读', false],
+    [[main, child, bot], [], 'Bot 托管', true],
+    [[main, child, bot], [attached], 'main 主控在线', true]
+  ] as const) {
+    const ctx = makeStubCtx(redlineSnapshot({ slices: [...slices], roster: [], members: [...members], selectedRun: 'selected' }))
+    renderProgress(ctx)
+    const indicator = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'progress-main-indicator'))
+    assert.ok(indicator)
+    assert.equal(indicator.textContent, label)
+    assert.equal(redlineHasClass(indicator, 'is-online'), online)
+    assert.equal(redlineHasClass(indicator.childNodes[0], 'is-online'), online)
+    if (label === 'Bot 托管') assert.match((indicator as unknown as HTMLElement).title, /Orca Bot.*main 保持只读/)
+  }
+}))
+
 test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and compact active rows preserve Slice 2 invariants', () => withStubDocument(() => {
   const now = Date.now()
   const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })

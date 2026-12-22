@@ -5,7 +5,6 @@ import type { RosterMember, Slice, SwarmTask } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
-  ASSESSMENT_LABELS,
   buildDispatchGroups,
   formatClock,
   formatDecision,
@@ -36,6 +35,7 @@ import {
   reviewBadgeTone,
   sliceName,
   sliceReviewHistory,
+  verifyBadgeLabel,
   verifyBadgeTone,
   visibleSlices
 } from './format.ts'
@@ -254,7 +254,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     if (!readOnly) {
       renderDetailRow(dl, '本地验证', (dd) => {
         const vTone = verifyBadgeTone(slice)
-        const pill = renderStatusBadge({ label: ASSESSMENT_LABELS[slice.verify], palette: vTone, tone: vTone })
+        const pill = renderStatusBadge({ label: verifyBadgeLabel(slice), palette: vTone, tone: vTone })
         dd.append(pill)
         if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
           dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
@@ -651,7 +651,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
 
   if (!readOnly && vTone && rTone && rPalette) {
     renderDetailRow(dl, '本地验证', (dd) => {
-      const pill = renderStatusBadge({ label: ASSESSMENT_LABELS[slice.verify], palette: vTone, tone: vTone })
+      const pill = renderStatusBadge({ label: verifyBadgeLabel(slice), palette: vTone, tone: vTone })
       dd.append(pill)
       renderVerifySummary(dd, slice)
     })

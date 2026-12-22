@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
+import type { HostResult } from 'orca/host'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
 import { createApplicabilityReader } from './kit.ts'
@@ -14,7 +15,7 @@ import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult,
 import { redactText } from './redaction.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
-import { readInbox, rosterKey, swarmView } from './swarm.ts'
+import { readInbox, rosterKey, swarmView, watchPrHandoff } from './swarm.ts'
 import type { InboxPostSource, WorktreeView } from './swarm.ts'
 
 type ProjectRow = { id: string; name: string; path: string }
@@ -22,7 +23,8 @@ type ProjectRow = { id: string; name: string; path: string }
 type Jump = { workspaceId: string; terminalId?: string }
 type ReportTarget = { root: string; primary: string; projectId: string; workspaceId: string; ref: ReportRef }
 type Inventory = { id: string; workspaceId: string; identity: string | null; path: string; head: string | null;
-  displayName: unknown; isMainWorktree: boolean; managed: boolean; active: boolean; coordinator: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
+  displayName: unknown; isMainWorktree: boolean; managed: boolean; botManaged: boolean;
+  active: boolean; coordinator: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
 type Sources = {
   cli: ReadCli
   home: string
@@ -62,6 +64,7 @@ function inventory(raw: Record<string, unknown>, project: ProjectRow) {
         `${identityKey}:${row.instanceId}` : null,
       head: gitHash(row.head) ? row.head : null,
       managed: row.orchestrationProvenance != null || asRecord(row.lineage).origin === 'orchestration',
+      botManaged: Object.keys(asRecord(row.botOwner)).length > 0,
       active: row.isArchived === false && row.isBare === false && row.isMainWorktree === false,
       coordinator: row.isArchived === false && row.isBare === false && row.isMainWorktree === true,
       comment: row.comment, linkedPR: row.linkedPR, inReview: row.workspaceStatus === 'in-review'
@@ -140,8 +143,9 @@ function summary(data: Snapshot) {
   const complete = data.availability === 'ready' && data.orchestration === 'available'
   const slices = data.slices.filter((slice) => !data.selectedRun || slice.runScope === 'current')
   const unconfirmed = slices.filter((slice) => slice.ci?.status === 'unconfirmed').length
-  const circuitKnown = data.availability === 'ready' && !data.inventoryTruncated && slices.length > 0 &&
-    slices.every((slice) => slice.failures !== null)
+  const circuitSlices = slices.length ? slices : data.slices
+  const circuitKnown = data.availability === 'ready' && !data.inventoryTruncated && data.metrics === 'available' &&
+    circuitSlices.length > 0 && circuitSlices.every((slice) => slice.failures !== null)
   const health = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' }[data.health]
   return {
     id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? '已熔断' : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}${unconfirmed ? ` · ${CI_UNCONFIRMED_LABEL} ${unconfirmed}` : ''}`,
@@ -194,6 +198,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let status = ''
   let memberCache: { at: number; source: Orchestration; dispatches: Map<string, string>; stale: boolean } | null = null
   const agentRetries = new Map<string, number>()
+  const agentCache = new Map<string, { at: number; agents: HostResult<'agents.list'>['agents'] }>()
   let listCache: { at: number; data: NonNullable<ReturnType<typeof inventory>> } | null = null
   let selectedId: string | null = null
   const runSelections = new Map<string, string | null>()
@@ -306,6 +311,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     previousAlerts.clear()
     memberCache = null
     agentRetries.clear()
+    agentCache.clear()
     listCache = null
     publish({ ...emptySnapshot(), projects: snapshot.projects, pinned: pin ? opaque(pin) : null })
   }
@@ -358,6 +364,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       listCache = null
       memberCache = null
       agentRetries.clear()
+      agentCache.clear()
       inboxCache.clear()
       inboxReloads.clear()
       selectedId = project?.id ?? null
@@ -425,8 +432,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             ? { mainHead, gitFingerprint, commonGit: checkout.common, signal,
               readApplicability: sources.readApplicability, requiresDispatch: tree.managed } : undefined
           const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
-          const last = checkout ? await readHead(checkout) : null
-          return { tree, key, root, main, checkout, first, head, evidence, last }
+          return { tree, key, root, main, checkout, first, head, evidence }
         }))
         if (!current() || !await checkAdmission()) return
 
@@ -456,15 +462,22 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const visibleRun = selected === null ? undefined : orchestration.runs.find((run) => run.id === selected) ??
           orchestration.runs.find((run) => run.members.some((member) => member.state !== 'done')) ?? orchestration.runs[0]
         const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
-        const inboxRead = Promise.all(inboxRuns.map(async ({ id }) => {
+        const inboxRows = await Promise.all(inboxRuns.map(async ({ id }) => {
           const cached = inboxCache.get(id)
           if (reuseMembers && cached && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
           const rows = await readInbox(sources.cli, id, signal)
           if (current()) inboxCache.set(id, { at: Date.now(), rows })
           return [id, rows] as const
         }))
+        if (!current()) return
+        const inbox = new Map(inboxRows.flatMap(([id, rows]) => rows ? [[id, rows] as const] : []))
+        const handoffs = inboxRuns.flatMap((run) => (inbox.get(run.id) ?? []).flatMap((row) => {
+          const handoff = watchPrHandoff(run, row, prRepository)
+          return handoff ? [handoff] : []
+        }))
 
-        const rows = await Promise.all(checkouts.map(async ({ tree, key, root, main, checkout, first, head, evidence, last }, index) => {
+        const rows = await Promise.all(checkouts.map(async ({ tree, key, root, main, checkout, first, head, evidence }, index) => {
+          const last = checkout ? await readHead(checkout) : null
           const consistent = head !== null && head === last?.head
           const dispatch = evidence?.dispatch ?? null
           const membersOfTree = orchestration.members.filter((member) => member.workspace === tree.id)
@@ -479,13 +492,14 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const gate1 = !explore && tier === 'L3' && gates.length > 0
           const linked = prNumber(tree.linkedPR)
           const readiness = consistent && tree.inReview && !explore && linked !== null
-            ? watchPrReadiness(evidence?.watchPrReceipt ?? null, tree.comment, linked, prRepository, head) : null
+            ? watchPrReadiness(evidence?.watchPrReceipt ?? null, tree.comment, linked, prRepository, head, handoffs) : null
           const ready = readiness?.status === 'ready'
           const slice: Slice = {
             ...emptyEvidence(),
             explore, mergeRestriction: readiness?.mergeRestriction ?? null,
             ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined,
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
+            botManaged: tree.botManaged,
             head: consistent ? head.slice(0, 8) : null, pr: linked, tier: tier ?? null, stage: null,
             implementation: null,
             review: consistent ? evidence?.review ?? null : null, failures: evidence?.failures ?? null,
@@ -548,12 +562,20 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
           if (ready) timeline.push({ slice: key, at: readiness.at, kind: 'ci-ready', head: slice.head, round: null })
-          const hostWorkspace = hostWorkspaces.get(tree.workspaceId)
+          const hostWorkspace = hostWorkspaces.get(tree.workspaceId) ?? hostWorkspaces.get(tree.id) ??
+            [...hostWorkspaces.values()].find((row) => row.path === tree.path)
           const workspace = hostWorkspace?.path === tree.path ? hostWorkspace.id : null
+          if (workspace) nextWorkspaceIds.add(workspace)
           const canListAgents = workspace && (orca.api.minor >= 10 || workspace === focused)
           const roster = canListAgents ? await orca.host.call('agents.list',
             orca.api.minor >= 10 ? { workspaceId: workspace } : {}, { signal })
-            .then((data) => data.agents).catch(() => []) : []
+            .then(({ agents }) => {
+              if (current()) agentCache.set(workspace, { at: Date.now(), agents })
+              return agents
+            }, () => {
+              const cached = agentCache.get(workspace)
+              return cached && !signal.aborted && Date.now() - cached.at < ORCHESTRATION_INTERVAL ? cached.agents : []
+            }) : []
           const usedSessions = new Set<string>()
           const usedTerminals = new Set<string>()
           const members: { member: Member; jump: Jump | null; rosterKey?: string; live: boolean }[] = []
@@ -561,7 +583,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             if (observation && (evidence?.reviewDispatches.has(observation.dispatch) ||
                 evidence?.events.some((event) => event.effect !== 'reset' && event.dispatch === observation.dispatch))) return 'reviewer'
             if (observation && observation.role !== 'member') return observation.role
-            const role = taskRole(agent?.task?.title ?? agent?.title)
+            const role = taskRole(agent?.task?.title ?? (main && !observation ? null : agent?.title))
             if (role !== 'member') return role
             if (observation && !main) return 'implementer'
             return main && (!observation || agent) ? 'main' : 'member'
@@ -620,7 +642,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
           slice.implementation = implementations.size || null
           const started = implementations.size > 0 ||
-            (!main && (liveImplementation || (dispatch !== null && (!visibleRun || !dispatch.run || dispatch.run === visibleRun.id))))
+            (!main && (liveImplementation || (dispatch !== null && slice.verify !== 'invalid' && slice.crossReview !== 'invalid')))
           slice.stage = main && !tier && !gate1 && linked === null && !started ?
             null : stageOf(slice, gate1, linked, ready, hasCommit, started)
           const treeView: WorktreeView = {
@@ -639,14 +661,14 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             decisions: evidence?.decisions ?? [], targets: rowTargets, latestReview: consistent ? evidence?.latestReview : null
           }
         }))
-        const inbox = new Map((await inboxRead).flatMap(([id, rows]) => rows ? [[id, rows] as const] : []))
         if (!current() || !await checkAdmission()) return
         if (sources.readApplicability && mainCheckout && (await readHead(mainCheckout)).head !== mainHead) {
           if (current()) schedule(false)
           return
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
-        const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources)
+        const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
+          { repository: prRepository, slices: rows.map(({ slice }) => slice) })
         Object.assign(next, view)
         const liveRoster = new Map(view.roster.map((row) => [row.key, row]))
         for (const row of rows) {
@@ -694,6 +716,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 alignedMember.role = entry.role
                 entry.engine = entry.engine ?? alignedMember.engine
                 entry.model = entry.model ?? alignedMember.model
+                alignedMember.engine ??= entry.engine
+                alignedMember.model ??= entry.model
                 if (entry.since === null && alignedMember.since !== null) entry.since = alignedMember.since
                 if (alignedMember.since === null && entry.since !== null) alignedMember.since = entry.since
                 if (alignedMember.state !== 'unknown') entry.state = alignedMember.state
@@ -1011,6 +1035,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     orca.events.on('workspace.removed', ({ workspaceId, workspaceListId }) => {
       unlock?.invalidate()
       if (workspaceIds.has(workspaceListId ?? workspaceId)) reset()
+      agentCache.clear()
       listCache = null
       memberCache = null
       schedule(false)

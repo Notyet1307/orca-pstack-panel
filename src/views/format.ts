@@ -1395,7 +1395,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
   return {
     kind: 'not-started',
     tone: 'neutral',
-    badgeLabel: ASSESSMENT_LABELS.unknown,
+    badgeLabel: slice.head === null || isReadOnlyMainSlice(slice) ? ASSESSMENT_LABELS.unknown : '未终审',
     label: '尚未终审',
     detail: '当前 HEAD 尚未发起独立终审',
     note: histNote,
@@ -1426,6 +1426,11 @@ export function isRunningVerification(slice: Slice): boolean {
 export function verifyBadgeTone(slice: Slice): SemanticTone {
   const raw = assessmentTone(slice.verify)
   return raw === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : raw
+}
+
+export function verifyBadgeLabel(slice: Slice): string {
+  return slice.verify === 'unknown' && slice.head !== null && !isReadOnlyMainSlice(slice)
+    ? '未验证' : ASSESSMENT_LABELS[slice.verify]
 }
 
 export function reviewBadgeTone(slice: Slice): SemanticTone {
@@ -3078,12 +3083,13 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
     return '验审已通过'
   }
   if (slice.stage === null) {
-    const idle = !slice.main && slice.head !== null && !slice.tier && !slice.implementation &&
+    const unstarted = !slice.main && slice.head !== null && !slice.implementation &&
       slice.verify === 'unknown' && slice.crossReview === 'unknown' && !isSliceCircuitOpen(slice) &&
-      !slice.failures && !slice.failuresLowerBound && !slice.lastRound && !slice.report && slice.review === null &&
-      !slice.verifyHead && !slice.verifyChecks.length && !slice.receiptHead && !slice.baselineStatus &&
-      !slice.deliveryGaps.length && !slice.decisions
-    return idle ? '空闲' : '阶段未知'
+      !slice.failures && !slice.failuresLowerBound && !slice.lastRound && !slice.report && !slice.reportRef && slice.review === null &&
+      !slice.verifyHead && !slice.verifySummary && !slice.verifyChecks.length && !slice.receiptHead && !slice.baselineStatus &&
+      !slice.deliveryGaps.length
+    if (unstarted) return slice.tier || slice.decisions ? '准备开始' : '空闲'
+    return '阶段未知'
   }
   if (isLightweight) {
     if (slice.stage === 0) return '准备开始'

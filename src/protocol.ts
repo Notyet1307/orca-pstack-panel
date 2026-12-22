@@ -68,6 +68,7 @@ export type Slice = EvidenceSummary & {
   key: string
   label: string
   main: boolean
+  botManaged?: boolean
   head: string | null
   pr?: number | null
   tier: Tier | null

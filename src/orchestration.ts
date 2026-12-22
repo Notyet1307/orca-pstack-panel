@@ -107,6 +107,14 @@ function workerHandles(row: Record<string, unknown>) {
   })
 }
 
+function startingState(...stages: unknown[]): AgentState {
+  if (stages.includes('blocked')) return 'blocked'
+  if (stages.some((stage) => stage === 'queued' || stage === 'pending' || stage === 'waiting')) return 'waiting'
+  if (stages.some((stage) => typeof stage === 'string' &&
+      ['dispatched', 'starting', 'launching', 'running', 'ready', 'active'].includes(stage))) return 'working'
+  return 'unknown'
+}
+
 function localWorker(row: Record<string, unknown>, projectId: string): MemberObservation | null {
   const projection = asRecord(row.projection)
   const resource = asRecord(row.resource)
@@ -115,14 +123,17 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   const id = projectWorkspace(projectId, resource.worktreeId, asRecord(projection.workspace).id)
   if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
   const handles = workerHandles(row)
-  const done = ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(String(row.dispatchStatus))
+  const stages = [row.dispatchStatus, stage.worker, stage.dispatch]
+  const done = stages.some((value) => typeof value === 'string' &&
+    ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
+  const activity = agentState(stage.activity)
   return {
     workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
     session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
     terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
     role: projection.role === 'coordinator' ? 'main' : 'member', handles,
     engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
-    state: done ? 'done' : agentState(stage.activity),
+    state: done ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
     since: timestamp(asRecord(projection.liveness).observedAt)
   }
 }
@@ -173,11 +184,11 @@ export async function readOrchestration(
     const key = `${member.run}\u0000${member.dispatch}`
     if (seen.has(key)) continue
     seen.add(key)
-    if (!member.task) {
-      const match = dispatches?.get(member.workspace)?.find(({ dispatch, run }) =>
-        dispatch === member.dispatch && (!run || run === member.run))
-      member.task = match?.task ?? null
-    }
+    const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
+      dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
+    member.task ??= match?.task ?? null
+    member.engine ??= safeLabel(match?.agent, '') || null
+    member.model ??= safeModel(match?.model)
     const members = grouped.get(member.run) ?? []
     members.push(member)
     grouped.set(member.run, members)
@@ -259,7 +270,7 @@ export function configuredReviewer(text: string) {
   return safeModel(line?.match(/--model\s+([\w./-]+)\s+on L3/)?.[1])
 }
 
-function parsePrRef(value: unknown) {
+export function parsePrRef(value: unknown) {
   if (typeof value !== 'string') return null
   const ref = /^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?|([\w.-]+\/[\w.-]+)#([1-9]\d*))$/i.exec(value.trim())
   if (!ref) return null
@@ -295,8 +306,21 @@ export function readyPr(comment: unknown, linked: number, repo: string | null): 
   return !!marker && matchesPr(marker[1], linked, repo)
 }
 
+export type WatchPrHandoff = {
+  tag: string; repo: string; number: number; at: number; sequence: number; subject: unknown; body: unknown
+}
+
+function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
+  const shas = [handoff.subject, handoff.body].flatMap((value) => typeof value === 'string' ? [
+    ...value.matchAll(/(?:\bHEAD|提交)\s*[:：=]?\s*`?\b([0-9a-f]{7,40})\b/gi),
+    ...value.matchAll(/\b([0-9a-f]{40})\b/gi)
+  ].map((match) => match[1].toLowerCase()) : [])
+  return head.length === 40 && shas.length > 0 && shas.every((sha) => head.startsWith(sha))
+}
+
 export function watchPrReadiness(
-  receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string
+  receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string,
+  handoffs: readonly WatchPrHandoff[] = []
 ): NonNullable<Slice['ci']> & { mergeRestriction: string | null } {
   const row = receipt ?? {}
   const { generation, pr_ref, head_sha, status } = row
@@ -307,16 +331,26 @@ export function watchPrReadiness(
   const current = valid && repo !== null && head_sha === head
   const passed = status === 'already_settled' && row.ci_settled === true && row.required_checks_passed === true
   const checkedAt = current && !closed ? timestamp(row.checked_at) : null
-  const armedAt = current && !closed && status === 'armed' ? timestamp(row.armed_at) : null
-  const waiting = { status: 'waiting', at: checkedAt ?? armedAt, armedAt, mergeRestriction: null } as const
+  const armedAt = valid && repo !== null && !closed && (status === 'armed' || status === 'cancelled')
+    ? timestamp(row.armed_at) : null
+  const waiting = { status: 'waiting', at: checkedAt ?? (current ? armedAt : null), armedAt, mergeRestriction: null } as const
   if (closed) return { ...waiting, status: 'closed' }
-  if (samePr && head_sha === head && row.required_checks_passed === false) return waiting
   const commentReady = readyPr(comment, linked, repo)
+  if (valid && repo !== null && commentReady && (status === 'armed' || (status === 'cancelled' && armedAt !== null))) {
+    if (head_sha != null) return { ...waiting, status: current ? 'ready' : 'unconfirmed' }
+    const earliest = armedAt === null ? 0 : Math.floor(armedAt / 1000) * 1000
+    const latest = handoffs.filter((mail) => mail.repo === repo && mail.number === linked &&
+      mail.at >= earliest && ['ready', 'ci-blocked', 'watch-timeout'].includes(mail.tag))
+      .sort((a, b) => b.at - a.at || b.sequence - a.sequence)[0]
+    return latest?.tag === 'ready' && matchesHandoffHead(latest, head)
+      ? { ...waiting, status: 'ready', at: latest.at }
+      : { ...waiting, status: 'unconfirmed' }
+  }
+  if (samePr && head_sha === head && row.required_checks_passed === false) return waiting
   if (!current) {
     const oldPass = valid && repo !== null && gitHash(head_sha) && head_sha !== head && passed
     return { ...waiting, status: commentReady || oldPass ? 'unconfirmed' : 'waiting' }
   }
-  if (status === 'armed' && commentReady) return { ...waiting, status: 'ready' }
   if (!passed) return waiting
 
   const mergeState = row.merge_state_status
