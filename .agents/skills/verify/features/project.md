@@ -14,7 +14,7 @@ Open two local Git projects. Pin the first and focus the other. Check the pinned
 
 Run `node scripts/verify-drive.mjs` for synthetic empty and non-pstack project states and panel-to-canvas navigation.
 
-Open `路由预览` from any tab and choose a task type and tier. The preview shows the current project configuration beside the Pi Gemini recovery assumption. The worker accepts the snapshot revision and an optional opaque task ID, then resolves the project and author locally in `src/worker.ts`. The Kit process and versioned response parser are in `src/kit.ts` and `src/route-query.ts`.
+Open `模型路由` from the shared topbar on any tab (narrow `< 960 px` opens a slide-over drawer; wide `≥ 960 px` temporarily uses the right inspector column) or from a task's assignment link, then choose a task type and tier. Controls mount once so same-scope background refreshes keep `<select>` focus and ignore stale replies; switching projects or runs closes the view immediately. The preview compares the active project configuration against the `假设恢复 Pi Gemini` (`仅预览`) assumption without mutating toggles or past facts. The worker accepts the snapshot revision and an optional opaque task ID, then resolves the project and author locally in `src/worker.ts`. The Kit process and versioned response parser are in `src/kit.ts` and `src/route-query.ts`, and the panel UI is in `src/views/routes.ts`.
 
 On macOS with the trusted Kit installed, run `node scripts/verify-routes.mjs`. It uses a temporary home, the installed Kit code and synthetic project overrides and pool states. It exercises the same sandboxed reader used by the Panel and reports cold query timings.
 

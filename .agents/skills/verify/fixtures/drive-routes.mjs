@@ -1,10 +1,10 @@
+const { writeFile } = await import('node:fs/promises')
 const ensure = (condition, message) => { if (!condition) throw new Error(message) }
-const detail = 'section[aria-label="任务详情"]'
-const picker = detail + ' select'
-const dialog = 'dialog.routes-dialog[open]'
-const label = () => page.evaluate((selector) => document.querySelector(selector + ' option:checked')?.textContent, picker)
+const focusCard = '.focus-task-card'
+const routesPanel = '#inspector .routes-panel'
+const kindSelect = '.routes-kind-select'
 const has = (selector, text) => page.waitForFunction(({ selector, text }) =>
-  document.querySelector(selector)?.textContent.includes(text), { selector, text }, { timeout: 3000 })
+  document.querySelector(selector)?.textContent.includes(text), { selector, text }, { timeout: 4000 })
 
 async function viewport(width, height) {
   const apply = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
@@ -13,84 +13,605 @@ async function viewport(width, height) {
   await apply(1)
   const scale = width / await page.evaluate(() => innerWidth)
   if (Math.abs(scale - 1) > 0.01) await apply(scale)
+  return scale
 }
 
-await viewport(280, 860)
-await navigate(URL + '?scenario=task-details')
-await has(detail, '是否保留旧版回调字段？')
-ensure(await label() === '等确认兼容范围', 'open approval takes priority')
-await page.selectOption(picker, { label: '交付路由' })
-await has(detail, '核对模型来源')
+async function capture(name, width, height, scale) {
+  await page.evaluate(() => Promise.all(document.getAnimations()
+    .filter((animation) => animation.effect?.getTiming().iterations < Infinity)
+    .map((animation) => animation.finished.catch(() => {}))))
+  const shot = await page.cdp('Page.captureScreenshot', {
+    format: 'png', captureBeyondViewport: true,
+    clip: { x: 0, y: 0, width: Math.round(width * scale), height: Math.round(height * scale), scale: 1 / scale }
+  })
+  await writeFile(OUTPUT + '/' + name + '.png', Buffer.from(shot.data, 'base64'))
+}
+
+async function assertNoOverflow(label) {
+  const m = await page.evaluate(() => {
+    const inner = document.querySelector('.canvas-inner')
+    const insp = document.querySelector('#inspector')
+    const inspVisible = insp && getComputedStyle(insp).display !== 'none'
+    return {
+      docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      docW: [document.documentElement.scrollWidth, document.documentElement.clientWidth],
+      innerOverflow: inner ? inner.scrollWidth > inner.clientWidth + 1 : false,
+      innerW: inner ? [inner.scrollWidth, inner.clientWidth] : [0, 0],
+      inspOverflow: inspVisible ? insp.scrollWidth > insp.clientWidth + 1 : false,
+      inspW: inspVisible ? [insp.scrollWidth, insp.clientWidth] : [0, 0],
+      nestedButtons: document.querySelectorAll('button button').length,
+      xss: Boolean(window.__xss) || document.querySelectorAll('.focus-task-card img, .routes-panel img').length > 0
+    }
+  })
+  ensure(!m.docOverflow && !m.innerOverflow && !m.inspOverflow, `${label}: horizontal overflow ${JSON.stringify(m)}`)
+  ensure(m.nestedButtons === 0 && !m.xss, `${label}: DOM safety violation ${JSON.stringify(m)}`)
+}
+
+const log = { journeys: [] }
+
+// 1. Single-task tall-narrow sidebar (340 x 1380): verifying -> review transition + direct route preview
+for (const theme of ['light', 'dark']) {
+  await navigate(URL + '?scenario=single-lifecycle&theme=' + theme)
+  const s340 = await viewport(340, 1380)
+  await has(focusCard, '恢复到手动翻批前的版本')
+  const verifyCheck = await page.evaluate(() => {
+    const card = document.querySelector('.focus-task-card')
+    const text = card?.textContent ?? ''
+    return {
+      noQueue: !document.querySelector('.delivery-queue'),
+      noSelect: !document.querySelector('#content select'),
+      hasStageRail: Boolean(document.querySelector('.stage-rail')),
+      hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 缺结果'),
+      hasProvenance: text.includes('运行回报') && text.includes('启动配置有差异'),
+      hasPreviewBtn: Boolean(document.querySelector('[data-action="focus-preview-review"]')),
+      hasRoutesText: document.querySelector('#routes')?.textContent?.includes('模型路由') ?? false,
+      noPercent: !/\d+%/.test(text),
+      height: Math.round(card?.getBoundingClientRect().height ?? 0)
+    }
+  })
+  ensure(
+    verifyCheck.noQueue && verifyCheck.noSelect && verifyCheck.hasStageRail &&
+      verifyCheck.hasChecks && verifyCheck.hasProvenance && verifyCheck.hasPreviewBtn &&
+      verifyCheck.hasRoutesText && verifyCheck.noPercent && verifyCheck.height > 420,
+    `340x1380 single verifying check failed (${theme}): ${JSON.stringify(verifyCheck)}`
+  )
+  await assertNoOverflow(`single-verify-340x1380-${theme}`)
+  await capture(`after-single-verify-340x1380-${theme}`, 340, 1380, s340)
+
+  // Transition live from verifying -> review R1
+  await page.evaluate(() => window.advanceToReview())
+  await has(focusCard, '终审中')
+  const reviewCheck = await page.evaluate(() => {
+    const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+    return {
+      bothChecksPass: text.includes('doctor 已通过') && text.includes('drive 已通过'),
+      hasReviewerConfigured: text.includes('antigravity') && text.includes('已配置') && text.includes('gemini-4-neon') && text.includes('xhigh'),
+      hasAuthorActual: text.includes('codex') && text.includes('运行回报')
+    }
+  })
+  ensure(reviewCheck.bothChecksPass && reviewCheck.hasReviewerConfigured && reviewCheck.hasAuthorActual,
+    `340x1380 verifying->review transition failed (${theme}): ${JSON.stringify(reviewCheck)}`)
+  await assertNoOverflow(`single-review-340x1380-${theme}`)
+  await capture(`after-single-review-340x1380-${theme}`, 340, 1380, s340)
+  log.journeys.push({ name: `single-lifecycle-${theme}`, verifyCheck, reviewCheck })
+}
+
+// 2. Single-task Gate 2 (waiting on me) + Ended run conclusions + Idle + Partial
+await navigate(URL + '?scenario=gate2&theme=light')
+const sGate = await viewport(340, 1380)
+await has(focusCard, '主要取舍')
+const gateAudit = await page.evaluate(() => {
+  const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+  return {
+    hasDecision: text.includes('待确认事项'),
+    hasTradeoff: text.includes('主要取舍') && text.includes('沿用当前工作树归属'),
+    hasNotCovered: text.includes('未查证') && text.includes('其他宿主机'),
+    hasBoundary: text.includes('在原会话确认决策'),
+    noMergeBtn: ![...document.querySelectorAll('button')].some((b) => /合并|通过审批|改开关|余额/.test(b.textContent ?? ''))
+  }
+})
+ensure(gateAudit.hasDecision && gateAudit.hasTradeoff && gateAudit.hasNotCovered && gateAudit.hasBoundary && gateAudit.noMergeBtn,
+  `gate2 waiting-on-me audit failed: ${JSON.stringify(gateAudit)}`)
+await assertNoOverflow('single-gate2-340x1380-light')
+await capture('after-single-gate2-340x1380-light', 340, 1380, sGate)
+
+await navigate(URL + '?scenario=single-ended&theme=light')
+const sEnded = await viewport(340, 1380)
+await has(focusCard, 'PR 已合并')
+const endedOutcomes = []
+for (const [mode, expected] of [
+  ['merged', '已合并 · PR 已合并入目标分支'],
+  ['passed', '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'],
+  ['reported', '任务回报 · 执行者已交卷'],
+  ['archived', '已结束 · 工作树已回收']
+]) {
+  await page.evaluate((m) => window.showEndedOutcome(m), mode)
+  await has(focusCard, expected)
+  const check = await page.evaluate((mode) => {
+    const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+    return {
+      mode,
+      hasHistoricalRole: text.includes('当时分工'),
+      noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|打开工作区/.test(b.textContent ?? '')),
+      noFalseMerged: mode === 'merged' || !text.includes('已合并')
+    }
+  }, mode)
+  ensure(check.hasHistoricalRole && check.noLiveJump && check.noFalseMerged, `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
+  endedOutcomes.push(check)
+  if (mode === 'merged') await capture('after-single-ended-340x1380-light', 340, 1380, sEnded)
+}
+log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
+
+// Idle & Partial degraded feedback
+await navigate(URL + '?scenario=tree-only&theme=light')
+const idleScale = await viewport(340, 900)
+await has('#content', '只读协调')
+await assertNoOverflow('idle-tree-only-340')
+await capture('idle-340-light', 340, 900, idleScale)
+
+await navigate(URL + '?scenario=partial&theme=light')
+const partialScale = await viewport(340, 900)
+await has('#source-notice', '数据不完整')
+await assertNoOverflow('partial-degraded-340')
+await capture('partial-340-light', 340, 900, partialScale)
+
+// 3. Long Chinese title + long model IDs + many checks across 240px, 340x1380, 1440x900
+for (const [label, path, w, h] of [
+  ['long-content-240', '?scenario=long-content&theme=light', 240, 860],
+  ['long-content-340-dark', '?scenario=long-content&theme=dark', 340, 1380],
+  ['long-content-1440-light', 'canvas?scenario=long-content&theme=light', 1440, 900]
+]) {
+  await navigate(URL + path)
+  const sc = await viewport(w, h)
+  await has(focusCard, 'custom-provider-gateway/gemini-4-neon-experimental-20261223-xhigh')
+  const longCheck = await page.evaluate(() => {
+    const modelEl = document.querySelector('.assignment-model')
+    const cs = modelEl ? getComputedStyle(modelEl) : null
+    const insp = document.querySelector('#inspector')
+    const inspScrollable = insp && getComputedStyle(insp).display !== 'none'
+      ? insp.scrollHeight >= insp.clientHeight
+      : true
+    return {
+      fullModelReadable: Boolean(modelEl && modelEl.textContent?.includes('custom-provider-gateway/gemini-4-neon-experimental-20261223-xhigh') && cs?.textOverflow !== 'ellipsis'),
+      checksVisible: (document.querySelector('.focus-checks')?.textContent ?? '').includes('overflow-matrix 已通过'),
+      inspScrollable
+    }
+  })
+  ensure(longCheck.fullModelReadable && longCheck.checksVisible && longCheck.inspScrollable, `${label} failed: ${JSON.stringify(longCheck)}`)
+  await assertNoOverflow(label)
+  await capture(w === 1440 ? 'after-canvas-long-1440-light' : label, w, h, sc)
+  log.journeys.push({ name: label, ...longCheck })
+}
+
+// 4. Parallel tasks + Narrow Drawer Model Routing (280px & 340px) + Focus Preservation across Refresh + Stale/Switch Guards
+await navigate(URL + '?scenario=task-details&theme=dark')
+const sRouteNarrow = await viewport(340, 900)
+await has(focusCard, '是否保留旧版回调字段？')
+ensure(
+  await page.evaluate(() =>
+    document.querySelector('.delivery-queue-row[data-slice-key="slice-a"]')?.classList.contains('is-selected') === true &&
+    document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice-a'
+  ),
+  'open approval takes priority in parallel queue and focus card'
+)
+await page.click('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]')
+await has(focusCard, '核对模型来源')
 await page.click('#refresh')
-ensure(await label() === '交付路由', 'manual task survives refresh')
-await page.click('loc=role:button[name="预览预计终审"]')
-await has(dialog, 'baizhi-responses/gpt-6.3-astra')
-ensure(await page.evaluate(() => !document.querySelector('.routes-dialog select')), 'actual author comes from the chosen task')
-await page.click('loc=role:button[name="关闭"]')
-await page.click('#tab-board')
-await page.click('#routes')
-await has(dialog, 'google-ai-ultra/gemini-4-carbon')
-await page.selectOption('.routes-dialog select[aria-label="任务类型"]', { label: '混合任务' })
-await has(dialog, '建议拆分为 有状态前端 → 视觉前端')
-ensure(await page.evaluate(() => window.routesCalls === 2), 'scenario selectors do not make worker calls')
-ensure(await page.evaluate((selector) => {
-  const modal = document.querySelector(selector)
-  return modal.scrollWidth <= modal.clientWidth + 1
-}, dialog), 'route comparison fits the narrow dialog')
-await page.waitForFunction(() => getComputedStyle(document.querySelector('.routes-dialog')).opacity === '1')
-await page.screenshot({ path: OUTPUT + '/project-routes-sidebar.png' })
-await page.click('loc=role:button[name="关闭"]')
-await page.click('#tab-members')
-await page.click('#routes')
-await has(dialog, '假设恢复 Pi Gemini')
-await page.click('loc=role:button[name="关闭"]')
-await page.click('#tab-progress')
-ensure(await label() === '交付路由', 'tab and route navigation preserve manual selection')
-await page.click('loc=role:button[name="收起任务详情"]')
+await has(focusCard, '核对模型来源')
+ensure(await page.evaluate(() => document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice'),
+  'manual task selection survives refresh')
+
+// Direct jump from task assignment -> task-specific projected review drawer
+await page.click('[data-action="focus-preview-review"]')
+await has(routesPanel, 'baizhi-responses/gpt-6.3-astra')
+const taskRouteCheck = await page.evaluate(() => ({
+  drawerDialog: document.querySelector('#inspector')?.getAttribute('role') === 'dialog' &&
+    document.querySelector('#inspector')?.getAttribute('aria-modal') === 'true',
+  noKindSelect: !document.querySelector('.routes-controls-block:not([hidden]) .routes-kind-select'),
+  routesExpanded: document.querySelector('#routes')?.getAttribute('aria-expanded') === 'true'
+}))
+ensure(taskRouteCheck.drawerDialog && taskRouteCheck.noKindSelect && taskRouteCheck.routesExpanded,
+  `narrow task route drawer check failed: ${JSON.stringify(taskRouteCheck)}`)
+await assertNoOverflow('routes-task-drawer-340-dark')
+
+// Escape closes drawer and restores focus to trigger button
+await page.press('body', 'Escape')
+await page.waitForFunction(() => !document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open'))
+ensure(await page.evaluate(() => document.activeElement?.getAttribute('data-action') === 'focus-preview-review'),
+  'Escape from task route drawer must restore keyboard focus to trigger button')
+
+// Open Model Routing from all 3 tabs in narrow drawer, check priority-first order, focus retention across refresh, simulation diff & zero extra worker calls
+for (const [tabId, expectedBack] of [
+  ['#tab-board', '← 返回交接记录'],
+  ['#tab-members', '← 返回成员与工作树'],
+  ['#tab-progress', '← 返回交付进展']
+]) {
+  await page.click(tabId)
+  await page.click('#routes')
+  await has(routesPanel, '按当前规则预计')
+  ensure(await page.evaluate((b) => document.querySelector('[data-action="routes-back"]')?.textContent?.trim() === b, expectedBack),
+    `wrong back label on ${tabId}`)
+  if (tabId === '#tab-board') {
+    const orderAndFocus = await page.evaluate(() => {
+      const sel = document.querySelector('.routes-kind-select')
+      const policy = document.querySelector('.routes-policy-card')
+      const selTop = sel?.getBoundingClientRect().top ?? 9999
+      const policyTop = policy?.getBoundingClientRect().top ?? 0
+      window.__routeSelectRef = sel
+      sel?.focus()
+      return {
+        priorityFirst: selTop < policyTop,
+        focusedBefore: document.activeElement === sel
+      }
+    })
+    ensure(orderAndFocus.priorityFirst && orderAndFocus.focusedBefore, `priority-first & focus setup failed: ${JSON.stringify(orderAndFocus)}`)
+
+    // Trigger same-project background refresh while <select> AND disclosure <summary> have focus
+    for (const focusSel of ['.routes-kind-select', '[data-routes-section="coordinator"] summary']) {
+      const callsBeforeBg = await page.evaluate((sel) => {
+        const el = document.querySelector(sel)
+        window.__routeFocusRef = el
+        el?.focus()
+        const calls = window.routesCalls
+        window.pushStatusOnlySnapshot()
+        return { calls, focusedBefore: document.activeElement === el }
+      }, focusSel)
+      await page.waitForFunction((n) => window.routesCalls > n, callsBeforeBg.calls)
+      const afterBgRefresh = await page.evaluate((sel) => ({
+        sameNode: document.querySelector(sel) === window.__routeFocusRef,
+        focusKept: document.activeElement === window.__routeFocusRef,
+        connected: Boolean(window.__routeFocusRef?.isConnected)
+      }), focusSel)
+      ensure(callsBeforeBg.focusedBefore && afterBgRefresh.sameNode && afterBgRefresh.focusKept && afterBgRefresh.connected,
+        `background refresh lost focus on ${focusSel}: ${JSON.stringify(afterBgRefresh)}`)
+      log.journeys.push({ name: 'same-scope-refresh', focusSel, ...afterBgRefresh })
+    }
+
+    // Keyboard select + tier button + simulate Pi Gemini recovery (must make zero extra worker calls)
+    const callsBeforePreview = await page.evaluate(() => window.routesCalls)
+    await page.selectOption(kindSelect, 'mixed')
+    await has(routesPanel, '建议拆分为 复杂前端状态 → 视觉与布局')
+    await page.selectOption(kindSelect, 'stateful-frontend')
+    await page.click('.routes-tier-btn[data-tier="L2"]')
+    await page.click('.routes-sim-checkbox')
+    await has(routesPanel, '模拟预览 · 假设恢复 Pi Gemini')
+    await has(routesPanel, 'google-ai-ultra/gemini-4-carbon')
+    await has(routesPanel, '与真实规则对照（有变化）')
+    const simAudit = await page.evaluate((beforeCalls) => {
+      const text = document.querySelector('.routes-panel')?.textContent ?? ''
+      return {
+        hasOnlyPreview: text.includes('仅预览'),
+        hasPoolBoundary: text.includes('未检查 CLI 启动可用性、认证状态或账号余额'),
+        noForbiddenButtons: ![...document.querySelectorAll('.routes-panel button')].some((b) => /余额|改开关|派工|合并/.test(b.textContent ?? '')),
+        zeroExtraWorkerCalls: window.routesCalls === beforeCalls
+      }
+    }, callsBeforePreview)
+    ensure(simAudit.hasOnlyPreview && simAudit.hasPoolBoundary && simAudit.noForbiddenButtons && simAudit.zeroExtraWorkerCalls,
+      `simulation audit failed: ${JSON.stringify(simAudit)}`)
+    log.journeys.push({ name: 'simulated-recovery', ...simAudit })
+    await assertNoOverflow('routes-drawer-340-dark')
+    await capture('after-routes-narrow-340-dark', 340, 900, sRouteNarrow)
+    // Also verify at 240px width
+    await viewport(240, 860)
+    await assertNoOverflow('routes-drawer-240-dark')
+    await viewport(340, 900)
+  }
+  await page.press('body', 'Escape')
+  await page.waitForFunction(() => !document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open'))
+  const restored = await page.evaluate(() => document.activeElement?.id)
+  ensure(restored === 'routes', `Escape from ${tabId} routes drawer must restore focus to #routes`)
+  log.journeys.push({ name: 'narrow-return', tabId, restored })
+}
+
+// Verify manual selection survived 3-tab + routes navigation
+ensure(await page.evaluate(() => document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice'),
+  'tab and route navigation preserve manual task selection')
+
+// Collapse focus card and verify persistence across refresh
+await page.click('[data-action="collapse-task-detail"]')
 await page.click('#refresh')
-ensure(await label() === '查看任务详情', 'manual close survives refresh')
-ensure(await page.evaluate(() => !window.__xss && !document.querySelector('.task-detail img')), 'task content uses text nodes')
+ensure(await page.evaluate(() => !document.querySelector('.focus-task-card') && Boolean(document.querySelector('.focus-collapsed-bar'))),
+  'manual collapse survives refresh')
+
+// Late stale reply & routes-unavailable fallback (keeps progress intact)
 await page.evaluate(() => { window.deferRoutes = true })
 await page.click('#routes')
-await has(dialog, '正在读取本机路由')
+await has(routesPanel, '正在读取本机路由')
 await page.evaluate(() => { window.deferRoutes = false; window.routesUnavailable = true })
-await page.click('loc=role:button[name="重新读取"]')
-await has(dialog, '项目路由暂不可用')
+await page.click('[data-action="routes-reload"]')
+await has(routesPanel, '项目路由暂不可用')
 await page.evaluate(() => window.routeReplies.shift()())
-ensure(await page.evaluate(() => !document.querySelector('.routes-dialog select')), 'late older result does not replace refreshed failure')
-await page.click('loc=role:button[name="关闭"]')
+await new Promise((resolve) => setTimeout(resolve, 60))
+ensure(await page.evaluate(() =>
+  document.querySelector('.routes-panel')?.textContent?.includes('项目路由暂不可用') &&
+  Boolean(document.querySelector('.delivery-queue'))
+), 'late older reply must not overwrite unavailable state and progress stays intact')
+await capture('routes-unavailable-340-dark', 340, 900, sRouteNarrow)
+await page.click('[data-action="routes-back"]')
+
+// Project switch while route request in flight immediately closes and clears old project
 await page.evaluate(() => { window.deferRoutes = true; window.routesUnavailable = false })
 await page.click('#routes')
-await has(dialog, '正在读取本机路由')
+await has(routesPanel, '正在读取本机路由')
 await page.evaluate(() => {
   window.switchTaskProject()
   window.routeReplies.forEach((complete) => complete())
 })
-await page.waitForSelector(dialog, { state: 'hidden' })
-ensure(await page.evaluate((selector) => !document.querySelector(selector), detail), 'previous project selection and routes are cleared')
+await page.waitForFunction(() => !document.querySelector('.routes-panel'))
+const projectChange = await page.evaluate(() => ({
+  previousTask: Boolean(document.querySelector('.focus-task-card')),
+  previousRoutes: Boolean(document.querySelector('.routes-panel')),
+  inert: Boolean(document.querySelector('.canvas-inner [inert]'))
+}))
+ensure(!projectChange.previousTask && !projectChange.previousRoutes && !projectChange.inert,
+  'project switch clears previous project selection and releases the drawer')
+log.journeys.push({ name: 'project-switch', ...projectChange })
 
-await viewport(1280, 800)
-await navigate(URL + 'canvas?scenario=task-details')
-await has(detail, '是否保留旧版回调字段？')
-await page.click('[data-progress-filter="active"]')
-await has(detail, '核对模型来源')
-ensure(await label() === '交付路由', 'filter resets selection to the remaining active task')
-for (const tab of ['#tab-progress', '#tab-board', '#tab-members']) {
-  await page.click(tab)
-  await page.click('#routes')
-  await has(dialog, '假设恢复 Pi Gemini')
-  await page.click('loc=role:button[name="关闭"]')
+// 5. Full-width canvas (1440 x 900, light & dark): 1:1 left-right sync, temporary routes inspector, Esc restore, CI block
+for (const theme of ['dark', 'light']) {
+  await navigate(URL + 'canvas?scenario=task-details&theme=' + theme)
+  const s1440 = await viewport(1440, 900)
+  await has(focusCard, '是否保留旧版回调字段？')
+  await page.waitForSelector('.inspector-evidence-card')
+  const syncedInit = await page.evaluate(() => ({
+    leftSlice: document.querySelector('.focus-task-card')?.getAttribute('data-slice-key'),
+    rightTitle: document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim(),
+    noDuplicateSelect: !document.querySelector('#content select')
+  }))
+  ensure(syncedInit.leftSlice === 'slice-a' && syncedInit.rightTitle === 'issue-1a' && syncedInit.noDuplicateSelect,
+    `wide initial 1:1 left-right sync failed (${theme}): ${JSON.stringify(syncedInit)}`)
+  await assertNoOverflow(`canvas-task-details-1440-${theme}`)
+  await capture(`after-canvas-taskdetails-1440-${theme}`, 1440, 900, s1440)
+
+  if (theme === 'dark') {
+    await page.click('[data-progress-filter="active"]')
+    await has(focusCard, '核对模型来源')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
+    ), 'filter updates left focus card and right evidence inspector in lockstep')
+
+    // Selecting an out-of-filter slice from the right slice switcher clears filter and syncs both sides without bounce
+    await page.selectOption('.inspector-slice-select', 'slice-a')
+    await has(focusCard, '是否保留旧版回调字段？')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice-a' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === 'issue-1a' &&
+      document.querySelector('[data-progress-filter="all"]')?.getAttribute('aria-pressed') === 'true'
+    ), 'inspector slice switcher selecting out-of-filter slice updates left focus, right evidence, and filter without bounce')
+
+    // Opening wide routes on slice-a, clicking slice on the left, then pressing Escape keeps both sides locked on slice
+    await page.click('#routes')
+    await has(routesPanel, '按当前规则预计')
+    await page.click('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]')
+    await has(focusCard, '核对模型来源')
+    await page.press('body', 'Escape')
+    await page.waitForSelector('.inspector-evidence-card')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
+    ), 'closing wide routes after changing left task syncs evidence inspector immediately')
+
+    // Wide temporary routes inspector from all 3 tabs + Esc focus restore + returns to exact evidence view
+    for (const tab of ['#tab-progress', '#tab-board', '#tab-members']) {
+      await page.click(tab)
+      await page.click('#routes')
+      await has(routesPanel, '按当前规则预计')
+      ensure(await page.evaluate(() => !document.querySelector('#inspector')?.hasAttribute('role')),
+        'wide inline routes inspector must not set modal dialog role')
+      if (tab === '#tab-progress') {
+        await page.click('.routes-sim-checkbox')
+        await has(routesPanel, '模拟预览 · 假设恢复 Pi Gemini')
+        await capture('after-canvas-routes-1440-dark', 1440, 900, s1440)
+      }
+      await page.press('body', 'Escape')
+      await page.waitForFunction(() => !document.querySelector('.routes-panel'))
+      const restored = await page.evaluate(() => document.activeElement?.id)
+      ensure(restored === 'routes', `wide Esc from routes on ${tab} must restore focus to #routes`)
+      log.journeys.push({ name: 'wide-return', tab, restored })
+    }
+    await page.click('#tab-progress')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
+    ), 'returning from wide routes preserves original task and evidence inspector')
+
+    // CI blocked transition: blocker headline, owner, original post link, preserved stage
+    await page.evaluate(() => window.showTaskCiBlock())
+    await page.click('[data-progress-filter="all"]')
+    await has(focusCard, 'Doctor 检查失败')
+    const ciBlockCheck = await page.evaluate(() => {
+      const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+      return {
+        hasReason: text.includes('CI 阻塞原因') && text.includes('Doctor 检查失败'),
+        hasStage: text.includes('PR/CI'),
+        hasOwner: text.includes('下一步 · '),
+        hasSourceLink: Boolean(document.querySelector('[data-action="focus-open-post-detail"]'))
+      }
+    })
+    ensure(ciBlockCheck.hasReason && ciBlockCheck.hasStage && ciBlockCheck.hasOwner && ciBlockCheck.hasSourceLink,
+      `CI block check failed: ${JSON.stringify(ciBlockCheck)}`)
+    await capture('ci-blocked-1440-dark', 1440, 900, s1440)
+    log.journeys.push({ name: 'ci-blocked', ...ciBlockCheck })
+    await page.click('[data-action="focus-open-post-detail"]')
+    await has('dialog.post-detail-dialog[open]', 'Doctor 检查失败')
+    await page.press('body', 'Escape')
+    await page.waitForFunction(() => !document.querySelector('dialog.post-detail-dialog')?.open)
+  }
 }
+
+// Assignment history is still visible on the worktree, never on a new, unconfirmed dispatch.
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+const wide = await viewport(1440, 900)
+await has(focusCard, '运行回报')
+await page.evaluate(() => {
+  Object.assign(snapshot.tasks[0].detail, { attemptMember: null, sliceKey: null, canPreviewReview: false, recentPosts: [] })
+  window.pushStatusOnlySnapshot()
+})
+await page.click('.delivery-queue-row[data-task-id="t-lc"] .delivery-queue-main')
+const retry = await page.evaluate(() => ({
+  text: document.querySelector('.focus-task-card')?.innerText,
+  inspector: document.querySelector('#inspector')?.innerText
+}))
+ensure(retry.text?.includes('归属未确认') && !/运行回报|gpt-6.2-sol|doctor/.test(retry.text) &&
+  !/gpt-6.2-sol|本地验证|独立终审/.test(retry.inspector), `previous attempt leaked: ${JSON.stringify(retry)}`)
+await capture('retry-no-evidence-1440-light', 1440, 900, wide)
+await page.selectOption('.inspector-slice-select', 'slice-lc')
+await has(focusCard, '运行回报')
+ensure(await page.evaluate(() => !document.querySelector('.focus-task-card')?.dataset.taskId &&
+  document.querySelector('.inspector-evidence-card')?.textContent.includes('doctor')), 'original worktree remains accessible separately')
+log.journeys.push({ name: 'retry-without-owner', ...retry })
+
+// Archive selection and the empty evidence state must agree without a second snapshot.
+await navigate(URL + 'canvas?scenario=layered&theme=light')
+const layeredScale = await viewport(1440, 900)
+await has(focusCard, '预发镜像')
+const evidenceStates = []
+async function checkPair(step, key, title) {
+  const pair = await page.evaluate(() => ({
+    left: document.querySelector('.focus-task-card')?.dataset.sliceKey ?? '',
+    title: document.querySelector('.focus-title')?.textContent,
+    selected: document.querySelector('.inspector-slice-select')?.value,
+    right: document.querySelector('.inspector-slice-title')?.textContent ?? '',
+    noTree: document.querySelector('#inspector')?.innerText.includes('暂无可归属'),
+    hasDetails: Boolean(document.querySelector('#inspector .inspector-dl, #inspector .inspector-actions, #inspector .unlock-offer'))
+  }))
+  evidenceStates.push({ step, ...pair })
+  ensure(pair.title && pair.left === key && pair.selected === key && pair.right === title &&
+    (key ? pair.hasDetails : pair.title.includes('预发镜像') && pair.noTree && !pair.hasDetails), `${step}: ${JSON.stringify(pair)}`)
+}
+await checkPair('initial', '', '')
+await page.selectOption('.inspector-slice-select', 'slice-arch')
+await checkPair('archive', 'slice-arch', 'issue-34-old')
+await page.click('[data-action="toggle-archived-progress"]')
+await checkPair('collapse', '', '')
+await capture('archive-collapsed-1440-light', 1440, 900, layeredScale)
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+await checkPair('refresh', '', '')
+await page.click('[data-progress-filter="active"]')
+await page.selectOption('.inspector-slice-select', 'slice-review')
+await checkPair('review', 'slice-review', 'issue-35-rev')
+const reviewRows = await page.evaluate(() => [...document.querySelectorAll('.assignment-row')].map((row) => row.innerText))
+ensure(reviewRows.length === 2 && /执行\s+归属未确认/.test(reviewRows[0]) && /终审[\s\S]*gpt-6.3-astra/.test(reviewRows[1]),
+  `reviewer shown as executor: ${JSON.stringify(reviewRows)}`)
+await page.click('[data-progress-filter="pending"]')
+await checkPair('filter', '', '')
+await page.click('#routes')
+await has(routesPanel, '按当前规则预计')
+await page.keyboard.press('Escape')
+await checkPair('route return', '', '')
+await page.click('#tab-members')
+await page.click('.worktree-card[data-slice-key="slice-review"] [data-action="worktree-inspect-evidence"]')
+await has('.inspector-evidence-card', 'issue-35-rev')
 await page.click('#tab-progress')
-ensure(await label() === '交付路由', 'canvas routes leave the original task selected')
-await page.screenshot({ path: OUTPUT + '/task-details-canvas.png' })
-await page.evaluate(() => window.showTaskCiBlock())
-await page.click('[data-progress-filter="all"]')
-await has(detail, 'Doctor 检查失败')
-await has(detail, '待决定')
-await page.click(detail + ' .link-btn:has-text("查看交接原文")')
-await has('dialog.post-detail-dialog[open]', 'Doctor 检查失败')
+await checkPair('tab return', '', '')
+log.journeys.push({ name: 'evidence-targets', evidenceStates, reviewRows })
+
+// Ended and pending decisions use the same guidance on both sides.
+await navigate(URL + 'canvas?scenario=single-ended&theme=light')
+await has(focusCard, 'PR 已合并')
+const merged = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
+ensure(merged.includes('PR 已合并') && !/待合并|Gate 2|已关闭或合并/.test(merged), `merged guidance: ${merged}`)
+await capture('merged-1440-light', 1440, 900, wide)
+await navigate(URL + 'canvas?scenario=task-details&theme=dark')
+await has(focusCard, '是否保留旧版回调字段？')
+const decision = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
+ensure(decision.includes('待决定') && decision.includes('原会话') && !decision.includes('继续当前阶段推进'), `decision guidance: ${decision}`)
+log.journeys.push({ name: 'guidance', merged, decision })
+
+// Modal keyboard traversal in both directions, including after refresh and breakpoint changes.
+await navigate(URL + '?scenario=task-details&theme=dark')
+const drawerScale = await viewport(340, 900)
+await has(focusCard, '是否保留旧版回调字段？')
+await page.click('#routes')
+await has(routesPanel, '按当前规则预计')
+const focusTrail = []
+async function drawerFocus(step) {
+  const focus = await page.evaluate(() => {
+    const el = document.activeElement
+    const inspector = document.querySelector('#inspector')
+    return { inside: inspector.contains(el), modal: inspector.getAttribute('aria-modal'),
+      name: el.dataset.action || el.dataset.tier || el.closest('details')?.dataset.routesSection || el.className }
+  })
+  focusTrail.push({ step, ...focus })
+  ensure(focus.inside && focus.modal === 'true', `${step}: focus escaped to ${JSON.stringify(focus)}`)
+  return focus.name
+}
+ensure(await drawerFocus('opened') === 'routes-back', 'initial drawer focus')
+for (const key of ['Shift+Tab', 'Tab']) {
+  const visited = new Set()
+  for (let i = 0; i < 20; i++) {
+    await page.keyboard.press(key)
+    const current = await drawerFocus(key)
+    if (i === 0 && key === 'Shift+Tab') {
+      await capture('routes-backward-340-dark', 340, 900, drawerScale)
+      await page.evaluate(() => window.pushStatusOnlySnapshot())
+      ensure(await drawerFocus('refresh') === current, 'refresh must keep the last control focused')
+    }
+    visited.add(current)
+    if (current === 'routes-back') break
+  }
+  ensure(['routes-back', 'routes-kind-select', 'L2', 'coordinator'].every((name) => visited.has(name)),
+    `incomplete ${key} cycle: ${JSON.stringify([...visited])}`)
+}
+await page.evaluate(() => { document.querySelector('#tab-board').focus(); document.querySelector('#refresh').focus() })
+await drawerFocus('background focus refused')
+await page.focus('.routes-tier-btn[data-tier="L2"]')
+await page.keyboard.press('Enter')
+await page.selectOption(kindSelect, 'mixed')
+await page.focus(kindSelect)
+const revisionCalls = await page.evaluate(() => { const before = window.routesCalls; window.pushStatusOnlySnapshot(); return before })
+await page.waitForFunction((before) => window.routesCalls > before, revisionCalls)
+ensure(await drawerFocus('select after refresh') === 'routes-kind-select' && await page.evaluate(() =>
+  document.activeElement.value === 'mixed' && document.querySelector('.routes-tier-btn[aria-pressed="true"]')?.dataset.tier === 'L2'
+), 'valid kind and tier must survive background refresh')
+await page.keyboard.press('Tab')
+ensure(await drawerFocus('keyboard continues') === 'L1', 'Tab must continue from the retained select')
+await viewport(1440, 900)
+await page.waitForFunction(() => !document.querySelector('#inspector').hasAttribute('aria-modal'))
+await page.click('.delivery-queue-row[data-slice-key="slice"] .delivery-queue-main')
+await has(focusCard, '核对模型来源')
+await viewport(340, 900)
+await page.waitForFunction(() => document.querySelector('#inspector').getAttribute('aria-modal') === 'true')
+await drawerFocus('narrow again')
+await page.keyboard.press('Escape')
+for (const close of ['.routes-topbar .drawer-close-btn', '[data-action="routes-back"]']) {
+  ensure(await page.evaluate(() => document.activeElement.id === 'routes'), `trigger before ${close}`)
+  await page.keyboard.press('Enter')
+  await has(routesPanel, '按当前规则预计')
+  await page.click(close)
+}
+ensure(await page.evaluate(() => document.activeElement.id === 'routes' && document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice'),
+  'close and back restore trigger and preserve the wide selection')
+log.journeys.push({ name: 'drawer-focus', focusTrail })
+
+// 6. Unlock dialog coexistence: opening unlock dialog disables #routes and Esc closes unlock dialog first
+await navigate(URL + '?scenario=early-circuit&theme=dark')
+await viewport(340, 860)
+await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
+await page.click('.inspector-evidence-actions .unlock-offer')
+await page.waitForSelector('#unlock-dialog[open]')
+ensure(await page.evaluate(() => document.querySelector('#routes')?.disabled === true),
+  '#routes must be disabled while confirmation unlock dialog is open')
+await page.keyboard.press('Tab')
+ensure(await page.evaluate(() => document.querySelector('#unlock-dialog').contains(document.activeElement)),
+  'drawer must defer keyboard navigation to confirmation')
+await page.press('#unlock-reason', 'Escape')
+await page.waitForFunction(() => !document.querySelector('#unlock-dialog')?.open)
+ensure(await page.evaluate(() => document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') === true),
+  'Escape on unlock dialog must close only the dialog and respect the underlying drawer')
+await page.keyboard.press('Escape')
+ensure(await page.evaluate(() => !document.querySelector('.canvas-inner [inert]') &&
+  !document.querySelector('#inspector').hasAttribute('aria-modal') && window.proof.submitted === 0 &&
+  document.activeElement.dataset.action === 'progress-inspect-evidence'), 'second Escape restores evidence trigger without submitting')
+
+// 7. Empty project hides and disables #routes
 await navigate(URL + '?scenario=empty')
 await page.waitForSelector('#routes', { state: 'hidden' })
-ensure(await page.evaluate(() => document.querySelector('#routes').disabled), 'empty project excludes routes from keyboard navigation')
-console.log('Task detail selection, route comparison and project switching passed')
+ensure(await page.evaluate(() => document.querySelector('#routes')?.disabled === true),
+  'empty project excludes routes from keyboard navigation')
+
+await page.cdp('Emulation.clearDeviceMetricsOverride', {})
+await writeFile(OUTPUT + '/routes-and-progress-qa.json', JSON.stringify(log, null, 2) + '\n')
+console.log('Task detail focus, parallel queue, route drawer/inspector, focus preservation and project switching passed')

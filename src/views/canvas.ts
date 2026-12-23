@@ -6,6 +6,7 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   buildDispatchGroups,
+  currentTaskMemberKeys,
   formatClock,
   formatDecision,
   formatDispatchHeaderCounter,
@@ -24,7 +25,6 @@ import {
   renderReviewExcerpts,
   renderStatusBadge,
   renderVerifySummary,
-  resolveEffectiveInspectorMode,
   resolveEffectiveTaskState,
   resolveFocusedSlice,
   resolveReviewBadgePalette,
@@ -40,8 +40,10 @@ import {
   visibleSlices
 } from './format.ts'
 import type { DispatchGroup, StatusBadgeOptions } from './format.ts'
-import { buildProgressLedger } from './progress.ts'
+import { buildProgressLedger, targetWorktree } from './progress.ts'
+import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
+import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE, resolveDeliveryNextStep } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -66,7 +68,7 @@ type TaskGroupEntry = {
 }
 
 type InspectorState = {
-  mode: 'default' | 'evidence' | null
+  mode: 'default' | 'evidence' | 'routes' | null
   taskListEl: HTMLElement | null
   taskCountEl: HTMLElement | null
   taskEmptyEl: HTMLElement | null
@@ -131,13 +133,39 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
   return parts.join(' · ')
 }
 
-function focusedSlice(ctx: SwarmViewContext): Slice | null {
-  return resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
+function inspectorFocus(ctx: SwarmViewContext) {
+  const progress = ctx.ui.tab === 'progress' && ctx.progressMount?.entries.length ? ctx.progressMount : null
+  const entry = progress?.active
+  const slice = progress ? entry?.slice ?? null : resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
+  if (!slice) {
+    const empty = entry ? NO_WORKTREE_EVIDENCE : '当前筛选下没有待核对的任务。'
+    return { slice: null, empty: progress ? empty : null }
+  }
+  const stage = entry && deliveryStage(ctx.snapshot, entry)
+  return {
+    slice,
+    empty: null,
+    stagePalette: stage?.palette ?? resolveSliceStagePalette(slice, ctx.snapshot),
+    stageSummary: stage?.label ?? formatSliceStageSummary(slice, ctx.snapshot),
+    nextStep: entry ? resolveDeliveryNextStep(ctx.snapshot, entry).action : nextStepSuggestion(slice, ctx.snapshot)
+  }
+}
+
+type InspectorFocus = ReturnType<typeof inspectorFocus>
+
+function inspectorMode(ctx: SwarmViewContext, focus: InspectorFocus) {
+  if (ctx.isDrawerViewport()) return ctx.inspectorDrawerOpen ? ctx.inspectorMode : 'default'
+  if (ctx.inspectorMode !== 'default') return ctx.inspectorMode
+  if (ctx.ui.tab === 'progress' && !ctx.inspectorPinned && (focus.empty || (focus.slice && !isReadOnlyMainSlice(focus.slice)))) {
+    return 'evidence'
+  }
+  return 'default'
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
-  const first = task.members[0] ? rosterByKey.get(task.members[0]) : undefined
-  if (!first) return '引擎未知'
+  const key = currentTaskMemberKeys(task)[0]
+  const first = key && rosterByKey.get(key)
+  if (!first) return '归属未确认'
   const tree = first.label || sliceName(ctx.snapshot, first.slice)
   const engine = formatEngineModel(first)
   return `${tree} · ${engine}`
@@ -183,47 +211,61 @@ function renderExternalAlertsBox(ctx: SwarmViewContext): HTMLElement | null {
   return details
 }
 
-function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLElement {
-  const slices = visibleSlices(ctx.snapshot)
-  const pickerSlices = slices.some((s) => s.key === activeSlice.key) ? slices : [activeSlice, ...slices]
-  if (pickerSlices.length <= 1) {
-    return element('span', activeSlice.label, 'inspector-slice-name')
+function pickerSlices(ctx: SwarmViewContext): Slice[] {
+  if (ctx.ui.tab === 'progress' && ctx.progressMount?.entries.length) {
+    return ctx.progressMount.entries.flatMap((entry) => entry.slice ? [entry.slice] : [])
+  }
+  return visibleSlices(ctx.snapshot)
+}
+
+function switchWorktree(ctx: SwarmViewContext, key: string) {
+  targetWorktree(ctx, key)
+  if (ctx.ui.tab === 'progress') ctx.renderActiveTab()
+  else ctx.renderInspector()
+}
+
+function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice | null): HTMLElement {
+  const choices = pickerSlices(ctx)
+  if (!choices.length || (activeSlice && choices.length === 1)) {
+    return element('span', activeSlice?.label ?? '', 'inspector-slice-name')
   }
   const select = element('select', undefined, 'inspector-slice-select')
   select.setAttribute('aria-label', '选择工作树')
-  for (const item of pickerSlices) {
+  if (!activeSlice) {
+    const prompt = element('option', '切换工作树')
+    prompt.value = ''
+    prompt.disabled = true
+    select.append(prompt)
+  }
+  for (const item of choices) {
     const opt = element('option', item.label)
     opt.value = item.key
     select.append(opt)
   }
-  select.value = activeSlice.key
-  select.addEventListener('change', () => {
-    ctx.inspectorSliceKey = select.value
-    ctx.renderInspector()
-    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
-  })
+  select.value = activeSlice?.key ?? ''
+  select.addEventListener('change', () => switchWorktree(ctx, select.value))
   return select
 }
 
-function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
+function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus: InspectorFocus) {
   host.replaceChildren()
   const situation = pickPrimarySituation(ctx.snapshot)
-  const slice = focusedSlice(ctx)
+  const { slice, stagePalette } = focus
 
   const head = element('div', undefined, 'inspector-section-head')
   head.append(element('h2', '焦点工作树', 'inspector-heading'))
-  if (slice) head.append(renderSliceSwitcher(ctx, slice))
+  if (slice || focus.empty) head.append(renderSliceSwitcher(ctx, slice))
   host.append(head)
 
-  const unmapped = !situation.slice && situation.postId && (situation.kind === 'question' || situation.kind === 'blocked')
+  const unmapped = !ctx.progressMount?.entries.length && !situation.slice && situation.postId &&
+    (situation.kind === 'question' || situation.kind === 'blocked')
   if (unmapped) host.append(element('strong', situation.title), element('p', situation.body, 'inspector-note'))
   if (!slice) {
-    if (!unmapped) host.append(element('p', '当前运行暂无可核对工作树。', 'inspector-empty'))
+    if (!unmapped) host.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
   } else {
     const card = element('div', undefined, 'inspector-card')
     const judgment = resolveSliceReviewJudgment(slice)
 
-    const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
     const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
       ? 'blocked'
       : stagePalette === 'neutral' || stagePalette === 'submitted'
@@ -241,7 +283,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     if (prLabel) {
       titleRow.append(element('span', prLabel, 'pr-tag mono'))
     }
-    const stagePill = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette })
+    const stagePill = renderStatusBadge({ label: focus.stageSummary, palette: stagePalette })
     titleRow.append(stagePill)
     card.append(titleRow)
 
@@ -279,7 +321,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     }
 
     renderDetailRow(dl, '下一步', (dd) => {
-      dd.textContent = nextStepSuggestion(slice, ctx.snapshot)
+      dd.textContent = focus.nextStep
     })
 
     card.append(dl)
@@ -289,11 +331,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
     inspectBtn.type = 'button'
     inspectBtn.dataset.action = 'inspector-open-evidence'
     inspectBtn.addEventListener('click', () => {
-      ctx.inspectorSliceKey = slice.key
       ctx.inspectorMode = 'evidence'
       ctx.inspectorPinned = true
       ctx.renderInspector()
-      if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
     })
     actions.append(inspectBtn)
     card.append(actions)
@@ -303,10 +343,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement) {
       const nextLabel = sliceName(ctx.snapshot, nextKey)
       const moreBtn = element('button', `切换到待处理：${nextLabel}（另有 ${situation.otherCount} 项）`, 'sb-inline-link')
       moreBtn.type = 'button'
-      moreBtn.addEventListener('click', () => {
-        ctx.inspectorSliceKey = nextKey
-        ctx.renderInspector()
-      })
+      moreBtn.addEventListener('click', () => switchWorktree(ctx, nextKey))
       card.append(moreBtn)
     }
 
@@ -344,7 +381,7 @@ function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
   state.focusSectionEl = focusSectionEl
 }
 
-function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
+function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState, focus: InspectorFocus) {
   if (state.mode !== 'default' || !state.taskListEl || !state.taskCountEl || !state.taskEmptyEl || !state.focusSectionEl) {
     mountDefaultInspector(ctx, inspectorEl, state)
   }
@@ -496,25 +533,45 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
     reconcileKeyedChildren(state.taskListEl!, desiredEls)
   }
 
-  renderFocusSliceSection(ctx, state.focusSectionEl!)
+  renderFocusSliceSection(ctx, state.focusSectionEl!, focus)
 }
 
-function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
-  const slice = focusedSlice(ctx)
+function evidenceTopbar(ctx: SwarmViewContext, slice: Slice | null) {
+  const topbar = element('div', undefined, 'inspector-evidence-topbar')
+  const backBtn = element('button', '← 返回派工列表', 'back-btn')
+  backBtn.type = 'button'
+  backBtn.dataset.action = 'inspector-back'
+  backBtn.addEventListener('click', () => {
+    ctx.inspectorMode = 'default'
+    ctx.inspectorPinned = !ctx.isDrawerViewport() && ctx.ui.tab === 'progress'
+    ctx.renderInspector()
+  })
+  const topRight = element('div', undefined, 'inspector-topbar-right')
+  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx))
+  topbar.append(backBtn, topRight)
+  return topbar
+}
+
+function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState, focus: InspectorFocus) {
+  const { slice, stageSummary, stagePalette, nextStep } = focus
+  if (!slice && focus.empty) {
+    state.mode = 'evidence'
+    state.evidenceSig = ''
+    inspectorEl.replaceChildren(evidenceTopbar(ctx, null), element('div', focus.empty, 'inspector-card inspector-unbound'))
+    return
+  }
   if (!slice) {
     ctx.inspectorSliceKey = null
     ctx.inspectorMode = 'default'
     ctx.inspectorPinned = false
-    updateDefaultInspector(ctx, inspectorEl, state)
+    updateDefaultInspector(ctx, inspectorEl, state, focus)
     return
   }
 
   const history = sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
-  const slices = visibleSlices(ctx.snapshot)
+  const slices = pickerSlices(ctx)
   const judgment = resolveSliceReviewJudgment(slice)
-  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
-  const stageSummary = formatSliceStageSummary(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const vTone = readOnly ? null : verifyBadgeTone(slice)
   const rTone = readOnly ? null : reviewBadgeTone(slice)
@@ -530,7 +587,6 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   })
   const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
   const decisionTotal = Math.max(slice.decisions, decisionRows.length)
-  const nextStep = nextStepSuggestion(slice, ctx.snapshot)
   const prLabel = formatSlicePr(slice)
   const nextSig = JSON.stringify({
     key: slice.key,
@@ -602,22 +658,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   state.taskListEl = null
   state.focusSectionEl = null
 
-  inspectorEl.replaceChildren()
-
-  const topbar = element('div', undefined, 'inspector-evidence-topbar')
-  const backBtn = element('button', '← 返回派工列表', 'back-btn')
-  backBtn.type = 'button'
-  backBtn.dataset.action = 'inspector-back'
-  backBtn.addEventListener('click', () => {
-    ctx.inspectorMode = 'default'
-    ctx.inspectorPinned = !ctx.isDrawerViewport() && ctx.ui.tab === 'progress'
-    ctx.renderInspector()
-    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
-  })
-  const topRight = element('div', undefined, 'inspector-topbar-right')
-  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx))
-  topbar.append(backBtn, topRight)
-  inspectorEl.append(topbar)
+  inspectorEl.replaceChildren(evidenceTopbar(ctx, slice))
 
   const card = element('section', undefined, 'inspector-card inspector-evidence-card')
 
@@ -758,30 +799,81 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   inspectorEl.append(card)
 }
 
+function routesBackLabel(ctx: SwarmViewContext): string {
+  const tabNames = { progress: '交付进展', board: '交接记录', members: '成员与工作树' } as const
+  if (ctx.isDrawerViewport()) return `← 返回${tabNames[ctx.ui.tab]}`
+  const prev = ctx.routesReturnState
+  if (prev?.mode === 'evidence' || (ctx.ui.tab === 'progress' && !prev?.pinned)) return '← 返回证据'
+  return '← 返回派工列表'
+}
+
+function syncInspectorDrawer(
+  ctx: SwarmViewContext,
+  inspectorEl: HTMLElement,
+  workbenchEl: HTMLElement | null,
+  backdropEl: HTMLElement | null,
+  effectiveMode: 'default' | 'evidence' | 'routes'
+) {
+  const drawerActive = ctx.isDrawerViewport() && ctx.inspectorDrawerOpen
+  workbenchEl?.classList.toggle('is-drawer-open', drawerActive)
+  if (backdropEl) backdropEl.hidden = !drawerActive
+  ctx.contentEl.inert = drawerActive
+  for (const sibling of Array.from(workbenchEl?.parentElement?.children ?? [])) {
+    if (sibling !== workbenchEl && sibling instanceof HTMLElement) sibling.inert = drawerActive
+  }
+  if (drawerActive) {
+    inspectorEl.setAttribute('role', 'dialog')
+    inspectorEl.setAttribute('aria-modal', 'true')
+    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '工作台检查栏')
+  } else {
+    inspectorEl.removeAttribute?.('role')
+    inspectorEl.removeAttribute?.('aria-modal')
+    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '检查栏')
+  }
+}
+
 export function renderCanvasInspector(
   ctx: SwarmViewContext,
   inspectorEl: HTMLElement | null,
   workbenchEl: HTMLElement | null,
-  backdropEl: HTMLElement | null
+  backdropEl: HTMLElement | null,
+  routesController?: RoutesController
 ) {
   if (!inspectorEl) return
   if (ctx.snapshot.availability !== 'ready') {
     inspectorEl.hidden = true
     ctx.inspectorDrawerOpen = false
-    workbenchEl?.classList.remove('is-drawer-open')
-    if (backdropEl) backdropEl.hidden = true
+    syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, 'default')
     return
   }
 
   inspectorEl.hidden = false
-  workbenchEl?.classList.toggle('is-drawer-open', ctx.inspectorDrawerOpen)
-  if (backdropEl) backdropEl.hidden = !ctx.inspectorDrawerOpen
-
   const state = getInspectorState(inspectorEl)
-  if (resolveEffectiveInspectorMode(ctx) === 'evidence') {
-    renderEvidenceInspector(ctx, inspectorEl, state)
+  const focus = inspectorFocus(ctx)
+  const effectiveMode = inspectorMode(ctx, focus)
+  syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode)
+
+  if (effectiveMode === 'routes' && routesController) {
+    if (state.mode !== 'routes') {
+      state.mode = 'routes'
+      state.evidenceSig = ''
+      state.taskGroups.clear()
+      state.taskListEl = null
+      state.focusSectionEl = null
+    }
+    routesController.mount(inspectorEl, {
+      backLabel: routesBackLabel(ctx),
+      showCloseBtn: ctx.isDrawerViewport(),
+      onBack: () => ctx.closeRoutes(true),
+      onCloseDrawer: () => ctx.closeRoutes(true)
+    })
+    return
+  }
+
+  if (effectiveMode === 'evidence') {
+    renderEvidenceInspector(ctx, inspectorEl, state, focus)
   } else {
-    updateDefaultInspector(ctx, inspectorEl, state)
+    updateDefaultInspector(ctx, inspectorEl, state, focus)
   }
 }
 
@@ -802,7 +894,8 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     stripEl.hidden = true
     return
   }
-  if (ctx.ui.tab === 'progress' && buildProgressLedger(ctx.snapshot).totalCount > 0) {
+  if (ctx.ui.tab === 'progress' && (ctx.progressMount?.entries.length ??
+    buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all.length) > 0) {
     stripEl.hidden = true
     return
   }

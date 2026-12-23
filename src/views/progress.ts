@@ -8,6 +8,7 @@ import {
   buildDispatchGroups,
   buildPendingCandidates,
   clipPathLine,
+  currentTaskMemberKeys,
   describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
@@ -33,11 +34,8 @@ import {
   paletteToSemanticTone,
   postReference,
   renderStatusBadge,
-  resolveEffectiveInspectorMode,
   resolveEffectiveTaskState,
-  resolveFocusedSlice,
   resolveReviewBadgePalette,
-  resolveRoleChipVariant,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   reviewBadgeTone,
@@ -50,9 +48,15 @@ import {
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
-import { createGlassButtonGroup } from './glass.ts'
-import type { GlassButtonGroupItem } from './glass.ts'
-import { renderTaskDetail } from './task-detail.ts'
+import {
+  buildDeliveryEntries,
+  deliveryStage,
+  filterDeliveryEntries,
+  progressScope,
+  renderFocusDeliveryCard,
+  resolveDeliverySelection
+} from './task-detail.ts'
+import type { DeliveryEntry } from './task-detail.ts'
 
 export type ProgressTier = 'pending' | 'active' | 'passed' | 'archived'
 
@@ -100,7 +104,7 @@ export type ProgressItem = {
   hasCiReady: boolean
 }
 
-type UnmappedProgressItem = {
+export type UnmappedProgressItem = {
   slice: null
   title: string
   label: string
@@ -124,6 +128,8 @@ export type ProgressLedger = {
 export type ProgressMount = {
   root: HTMLElement
   listHost: HTMLElement
+  entries: readonly DeliveryEntry[]
+  active: DeliveryEntry | undefined
 }
 
 function chainKindPriority(kind: CausalChainKind): number {
@@ -191,6 +197,12 @@ function boundBlockingExcerpt(
   return clipPathLine(slice.blockingFindings[0], 120)
 }
 
+function tasksForSlice(snapshot: Snapshot, slice: Slice, memberKeys: ReadonlySet<string>) {
+  return snapshot.tasks.filter((task) => task.detail
+    ? task.detail.sliceKey === slice.key
+    : task.members.some((id) => memberKeys.has(id)))
+}
+
 export function buildCausalChain(
   snapshot: Snapshot,
   slice: Slice,
@@ -204,9 +216,7 @@ export function buildCausalChain(
   const nonMainMemberKeys = new Set(
     sliceMembers.filter((m) => slice.main || m.role !== 'main').map((m) => m.key)
   )
-  const sliceTasks = snapshot.tasks.filter((task) =>
-    task.members.some((id) => nonMainMemberKeys.has(id))
-  )
+  const sliceTasks = tasksForSlice(snapshot, slice, nonMainMemberKeys)
   const sliceTaskIds = new Set(sliceTasks.map((t) => t.id))
   const raw: CausalChainItem[] = []
 
@@ -489,7 +499,8 @@ function resolveSliceLatestGroup(
   roster: readonly RosterMember[],
   slices: readonly Slice[]
 ): DispatchGroup | null {
-  const matching = groups.filter((group) => group.sliceKey === slice.key)
+  const matching = groups.filter(({ sliceKey, latest }) => sliceKey === slice.key &&
+    (!latest.detail || latest.detail.sliceKey === slice.key))
   if (!matching.length) return null
   const rankOf = (group: DispatchGroup): number => {
     const eff = resolveEffectiveTaskState(group.latest, tasks, roster, slices)
@@ -546,7 +557,9 @@ function formatActiveStageWithMeta(
     stage = `终审中 R${judgment.round}`
   }
 
-  const activeMembers = item.members.filter((m) => !m.retired)
+  const assigned = latestGroup?.latest
+  const activeMembers = item.members.filter((m) => !m.retired &&
+    (!assigned?.detail || !assigned.members.includes(m.key) || currentTaskMemberKeys(assigned).includes(m.key)))
   const hasProvider = (m: RosterMember) => {
     const raw = m.engine?.trim() ?? ''
     return Boolean((raw && raw.toLowerCase() !== 'local') || m.model?.trim())
@@ -718,7 +731,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const candidate = slicePending.get(slice.key)
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
-    const tasks = snapshot.tasks.filter((t) => t.members.some((id) => nonMainKeys.has(id)))
+    const tasks = tasksForSlice(snapshot, slice, nonMainKeys)
     const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'waiting' || k === 'pending')
@@ -990,340 +1003,21 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
   return wrap
 }
 
-function activeSelectedSliceKey(ctx: SwarmViewContext): string | null {
-  if (ctx.isDrawerViewport() || resolveEffectiveInspectorMode(ctx) !== 'evidence') return null
-  return resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)?.key ?? null
-}
-
-function renderExpandedCard(
-  ctx: SwarmViewContext,
-  item: ProgressItem,
-  onCollapse: (() => void) | null,
-  onRerender: () => void,
-  selectedKey: string | null
-): HTMLElement {
-  const { slice } = item
-  const isSelected = selectedKey === slice.key
-  const card = element('article', undefined, `surface-card progress-card is-${item.tone}${isSelected ? ' is-selected' : ''}`)
-  card.dataset.sliceKey = slice.key
-  card.dataset.progressTier = item.tier
-  card.dataset.tone = item.tone
-
-  card.addEventListener('click', (event) => {
-    const target = event?.target as HTMLElement | null
-    if (
-      target &&
-      typeof target.closest === 'function' &&
-      target.closest('button, a, input, select, summary, details, .progress-card-actions, .causal-chain')
-    ) {
-      return
-    }
-    ctx.selectProgressSlice(slice.key)
-  })
-
-  const head = element('div', undefined, 'progress-card-head')
-  const titleRow = element('div', undefined, 'progress-title-row')
-  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
-  const stageTone = paletteToSemanticTone(stagePalette)
-  const glyphPalette = item.verifiedPass && (item.tier === 'passed' || item.tier === 'archived')
-    ? 'pass'
-    : item.reportedOnly
-      ? 'submitted'
-      : stagePalette
-  const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  const titleTrigger = element('button', undefined, 'progress-title-trigger')
-  titleTrigger.type = 'button'
-  titleTrigger.dataset.action = 'select-progress-slice'
-  titleTrigger.append(element('strong', slice.label, 'progress-title'))
-  titleTrigger.addEventListener('click', () => ctx.selectProgressSlice(slice.key))
-  titleRow.append(glyph, titleTrigger)
-  if (slice.tier) {
-    titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
-  }
-  const prLabel = formatSlicePr(slice)
-  if (prLabel) {
-    titleRow.append(element('span', prLabel, 'pr-tag mono'))
-  }
-  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette, tone: stageTone })
-  titleRow.append(stageBadge)
-
-  const headRight = element('div', undefined, 'progress-head-right')
-  const time = formatProgressTime(item.latestAt, item.waitingSince)
-  if (time) headRight.append(element('span', time, 'progress-time muted'))
-  if (onCollapse) {
-    const collapseBtn = element('button', '收起', 'link-btn progress-collapse-btn')
-    collapseBtn.type = 'button'
-    collapseBtn.dataset.action = 'collapse-progress-card'
-    collapseBtn.addEventListener('click', onCollapse)
-    headRight.append(collapseBtn)
-  }
-  head.append(titleRow, headRight)
-  card.append(head)
-
-  const activeMembers = item.members.filter((m) => !m.retired)
-  if (activeMembers.length) {
-    const chips = element('div', undefined, 'progress-role-chips')
-    for (const member of activeMembers.slice(0, 3)) {
-      const roleVariant = resolveRoleChipVariant(member.role, member)
-      const chip = element('span', formatRoleEngineChip(member), `role-chip role-${roleVariant}`)
-      chip.dataset.roleVariant = roleVariant
-      chips.append(chip)
-    }
-    card.append(chips)
-  }
-
-  const isQuote = item.intervention?.tone === 'warn'
-  const summary = element('p', item.summaryLine, isQuote ? 'progress-summary is-quote' : 'progress-summary')
-  summary.title = item.summaryLine
-  card.append(summary)
-
-  if (item.tier === 'pending') {
-    const auditHint = formatPendingAuditHint(slice)
-    if (auditHint) {
-      const hintEl = element('p', auditHint, 'progress-audit-hint muted')
-      hintEl.dataset.auditHint = 'true'
-      card.append(hintEl)
-    }
-  }
-
-  card.append(renderProofBar(item))
-
-  const chainOpen = ctx.expandedProgressChains.has(slice.key)
-  const actionItems: GlassButtonGroupItem[] = []
-
-  if (item.intervention) {
-    const mail = item.intervention
-    actionItems.push({
-      label: interventionActionLabel(mail.tone),
-      iconPath: 'M3 4 H13 V10.5 H7.5 L4.5 13 V10.5 H3 Z',
-      iconSize: 13,
-      className: 'toolbar-btn',
-      dataset: { action: 'open-intervention-board' },
-      onClick: () => openInterventionInBoard(ctx, mail.post, mail.task, slice.label)
-    })
-  }
-
-  if (item.activeJumpMember?.jump) {
-    const jumpMember = item.activeJumpMember
-    const revision = ctx.snapshot.revision
-    actionItems.push({
-      label: jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区',
-      iconPath: jumpMember.jump === 'terminal'
-        ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
-      iconSize: 13,
-      className: 'ghost-btn',
-      dataset: { action: 'progress-jump' },
-      onClick: async (_event, btn) => {
-        btn.disabled = true
-        try {
-          const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
-          ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-        } catch {
-          ctx.setStatus('定位失败。终端或工作区不可用。')
-        } finally {
-          btn.disabled = false
-        }
-      }
-    })
-  }
-
-  actionItems.push({
-    label: item.chain.length ? `${item.chain.length} 条推进记录` : '暂无推进记录',
-    iconPath: 'M4.5 3.5 V12.5 M4.5 6 H11.5 M4.5 10 H9.5',
-    iconSize: 13,
-    className: `toolbar-btn progress-chain-toggle${chainOpen ? ' is-open' : ''}`,
-    dataset: { action: 'toggle-causal-chain' },
-    ariaExpanded: chainOpen,
-    disabled: item.chain.length === 0,
-    onClick: () => {
-      if (ctx.expandedProgressChains.has(slice.key)) ctx.expandedProgressChains.delete(slice.key)
-      else ctx.expandedProgressChains.add(slice.key)
-      onRerender()
-    }
-  })
-
-  actionItems.push({
-    label: '核对证据',
-    iconPath: 'M8 2.5 L12.5 4.5 V8 C12.5 10.8 10.6 12.8 8 13.5 C5.4 12.8 3.5 10.8 3.5 8 V4.5 Z M6 8 L7.4 9.4 L10.2 6.6',
-    iconSize: 13,
-    className: 'toolbar-btn',
-    dataset: { action: 'progress-inspect-evidence' },
-    onClick: (_event, btn) => ctx.inspectSliceEvidence(slice.key, btn)
-  })
-
-  if (slice.reportRef) {
-    actionItems.push({
-      label: '打开报告',
-      iconPath: 'M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9.5 2.5 V5 H12 M6.5 8 H10 M6.5 10.5 H9',
-      iconSize: 13,
-      className: 'toolbar-btn',
-      dataset: { action: 'progress-open-report' },
-      onClick: () => void ctx.openReport(slice.key)
-    })
-  }
-
-  const actions = createGlassButtonGroup({
-    ariaLabel: '工作树操作',
-    className: 'progress-card-actions',
-    items: actionItems
-  })
-
-  card.append(actions)
-
-  if (chainOpen && item.chain.length > 0) {
-    card.append(renderCausalChain(ctx, item))
-  }
-
-  return card
-}
-
-function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgressItem): HTMLElement {
-  const card = element('article', undefined, `surface-card progress-card is-${item.tone}`)
-  card.dataset.progressTier = 'pending'
-  card.dataset.tone = item.tone
-  card.dataset.postId = item.post.id
-
-  const head = element('div', undefined, 'progress-card-head')
-  const titleRow = element('div', undefined, 'progress-title-row')
-  const glyph = element('span', statusGlyphForPalette(item.tone), `status-glyph is-${item.tone}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  titleRow.append(
-    glyph,
-    element('strong', item.title, 'progress-title'),
-    renderStatusBadge({ label: item.label, palette: item.tone })
-  )
-  const headRight = element('div', undefined, 'progress-head-right')
-  const time = formatProgressTime(item.latestAt, item.waitingSince)
-  if (time) headRight.append(element('span', time, 'progress-time muted'))
-  head.append(titleRow, headRight)
-  card.append(head)
-
-  const summary = element('p', item.detail, item.tone === 'warn' ? 'progress-summary is-quote' : 'progress-summary')
-  summary.title = item.detail
-  card.append(summary)
-
-  const actions = createGlassButtonGroup({
-    ariaLabel: '待处理操作',
-    className: 'progress-card-actions',
-    items: [
-      {
-        label: interventionActionLabel(item.tone),
-        iconPath: 'M3 4 H13 V10.5 H7.5 L4.5 13 V10.5 H3 Z',
-        iconSize: 13,
-        className: 'toolbar-btn',
-        dataset: { action: 'open-intervention-board' },
-        onClick: () => openInterventionInBoard(ctx, item.post, item.task, item.title)
-      },
-      {
-        label: '查看交接',
-        iconPath: 'M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9.5 2.5 V5 H12 M6.5 8 H10 M6.5 10.5 H9',
-        iconSize: 13,
-        className: 'toolbar-btn',
-        dataset: { action: 'open-intervention-detail' },
-        onClick: () => void ctx.openPostDetail(item.post)
-      }
-    ]
-  })
-  card.append(actions)
-  return card
-}
-
-function renderCompactActiveRow(
-  ctx: SwarmViewContext,
-  item: ProgressItem,
-  latestGroup: DispatchGroup | null,
-  roster: readonly RosterMember[],
-  selectedKey: string | null,
-  onExpand: () => void
-): HTMLElement {
-  const { slice } = item
-  const stagePalette = resolveSliceStagePalette(slice, ctx.snapshot)
-  const isSelected = selectedKey === slice.key
-  const row = element('div', undefined, `progress-row-active is-${stagePalette}${isSelected ? ' is-selected' : ''}`)
-  row.dataset.sliceKey = slice.key
-  row.dataset.progressTier = 'active'
-  row.dataset.tone = item.tone
-
-  const mainBtn = element('button', undefined, 'progress-row-active-main')
-  mainBtn.type = 'button'
-  mainBtn.dataset.action = 'select-progress-slice'
-
-  const head = element('span', undefined, 'progress-row-active-head')
-  const glyph = element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  const name = element('strong', slice.label, 'progress-row-label')
-  head.append(glyph, name)
-  const taskTitle = resolveActiveTaskTitle(item, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-  if (taskTitle) {
-    const titleEl = element('span', taskTitle, 'progress-row-task-title muted')
-    titleEl.title = taskTitle
-    head.append(titleEl)
-  }
-
-  const stageText = formatActiveStageWithMeta(item, latestGroup, ctx.snapshot)
-  const prLabel = formatSlicePr(slice)
-  const microEvent = formatActiveMicroEvent(item)
-  const timeText = formatProgressTime(item.latestAt, item.waitingSince)
-  const metaText = [stageText, prLabel, microEvent, timeText].filter(Boolean).join(' · ')
-  const meta = element('span', metaText, 'progress-row-active-meta muted')
-  meta.title = metaText
-  mainBtn.append(head, meta)
-  mainBtn.addEventListener('click', () => {
-    if (ctx.isDrawerViewport()) onExpand()
-    else ctx.selectProgressSlice(slice.key)
-  })
-
-  const right = element('div', undefined, 'progress-row-right')
-  if (item.activeJumpMember?.jump) {
-    const jumpMember = item.activeJumpMember
-    const revision = ctx.snapshot.revision
-    const jumpBtn = element('button', undefined, 'progress-row-jump-btn')
-    jumpBtn.type = 'button'
-    jumpBtn.dataset.action = 'progress-row-jump'
-    jumpBtn.setAttribute(
-      'aria-label',
-      jumpMember.jump === 'terminal' ? `定位 ${slice.label} 终端` : `打开 ${slice.label} 工作区`
-    )
-    jumpBtn.title = jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区'
-    if (jumpMember.jump === 'terminal') {
-      jumpBtn.append(element('span', '>_', 'mono'))
-    } else {
-      jumpBtn.append(iconSvg('M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z', 13))
-    }
-    jumpBtn.addEventListener('click', async (event) => {
-      event?.stopPropagation()
-      jumpBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
-        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        ctx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        jumpBtn.disabled = false
-      }
-    })
-    right.append(jumpBtn)
-  }
-
-  const expandBtn = element('button', undefined, 'progress-row-expand-btn')
-  expandBtn.type = 'button'
-  expandBtn.dataset.action = 'expand-active-slice'
-  expandBtn.setAttribute('aria-expanded', 'false')
-  expandBtn.setAttribute('aria-label', `展开 ${slice.label} 详情`)
-  expandBtn.title = '展开详情'
-  const chevron = element('span', undefined, 'chevron')
-  chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 13))
-  expandBtn.append(chevron)
-  expandBtn.addEventListener('click', (event) => {
-    event?.stopPropagation()
-    onExpand()
-  })
-  right.append(expandBtn)
-
-  row.append(mainBtn, right)
-  return row
+function renderMainIndicator(ctx: SwarmViewContext): HTMLElement {
+  const attachedMains = attachedMainMembers(ctx.snapshot)
+  const mainAttached = attachedMains.length > 0
+  const botManaged = ctx.snapshot.slices.some((slice) => !slice.main && slice.botManaged) ||
+    visibleSlices(ctx.snapshot).some((slice) => slice.botManaged)
+  const online = mainAttached || botManaged
+  const mainEl = element('span', undefined, `progress-main-indicator${online ? ' is-online' : ''}`)
+  mainEl.dataset.mainAttached = String(mainAttached)
+  const mainDot = element('span', undefined, `main-status-dot${online ? ' is-online' : ' is-unattached'}`)
+  mainDot.setAttribute('aria-hidden', 'true')
+  mainEl.append(mainDot, element('span', mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读', 'progress-main-label'))
+  mainEl.title = mainAttached
+    ? `main 主控在线 · ${formatEngineModel(attachedMains[0]!)}`
+    : botManaged ? '由 Orca Bot 托管协调，main 保持只读' : 'main 只读协调'
+  return mainEl
 }
 
 function renderExternalAlertButton(ctx: SwarmViewContext, onRerender: () => void): HTMLButtonElement | null {
@@ -1341,23 +1035,48 @@ function renderExternalAlertButton(ctx: SwarmViewContext, onRerender: () => void
   return extBtn
 }
 
+function renderSingleContextBar(
+  ctx: SwarmViewContext,
+  entry: DeliveryEntry,
+  onRerender: () => void
+): HTMLElement {
+  const bar = element('div', undefined, 'progress-summary-bar is-single')
+  const summaryText = entry.ended
+    ? '历史运行 · 已结束'
+    : entry.lane === 'pending'
+      ? '等你决定 · 1 项'
+      : entry.lane === 'passed'
+        ? '本次运行 · 已交卷 1'
+        : '本次运行 · 进行中 1'
+  bar.append(element('span', summaryText, 'progress-single-context muted'))
+  const indicators = element('div', undefined, 'progress-baseline-indicators')
+  indicators.append(renderMainIndicator(ctx))
+  const extBtn = renderExternalAlertButton(ctx, onRerender)
+  if (extBtn) indicators.append(extBtn)
+  bar.append(indicators)
+  return bar
+}
+
 function renderProgressSummaryBar(
   ctx: SwarmViewContext,
-  ledger: ProgressLedger,
+  allEntries: readonly DeliveryEntry[],
   onRerender: () => void
 ): HTMLElement {
   const bar = element('div', undefined, 'progress-summary-bar')
-  const pendingTone = ledger.pending.some((item) => item.tone === 'danger')
+  const pending = allEntries.filter((e) => e.lane === 'pending')
+  const active = allEntries.filter((e) => e.lane === 'active')
+  const passed = allEntries.filter((e) => e.lane === 'passed')
+  const pendingTone = pending.some((item) => item.tone === 'danger')
     ? 'danger'
-    : ledger.pending.length > 0
+    : pending.length > 0
       ? 'warn'
       : 'neutral'
-  const hasLiveActive = ledger.active.some((item) => item.tone === 'active')
+  const hasLiveActive = active.some((item) => item.tone === 'active')
   const filters = [
-    { key: 'all' as const, label: '全部', count: ledger.totalCount, tone: 'neutral' as const },
-    { key: 'pending' as const, label: '待处理', count: ledger.pending.length, tone: pendingTone },
-    { key: 'active' as const, label: '进行中', count: ledger.active.length, tone: hasLiveActive ? 'active' as const : 'neutral' as const },
-    { key: 'passed' as const, label: '已交卷', count: ledger.passed.length, tone: 'neutral' as const }
+    { key: 'all' as const, label: '全部', count: allEntries.length, tone: 'neutral' as const },
+    { key: 'pending' as const, label: '待处理', count: pending.length, tone: pendingTone },
+    { key: 'active' as const, label: '进行中', count: active.length, tone: hasLiveActive ? 'active' as const : 'neutral' as const },
+    { key: 'passed' as const, label: '已交卷', count: passed.length, tone: 'neutral' as const }
   ]
 
   const filterGroup = element('div', undefined, 'progress-filter-group')
@@ -1386,20 +1105,7 @@ function renderProgressSummaryBar(
   }
 
   const indicators = element('div', undefined, 'progress-baseline-indicators')
-  const attachedMains = attachedMainMembers(ctx.snapshot)
-  const mainAttached = attachedMains.length > 0
-  const botManaged = ctx.snapshot.slices.some((slice) => !slice.main && slice.botManaged) ||
-    visibleSlices(ctx.snapshot).some((slice) => slice.botManaged)
-  const online = mainAttached || botManaged
-  const mainEl = element('span', undefined, `progress-main-indicator${online ? ' is-online' : ''}`)
-  mainEl.dataset.mainAttached = String(mainAttached)
-  const mainDot = element('span', undefined, `main-status-dot${online ? ' is-online' : ' is-unattached'}`)
-  mainDot.setAttribute('aria-hidden', 'true')
-  mainEl.append(mainDot, element('span', mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读', 'progress-main-label'))
-  mainEl.title = mainAttached
-    ? `main 主控在线 · ${formatEngineModel(attachedMains[0]!)}`
-    : botManaged ? '由 Orca Bot 托管协调，main 保持只读' : 'main 只读协调'
-  indicators.append(mainEl)
+  indicators.append(renderMainIndicator(ctx))
 
   const extBtn = renderExternalAlertButton(ctx, onRerender)
   if (extBtn) indicators.append(extBtn)
@@ -1440,86 +1146,157 @@ function renderExternalAlertsPanel(ctx: SwarmViewContext, onRerender: () => void
   return panel
 }
 
-function focusSliceTarget(host: HTMLElement, sliceKey: string, selector: string) {
-  if (typeof host.querySelectorAll !== 'function') return
-  for (const el of Array.from(host.querySelectorAll<HTMLElement>('[data-slice-key]'))) {
-    if (el.dataset.sliceKey !== sliceKey) continue
-    const target = selector ? el.querySelector<HTMLElement>(selector) : el
-    if (target && typeof target.focus === 'function') {
-      target.focus()
-      return
-    }
-  }
-}
-
-function renderCalmPassedRow(
+function renderDeliveryQueueRow(
   ctx: SwarmViewContext,
-  item: ProgressItem,
-  selectedKey: string | null,
-  onExpand: () => void
+  entry: DeliveryEntry,
+  latestGroup: DispatchGroup | null,
+  roster: readonly RosterMember[],
+  isSelected: boolean,
+  onSelect: () => void
 ): HTMLElement {
-  const { slice, verifiedPass } = item
-  const isSelected = selectedKey === slice.key
-  const row = element('div', undefined, `progress-row-passed is-${verifiedPass ? 'pass' : 'neutral'}${isSelected ? ' is-selected' : ''}`)
-  row.dataset.sliceKey = slice.key
-  row.dataset.progressTier = item.tier
+  const { slice, progress } = entry
+  const tierClass = entry.lane === 'pending'
+    ? 'progress-row-pending'
+    : entry.lane === 'active'
+      ? 'progress-row-active'
+      : 'progress-row-passed'
+  const { palette: stagePalette, label: stageLabel } = deliveryStage(ctx.snapshot, entry)
+  const glyphPalette: BadgePalette = progress?.verifiedPass && (entry.lane === 'passed' || entry.lane === 'archived')
+    ? 'pass'
+    : progress?.reportedOnly
+      ? 'submitted'
+      : stagePalette
+  const toneClass = entry.lane === 'passed' || entry.lane === 'archived'
+    ? (progress?.verifiedPass ? 'pass' : 'neutral')
+    : stagePalette
 
-  const leftBtn = element('button', undefined, 'progress-row-passed-main')
-  leftBtn.type = 'button'
-  leftBtn.dataset.action = 'select-progress-slice'
-  const isGoverned = slice.tier !== null || slice.verify !== 'unknown'
-  const glyphPalette = verifiedPass ? 'pass' : item.hasReportedEvidence ? 'submitted' : 'neutral'
+  const row = element(
+    'div',
+    undefined,
+    `delivery-queue-row ${tierClass} is-${toneClass}${isSelected ? ' is-selected' : ''}`
+  )
+  if (slice) row.dataset.sliceKey = slice.key
+  if (entry.task) row.dataset.taskId = entry.task.id
+  if (entry.unmapped) row.dataset.postId = entry.unmapped.post.id
+  row.dataset.focusEntryId = entry.id
+  row.dataset.progressTier = entry.lane
+  row.dataset.tone = entry.tone
+
+  const mainBtn = element('button', undefined, 'delivery-queue-main')
+  mainBtn.type = 'button'
+  mainBtn.dataset.action = 'select-progress-slice'
+  mainBtn.setAttribute('aria-pressed', String(isSelected))
+
+  const head = element('span', undefined, 'delivery-queue-head')
+  const lead = element('span', undefined, 'delivery-queue-lead')
   const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
-  const name = element('strong', slice.label, 'progress-row-label')
-  const statusText = slice.explore ? `· ${formatSliceStageSummary(slice)}` : verifiedPass
-    ? `· 已验审 ${slice.head ?? ''}`.trim()
-    : hasBlockingDeliveryGap(slice) ? '· 有交付缺口'
-    : item.hasReportedEvidence
-      ? (isGoverned ? '· 已交卷（待验审）' : '· 已交卷')
-      : item.tier === 'archived'
-        ? `· 已归档${slice.head ? ` ${slice.head}` : ''}`
-        : `· ${formatSliceStageSummary(slice)}`
-  const statusEl = element('span', statusText, verifiedPass ? 'progress-row-status is-pass mono' : 'progress-row-status muted')
-  leftBtn.append(glyph, name, statusEl)
-  leftBtn.addEventListener('click', () => {
-    if (ctx.isDrawerViewport()) onExpand()
-    else ctx.selectProgressSlice(slice.key)
-  })
+  lead.append(glyph)
+
+  if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) {
+    lead.append(element('strong', entry.title, 'delivery-queue-title'))
+  } else {
+    lead.append(element('strong', entry.title, 'progress-row-label'))
+  }
+  head.append(lead)
+
+  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.lane === 'pending'
+    ? {
+        label: slice && isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : stageLabel,
+        palette: stagePalette,
+        tone: entry.tone
+      }
+    : entry.lane === 'passed' && slice && progress
+      ? slice.ci?.merged
+        ? { label: 'PR 已合并', palette: 'pass', tone: 'pass' }
+        : progress.verifiedPass
+          ? { label: '已验审', palette: 'pass', tone: 'pass' }
+          : hasBlockingDeliveryGap(slice)
+            ? { label: '有交付缺口', palette: 'warn', tone: 'warn' }
+            : progress.hasReportedEvidence
+              ? { label: (slice.tier !== null || slice.verify !== 'unknown') ? '已交卷（待验审）' : '已交卷', palette: 'submitted', tone: 'neutral' }
+              : null
+      : null
+  if (badgeSpec) {
+    head.append(renderStatusBadge(badgeSpec))
+  }
+
+  const metaParts: string[] = []
+  if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
+  if (entry.lane === 'pending') {
+    const pr = slice ? formatSlicePr(slice) : null
+    if (pr) metaParts.push(pr)
+    const hint = entry.task?.detail?.gateQuestion ||
+      (entry.intervention ? clipPathLine(entry.intervention.detail, 64) : null) ||
+      (slice?.blockingFindings[0] ? clipPathLine(slice.blockingFindings[0], 64) : null) ||
+      (slice ? formatPendingAuditHint(slice) : null)
+    if (hint) metaParts.push(hint)
+  } else if (entry.lane === 'active' && progress && slice) {
+    const stageText = formatActiveStageWithMeta(progress, latestGroup, ctx.snapshot)
+    const prLabel = formatSlicePr(slice)
+    const microEvent = formatActiveMicroEvent(progress)
+    const taskTitle = resolveActiveTaskTitle(progress, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+    if (taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
+    if (stageText) metaParts.push(stageText)
+    if (prLabel) metaParts.push(prLabel)
+    if (microEvent) metaParts.push(microEvent)
+  } else if (slice && progress) {
+    if (entry.lane === 'passed') {
+      if (slice.head) metaParts.push(slice.head)
+      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice))
+    } else {
+      const statusText = slice.explore
+        ? formatSliceStageSummary(slice)
+        : `已归档${slice.head ? ` ${slice.head}` : ''}`
+      if (statusText) metaParts.push(statusText)
+    }
+    const prLabel = formatSlicePr(slice)
+    if (prLabel) metaParts.push(prLabel)
+  } else if (entry.task) {
+    metaParts.push(resolveEffectiveTaskState(entry.task, ctx.snapshot.tasks, roster, ctx.snapshot.slices).label)
+  }
+  const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
+  if (timeText) metaParts.push(timeText)
+
+  const metaLine = element('span', metaParts.join(' · '), 'delivery-queue-meta muted')
+  mainBtn.append(head)
+  if (metaParts.length > 0) mainBtn.append(metaLine)
+  mainBtn.addEventListener('click', onSelect)
 
   const right = element('div', undefined, 'progress-row-right')
-  const time = formatProgressTime(item.latestAt, item.waitingSince)
-  if (time) right.append(element('span', time, 'progress-time muted'))
-  const prLabel = formatSlicePr(slice)
-  if (prLabel) {
-    right.append(element('span', prLabel, 'pr-tag mono'))
-  }
-  const showCiReady = slice.ci?.status === 'ready' || (!slice.ci && item.hasCiReady)
-  if (showCiReady) {
-    const ciPalette = verifiedPass ? 'pass' : 'warn'
-    const ciBadge = renderStatusBadge({ label: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审', palette: ciPalette })
-    right.append(ciBadge)
-  } else if (!prLabel && item.hasPr) {
-    const prBadge = renderStatusBadge({ label: 'PR', palette: 'neutral' })
-    right.append(prBadge)
+  if (progress?.activeJumpMember?.jump && !entry.ended) {
+    const jumpMember = progress.activeJumpMember
+    const revision = ctx.snapshot.revision
+    const jumpBtn = element('button', undefined, 'progress-row-jump-btn')
+    jumpBtn.type = 'button'
+    jumpBtn.dataset.action = 'progress-row-jump'
+    jumpBtn.setAttribute(
+      'aria-label',
+      jumpMember.jump === 'terminal' ? `定位 ${entry.worktreeLabel ?? entry.title} 终端` : `打开 ${entry.worktreeLabel ?? entry.title} 工作区`
+    )
+    jumpBtn.title = jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区'
+    if (jumpMember.jump === 'terminal') {
+      jumpBtn.append(element('span', '>_', 'mono'))
+    } else {
+      jumpBtn.append(iconSvg('M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z', 13))
+    }
+    jumpBtn.addEventListener('click', async (event) => {
+      event?.stopPropagation()
+      jumpBtn.disabled = true
+      try {
+        const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
+        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+      } catch {
+        ctx.setStatus('定位失败。终端或工作区不可用。')
+      } finally {
+        jumpBtn.disabled = false
+      }
+    })
+    right.append(jumpBtn)
   }
 
-  const expandBtn = element('button', undefined, 'progress-row-expand-btn')
-  expandBtn.type = 'button'
-  expandBtn.dataset.action = 'expand-passed-slice'
-  expandBtn.setAttribute('aria-expanded', 'false')
-  expandBtn.setAttribute('aria-label', `展开 ${slice.label} 详情`)
-  expandBtn.title = '展开详情'
-  const chevron = element('span', undefined, 'chevron')
-  chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 13))
-  expandBtn.append(chevron)
-  expandBtn.addEventListener('click', (event) => {
-    event?.stopPropagation()
-    onExpand()
-  })
-  right.append(expandBtn)
-
-  row.append(leftBtn, right)
+  row.append(mainBtn)
+  if (right.childNodes.length > 0) row.append(right)
   return row
 }
 
@@ -1551,14 +1328,46 @@ function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLEl
   return card
 }
 
-function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
+function focusQueueItem(host: HTMLElement, entryId: string) {
+  if (typeof host.querySelectorAll !== 'function') return
+  for (const el of Array.from(host.querySelectorAll<HTMLElement>('[data-focus-entry-id]'))) {
+    if (el.dataset.focusEntryId !== entryId) continue
+    const btn = el.querySelector<HTMLElement>('[data-action="select-progress-slice"], [data-action="expand-task-detail"]')
+    if (btn && typeof btn.focus === 'function') {
+      btn.focus()
+      return
+    }
+  }
+}
+
+export function targetWorktree(ctx: SwarmViewContext, key: string) {
+  if (ctx.ui.tab !== 'progress') {
+    ctx.inspectorSliceKey = key
+    return
+  }
+  const entries = ctx.progressMount?.entries ?? buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all
+  const entry = entries.find((item) => item.slice?.key === key)
+  if (!entry) return
+  if (ctx.progressFilter !== entry.lane) ctx.progressFilter = 'all'
+  if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
+  ctx.taskSelection = { scope: progressScope(ctx.snapshot, ctx.progressFilter), choice: 'manual', target: entry.id }
+}
+
+function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
+  const host = mount.listHost
   host.replaceChildren()
   const ledger = buildProgressLedger(ctx.snapshot)
-  const rerender = () => renderProgressList(ctx, host)
-  const detail = renderTaskDetail(ctx, ledger, rerender)
+  const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
+  const filteredDelivery = filterDeliveryEntries(allDelivery, ctx.progressFilter)
+  const rerender = () => ctx.renderActiveTab()
+  const scope = progressScope(ctx.snapshot, ctx.progressFilter)
+  const selectable = ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
+  const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
+  ctx.taskSelection = selection
+  mount.entries = allDelivery.all
+  mount.active = focusEntry ?? collapsedTarget
 
-  if (ledger.totalCount === 0) {
-    if (detail) host.append(detail)
+  if (allDelivery.all.length === 0) {
     const extBtn = renderExternalAlertButton(ctx, rerender)
     if (extBtn) {
       const extBar = element('div', undefined, 'progress-empty-external-bar')
@@ -1580,115 +1389,114 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     return
   }
 
-  const selectedKey = activeSelectedSliceKey(ctx)
-  const dispatchGroups = buildDispatchGroups(ctx.snapshot)
-  const roster = normalizedRoster(ctx.snapshot)
-
-  const renderCollapsibleItem = (
-    expanded: Set<string>,
-    item: ProgressItem,
-    expandAction: 'expand-active-slice' | 'expand-passed-slice',
-    renderCollapsed: (onExpand: () => void) => HTMLElement
-  ): HTMLElement => {
-    const key = item.slice.key
-    if (expanded.has(key)) {
-      return renderExpandedCard(ctx, item, () => {
-        expanded.delete(key)
-        rerender()
-        focusSliceTarget(host, key, `[data-action="${expandAction}"]`)
-      }, rerender, selectedKey)
-    }
-    return renderCollapsed(() => {
-      expanded.add(key)
-      rerender()
-      focusSliceTarget(host, key, '[data-action="collapse-progress-card"]')
-    })
-  }
-
-  host.append(renderProgressSummaryBar(ctx, ledger, rerender))
-  if (detail) host.append(detail)
+  const isSingleOverall = allDelivery.all.length === 1 && ctx.progressFilter === 'all'
+  host.append(
+    isSingleOverall
+      ? renderSingleContextBar(ctx, allDelivery.all[0]!, rerender)
+      : renderProgressSummaryBar(ctx, allDelivery.all, rerender)
+  )
   const extPanel = renderExternalAlertsPanel(ctx, rerender)
   if (extPanel) host.append(extPanel)
 
-  const filter = ctx.progressFilter
-  const showPending = filter === 'all' || filter === 'pending'
-  const showActive = filter === 'all' || filter === 'active'
-  const showPassed = filter === 'all' || filter === 'passed'
-  const showArchived = filter === 'all'
-
-  if (showPending && ledger.pending.length > 0) {
-    const section = element('section', undefined, 'progress-tier progress-tier-pending')
-    section.dataset.tier = 'pending'
-    const head = element('div', undefined, 'progress-tier-head')
-    head.append(element('h2', '待处理', 'progress-tier-title'))
-    const stack = element('div', undefined, 'progress-card-stack')
-    for (const item of ledger.pending) {
-      stack.append(item.slice ? renderExpandedCard(ctx, item, null, rerender, selectedKey) : renderUnmappedPendingCard(ctx, item))
-    }
-    section.append(head, stack)
-    host.append(section)
+  if (filteredDelivery.primary.length === 0 && filteredDelivery.archived.length === 0) {
+    const emptyLabels = { pending: '待处理', active: '进行中', passed: '已交卷' } as const
+    const emptyBox = element('div', undefined, 'progress-filter-empty muted')
+    emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[ctx.progressFilter as keyof typeof emptyLabels] ?? ''}项。`))
+    const resetBtn = element('button', '查看全部', 'link-btn')
+    resetBtn.type = 'button'
+    resetBtn.dataset.action = 'reset-progress-filter'
+    resetBtn.addEventListener('click', () => {
+      ctx.progressFilter = 'all'
+      rerender()
+    })
+    emptyBox.append(resetBtn)
+    host.append(emptyBox)
+    return
   }
 
-  if (showActive && ledger.active.length > 0) {
-    const section = element('section', undefined, 'progress-tier progress-tier-active')
-    section.dataset.tier = 'active'
-    const head = element('div', undefined, 'progress-tier-head')
-    head.append(element('h2', '进行中', 'progress-tier-title'))
-    const stack = element('div', undefined, 'progress-card-stack progress-active-stack')
-    for (const item of ledger.active) {
-      const latestGroup = resolveSliceLatestGroup(item.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-      stack.append(renderCollapsibleItem(
-        ctx.expandedActiveSlices,
-        item,
-        'expand-active-slice',
-        (onExpand) => renderCompactActiveRow(ctx, item, latestGroup, roster, selectedKey, onExpand)
-      ))
+  const dispatchGroups = buildDispatchGroups(ctx.snapshot)
+  const roster = normalizedRoster(ctx.snapshot)
+  const isParallel = filteredDelivery.primary.length > 1 || (ctx.archivedProgressExpanded && filteredDelivery.archived.length > 0)
+
+  const selectEntry = (entry: DeliveryEntry) => {
+    ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
+    if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
+      ctx.inspectorMode = 'default'
+      ctx.inspectorPinned = false
     }
-    section.append(head, stack)
-    host.append(section)
+    rerender()
+    focusQueueItem(host, entry.id)
   }
 
-  if (showPassed && ledger.passed.length > 0) {
-    const section = element('section', undefined, 'progress-tier progress-tier-passed')
-    section.dataset.tier = 'passed'
-    const head = element('div', undefined, 'progress-tier-head')
-    head.append(element('h2', '已通过 / 已交卷', 'progress-tier-title'))
-    const stack = element('div', undefined, 'progress-card-stack')
-    for (const item of ledger.passed) {
-      stack.append(renderCollapsibleItem(
-        ctx.expandedPassedSlices,
-        item,
-        'expand-passed-slice',
-        (onExpand) => renderCalmPassedRow(ctx, item, selectedKey, onExpand)
-      ))
+  if (isParallel) {
+    const queueWrap = element('div', undefined, 'delivery-queue')
+    queueWrap.setAttribute('aria-label', '并行任务列表')
+    const pendingItems = filteredDelivery.primary.filter((e) => e.lane === 'pending')
+    const activeItems = filteredDelivery.primary.filter((e) => e.lane === 'active')
+    const passedItems = filteredDelivery.primary.filter((e) => e.lane === 'passed')
+    const archivedPrimaryItems = filteredDelivery.primary.filter((e) => e.lane === 'archived')
+
+    const appendTier = (tier: ProgressTier, title: string, items: readonly DeliveryEntry[]) => {
+      if (!items.length) return
+      const section = element('section', undefined, `progress-tier progress-tier-${tier}`)
+      section.dataset.tier = tier
+      const head = element('div', undefined, 'progress-tier-head')
+      head.append(element('h2', title, 'progress-tier-title'))
+      const stack = element('div', undefined, 'progress-card-stack delivery-queue-stack')
+      for (const entry of items) {
+        const latestGroup = entry.slice
+          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+          : null
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
+      }
+      section.append(head, stack)
+      queueWrap.append(section)
     }
-    section.append(head, stack)
-    host.append(section)
+
+    appendTier('pending', '待处理', pendingItems)
+    appendTier('active', '进行中', activeItems)
+    appendTier('passed', '已通过 / 已交卷', passedItems)
+    appendTier('archived', '已归档 / 历史', archivedPrimaryItems)
+    host.append(queueWrap)
   }
 
-  if (filter !== 'all') {
-    const emptyCount = filter === 'pending'
-      ? ledger.pending.length
-      : filter === 'active'
-        ? ledger.active.length
-        : ledger.passed.length
-    if (emptyCount === 0) {
-      const emptyLabels = { pending: '待处理', active: '进行中', passed: '已交卷' } as const
-      const emptyBox = element('div', undefined, 'progress-filter-empty muted')
-      emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[filter]}项。`))
-      const resetBtn = element('button', '查看全部', 'link-btn')
-      resetBtn.type = 'button'
-      resetBtn.dataset.action = 'reset-progress-filter'
-      resetBtn.addEventListener('click', () => {
-        ctx.progressFilter = 'all'
-        rerender()
-      })
-      emptyBox.append(resetBtn)
-      host.append(emptyBox)
-    }
+  if (focusEntry) {
+    const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
+    focusSection.dataset.tier = focusEntry.lane
+    focusSection.append(renderFocusDeliveryCard(ctx, focusEntry, {
+      isMultiItem: isParallel,
+      isSelected: false,
+      formatTime: formatProgressTime,
+      renderProofBar,
+      renderCausalChain,
+      interventionActionLabel,
+      openIntervention: openInterventionInBoard,
+      onCollapse: isParallel
+        ? () => {
+            ctx.taskSelection = { scope, choice: 'closed', target: focusEntry.id }
+            rerender()
+            focusQueueItem(host, focusEntry.id)
+          }
+        : undefined,
+      onRerender: rerender
+    }))
+    host.append(focusSection)
+  } else if (collapsedTarget) {
+    const bar = element('div', undefined, 'surface-card focus-collapsed-bar')
+    bar.dataset.focusEntryId = collapsedTarget.id
+    bar.append(element('span', `已收起任务详情 · ${collapsedTarget.title}`, 'focus-collapsed-text muted'))
+    const expandBtn = element('button', '展开详情', 'link-btn')
+    expandBtn.type = 'button'
+    expandBtn.dataset.action = 'expand-task-detail'
+    expandBtn.addEventListener('click', () => {
+      ctx.taskSelection = { scope, choice: 'manual', target: collapsedTarget.id }
+      rerender()
+    })
+    bar.append(expandBtn)
+    host.append(bar)
   }
 
-  if (showArchived && ledger.archived.length > 0) {
+  if (ctx.progressFilter === 'all' && filteredDelivery.archived.length > 0) {
     const section = element('section', undefined, 'progress-tier progress-tier-archived')
     section.dataset.tier = 'archived'
     const toggle = element('button', undefined, 'retired-toggle progress-archived-toggle')
@@ -1696,7 +1504,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     toggle.dataset.action = 'toggle-archived-progress'
     toggle.setAttribute('aria-expanded', String(ctx.archivedProgressExpanded))
     const label = element('span', undefined, 'retired-label')
-    label.append(element('span', '已归档 / 历史'), element('span', String(ledger.archived.length), 'muted'))
+    label.append(element('span', '已归档 / 历史'), element('span', String(filteredDelivery.archived.length), 'muted'))
     const chevron = element('span', undefined, `chevron${ctx.archivedProgressExpanded ? ' is-open' : ''}`)
     chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 14))
     toggle.append(label, chevron)
@@ -1708,13 +1516,11 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
 
     if (ctx.archivedProgressExpanded) {
       const stack = element('div', undefined, 'progress-card-stack progress-archived-list')
-      for (const item of ledger.archived) {
-        stack.append(renderCollapsibleItem(
-          ctx.expandedPassedSlices,
-          item,
-          'expand-passed-slice',
-          (onExpand) => renderCalmPassedRow(ctx, item, selectedKey, onExpand)
-        ))
+      for (const entry of filteredDelivery.archived) {
+        const latestGroup = entry.slice
+          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+          : null
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
       }
       section.append(stack)
     }
@@ -1722,20 +1528,13 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   }
 }
 
-export function createProgressMount(ctx: SwarmViewContext): ProgressMount {
-  const root = element('div', undefined, 'progress-view')
-  const listHost = element('div', undefined, 'progress-ledger')
-  root.append(listHost)
-  renderProgressList(ctx, listHost)
-  return { root, listHost }
-}
-
 export function renderProgress(ctx: SwarmViewContext) {
-  if (ctx.progressMount && ctx.contentEl.contains(ctx.progressMount.root)) {
-    renderProgressList(ctx, ctx.progressMount.listHost)
-    return
+  if (!ctx.progressMount || !ctx.contentEl.contains(ctx.progressMount.root)) {
+    const root = element('div', undefined, 'progress-view')
+    const listHost = element('div', undefined, 'progress-ledger')
+    root.append(listHost)
+    ctx.progressMount = { root, listHost, entries: [], active: undefined }
+    ctx.contentEl.replaceChildren(root)
   }
-  ctx.contentEl.replaceChildren()
-  ctx.progressMount = createProgressMount(ctx)
-  ctx.contentEl.append(ctx.progressMount.root)
+  renderProgressList(ctx, ctx.progressMount)
 }

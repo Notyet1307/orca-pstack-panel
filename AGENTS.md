@@ -13,3 +13,9 @@
 运行 `orca-kit review start` 后立即结束本轮，禁止提前发 `worker_done`。终审回报唤醒后运行 `orca-kit review verify`，按 Worker 剧本执行 `orca-kit pr-check` 并用 `orca-kit watch-pr` 交棒。
 
 用 `/pstack-correct`，禁止 `git reset --hard`。PR 正文去除宿主路径、凭据和内部会话标识。
+
+| 交付视图约束 | 回归入口 |
+| --- | --- |
+| 本次分工按派工与角色归属，历史记录不兜底 | `src/ui.test.ts` · Delivery assignments |
+| 任务和检查栏共用选中项，包括无证据和已归档的任务 | `drive-routes.mjs` · evidence-targets、guidance |
+| 窄屏抽屉隔离背景焦点，全宽不锁左栏 | `drive-routes.mjs` · drawer-focus |
