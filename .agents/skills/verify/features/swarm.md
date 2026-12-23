@@ -18,6 +18,8 @@ The model evidence journey opens Members & Worktrees at 240 px and 1440 px. It c
 
 The task detail and routing journey (`drive-routes.mjs`) exercises the `340 × 1380` single-task sidebar (verifying → review transition, Gate 2 waiting-on-human tradeoffs/unverified items, ended outcome distinctions across merged/passed/reported/archived, idle/partial degraded states, long Chinese titles and long model IDs across `240–1440 px`), parallel queue selection and collapse persistence across refreshes, 1:1 left-right lockstep sync on `1440 px` canvas, CI-blocked cause and handoff links, unlock dialog coexistence, and `模型路由` across all three tabs (narrow drawer vs wide temporary inspector, `Esc` focus return, background-refresh dropdown focus retention, zero-call `假设恢复 Pi Gemini` diff preview, late stale reply rejection, and project-switch cleanup).
 
+Check `routes-and-progress-qa.json` for `retry-without-owner` (no previous model or check), `evidence-targets` (unbound task, explicit worktree selection, archive collapse, refresh, filters and tab/route return), `guidance` (merged and awaiting a decision), and `drawer-focus` (both Tab directions, live refresh, background focus refusal and wide/narrow transitions). The unlock journey checks that the native confirmation gets the first Escape.
+
 ## Gotchas
 
 The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.
