@@ -6083,3 +6083,69 @@ test('Delivery Progress C: persistent routes controller preserves select node ac
   await flush()
   assert.equal(ctrl.isOpen(), false, 'late reply from previous project must never reopen routes')
 }))
+
+test('Delivery Progress C: stale, invalid, or unanchored per-check receipts never render green 已通过, while valid same-tree reuse does', () => withStubDocument(() => {
+  const now = Date.UTC(2026, 11, 23, 14, 25, 0)
+  const mainSlice = mkSlice({
+    key: 's-main', label: 'main', main: true, head: 'ea9317a0', tier: null, stage: null,
+    verify: 'unknown', crossReview: 'unknown', runScope: 'project'
+  })
+
+  const renderChecksFor = (slice: Slice) => {
+    const ctx = makeStubCtx(redlineSnapshot({ at: now, slices: [mainSlice, slice] }))
+    renderProgress(ctx)
+    const nodes = redlineNodes(ctx.contentEl)
+    const focus = nodes.find((n) => redlineHasClass(n, 'focus-task-card'))!
+    const chips = nodes.filter((n) => redlineHasClass(n, 'focus-check-item'))
+    return { focus, chips }
+  }
+
+  // 1. Old HEAD PASS check (exact cross-review repro)
+  const staleHead = renderChecksFor(mkSlice({
+    key: 's-old-head', label: 'wt-stale', tier: 'L2', stage: 2, head: 'bbbb2222', runScope: 'current',
+    verify: 'stale', crossReview: 'unknown',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'aaaa1111' }]
+  }))
+  assert.doesNotMatch(staleHead.focus.textContent, /doctor 已通过/, 'old HEAD check must never display green 已通过')
+  assert.match(staleHead.focus.textContent, /doctor 旧 HEAD aaaa1111/)
+  assert.ok(staleHead.chips.every((c) => !redlineHasClass(c, 'is-pass')), 'stale check chip must not use green pass tone')
+
+  // 2. Same-HEAD baseline-stale receipt
+  const staleBaseline = renderChecksFor(mkSlice({
+    key: 's-base-stale', label: 'wt-base-stale', tier: 'L2', stage: 2, head: 'bbbb2222', runScope: 'current',
+    verify: 'stale', baselineStatus: 'baseline_stale', crossReview: 'unknown',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'bbbb2222' }]
+  }))
+  assert.doesNotMatch(staleBaseline.focus.textContent, /doctor 已通过/)
+  assert.match(staleBaseline.focus.textContent, /doctor 已过期/)
+  assert.ok(staleBaseline.chips.every((c) => redlineHasClass(c, 'is-warn')))
+
+  // 3. Invalid / dirty-tree receipt
+  const invalidReceipt = renderChecksFor(mkSlice({
+    key: 's-invalid', label: 'wt-invalid', tier: 'L2', stage: 2, head: 'bbbb2222', runScope: 'current',
+    verify: 'invalid', crossReview: 'unknown',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'bbbb2222' }]
+  }))
+  assert.doesNotMatch(invalidReceipt.focus.textContent, /doctor 已通过/)
+  assert.match(invalidReceipt.focus.textContent, /doctor 回执无效/)
+  assert.ok(invalidReceipt.chips.every((c) => redlineHasClass(c, 'is-warn')))
+
+  // 4. Missing check.head when slice.head is known
+  const missingHead = renderChecksFor(mkSlice({
+    key: 's-no-head', label: 'wt-no-head', tier: 'L2', stage: 2, head: 'bbbb2222', runScope: 'current',
+    verify: 'pending', crossReview: 'unknown',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: null }]
+  }))
+  assert.doesNotMatch(missingHead.focus.textContent, /doctor 已通过/)
+  assert.match(missingHead.focus.textContent, /doctor HEAD 未确认/)
+  assert.ok(missingHead.chips.every((c) => redlineHasClass(c, 'is-warn')))
+
+  // 5. Valid same-tree reuse keeps green pass while naming the reuse anchor
+  const reused = renderChecksFor(mkSlice({
+    key: 's-reused', label: 'wt-reused', tier: 'L2', stage: 3, head: 'bbbb2222', runScope: 'current',
+    verify: 'pass', verifyReusedFrom: 'aaaa1111', crossReview: 'pass',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'aaaa1111' }]
+  }))
+  assert.match(reused.focus.textContent, /doctor 已通过（复用 aaaa1111）/)
+  assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
+}))

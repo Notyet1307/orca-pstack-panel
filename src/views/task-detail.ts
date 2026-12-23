@@ -597,18 +597,61 @@ export function buildKeyChecks(slice: Slice, entry: DeliveryEntry): CheckSummary
   if (slice.explore) return []
   const items: CheckSummaryItem[] = []
   const seenCheckNames = new Set<string>()
+  const staleGapNames = new Set<string>()
+
+  for (const gap of slice.deliveryGaps) {
+    const staleMatch = /^过期检查\s*·\s*(.+)$/.exec(gap.trim())
+    if (staleMatch) staleGapNames.add(staleMatch[1].trim().toLowerCase())
+  }
+
+  const baselineStale = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
 
   if (slice.verifyChecks.length > 0) {
     for (const check of slice.verifyChecks) {
       const name = check.name?.trim() || '本地验证'
-      seenCheckNames.add(name.toLowerCase())
+      const normalized = name.toLowerCase()
+      seenCheckNames.add(normalized)
+      const reusedMatch = Boolean(check.head && slice.verifyReusedFrom && check.head === slice.verifyReusedFrom)
+      const headMismatch = Boolean(slice.head && check.head && check.head !== slice.head && !reusedMatch)
+      const missingHead = Boolean(slice.head && !check.head)
+      const isStale = headMismatch || slice.verify === 'stale' || baselineStale || staleGapNames.has(normalized)
+      const isInvalid = slice.verify === 'invalid'
+
       if (check.status === 'PASS') {
-        items.push({ label: name, statusText: '已通过', tone: 'pass' })
+        if (headMismatch) {
+          items.push({ label: name, statusText: `旧 HEAD ${check.head}`, tone: 'warn' })
+        } else if (isInvalid) {
+          items.push({ label: name, statusText: '回执无效', tone: 'warn' })
+        } else if (isStale) {
+          items.push({ label: name, statusText: '已过期', tone: 'warn' })
+        } else if (missingHead) {
+          items.push({ label: name, statusText: 'HEAD 未确认', tone: 'warn' })
+        } else {
+          items.push({
+            label: name,
+            statusText: reusedMatch ? `已通过（复用 ${slice.verifyReusedFrom}）` : '已通过',
+            tone: 'pass'
+          })
+        }
       } else if (check.status === 'RUNNING') {
-        items.push({ label: name, statusText: '运行中', tone: 'running' })
+        if (headMismatch) {
+          items.push({ label: name, statusText: `旧 HEAD ${check.head}`, tone: 'warn' })
+        } else if (isInvalid) {
+          items.push({ label: name, statusText: '回执无效', tone: 'warn' })
+        } else if (isStale) {
+          items.push({ label: name, statusText: '已过期', tone: 'warn' })
+        } else {
+          items.push({ label: name, statusText: '运行中', tone: 'running' })
+        }
       } else {
         const code = check.exitCode !== null ? `（退出码 ${check.exitCode}）` : ''
-        items.push({ label: name, statusText: `失败${code}`, tone: 'fail' })
+        if (headMismatch) {
+          items.push({ label: name, statusText: `旧 HEAD 失败${code}`, tone: 'warn' })
+        } else if (isStale) {
+          items.push({ label: name, statusText: `已过期（失败${code}）`, tone: 'warn' })
+        } else {
+          items.push({ label: name, statusText: `失败${code}`, tone: 'fail' })
+        }
       }
     }
   } else if (slice.verify !== 'unknown' || slice.verifySummary) {
