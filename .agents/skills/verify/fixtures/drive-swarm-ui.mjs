@@ -2030,7 +2030,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   const history = await page.evaluate(() => {
     const rows = [...document.querySelectorAll('.retired-list .member-row')].filter((item) =>
       item.textContent.includes('运行回报 · codex / gpt-6.2-sol'))
-    rows[0]?.scrollIntoView({ block: 'center', inline: 'nearest' })
+    rows.at(-1)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     return rows.map((item) => ({ settings: item.querySelector('.member-model-setting')?.textContent,
       summary: item.querySelector('.member-summary')?.textContent }))
   })
@@ -2039,6 +2039,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   `${surface}: wrong historical owner: ${JSON.stringify(history)}`)
   await capture(`${surface}-terminal-history`, width, 850, scale)
   report.modelHistory.push({ surface, width, rerouted, history })
+  await page.evaluate(() => document.querySelector('#tab-board').scrollIntoView({ block: 'center' }))
   await page.click('#tab-board', { label: 'open retired run handoffs' })
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'show retired review events' })
   const events = await page.evaluate(() => document.querySelector('.board-feed')?.textContent ?? '')
