@@ -212,8 +212,16 @@ function boundBlockingExcerpt(
   return clipPathLine(slice.blockingFindings[0], 120)
 }
 
-function inboxBelongsToSlice(snapshot: Snapshot, slice: Slice, post: BoardPost, tasks: readonly SwarmTask[], memberKeys: ReadonlySet<string>) {
+function inboxBelongsToSlice(
+  snapshot: Snapshot,
+  slice: Slice,
+  post: BoardPost,
+  tasks: readonly SwarmTask[],
+  memberKeys: ReadonlySet<string>,
+  reviewDispatches?: ReadonlySet<string>
+) {
   if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
+  if (post.dispatchId !== null && reviewDispatches?.has(post.dispatchId)) return true
   if (post.taskId !== null) {
     const task = tasks.find((candidate) => candidate.id === post.taskId)
     if (task) return !postConflictsWithTaskAttempt(snapshot, post, task)
@@ -263,6 +271,9 @@ export function buildCausalChain(
   }
 
   const posts = newestBoard(snapshot)
+  const sliceReviewDispatches = new Set(
+    posts.flatMap((p) => p.kind === 'review' && p.sliceKey === slice.key && p.dispatchId ? [p.dispatchId] : [])
+  )
   const coveredReviews = new Set<string>()
   const reviewEventKey = (round: number, head: string | null, kind: string) => JSON.stringify([round, head, kind])
   const latestReviewPostId = posts.find((p) => p.kind === 'review' && p.sliceKey === slice.key)?.id ?? null
@@ -303,7 +314,7 @@ export function buildCausalChain(
       continue
     }
 
-    if (!inboxBelongsToSlice(snapshot, slice, post, sliceTasks, nonMainMemberKeys)) continue
+    if (!inboxBelongsToSlice(snapshot, slice, post, sliceTasks, nonMainMemberKeys, sliceReviewDispatches)) continue
 
     const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, [...roster])
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, [...roster])
@@ -360,7 +371,7 @@ export function buildCausalChain(
       const current = ev === currentVerifyEvent &&
         slice.verify === (status === 'PASS' ? 'pass' : 'fail')
       const previous = Boolean(slice.head && ev.head && ev.head !== slice.head)
-      const rows = current ? verificationCheckViews(slice).filter((row) => row.status === status &&
+      const rows = current ? verificationCheckViews(slice, snapshot).filter((row) => row.status === status &&
         (row.applicability === 'current' || row.applicability === 'reused')) : []
       const summaryParts = rows.flatMap(({ check }) => check ? [[
         check.name, check.exitCode !== null ? `退出码 ${check.exitCode}` : null,
@@ -616,9 +627,9 @@ function formatActiveStageWithMeta(
   return meta.length ? `${stage} (${meta.join(' · ')})` : stage
 }
 
-function formatActiveMicroEvent(item: ProgressItem): string | null {
+function formatActiveMicroEvent(item: ProgressItem, snapshot?: Snapshot): string | null {
   const { slice } = item
-  const checks = verificationCheckViews(slice)
+  const checks = verificationCheckViews(slice, snapshot)
   const runningChecks = checks.filter((check) => check.tone === 'running').map(({ name }) => name)
   if (runningChecks.length) return `运行中 ${[...new Set(runningChecks)].slice(0, 2).join('/')}`
 
@@ -690,9 +701,10 @@ function appendBlockingCount(summary: string, slice: Pick<Slice, 'blockingFindin
 function buildProgressSummary(
   slice: Slice,
   chain: readonly CausalChainItem[],
-  tasks: readonly SwarmTask[]
+  tasks: readonly SwarmTask[],
+  snapshot?: Snapshot
 ): string {
-  if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice)
+  if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice, snapshot)
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
@@ -708,20 +720,20 @@ function buildProgressSummary(
     const failedCheck = chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head)
     if (failedCheck?.detail) return clipPathLine(failedCheck.detail, 240)
     if (slice.deliveryGaps[0]) return clipPathLine(slice.deliveryGaps[0], 240)
-    return clipPathLine(nextStepSuggestion(slice), 240)
+    return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
   }
   if (hasBlockingDeliveryGap(slice) && slice.deliveryGaps[0]) {
     return clipPathLine(`交付缺口：${slice.deliveryGaps[0]}`, 240)
   }
   if ((slice.tier === 'L3' && slice.stage === 0) || slice.stage === 5) {
-    return clipPathLine(nextStepSuggestion(slice), 240)
+    return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
   }
   const latestWithDetail = chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
   if (latestWithDetail) {
     return clipPathLine(latestWithDetail.blockingExcerpt || latestWithDetail.detail || latestWithDetail.title, 240)
   }
   if (tasks[0]?.summary) return clipPathLine(tasks[0].summary, 240)
-  return clipPathLine(nextStepSuggestion(slice), 240)
+  return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
 }
 
 export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
@@ -810,7 +822,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
 
     const rawSummary = intervention?.detail
       ? clipPathLine(intervention.detail, 220)
-      : buildProgressSummary(slice, chain, tasks)
+      : buildProgressSummary(slice, chain, tasks, snapshot)
     const item: ProgressItem = {
       slice,
       tier,
@@ -1159,6 +1171,11 @@ function renderDeliveryQueueRow(
   if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
   if (relation?.kind === 'sequential') {
     metaParts.push(`${relation.parentDone ? '接续' : '依赖'} ${clipPathLine(relation.parentTitle, 28)}`)
+  } else if (relation?.kind === 'succession') {
+    const alreadyInStage = !entry.task?.detail && entry.lane === 'active'
+    if (!alreadyInStage) {
+      metaParts.push(`第 ${relation.attemptNumber} 次尝试${relation.priorReason ? ` · 接替${relation.priorReason}` : ''}`)
+    }
   }
   if (entry.lane === 'pending') {
     const pr = slice ? formatSlicePr(slice) : null
@@ -1175,7 +1192,7 @@ function renderDeliveryQueueRow(
     const stageText = entry.task?.detail ? engine ? `${stageLabel} (${engine})` : stageLabel
       : formatActiveStageWithMeta(progress, latestGroup, ctx.snapshot)
     const prLabel = formatSlicePr(slice)
-    const microEvent = formatActiveMicroEvent(progress)
+    const microEvent = formatActiveMicroEvent(progress, ctx.snapshot)
     const taskTitle = resolveActiveTaskTitle(progress, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
     if (!entry.task?.detail && taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
     if (stageText) metaParts.push(stageText)
@@ -1184,10 +1201,10 @@ function renderDeliveryQueueRow(
   } else if (slice && progress) {
     if (entry.lane === 'passed') {
       if (slice.head) metaParts.push(slice.head)
-      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice))
+      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice, ctx.snapshot))
     } else {
       const statusText = slice.explore
-        ? formatSliceStageSummary(slice)
+        ? formatSliceStageSummary(slice, ctx.snapshot)
         : `已归档${slice.head ? ` ${slice.head}` : ''}`
       if (statusText) metaParts.push(statusText)
     }
@@ -1447,7 +1464,9 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   if (isMultiItem) host.classList.add('has-multi-layout')
 
   const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
-    ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
+    if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
+    const currentScope = progressScope(ctx.snapshot, ctx.progressFilter)
+    ctx.taskSelection = { scope: currentScope, choice: 'manual', target: entry.id }
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
       ctx.inspectorMode = 'default'
       ctx.inspectorPinned = false
@@ -1499,7 +1518,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     jumpPending.dataset.action = 'jump-pending-filter'
     jumpPending.addEventListener('click', () => {
       ctx.progressFilter = 'pending'
-      rerender()
+      selectEntry(humanPending[0]!, false)
     })
     queueCol.append(jumpPending)
   }

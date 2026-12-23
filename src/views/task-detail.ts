@@ -708,14 +708,15 @@ export function buildStageRail(slice: Slice, entry: DeliveryEntry): StageStep[] 
   return steps
 }
 
-export function buildKeyChecks(slice: Slice, entry: DeliveryEntry): CheckSummaryItem[] {
+export function buildKeyChecks(slice: Slice, entry: DeliveryEntry, snapshot?: Snapshot): CheckSummaryItem[] {
   if (slice.explore) return []
-  const items: CheckSummaryItem[] = verificationCheckViews(slice).map(({ name, label, tone }) =>
+  const items: CheckSummaryItem[] = verificationCheckViews(slice, snapshot).map(({ name, label, tone }) =>
     ({ label: name, statusText: label, tone }))
   if (!items.length && slice.verify !== 'unknown') {
-    const tone = slice.verify === 'pass' ? 'pass' : slice.verify === 'fail' || slice.verify === 'invalid' ? 'fail'
-      : slice.verify === 'pending' ? 'running' : 'warn'
-    items.push({ label: '本地验证', statusText: verifyBadgeLabel(slice), tone })
+    const tone = isDirtyWorktreeInProgress(slice, snapshot) ? 'muted'
+      : slice.verify === 'pass' ? 'pass' : slice.verify === 'fail' || slice.verify === 'invalid' ? 'fail'
+        : slice.verify === 'pending' ? 'running' : 'warn'
+    items.push({ label: '本地验证', statusText: verifyBadgeLabel(slice, snapshot), tone })
   } else if (!items.length && slice.stage !== null && slice.stage >= 1) {
     items.push({ label: '本地验证', statusText: '缺结果 / 未验证', tone: 'muted' })
   }
@@ -1160,9 +1161,12 @@ export function buildExecutionTree(
     (slice.verify === 'stale' && slice.verifyHead && slice.head && slice.verifyHead !== slice.head ? slice.verifyHead : null) ??
     detail.verification.find((v) => v.applicability === 'previous' && v.check?.head && (!slice.head || v.check.head !== slice.head))?.check?.head ??
     null
+  let hasPriorRejection = false
   if (priorHead) {
     const priorRounds = detail.rounds.filter((r) => r.head === priorHead)
     const priorFailed = priorRounds.find((r) => r.desc.countsForBreaker || r.desc.tone === 'danger')
+    const priorPassed = !priorFailed ? priorRounds.find((r) => r.desc.tone === 'pass' || r.desc.code === 'VERIFIED/PASS') : undefined
+    hasPriorRejection = Boolean(priorFailed)
     const priorVerify = snapshot.timeline.some((ev) => ev.slice === slice.key && ev.head === priorHead && ev.kind === 'verify-pass')
     const nextCommitAt = slice.head
       ? snapshot.timeline
@@ -1172,33 +1176,70 @@ export function buildExecutionTree(
     const priorReviewPost = priorFailed
       ? snapshot.board.find((post) => post.kind === 'review' && post.id === priorFailed.id && post.sliceKey === slice.key) ?? null
       : null
+    const priorRoundStartPost = priorFailed
+      ? snapshot.board.find((post) =>
+          post.kind === 'review' &&
+          post.sliceKey === slice.key &&
+          post.type.toUpperCase() === 'STARTED' &&
+          (post.head === priorHead || post.head === null) &&
+          (priorFailed.round !== null ? post.round === priorFailed.round : post.at <= (priorFailed.at ?? Infinity))
+        ) ?? null
+      : null
+    const roundStartAt = priorRoundStartPost?.at ?? null
     const rosterByKey = new Map(normalizedRoster(snapshot).map((m) => [m.key, m]))
-    const priorReasonPost = priorFailed && priorFailed.at !== null
-      ? snapshot.board.find((post) => {
+    const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+    const priorReasonCandidates = priorFailed && priorFailed.at !== null
+      ? snapshot.board.filter((post) => {
           if (post.kind !== 'inbox' || !post.body.trim()) return false
+          if (/^(?:dispatch|worker_start(?:ed)?|assignment)$/i.test(post.type)) return false
+          if (post.from === '@main' || post.from === '@coordinator') return false
           if (post.head !== null && post.head !== priorHead) return false
-          if (post.at < priorFailed.at!) return false
+          if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
           if (nextCommitAt !== null && post.at > nextCommitAt) return false
-          if (entry.task) {
-            if (post.taskId !== null) {
-              if (post.taskId !== entry.task.id || postConflictsWithTaskAttempt(snapshot, post, entry.task)) return false
-            } else if (entry.task.at !== null && post.at < entry.task.at) {
-              return false
-            }
-          }
           const matchesSlice = post.sliceKey === slice.key
           const matchesReviewDispatch = Boolean(priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId)
           const matchesReviewerMember = Boolean(
             priorReviewPost?.member &&
             post.member === priorReviewPost.member &&
-            rosterByKey.get(post.member)?.slice === slice.key
+            rosterByKey.get(post.member)?.slice === slice.key &&
+            rosterByKey.get(post.member)?.role === 'reviewer'
           )
-          if (post.sliceKey !== null && !matchesSlice) return false
-          if (!matchesSlice && !matchesReviewDispatch && !matchesReviewerMember) return false
-          return matchesReviewDispatch || matchesReviewerMember ||
+          // Bound review dispatch owns its own review task (separate from the implementer's task) and reports worker_done before review verify settles REJECTED.
+          if (matchesReviewDispatch) {
+            if (priorReviewPost?.member && post.member && post.member !== priorReviewPost.member) return false
+            if (roundStartAt !== null && post.at < roundStartAt) return false
+            if (roundStartAt === null && entry.task?.at != null && post.at < entry.task.at) return false
+            if (post.taskId !== null) {
+              const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
+              if (postTaskSlice !== null && postTaskSlice !== slice.key) return false
+            }
+            return true
+          }
+          if (!matchesSlice && !matchesReviewerMember) return false
+          if (post.at < priorFailed.at!) return false
+          if (entry.task) {
+            if (post.taskId !== null) {
+              const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
+              const isOwnReviewerTask = matchesReviewerMember && (postTaskSlice === null || postTaskSlice === slice.key)
+              if (!isOwnReviewerTask && (post.taskId !== entry.task.id || postConflictsWithTaskAttempt(snapshot, post, entry.task))) {
+                return false
+              }
+            } else if (entry.task.at !== null && post.at < entry.task.at) {
+              return false
+            }
+          }
+          return matchesReviewerMember ||
             (matchesSlice && post.from === '@reviewer' && (post.head === priorHead || post.at === priorFailed.at))
-        }) ?? null
-      : null
+        })
+      : []
+    priorReasonCandidates.sort((a, b) => {
+      const score = (post: BoardPost) =>
+        (priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId ? 4 : 0) +
+        (post.type.toLowerCase() === 'worker_done' ? 2 : 0) +
+        (post.from === '@reviewer' ? 1 : 0)
+      return score(b) - score(a) || b.at - a.at
+    })
+    const priorReasonPost = priorReasonCandidates[0] ?? null
     const priorReworkPost = priorFailed && priorFailed.at !== null
       ? findReworkAckForRound(snapshot, entry, priorHead, priorFailed.at, nextCommitAt)
       : null
@@ -1229,7 +1270,9 @@ export function buildExecutionTree(
     }
     const historyResult = priorFailed
       ? `${priorFailed.round !== null ? `R${priorFailed.round}` : '终审'} 曾退回`
-      : `旧提交 ${priorHead}`
+      : priorPassed
+        ? `${priorPassed.round !== null ? `R${priorPassed.round}` : '终审'} 曾通过`
+        : `旧提交 ${priorHead}`
     nodes.push({
       id: stageId('history', priorHead),
       phase: 'history',
@@ -1294,7 +1337,7 @@ export function buildExecutionTree(
       id: stageId('implementation', slice.head),
       phase: 'implementation',
       mark: implMark,
-      label: dirtyDev ? '开发中' : priorHead ? '返工提交' : '实现',
+      label: dirtyDev ? '开发中' : hasPriorRejection ? '返工提交' : '实现',
       result: implResult,
       defaultOpen: implLive && implNoteParts.length > 0,
       twigs: [],
@@ -1334,7 +1377,7 @@ export function buildExecutionTree(
         id: `chk:summary:${slice.verify}`,
         mark: checkToneToMark(fallbackTone),
         label: slice.verifySummary?.name?.trim() || '本地验证',
-        status: verifyBadgeLabel(slice),
+        status: verifyBadgeLabel(slice, snapshot),
         tone: fallbackTone,
         isCheck: true
       })
@@ -1432,7 +1475,7 @@ export function buildExecutionTree(
       id: stageId('verification', slice.head),
       phase: 'verification',
       mark: verifyMark,
-      label: dirtyDev ? '本地验证' : priorHead ? '重新验证' : '本地验证',
+      label: dirtyDev ? '本地验证' : hasPriorRejection ? '重新验证' : '本地验证',
       result: verifyResult,
       defaultOpen: verifyDefaultOpen,
       twigs,
@@ -1593,13 +1636,23 @@ export function buildExecutionTree(
     isCiBlocked || Boolean(slice.mergeRestriction) || Boolean(progress?.hasPr) || Boolean(progress?.hasCiReady)
   if (showCi) {
     const prLabel = formatSlicePr(slice) ?? 'PR / CI'
+    const latestCommitAt = slice.head
+      ? snapshot.timeline
+          .filter((ev) => ev.slice === slice.key && ev.kind === 'commit' && ev.at !== null)
+          .reduce<number | null>((latest, ev) => latest === null || ev.at! > latest ? ev.at! : latest, null)
+      : null
+    const ciBoundToHead = Boolean(
+      slice.head &&
+      slice.ci?.at != null &&
+      (latestCommitAt === null || latestCommitAt <= slice.ci.at)
+    )
     let ciMark: TreeMarkKind = 'dim'
     let ciResult = 'PR 已关联'
     let ciNote: string | null = null
     if (slice.ci?.merged) {
       ciMark = 'pass'
       ciResult = '已合并'
-      ciNote = slice.head ? `提交 ${slice.head} 已合入目标分支。` : null
+      ciNote = `${prLabel} 已合入目标分支。`
     } else if (dirtyDev) {
       ciMark = 'dim'
       ciResult = '待新提交后更新'
@@ -1619,12 +1672,16 @@ export function buildExecutionTree(
     } else if (slice.ci?.status === 'waiting') {
       ciMark = 'run'
       ciResult = '等待 CI'
-      ciNote = slice.head ? `正在监听 ${slice.head} 的 CI 检查结果。` : '正在等待 CI 结果。'
+      ciNote = ciBoundToHead
+        ? `正在监听 ${slice.head} 的 CI 检查结果。`
+        : `正在等待 ${prLabel} 的 CI 检查结果（当前本地提交尚未确认绑定到监听回执）。`
     } else if (slice.ci?.status === 'ready' || (!slice.ci && progress?.hasCiReady)) {
       if (verifiedPass) {
         ciMark = 'pass'
         ciResult = 'CI 已就绪'
-        ciNote = slice.head ? `CI 就绪，对应提交 ${slice.head}。` : 'CI 检查已就绪。'
+        ciNote = ciBoundToHead || (!slice.ci && progress?.hasCiReady && slice.head)
+          ? `CI 就绪，对应提交 ${slice.head}。`
+          : `${prLabel} 的 CI 检查已就绪。`
       } else {
         ciMark = 'wait'
         ciResult = 'CI 就绪·未验审'
@@ -1684,7 +1741,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
       step.phase === 'verification' || step.phase === 'review' ? slice.head : null,
       step.phase === 'review' ? currentRound : null]),
     defaultOpen: step.state === 'current' || step.state === 'fail' || step.state === 'ask',
-    result: step.phase === 'verification' ? verifyBadgeLabel(slice)
+    result: step.phase === 'verification' ? verifyBadgeLabel(slice, snapshot)
       : step.phase === 'review' ? review?.badgeLabel ?? null : null
   })) ?? null : null
   const resolvedPriorBlocking = review?.kind === 'pass' && slice?.head && slice.lastRound?.head === slice.head &&
@@ -1695,8 +1752,8 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     attention: entry.attention,
     guidance,
     stages,
-    checks: slice ? buildKeyChecks(slice, entry) : [],
-    verification: slice ? verificationCheckViews(slice) : [],
+    checks: slice ? buildKeyChecks(slice, entry, snapshot) : [],
+    verification: slice ? verificationCheckViews(slice, snapshot) : [],
     review,
     reviewReusedFrom: review?.kind === 'pass' ? slice?.reviewReusedFrom ?? null : null,
     rounds: slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
@@ -2205,7 +2262,11 @@ export function renderFocusDeliveryCard(
       if (summary.reportPost) {
         const post = summary.reportPost
         const inline = element('div', undefined, 'focus-callout-inline muted')
-        const sourceName = slice?.ci?.merged ? '合并记录' : post.type.toLowerCase() === 'worker_done' ? '执行回报' : '交付回报'
+        const sourceName = post.type.toLowerCase() === 'worker_done'
+          ? '执行回报'
+          : post.from === '@reviewer'
+            ? '终审消息'
+            : '交付记录'
         inline.append(
           treeIcon('clock', 12),
           element('span', formatClock(post.at), 'focus-report-time mono'),

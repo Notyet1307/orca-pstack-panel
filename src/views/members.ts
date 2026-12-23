@@ -292,7 +292,7 @@ function renderMainRootCard(
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
   const rootStageBadge = renderStatusBadge({
-    label: mainSlice ? formatSliceStageSummary(mainSlice) : '只读协调', palette: stagePalette
+    label: mainSlice ? formatSliceStageSummary(mainSlice, ctx.snapshot) : '只读协调', palette: stagePalette
   })
   titleRow.append(
     element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
@@ -328,9 +328,9 @@ function renderMainRootCard(
     }
   } else if (mainSlice) {
     const judgment = resolveSliceReviewJudgment(mainSlice)
-    const vTone = verifyBadgeTone(mainSlice)
-    const rPalette = resolveReviewBadgePalette(mainSlice)
-    const verifyLabel = verifyBadgeLabel(mainSlice)
+    const vTone = verifyBadgeTone(mainSlice, ctx.snapshot)
+    const rPalette = resolveReviewBadgePalette(mainSlice, ctx.snapshot)
+    const verifyLabel = verifyBadgeLabel(mainSlice, ctx.snapshot)
     const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
     const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
     const mainSlots: Array<{ id: string; palette: BadgePalette; prefix: string; badgeText: string; plainText: string }> = [
@@ -430,9 +430,9 @@ function renderWorktreeCard(
       document.createTextNode(' · 只读协调')
     )
   } else {
-    const vTone = verifyBadgeTone(slice)
-    const rPalette = resolveReviewBadgePalette(slice)
-    const verifyLabel = verifyBadgeLabel(slice)
+    const vTone = verifyBadgeTone(slice, ctx.snapshot)
+    const rPalette = resolveReviewBadgePalette(slice, ctx.snapshot)
+    const verifyLabel = verifyBadgeLabel(slice, ctx.snapshot)
     const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
     const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
     type MetaSlot = {

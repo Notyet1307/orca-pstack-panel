@@ -204,6 +204,7 @@ for (const [mode, expected] of [
   const check = await page.evaluate((mode) => {
     const text = document.querySelector('.focus-task-card')?.textContent ?? ''
     const hasHeroOriginal = Boolean(document.querySelector('.focus-task-card [data-action="focus-open-report-post"]'))
+    const reportCitation = document.querySelector('.focus-task-card .focus-callout-inline')?.textContent ?? ''
     return {
       mode,
       hasHistoricalRole: text.includes('当时分工'),
@@ -212,10 +213,11 @@ for (const [mode, expected] of [
       noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|打开工作区/.test(b.textContent ?? '')),
       noFalseMerged: mode === 'merged' || !text.includes('已合并'),
       noDuplicateTitle: mode === 'archived' || text.split('简化交接记录的时间显示').length <= 2,
-      hasHeroOriginal: mode === 'archived' || hasHeroOriginal
+      hasHeroOriginal: mode === 'archived' || hasHeroOriginal,
+      truthfulCitation: mode === 'archived' || (reportCitation.includes('执行回报') && !reportCitation.includes('合并记录'))
     }
   }, mode)
-  ensure(check.hasHistoricalRole && check.hasMergedRoles && check.noLiveJump && check.noFalseMerged && check.noDuplicateTitle && check.hasHeroOriginal,
+  ensure(check.hasHistoricalRole && check.hasMergedRoles && check.noLiveJump && check.noFalseMerged && check.noDuplicateTitle && check.hasHeroOriginal && check.truthfulCitation,
     `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
   endedOutcomes.push(check)
   if (mode === 'merged') await capture('after-single-ended-340x1380-light', 340, 1380, sEnded)
@@ -714,17 +716,19 @@ const forkAudit = await page.evaluate(() => {
   const forks = [...document.querySelectorAll('.queue-fork-group')]
   const forkTaskIds = forks.flatMap((g) => [...g.querySelectorAll('.delivery-queue-row')].map((r) => r.dataset.taskId))
   const seqMeta = document.querySelector('.delivery-queue-row[data-task-id="t-seq"]')?.textContent ?? ''
-  const succRel = document.querySelector('.delivery-queue-row[data-task-id="t-succ-2"]')?.dataset.relationKind ?? ''
+  const succRow = document.querySelector('.delivery-queue-row[data-task-id="t-succ-2"]')
+  const succRel = succRow?.dataset.relationKind ?? ''
+  const succText = succRow?.textContent ?? ''
   const unc1Rel = document.querySelector('.delivery-queue-row[data-task-id="t-unc-1"]')?.dataset.relationKind ?? ''
   const unc2Rel = document.querySelector('.delivery-queue-row[data-task-id="t-unc-2"]')?.dataset.relationKind ?? ''
   const partialRel = document.querySelector('.delivery-queue-row[data-task-id="t-partial"]')?.dataset.relationKind ?? ''
-  return { forkCount: forks.length, forkTaskIds, seqMeta, succRel, unc1Rel, unc2Rel, partialRel }
+  return { forkCount: forks.length, forkTaskIds, seqMeta, succRel, succText, unc1Rel, unc2Rel, partialRel }
 })
 ensure(
   forkAudit.forkCount === 1 &&
     JSON.stringify(forkAudit.forkTaskIds.sort()) === JSON.stringify(['t-par-a', 't-par-b']) &&
     forkAudit.seqMeta.includes('依赖 纵向执行树样式与交互') &&
-    forkAudit.succRel === 'succession' &&
+    forkAudit.succRel === 'succession' && forkAudit.succText.includes('第 2 次尝试') &&
     forkAudit.unc1Rel === '' && forkAudit.unc2Rel === '' &&
     forkAudit.partialRel === 'sequential',
   `parallel-branches relation grouping failed: ${JSON.stringify(forkAudit)}`
@@ -749,6 +753,15 @@ ensure(afterCollapsedNext.stillCollapsed && afterCollapsedNext.activeTaskId !== 
   `collapsed queue pager / refresh survival failed: ${JSON.stringify(afterCollapsedNext)}`)
 await page.click('[data-action="queue-jump-urgent"]')
 await has(focusCard, '确认 Gate 2 放行范围')
+// Cross-filter urgent jump from active filter while collapsed must switch filter cleanly and select Gate 2
+await page.click('.progress-filter-pill[data-progress-filter="active"]')
+await page.waitForFunction(() => document.querySelector('.focus-task-card')?.dataset.taskId !== 't-gate')
+await page.click('[data-action="queue-jump-urgent"]')
+await has(focusCard, '确认 Gate 2 放行范围')
+ensure(await page.evaluate(() =>
+  document.querySelector('.progress-filter-pill[data-progress-filter="all"]')?.getAttribute('aria-pressed') === 'true' &&
+  document.querySelector('.focus-task-card')?.dataset.taskId === 't-gate'
+), 'cross-filter urgent jump from collapsed active queue must select Gate 2')
 await assertNoOverflow('parallel-collapsed-340-light')
 await capture('after-parallel-collapsed-340-light', 340, 1380, sParNarrow)
 await page.click('[data-action="toggle-queue-collapse"]')

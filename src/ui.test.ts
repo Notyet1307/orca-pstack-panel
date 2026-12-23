@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { circuitFailures, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import { watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
   attachedMainMembers,
@@ -6836,4 +6837,206 @@ test('Attention distinguishes human decisions from unbound blocked/escalation ex
   renderProgress(vCtx)
   const afterRefreshBtn = redlineNodes(vCtx.contentEl).find((n) => n.dataset.action === 'toggle-tree-stage' && n.textContent.includes('本地验证'))!
   assert.equal(afterRefreshBtn.attributes['aria-expanded'], 'false', 'manual stage collapse must survive background refresh')
+}))
+
+test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR watch/merge HEAD, cross-filter urgent jump, pre-review dirty dev, ended citation, visible succession, and reuse non-rework', () => withStubDocument(() => {
+  // 1. Real reviewer dispatch: worker_done sent 1s before REJECTED on reviewer's own taskId (sliceKey:null, head:null)
+  const oldHead = 'aaaaaaaa'
+  const newHead = 'bbbbbbbb'
+  const tStart = redlineTime
+  const tReport = tStart + 40_000
+  const tRejected = tReport + 1_000
+  const tCommit = tRejected + 20_000
+  const r1Slice = mkSlice({
+    key: 's-r1', label: 'wt-r1', tier: 'L2', stage: 2, head: newHead, verify: 'stale', verifyHead: oldHead, crossReview: 'stale'
+  })
+  const impl = redlineMember(r1Slice, 'm-impl', 'working')
+  const rev = { ...redlineMember(r1Slice, 'm-rev-1', 'done'), role: 'reviewer' as const, retired: true }
+  const implTask = redlineTask('t-impl', 'running', {
+    title: '实现目标任务', members: ['m-impl'], at: tStart,
+    detail: { sliceKey: 's-r1', attemptMember: 'm-impl', goal: '实现目标', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const revTask = redlineTask('t-rev-1', 'completed', {
+    title: 'Fresh Cross-Family Read-Only Review', members: ['m-rev-1'], at: tStart + 10_000, completedAt: tReport,
+    detail: { sliceKey: null, attemptMember: 'm-rev-1', goal: '独审', report: '终审阻塞：队列跨筛选跳转丢失目标。', gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const foreignTask = redlineTask('t-foreign', 'running', {
+    title: '无关任务', members: [], at: tStart,
+    detail: { sliceKey: 's-other', attemptMember: null, goal: '无关', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const startedPost: BoardPost = {
+    ...redlinePost('p-rev-start', 'STARTED', '独立终审', null, { member: 'm-rev-1', dispatchId: 'd-rev-1', sliceKey: 's-r1', head: oldHead, at: tStart + 10_000 }),
+    kind: 'review', round: 1, outcome: 'PENDING'
+  }
+  const rejectedPost: BoardPost = {
+    ...redlinePost('p-rev-rej', 'REJECTED', '独立终审', null, { member: 'm-rev-1', dispatchId: 'd-rev-1', sliceKey: 's-r1', head: oldHead, at: tRejected }),
+    kind: 'review', round: 1, outcome: 'FAIL', reasonCode: 'FAIL'
+  }
+  const revDonePost = redlinePost('p-rev-done', 'worker_done', 'L2 独审 FAIL', 1, {
+    from: '@reviewer', member: 'm-rev-1', dispatchId: 'd-rev-1', taskId: 't-rev-1', sliceKey: null, head: null,
+    at: tReport, body: '终审阻塞：队列跨筛选跳转丢失目标。', outcome: 'succeeded'
+  })
+  const foreignPost = redlinePost('p-foreign', 'message', '无关讨论', 2, {
+    from: '@reviewer', member: null, dispatchId: 'd-foreign', taskId: 't-foreign', sliceKey: null, head: oldHead,
+    at: tRejected + 500, body: '无关任务的审查意见'
+  })
+  const r1Snap = redlineSnapshot({
+    slices: [r1Slice], roster: [impl, rev], tasks: [implTask, revTask, foreignTask],
+    board: [startedPost, revDonePost, rejectedPost, foreignPost],
+    timeline: [{ slice: 's-r1', at: tCommit, kind: 'commit', head: newHead, round: null }]
+  })
+  const r1Entry = buildDeliveryEntries(r1Snap, buildProgressLedger(r1Snap), 'all').all.find((e) => e.task?.id === 't-impl')!
+  const r1Tree = buildExecutionTree(r1Snap, r1Entry, buildDeliveryDetail(r1Snap, r1Entry))!
+  const histNode = r1Tree.find((n) => n.phase === 'history')!
+  assert.equal(histNode.postAction?.id, 'p-rev-done', 'real reviewer worker_done before REJECTED must attach to history node')
+  assert.match(histNode.note ?? '', /队列跨筛选跳转丢失目标/)
+  assert.doesNotMatch(histNode.note ?? '', /无关任务的审查意见/)
+  const fullChain = buildCausalChain(r1Snap, r1Slice, [impl, rev])
+  assert.ok(fullChain.some((c) => c.post?.id === 'p-rev-done'), 'bound reviewer worker_done must also remain in full causal chain')
+  assert.equal(fullChain.some((c) => c.post?.id === 'p-foreign'), false, 'foreign task message must stay excluded from causal chain')
+
+  // 2. Stale PR watchPrReadiness (old PR head aaaaaaaa vs new local HEAD bbbbbbbb): never claim bbbbbbbb is watched or merged
+  const staleWaiting = watchPrReadiness(
+    { generation: 1, pr_ref: 'demo/repo#74', head_sha: oldHead.repeat(5), status: 'armed', armed_at: new Date(tStart).toISOString() },
+    null, 74, 'demo/repo', newHead.repeat(5)
+  )
+  const staleMerged = watchPrReadiness(
+    { generation: 1, pr_ref: 'demo/repo#74', head_sha: oldHead.repeat(5), status: 'closed', pr_state: 'merged' },
+    null, 74, 'demo/repo', newHead.repeat(5)
+  )
+  for (const [label, ci] of [['waiting', staleWaiting], ['merged', staleMerged]] as const) {
+    const prSlice = mkSlice({ key: 's-pr', label: 'wt-pr', tier: 'L2', stage: 4, head: newHead, pr: 74, ci })
+    const prSnap = redlineSnapshot({ slices: [prSlice], roster: [] })
+    const prEntry = buildDeliveryEntries(prSnap, buildProgressLedger(prSnap), 'all').all[0]!
+    const ciNode = buildExecutionTree(prSnap, prEntry, buildDeliveryDetail(prSnap, prEntry))!.find((n) => n.phase === 'ci')!
+    assert.doesNotMatch(ciNode.note ?? '', new RegExp(newHead), `stale ${label} PR must not claim local ${newHead} is watched/merged`)
+  }
+
+  // 3. Collapsed queue cross-filter urgent jump selects Gate 2 (not verify-failed exception) in both detail and inspector
+  const actA = mkSlice({ key: 's-act-a', label: 'wt-a', stage: 1, head: '1111aaaa' })
+  const actB = mkSlice({ key: 's-act-b', label: 'wt-b', stage: 1, head: '2222bbbb' })
+  const failSlice = mkSlice({ key: 's-fail', label: 'wt-fail', stage: 2, head: '3333cccc', verify: 'fail' })
+  const gateSlice = mkSlice({
+    key: 's-gate', label: 'wt-gate', tier: 'L3', stage: 5, head: '4444dddd', pr: 91,
+    verify: 'pass', verifyHead: '4444dddd', crossReview: 'pass', receiptHead: '4444dddd',
+    ci: { status: 'ready', at: redlineTime, armedAt: null }
+  })
+  const mA = redlineMember(actA, 'm-a', 'working')
+  const mB = redlineMember(actB, 'm-b', 'working')
+  const jumpSnap = redlineSnapshot({
+    slices: [actA, actB, failSlice, gateSlice], roster: [mA, mB],
+    alerts: [{ slice: 's-gate', kind: 'gate2' }]
+  })
+  const jumpCtx = makeStubCtx(jumpSnap)
+  jumpCtx.progressFilter = 'active'
+  jumpCtx.queueCollapsed = true
+  renderProgress(jumpCtx)
+  const urgentJump = redlineNodes(jumpCtx.contentEl).find((n) => n.dataset.action === 'queue-jump-urgent')!
+  assert.match(urgentJump.textContent, /等你决定 1/)
+  urgentJump.click()
+  assert.equal(jumpCtx.progressFilter, 'all')
+  assert.equal(jumpCtx.progressMount?.active?.slice?.key, 's-gate', 'urgent jump must land on Gate 2, not s-fail')
+  const jumpCard = redlineNodes(jumpCtx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
+  assert.equal(jumpCard.dataset.sliceKey, 's-gate')
+  const jumpInsp = new StubDomNode('aside')
+  renderCanvasInspector(jumpCtx, jumpInsp as unknown as HTMLElement, null, null)
+  assert.match(jumpInsp.textContent, /wt-gate/, 'synced inspector must also point to Gate 2 slice')
+
+  // 4. First-time development before first review (invalid / unknown / reviewRestartRequired=false, worker live)
+  const preRevDirty = mkSlice({
+    key: 's-pre-dirty', label: 'wt-pre', tier: 'L2', stage: 2, head: '5555eeee',
+    verify: 'invalid', verifyHead: '5555eeee', crossReview: 'unknown', reviewRestartRequired: false, failures: 0,
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 35, head: '5555eeee' }],
+    deliveryGaps: ['工作树有未提交的产品改动，验审回执待重新核验']
+  })
+  const mPre = redlineMember(preRevDirty, 'm-pre', 'working')
+  const preSnap = redlineSnapshot({ slices: [preRevDirty], roster: [mPre] })
+  const preCtx = makeStubCtx(preSnap)
+  renderProgress(preCtx)
+  const preCard = redlineNodes(preCtx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
+  assert.match(preCard.textContent, /开发中/)
+  assert.match(preCard.textContent, /有改动待重验/)
+  assert.match(preCard.textContent, /原提交已通过/)
+  assert.doesNotMatch(preCard.textContent, /回执无效|证据不一致|未通过/)
+  const preInsp = new StubDomNode('aside')
+  renderCanvasInspector(preCtx, preInsp as unknown as HTMLElement, null, null)
+  assert.match(preInsp.textContent, /有改动待重验/)
+  assert.match(preInsp.textContent, /原提交已通过（有未提交改动）/)
+  assert.doesNotMatch(preInsp.textContent, /回执无效|证据不一致/)
+  // Retired dirty worktree with reviewRestartRequired=false and no live worker remains invalid/danger
+  const deadDirtySnap = redlineSnapshot({ slices: [preRevDirty], roster: [{ ...mPre, state: 'done', retired: true }] })
+  assert.equal(isDirtyWorktreeInProgress(preRevDirty, deadDirtySnap), false)
+
+  // 5. Ended merged task keeps worker_done provenance as 执行回报 (never 合并记录)
+  const mergedSlice = mkSlice({
+    key: 's-mrg', label: 'wt-mrg', tier: 'L2', stage: 5, head: '6666ffff', pr: 47,
+    verify: 'pass', verifyHead: '6666ffff', crossReview: 'pass', receiptHead: '6666ffff',
+    ci: { status: 'closed', at: redlineTime + 120_000, armedAt: null, merged: true }
+  })
+  const mMrg = { ...redlineMember(mergedSlice, 'm-mrg', 'done'), retired: true }
+  const mrgTask = redlineTask('t-mrg', 'completed', {
+    title: '简化时间显示', members: ['m-mrg'], completedAt: redlineTime + 120_000,
+    detail: { sliceKey: 's-mrg', attemptMember: 'm-mrg', goal: '简化时间', report: '已完成调整。', gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const mrgPost = redlinePost('p-mrg-done', 'worker_done', '交卷', 1, {
+    member: 'm-mrg', taskId: 't-mrg', at: redlineTime, body: '已完成调整。', outcome: 'succeeded'
+  })
+  const mrgSnap = redlineSnapshot({
+    runs: [{ id: 'r-ended', label: '已结束运行', at: redlineTime - 60_000, retired: true }],
+    selectedRun: 'r-ended', slices: [mergedSlice], roster: [mMrg], tasks: [mrgTask], board: [mrgPost]
+  })
+  const mrgCtx = makeStubCtx(mrgSnap)
+  renderProgress(mrgCtx)
+  const citation = redlineNodes(mrgCtx.contentEl).find((n) => redlineHasClass(n, 'focus-callout-inline'))!
+  assert.match(citation.textContent, /执行回报/)
+  assert.doesNotMatch(citation.textContent, /合并记录/)
+
+  // 6. Succession attempt number visibly appears in queue row even with task.detail and ordinary title
+  const succSlice = mkSlice({ key: 's-succ', label: 'wt-foo', stage: 1, head: '7777aaaa' })
+  const otherSlice = mkSlice({ key: 's-other', label: 'wt-bar', stage: 1, head: '8888bbbb' })
+  const mS1 = { ...redlineMember(succSlice, 'm-s1', 'done'), retired: true }
+  const mS2 = redlineMember(succSlice, 'm-s2', 'working')
+  const mO = redlineMember(otherSlice, 'm-o', 'working')
+  const succSnap = redlineSnapshot({
+    slices: [succSlice, otherSlice], roster: [mS1, mS2, mO],
+    tasks: [
+      redlineTask('t-s1', 'failed', {
+        title: '初版测试', members: ['m-s1'], at: redlineTime - 20_000, completedAt: redlineTime - 10_000,
+        detail: { sliceKey: 's-succ', attemptMember: 'm-s1', goal: '初版', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+      }),
+      redlineTask('t-s2', 'running', {
+        title: '补齐测试', members: ['m-s2'], at: redlineTime,
+        detail: { sliceKey: 's-succ', attemptMember: 'm-s2', goal: '补齐测试', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+      }),
+      redlineTask('t-o', 'running', {
+        title: '其他任务', members: ['m-o'], at: redlineTime,
+        detail: { sliceKey: 's-other', attemptMember: 'm-o', goal: '其他', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+      })
+    ]
+  })
+  const succCtx = makeStubCtx(succSnap)
+  renderProgress(succCtx)
+  const succRow = redlineNodes(succCtx.contentEl).find((n) => n.dataset.taskId === 't-s2')!
+  assert.equal(succRow.dataset.relationKind, 'succession')
+  assert.match(succRow.textContent, /第 2 次尝试/)
+
+  // 7. Clean amend / same-worktree reuse after R1 PASS without any rejection must NOT say 返工提交
+  const reuseSlice = mkSlice({
+    key: 's-reuse', label: 'wt-reuse', tier: 'L2', stage: 4, head: newHead,
+    verify: 'pass', verifyHead: oldHead, verifyReusedFrom: oldHead,
+    crossReview: 'pass', receiptHead: oldHead, reviewReusedFrom: oldHead,
+    lastRound: { round: 1, head: oldHead, status: 'VERIFIED', verdict: 'PASS', reasonCode: null, at: tStart }
+  })
+  const reuseReviewPost: BoardPost = {
+    ...redlinePost('p-reuse-pass', 'VERIFIED', '终审通过', null, { sliceKey: 's-reuse', head: oldHead, at: tStart }),
+    kind: 'review', round: 1, outcome: 'PASS'
+  }
+  const reuseSnap = redlineSnapshot({ slices: [reuseSlice], roster: [], board: [reuseReviewPost] })
+  const reuseEntry = buildDeliveryEntries(reuseSnap, buildProgressLedger(reuseSnap), 'all').all[0]!
+  const reuseTree = buildExecutionTree(reuseSnap, reuseEntry, buildDeliveryDetail(reuseSnap, reuseEntry))!
+  const implNode = reuseTree.find((n) => n.phase === 'implementation')!
+  const verifyNode = reuseTree.find((n) => n.phase === 'verification')!
+  assert.equal(implNode.label, '实现', 'non-rework reuse commit must not be labeled 返工提交')
+  assert.equal(verifyNode.label, '本地验证')
+  assert.doesNotMatch(reuseTree.map((n) => `${n.label}:${n.result}`).join(' '), /返工提交/)
 }))
