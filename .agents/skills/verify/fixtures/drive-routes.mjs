@@ -17,6 +17,9 @@ async function viewport(width, height) {
 }
 
 async function capture(name, width, height, scale) {
+  await page.evaluate(() => Promise.all(document.getAnimations()
+    .filter((animation) => animation.effect?.getTiming().iterations < Infinity)
+    .map((animation) => animation.finished.catch(() => {}))))
   const shot = await page.cdp('Page.captureScreenshot', {
     format: 'png', captureBeyondViewport: true,
     clip: { x: 0, y: 0, width: Math.round(width * scale), height: Math.round(height * scale), scale: 1 / scale }
@@ -141,14 +144,16 @@ log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
 
 // Idle & Partial degraded feedback
 await navigate(URL + '?scenario=tree-only&theme=light')
-await viewport(340, 900)
+const idleScale = await viewport(340, 900)
 await has('#content', '只读协调')
 await assertNoOverflow('idle-tree-only-340')
+await capture('idle-340-light', 340, 900, idleScale)
 
 await navigate(URL + '?scenario=partial&theme=light')
-await viewport(340, 900)
+const partialScale = await viewport(340, 900)
 await has('#source-notice', '数据不完整')
 await assertNoOverflow('partial-degraded-340')
+await capture('partial-340-light', 340, 900, partialScale)
 
 // 3. Long Chinese title + long model IDs + many checks across 240px, 340x1380, 1440x900
 for (const [label, path, w, h] of [
@@ -174,7 +179,8 @@ for (const [label, path, w, h] of [
   })
   ensure(longCheck.fullModelReadable && longCheck.checksVisible && longCheck.inspScrollable, `${label} failed: ${JSON.stringify(longCheck)}`)
   await assertNoOverflow(label)
-  if (w === 1440) await capture('after-canvas-long-1440-light', w, h, sc)
+  await capture(w === 1440 ? 'after-canvas-long-1440-light' : label, w, h, sc)
+  log.journeys.push({ name: label, ...longCheck })
 }
 
 // 4. Parallel tasks + Narrow Drawer Model Routing (280px & 340px) + Focus Preservation across Refresh + Stale/Switch Guards
@@ -258,6 +264,7 @@ for (const [tabId, expectedBack] of [
       }), focusSel)
       ensure(callsBeforeBg.focusedBefore && afterBgRefresh.sameNode && afterBgRefresh.focusKept && afterBgRefresh.connected,
         `background refresh lost focus on ${focusSel}: ${JSON.stringify(afterBgRefresh)}`)
+      log.journeys.push({ name: 'same-scope-refresh', focusSel, ...afterBgRefresh })
     }
 
     // Keyboard select + tier button + simulate Pi Gemini recovery (must make zero extra worker calls)
@@ -281,6 +288,7 @@ for (const [tabId, expectedBack] of [
     }, callsBeforePreview)
     ensure(simAudit.hasOnlyPreview && simAudit.hasPoolBoundary && simAudit.noForbiddenButtons && simAudit.zeroExtraWorkerCalls,
       `simulation audit failed: ${JSON.stringify(simAudit)}`)
+    log.journeys.push({ name: 'simulated-recovery', ...simAudit })
     await assertNoOverflow('routes-drawer-340-dark')
     await capture('after-routes-narrow-340-dark', 340, 900, sRouteNarrow)
     // Also verify at 240px width
@@ -290,8 +298,9 @@ for (const [tabId, expectedBack] of [
   }
   await page.press('body', 'Escape')
   await page.waitForFunction(() => !document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open'))
-  ensure(await page.evaluate(() => document.activeElement?.id === 'routes'),
-    `Escape from ${tabId} routes drawer must restore focus to #routes`)
+  const restored = await page.evaluate(() => document.activeElement?.id)
+  ensure(restored === 'routes', `Escape from ${tabId} routes drawer must restore focus to #routes`)
+  log.journeys.push({ name: 'narrow-return', tabId, restored })
 }
 
 // Verify manual selection survived 3-tab + routes navigation
@@ -317,6 +326,7 @@ ensure(await page.evaluate(() =>
   document.querySelector('.routes-panel')?.textContent?.includes('项目路由暂不可用') &&
   Boolean(document.querySelector('.delivery-queue'))
 ), 'late older reply must not overwrite unavailable state and progress stays intact')
+await capture('routes-unavailable-340-dark', 340, 900, sRouteNarrow)
 await page.click('[data-action="routes-back"]')
 
 // Project switch while route request in flight immediately closes and clears old project
@@ -328,8 +338,14 @@ await page.evaluate(() => {
   window.routeReplies.forEach((complete) => complete())
 })
 await page.waitForFunction(() => !document.querySelector('.routes-panel'))
-ensure(await page.evaluate(() => !document.querySelector('.focus-task-card') && !document.querySelector('.routes-panel')),
-  'project switch clears previous project selection and routes')
+const projectChange = await page.evaluate(() => ({
+  previousTask: Boolean(document.querySelector('.focus-task-card')),
+  previousRoutes: Boolean(document.querySelector('.routes-panel')),
+  inert: Boolean(document.querySelector('.canvas-inner [inert]'))
+}))
+ensure(!projectChange.previousTask && !projectChange.previousRoutes && !projectChange.inert,
+  'project switch clears previous project selection and releases the drawer')
+log.journeys.push({ name: 'project-switch', ...projectChange })
 
 // 5. Full-width canvas (1440 x 900, light & dark): 1:1 left-right sync, temporary routes inspector, Esc restore, CI block
 for (const theme of ['dark', 'light']) {
@@ -390,8 +406,9 @@ for (const theme of ['dark', 'light']) {
       }
       await page.press('body', 'Escape')
       await page.waitForFunction(() => !document.querySelector('.routes-panel'))
-      ensure(await page.evaluate(() => document.activeElement?.id === 'routes'),
-        `wide Esc from routes on ${tab} must restore focus to #routes`)
+      const restored = await page.evaluate(() => document.activeElement?.id)
+      ensure(restored === 'routes', `wide Esc from routes on ${tab} must restore focus to #routes`)
+      log.journeys.push({ name: 'wide-return', tab, restored })
     }
     await page.click('#tab-progress')
     ensure(await page.evaluate(() =>
@@ -414,6 +431,8 @@ for (const theme of ['dark', 'light']) {
     })
     ensure(ciBlockCheck.hasReason && ciBlockCheck.hasStage && ciBlockCheck.hasOwner && ciBlockCheck.hasSourceLink,
       `CI block check failed: ${JSON.stringify(ciBlockCheck)}`)
+    await capture('ci-blocked-1440-dark', 1440, 900, s1440)
+    log.journeys.push({ name: 'ci-blocked', ...ciBlockCheck })
     await page.click('[data-action="focus-open-post-detail"]')
     await has('dialog.post-detail-dialog[open]', 'Doctor 检查失败')
     await page.press('body', 'Escape')
@@ -500,6 +519,72 @@ const decision = await page.evaluate(() => document.querySelector('#inspector')?
 ensure(decision.includes('待决定') && decision.includes('原会话') && !decision.includes('继续当前阶段推进'), `decision guidance: ${decision}`)
 log.journeys.push({ name: 'guidance', merged, decision })
 
+// Modal keyboard traversal in both directions, including after refresh and breakpoint changes.
+await navigate(URL + '?scenario=task-details&theme=dark')
+const drawerScale = await viewport(340, 900)
+await has(focusCard, '是否保留旧版回调字段？')
+await page.click('#routes')
+await has(routesPanel, '按当前规则预计')
+const focusTrail = []
+async function drawerFocus(step) {
+  const focus = await page.evaluate(() => {
+    const el = document.activeElement
+    const inspector = document.querySelector('#inspector')
+    return { inside: inspector.contains(el), modal: inspector.getAttribute('aria-modal'),
+      name: el.dataset.action || el.dataset.tier || el.closest('details')?.dataset.routesSection || el.className }
+  })
+  focusTrail.push({ step, ...focus })
+  ensure(focus.inside && focus.modal === 'true', `${step}: focus escaped to ${JSON.stringify(focus)}`)
+  return focus.name
+}
+ensure(await drawerFocus('opened') === 'routes-back', 'initial drawer focus')
+for (const key of ['Shift+Tab', 'Tab']) {
+  const visited = new Set()
+  for (let i = 0; i < 20; i++) {
+    await page.keyboard.press(key)
+    const current = await drawerFocus(key)
+    if (i === 0 && key === 'Shift+Tab') {
+      await capture('routes-backward-340-dark', 340, 900, drawerScale)
+      await page.evaluate(() => window.pushStatusOnlySnapshot())
+      ensure(await drawerFocus('refresh') === current, 'refresh must keep the last control focused')
+    }
+    visited.add(current)
+    if (current === 'routes-back') break
+  }
+  ensure(['routes-back', 'routes-kind-select', 'L2', 'coordinator'].every((name) => visited.has(name)),
+    `incomplete ${key} cycle: ${JSON.stringify([...visited])}`)
+}
+await page.evaluate(() => { document.querySelector('#tab-board').focus(); document.querySelector('#refresh').focus() })
+await drawerFocus('background focus refused')
+await page.focus('.routes-tier-btn[data-tier="L2"]')
+await page.keyboard.press('Enter')
+await page.selectOption(kindSelect, 'mixed')
+await page.focus(kindSelect)
+const revisionCalls = await page.evaluate(() => { const before = window.routesCalls; window.pushStatusOnlySnapshot(); return before })
+await page.waitForFunction((before) => window.routesCalls > before, revisionCalls)
+ensure(await drawerFocus('select after refresh') === 'routes-kind-select' && await page.evaluate(() =>
+  document.activeElement.value === 'mixed' && document.querySelector('.routes-tier-btn[aria-pressed="true"]')?.dataset.tier === 'L2'
+), 'valid kind and tier must survive background refresh')
+await page.keyboard.press('Tab')
+ensure(await drawerFocus('keyboard continues') === 'L1', 'Tab must continue from the retained select')
+await viewport(1440, 900)
+await page.waitForFunction(() => !document.querySelector('#inspector').hasAttribute('aria-modal'))
+await page.click('.delivery-queue-row[data-slice-key="slice"] .delivery-queue-main')
+await has(focusCard, '核对模型来源')
+await viewport(340, 900)
+await page.waitForFunction(() => document.querySelector('#inspector').getAttribute('aria-modal') === 'true')
+await drawerFocus('narrow again')
+await page.keyboard.press('Escape')
+for (const close of ['.routes-topbar .drawer-close-btn', '[data-action="routes-back"]']) {
+  ensure(await page.evaluate(() => document.activeElement.id === 'routes'), `trigger before ${close}`)
+  await page.keyboard.press('Enter')
+  await has(routesPanel, '按当前规则预计')
+  await page.click(close)
+}
+ensure(await page.evaluate(() => document.activeElement.id === 'routes' && document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice'),
+  'close and back restore trigger and preserve the wide selection')
+log.journeys.push({ name: 'drawer-focus', focusTrail })
+
 // 6. Unlock dialog coexistence: opening unlock dialog disables #routes and Esc closes unlock dialog first
 await navigate(URL + '?scenario=early-circuit&theme=dark')
 await viewport(340, 860)
@@ -509,10 +594,17 @@ await page.click('.inspector-evidence-actions .unlock-offer')
 await page.waitForSelector('#unlock-dialog[open]')
 ensure(await page.evaluate(() => document.querySelector('#routes')?.disabled === true),
   '#routes must be disabled while confirmation unlock dialog is open')
+await page.keyboard.press('Tab')
+ensure(await page.evaluate(() => document.querySelector('#unlock-dialog').contains(document.activeElement)),
+  'drawer must defer keyboard navigation to confirmation')
 await page.press('#unlock-reason', 'Escape')
 await page.waitForFunction(() => !document.querySelector('#unlock-dialog')?.open)
 ensure(await page.evaluate(() => document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') === true),
   'Escape on unlock dialog must close only the dialog and respect the underlying drawer')
+await page.keyboard.press('Escape')
+ensure(await page.evaluate(() => !document.querySelector('.canvas-inner [inert]') &&
+  !document.querySelector('#inspector').hasAttribute('aria-modal') && window.proof.submitted === 0 &&
+  document.activeElement.dataset.action === 'progress-inspect-evidence'), 'second Escape restores evidence trigger without submitting')
 
 // 7. Empty project hides and disables #routes
 await navigate(URL + '?scenario=empty')

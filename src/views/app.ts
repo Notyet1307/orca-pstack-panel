@@ -98,6 +98,17 @@ export function createPostDetailOpener(deps: {
   return { openPostDetail, invalidate }
 }
 
+function wrapDrawerTab(event: KeyboardEvent, drawer: HTMLElement) {
+  const controls = Array.from(drawer.querySelectorAll<HTMLElement>('button, input, select, summary, a[href], [tabindex]'))
+    .filter((control) => control.tabIndex >= 0 && !control.matches(':disabled') && control.getClientRects().length)
+  const edge = event.shiftKey ? controls[0] : controls.at(-1)
+  const active = document.activeElement
+  if (active instanceof HTMLElement && controls.includes(active) && active !== edge) return
+  event.preventDefault()
+  const target = event.shiftKey ? controls.at(-1) : controls[0]
+  target?.focus()
+}
+
 export function mountSwarmView(config: SwarmSurfaceConfig) {
   const isSidebar = config.id === 'panel'
   const shellEl = document.querySelector<HTMLElement>('.swarm-shell')
@@ -362,7 +373,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         if (btn) return btn
       }
     }
-    if (target.action) {
+    if (target.action && !target.taskId && !target.sliceKey) {
       return document.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
     }
     return null
@@ -371,8 +382,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function closeInspectorDrawer(restoreFocus = true) {
     if (!ctx.inspectorDrawerOpen) return
     ctx.inspectorDrawerOpen = false
-    workbenchEl?.classList.remove('is-drawer-open')
-    if (backdropEl) backdropEl.hidden = true
+    renderInspector()
     const saved = ctx.drawerReturnFocus
     ctx.drawerReturnFocus = null
     if (restoreFocus) {
@@ -697,8 +707,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || ctx.ui.unlockDialog !== 'closed') return
-    if (document.querySelector('dialog[open]')) return
+    if (event.key !== 'Escape' && event.key !== 'Tab') return
+    if (ctx.ui.unlockDialog !== 'closed' || document.querySelector('dialog[open]')) return
+    if (event.key === 'Tab') {
+      if (ctx.inspectorDrawerOpen && inspectorEl) wrapDrawerTab(event, inspectorEl)
+      return
+    }
     if (ctx.inspectorMode === 'routes') {
       event.preventDefault()
       closeRoutes(true)
@@ -717,11 +731,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.inspectorDrawerOpen = nextDrawer
     } else if (!nextDrawer && ctx.inspectorDrawerOpen) {
       ctx.inspectorDrawerOpen = false
-      workbenchEl?.classList.remove('is-drawer-open')
-      if (backdropEl) backdropEl.hidden = true
       ctx.drawerReturnFocus = null
     }
-    if (ctx.snapshot.availability === 'ready') renderInspector()
+    if (ctx.snapshot.availability !== 'ready') return
+    renderInspector()
+    if (ctx.inspectorDrawerOpen && !inspectorEl?.contains(document.activeElement) && !document.querySelector('dialog[open]')) {
+      routes.focusInitial()
+    }
   }
   if (shellEl && typeof ResizeObserver !== 'undefined') {
     const resizeObserver = new ResizeObserver(syncDrawerBreakpoint)

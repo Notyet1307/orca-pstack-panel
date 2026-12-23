@@ -807,12 +807,20 @@ function routesBackLabel(ctx: SwarmViewContext): string {
   return '← 返回派工列表'
 }
 
-function syncInspectorA11y(
+function syncInspectorDrawer(
   ctx: SwarmViewContext,
   inspectorEl: HTMLElement,
+  workbenchEl: HTMLElement | null,
+  backdropEl: HTMLElement | null,
   effectiveMode: 'default' | 'evidence' | 'routes'
 ) {
   const drawerActive = ctx.isDrawerViewport() && ctx.inspectorDrawerOpen
+  workbenchEl?.classList.toggle('is-drawer-open', drawerActive)
+  if (backdropEl) backdropEl.hidden = !drawerActive
+  ctx.contentEl.inert = drawerActive
+  for (const sibling of Array.from(workbenchEl?.parentElement?.children ?? [])) {
+    if (sibling !== workbenchEl && sibling instanceof HTMLElement) sibling.inert = drawerActive
+  }
   if (drawerActive) {
     inspectorEl.setAttribute('role', 'dialog')
     inspectorEl.setAttribute('aria-modal', 'true')
@@ -835,20 +843,15 @@ export function renderCanvasInspector(
   if (ctx.snapshot.availability !== 'ready') {
     inspectorEl.hidden = true
     ctx.inspectorDrawerOpen = false
-    workbenchEl?.classList.remove('is-drawer-open')
-    if (backdropEl) backdropEl.hidden = true
-    syncInspectorA11y(ctx, inspectorEl, 'default')
+    syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, 'default')
     return
   }
 
   inspectorEl.hidden = false
-  workbenchEl?.classList.toggle('is-drawer-open', ctx.inspectorDrawerOpen)
-  if (backdropEl) backdropEl.hidden = !ctx.inspectorDrawerOpen
-
   const state = getInspectorState(inspectorEl)
   const focus = inspectorFocus(ctx)
   const effectiveMode = inspectorMode(ctx, focus)
-  syncInspectorA11y(ctx, inspectorEl, effectiveMode)
+  syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode)
 
   if (effectiveMode === 'routes' && routesController) {
     if (state.mode !== 'routes') {
