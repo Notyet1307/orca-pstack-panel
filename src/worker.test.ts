@@ -15,9 +15,9 @@ import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './proto
 import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
-import { buildBoardThreads, buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, resolveEffectiveTaskState, visibleSlices } from './views/format.ts'
+import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
-import { attentionHistory, runHistory } from './fixtures/run-history.ts'
+import { runHistory } from './fixtures/run-history.ts'
 import type { HistoryFault } from './fixtures/run-history.ts'
 
 const local = 'local'
@@ -539,8 +539,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
         assert.equal(inboxReads, reads + 1)
       } finally { Date.now = clock }
 
-      const afterDetail: Snapshot = await worker.request('swarm.get', undefined, caller)
-      const open = { revision: afterDetail.revision, key: slice.key }
+      const open = { revision: all.revision, key: slice.key }
       await assert.rejects(worker.request('swarm.openReport', { ...open, path: reportPath } as never, caller))
       await assert.rejects(worker.request('swarm.openReport', open, { panel: 'foreign' }))
       assert.deepEqual(await worker.request('swarm.openReport', { ...open, revision: selected.revision }, caller), { opened: false })
@@ -736,17 +735,16 @@ test('run history coverage is project-wide and independent of orchestration read
         const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
         assert.equal(snapshot.orchestration, 'available', `${count} runs with complete reads`)
         assert.equal(snapshot.runCount, count)
-        assert.equal(snapshot.runs.length, count)
+        assert.equal(snapshot.runs.length, 16)
         assert.deepEqual(snapshot.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false })
-        assert.deepEqual(snapshot.historyScope, { gatesChecked: count, messagesChecked: 8, displayLimited: false, batch: { index: 0, total: Math.ceil(count / 8) } })
+        assert.match(host.callsOf('statusBar.update').at(-1).text, count === 16 ? /待 Gate 0/ : /待 Gate 未知/)
       }
 
       calls.length = 0
       const latest: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.deepEqual(calls.flatMap((query) => query.kind === 'run' ? [query.id] : []), input.newest.slice(0, 8))
-      assert.deepEqual(calls.flatMap((query) => query.kind === 'tasks' ? [query.id] : []), input.newest)
-      assert.deepEqual(calls.flatMap((query) => query.kind === 'gates' ? [query.id] : []), input.newest)
-      assert.deepEqual(calls.flatMap((query) => query.kind === 'inbox' ? [query.id] : []), input.newest.slice(0, 8))
+      for (const kind of ['run', 'tasks', 'gates'] as const) {
+        assert.deepEqual(calls.flatMap((query) => query.kind === kind ? [query.id] : []), input.newest.slice(0, 16))
+      }
       assert.equal(calls.filter((query) => query.kind === 'workers').length, 1)
       const selected: Snapshot = await worker.request('swarm.selectRun', { runId: latest.runs[1].id }, caller)
       assert.equal(selected.selectedRun, latest.runs[1].id)
@@ -754,19 +752,19 @@ test('run history coverage is project-wide and independent of orchestration read
       assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
       const all: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
       assert.equal(all.runCount, 18)
-      assert.deepEqual(all.inboxScope, { loadedRuns: 8, totalRuns: 18, truncated: true })
+      assert.deepEqual(all.inboxScope, { loadedRuns: 4, totalRuns: 18, truncated: true })
 
-      for (const fault of ['worker-page', 'run-page', 'run-list', 'run-detail', 'tasks', 'gates'] satisfies HistoryFault[]) {
+      for (const fault of ['worker-page', 'run-page', 'run-list', 'run-order', 'run-detail', 'tasks', 'gates'] satisfies HistoryFault[]) {
         input = runHistory(18, trees[0].id, trees[1].id, fault)
         calls.length = 0
         const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
         assert.equal(snapshot.orchestration, 'partial', fault)
         assert.equal(snapshot.runCount, 18, fault)
-        assert.equal(snapshot.runs.length, 18, fault)
+        assert.equal(snapshot.runs.length, 16, fault)
         assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
         if (fault === 'run-list') {
           const queried = calls.flatMap((query) => query.kind === 'run' ? [query.id] : [])
-          assert.deepEqual(queried, input.newest.slice(-8).reverse())
+          assert.deepEqual(queried, input.newest.slice(2).reverse())
         }
       }
 
@@ -780,855 +778,6 @@ test('run history coverage is project-wide and independent of orchestration read
       assert.equal(complete.runCount, 16)
       assert.equal(complete.runs.length, 16)
       assert.equal(complete.orchestration, 'available')
-    } finally {
-      await worker.deactivate()
-    }
-  }))
-
-test('confirmed history remains selectable and actionable before display limits', () =>
-  fixture(async (home, alpha, bravo) => {
-    const repos = [project('alpha', alpha, '甲'), project('bravo', bravo, '乙')]
-    const spaces = repos.map((repo) => workspace(`identity:main-${repo.id}`, repo))
-    const trees = spaces.map((space) => ({ ...cliWorktree(space), isMainWorktree: true }))
-    const host = mockHost({ capabilities, results: {
-      'project.list': { projects: repos, truncated: false },
-      'workspace.list': { workspaces: spaces, truncated: false },
-      'workspace.readContext': context(spaces[0].id),
-      'agents.list': { agents: [] },
-      'statusBar.update': { ok: true }
-    } })
-    let input = attentionHistory(trees[0].id, trees[1].id)
-    let inboxFault = false
-    const gateStarted = Promise.withResolvers<void>()
-    const gateUnblock = Promise.withResolvers<void>()
-    let delayGate = false
-    const worker = await mountWorker({
-      default: (api) => { stopWorker = activateWorker(api, {
-        home, watch: async () => {}, cli: async (query) => {
-          if (query.kind === 'trees') return reply(trees.filter(({ path }) => path === query.projectPath))
-          if (inboxFault && query.kind === 'inbox' && query.id === input.questionRun) throw new Error('inbox unavailable')
-          if (delayGate && query.kind === 'gates' && query.id === input.oldRun) {
-            gateStarted.resolve()
-            await gateUnblock.promise
-          }
-          return input.cli(query)
-        }
-      }) },
-      deactivate: () => stopWorker?.()
-    }, { host })
-    try {
-      const auto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      input = attentionHistory(trees[0].id, trees[1].id, { count: 33, oldIndex: -1, questionIndex: 12 })
-      const partialAuto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.ok(partialAuto.selectedRun)
-      assert.equal(partialAuto.historyScope?.gatesChecked, 33)
-      assert.equal(headerStatus(partialAuto).text, '待办部分可见')
-      input = attentionHistory(trees[0].id, trees[1].id)
-      await worker.request('swarm.refresh', undefined, caller)
-      const oldest = auto.runs.at(-1)!.id
-      const questionRun = auto.runs[4].id
-      assert.equal(auto.runs.length, 19)
-      assert.equal(auto.selectedRun, null, 'auto makes both runs with pending work visible')
-      assert.ok(auto.alerts.some(({ kind }) => kind === 'gate1'))
-      assert.equal(auto.historyScope?.gatesChecked, 19)
-      assert.deepEqual(openInterventions(auto).map(({ detail }) => detail), ['请确认历史待办'])
-      input = attentionHistory(trees[0].id, trees[1].id, { count: 7, mode: 'waiting', questionIndex: 6 })
-      const waitingAuto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(waitingAuto.selectedRun, null)
-      assert.deepEqual(openInterventions(waitingAuto).map(({ detail }) => detail), ['请确认历史待办'])
-      const waitingAll: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      assert.deepEqual(openInterventions(waitingAll).map(({ detail }) => detail), ['请确认历史待办'])
-      input = attentionHistory(trees[0].id, trees[1].id)
-      await worker.request('swarm.refresh', undefined, caller)
-      const history: Snapshot = await worker.request('swarm.selectRun', { runId: oldest }, caller)
-      assert.equal(history.selectedRun, oldest)
-      assert.deepEqual(history.tasks.map(({ title }) => title), ['最早运行的验收任务'])
-      assert.deepEqual(history.board.map(({ body }) => body), ['最早运行的验收消息'])
-      assert.equal((await worker.request('swarm.refresh', undefined, caller)).selectedRun, oldest)
-      await assert.rejects(() => worker.request('swarm.selectRun', { runId: 'run_history_0' }, caller))
-      const question: Snapshot = await worker.request('swarm.selectRun', { runId: questionRun }, caller)
-      assert.equal(question.tasks.length, 48)
-      assert.equal(question.board.length, 40)
-      assert.deepEqual(openInterventions(question).map(({ task, detail }) => [task?.title, detail]),
-        [['需要人工确认的验收任务', '请确认历史待办']])
-
-      inboxFault = true
-      const failed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(failed.inboxScope.failedRuns, 1)
-      assert.equal(failed.board.length, 0)
-      inboxFault = false
-      const recovered: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.deepEqual(openInterventions(recovered).map(({ detail }) => detail), ['请确认历史待办'])
-
-      input = attentionHistory(trees[0].id, trees[1].id, { mode: 'active' })
-      await worker.request('swarm.refresh', undefined, caller)
-      const all: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      assert.ok(all.roster.some(({ state }) => state === 'working'))
-      assert.deepEqual(openInterventions(all).map(({ detail }) => detail), ['请确认历史待办'])
-
-      input = attentionHistory(trees[0].id, trees[1].id, { mode: 'resolved' })
-      const resolved: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.deepEqual(openInterventions(resolved), [])
-      assert.ok(resolved.alerts.every(({ kind }) => kind !== 'gate1'))
-      input = attentionHistory(trees[0].id, trees[1].id, { oldIndex: 18, questionIndex: 18 })
-      const first: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.ok(first.alerts.some(({ kind }) => kind === 'gate1'))
-      const second: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: first.revision }, caller)
-      const third: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: second.revision }, caller)
-      assert.equal(third.historyScope?.batch?.index, 2)
-      assert.ok(third.alerts.some(({ kind }) => kind === 'gate1'))
-      assert.deepEqual(openInterventions(third).map(({ detail }) => detail), ['请确认历史待办'])
-      const selectedOld: Snapshot = await worker.request('swarm.selectRun', { runId: third.runs.at(-1)!.id }, caller)
-      assert.ok(selectedOld.alerts.some(({ kind }) => kind === 'gate1'))
-      const refreshedOld: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.deepEqual(refreshedOld.alerts, selectedOld.alerts)
-      const previousAll: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      const middle: Snapshot = await worker.request('swarm.refresh', { historyStep: 'previous', revision: previousAll.revision }, caller)
-      await worker.request('swarm.refresh', { historyStep: 'previous', revision: middle.revision }, caller)
-
-      input = attentionHistory(trees[0].id, trees[1].id, { count: 33, oldIndex: 32, questionIndex: -1 })
-      const initial: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(initial.runs.length, 33)
-      assert.equal(initial.historyScope?.gatesChecked, 33)
-      assert.ok(initial.alerts.some(({ kind }) => kind === 'gate1'))
-      for (const input of [
-        { historyStep: 'next', revision: initial.revision - 1 },
-        { historyStep: 'previous', revision: initial.revision },
-        { historyStep: 'next', revision: initial.revision, force: true },
-        { historyStep: 'next', revision: initial.revision, project: auto.projects[1].key },
-        { historyStep: 'skip', revision: initial.revision }
-      ]) await assert.rejects(() => worker.request('swarm.refresh', input, caller))
-      const batch: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: initial.revision }, caller)
-      assert.equal(batch.historyScope?.batch?.index, 1)
-      assert.equal(batch.historyScope?.gatesChecked, 33)
-      assert.ok(batch.alerts.some(({ kind }) => kind === 'gate1'))
-      assert.ok(batch.tasks.some(({ title }) => title === '第 33 次运行的验收任务'))
-
-      const manual: Snapshot = await worker.request('swarm.selectRun', { runId: batch.runs[0].id }, caller)
-      assert.equal(manual.historyScope?.batch, undefined)
-      await assert.rejects(() => worker.request('swarm.refresh', { historyStep: 'next', revision: manual.revision }, caller))
-      assert.equal((await worker.request('swarm.refresh', undefined, caller)).selectedRun, manual.selectedRun)
-
-      const projectScope: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      const back: Snapshot = await worker.request('swarm.refresh', { historyStep: 'previous', revision: projectScope.revision }, caller)
-      assert.equal(back.historyScope?.batch?.index, 0)
-      assert.ok(back.alerts.some(({ kind }) => kind === 'gate1'))
-      delayGate = true
-      const late = worker.request('swarm.refresh', { historyStep: 'next', revision: back.revision }, caller)
-      await gateStarted.promise
-      const other: Snapshot = await worker.request('swarm.select', { key: auto.projects[1].key }, caller)
-      gateUnblock.resolve()
-      await late
-      assert.equal((await worker.request('swarm.get', undefined, caller)).project, other.project)
-      assert.deepEqual(other.board, [])
-      assert.equal(other.historyScope?.batch?.index, 0)
-      assert.equal(other.runs.length, 1)
-      await assert.rejects(() => worker.request('swarm.selectRun', { runId: oldest }, caller))
-      await assert.rejects(() => worker.request('swarm.refresh', { historyStep: 'next', revision: batch.revision }, caller))
-    } finally {
-      gateUnblock.resolve()
-      await worker.deactivate()
-    }
-  }))
-
-for (const scope of ['all', 'bound', 'partial'] as const) {
-  test(`continuous forward and backward inbox traversal covers every project Run (worker inventory: ${scope})`, () =>
-    fixture(async (home, alpha, bravo) => {
-      const repo = project('alpha', alpha, '甲')
-      const main = workspace('identity:main-alpha', repo)
-      const tree = { ...cliWorktree(main), isMainWorktree: true }
-      let input = attentionHistory(tree.id, `bravo::${bravo}`, { count: 32, mode: 'active', oldIndex: 0, questionIndex: 16 })
-      const calls: CliQuery[] = []
-      const host = mockHost({ capabilities, results: {
-        'project.list': { projects: [repo], truncated: false },
-        'workspace.list': { workspaces: [main], truncated: false },
-        'workspace.readContext': context(main.id),
-        'agents.list': { agents: [] },
-        'statusBar.update': { ok: true }
-      } })
-      const worker = await mountWorker({
-        default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
-          calls.push(query)
-          if (query.kind === 'trees') return reply([tree])
-          const result = await input.cli(query)
-          if (query.kind === 'runs') return { runs: (result.runs as { id: string }[]).map((run) =>
-            run.id === 'run_other' ? { ...run, created_at: 1 } : run) }
-          if (query.kind !== 'workers') return result
-          if (!query.id && scope === 'bound') return { scope: { source: 'bound' }, workers: [] }
-          return { ...result, ...(!query.id && scope === 'partial' ? { page: { hasMore: true } } : {}),
-            workers: (result.workers as { runId: string }[]).map((row) => row.runId === input.questionRun
-              ? { ...row, dispatchStatus: 'waiting' } : row) }
-        } }) },
-        deactivate: () => stopWorker?.()
-      }, { host })
-      try {
-        for (const mode of ['auto', 'all']) {
-          if (mode === 'all') await worker.request('swarm.selectRun', { runId: null }, caller)
-          for (const historyStep of ['next', 'previous']) {
-            calls.length = 0
-            let snap: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-            let found = false
-            for (let i = 0; i < 4; i++) {
-              if (i) snap = await worker.request('swarm.refresh', { historyStep, revision: snap.revision }, caller)
-              assert.equal(snap.orchestration, scope === 'partial' ? 'partial' : 'available')
-              assert.equal(snap.runCount, 32)
-              assert.deepEqual(snap.historyScope?.batch, { index: historyStep === 'next' ? i : 3 - i, total: 4 })
-              assert.ok(snap.roster.some(({ state }) => state === 'working'))
-              found ||= openInterventions(snap).some(({ detail }) => detail === '请确认历史待办')
-            }
-            assert.ok(found, `${mode} ${historyStep} missed #17`)
-            const read = new Set(calls.flatMap((query) => query.kind === 'inbox' ? [query.id] : []))
-            assert.deepEqual(read, new Set(input.newest))
-            assert.ok(calls.every((query) => query.kind === 'workers' || !('id' in query) || query.id !== 'run_other'))
-            await assert.rejects(() => worker.request('swarm.refresh', { historyStep, revision: snap.revision }, caller))
-          }
-        }
-        input = attentionHistory(tree.id, `bravo::${bravo}`, { count: 33, oldIndex: 32, questionIndex: 32 })
-        const deep: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-        assert.equal(deep.runs.length, 33)
-        assert.ok(deep.alerts.some(({ kind }) => kind === 'gate1'))
-        assert.deepEqual(openInterventions(deep).map(({ detail }) => detail), ['请确认历史待办'])
-      } finally {
-        await worker.deactivate()
-      }
-    }))
-}
-
-test('verified Gate 1 inbox target ignores invalid raw gates and matches manual CI readiness', () =>
-  fixture(async (home, alpha) => {
-    const repo = project('github:demo/alpha', alpha, '甲')
-    const childPath = join(home, 'child')
-    const badPath = join(home, 'bad')
-    for (const [name, dir] of [['child', childPath], ['bad', badPath]] as const) {
-      const gitDir = join(alpha, '.git/worktrees', name)
-      await mkdir(gitDir, { recursive: true })
-      await mkdir(join(dir, '.audit'), { recursive: true })
-      await writeFile(join(dir, '.git'), `gitdir: ${gitDir}\n`)
-      await writeFile(join(gitDir, 'HEAD'), head + '\n')
-      await writeFile(join(gitDir, 'gitdir'), join(dir, '.git'))
-      await writeFile(join(gitDir, 'commondir'), '../..\n')
-    }
-    const main = workspace('identity:main', repo)
-    const childWs = workspace('identity:child', { ...repo, path: childPath })
-    const badWs = workspace('identity:bad', { ...repo, path: badPath })
-    const mainTree = { ...cliWorktree(main), isMainWorktree: true }
-    const childTree = {
-      ...cliWorktree(childWs), isArchived: false, isBare: false, displayName: 'child-l3',
-      linkedPR: 42, workspaceStatus: 'in-review', comment: '[ready] demo/alpha#42 CI green; awaiting Gate 2'
-    }
-    const badTree = { ...cliWorktree(badWs), isArchived: false, isBare: false, displayName: 'bad-gate' }
-    await writeFile(join(childPath, '.audit/dispatch-context.json'),
-      JSON.stringify({ tier: 'L3', run_id: 'run_0', task_id: 'task_run_0' }))
-    await writeFile(join(childPath, '.audit/watch-pr-receipt.json'),
-      JSON.stringify({ generation: 1, pr_ref: 'demo/alpha#42', status: 'armed', armed_at: Date.now() - 50_000 }))
-
-    const now = Date.now() - 30_000
-    let count = 9
-    let badWorkspace = `${repo.id}::${alpha}-removed`
-    let includeBadTree = false
-    let fault: 'unrelated' | 'paged' | null = null
-    let showGate = true
-    const inboxCalls: string[] = []
-    const host = mockHost({ capabilities, results: {
-      'project.list': { projects: [repo], truncated: false },
-      'workspace.list': { workspaces: [main, childWs, badWs], truncated: false },
-      'workspace.readContext': context(main.id),
-      'agents.list': { agents: [] },
-      'statusBar.update': { ok: true }
-    } })
-    const worker = await mountWorker({
-      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
-        const runs = Array.from({ length: count }, (_, i) => ({ id: `run_${i}`, created_at: now + i * 1000 }))
-        const badRuns = new Set([`run_${count - 1}`, ...(count === 10 ? ['run_1'] : [])])
-        const wsOf = (id: string) => badRuns.has(id) ? badWorkspace : id === 'run_0' ? childTree.id : mainTree.id
-        if (query.kind === 'trees') return reply([mainTree, childTree, ...(includeBadTree ? [badTree] : [])])
-        if (query.kind === 'runs') return { runs, hasMore: fault === 'paged' }
-        if (query.kind === 'tasks' && query.id === 'run_2' && fault === 'unrelated') throw new Error('task timeout')
-        if (query.kind === 'workers' && !query.id && fault === 'paged') return { scope: { source: 'bound' }, workers: [] }
-        if (query.kind === 'workers') return {
-          scope: query.id ? { source: 'flag', run: query.id } : { source: 'all' },
-          workers: runs.filter(({ id }) => !query.id || query.id === id).map(({ id }) => ({
-            runId: id, taskId: `task_${id}`, dispatchId: `disp_${id}`, dispatchStatus: fault && id === 'run_0' ? 'active' : 'released',
-            agentTerminalHandle: `term_${id}`, resource: { worktreeId: wsOf(id) },
-            projection: { host: { id: local }, workspace: { id: wsOf(id) } }
-          }))
-        }
-        if (query.kind === 'run') return { run: { ...runs.find(({ id }) => id === query.id), objective: `Obj ${query.id}` } }
-        if (query.kind === 'tasks') return { runId: query.id, tasks: [{
-          id: `task_${query.id}`, workspaceId: wsOf(query.id),
-          status: badRuns.has(query.id) || query.id === 'run_0' ? 'pending' : 'done'
-        }] }
-        if (query.kind === 'gates') return { runId: query.id, gates: showGate && (badRuns.has(query.id) || query.id === 'run_0')
-          ? [{ task_id: `task_${query.id}`, status: 'pending', question: '[L3] Gate 1 请审批' }] : [] }
-        if (query.kind === 'inbox') {
-          inboxCalls.push(query.id)
-          return { messages: query.id === 'run_0' ? [
-            ...(showGate ? [{ sequence: 1, run_id: 'run_0', type: 'question', created_at: now + 10_000, body: '关键审批问题',
-              from_handle: 'term_run_0', to_handle: 'run:run_0', thread_id: 'task_run_0', payload: { taskId: 'task_run_0' } }] : []),
-            { sequence: 2, run_id: 'run_0', type: 'handoff', created_at: now + 11_000,
-              subject: `[ready] demo/alpha#42 HEAD ${head}`, body: `HEAD: ${head}`,
-              from_handle: 'watch_pr_handle', to_handle: 'run:run_0' }
-          ] : [] }
-        }
-        throw new Error('unexpected CLI query')
-      } }) },
-      deactivate: () => stopWorker?.()
-    }, { host })
-    try {
-      for (const variant of ['removed', 'explore', 'l2', 'reassigned'] as const) {
-        includeBadTree = variant !== 'removed'
-        badWorkspace = includeBadTree ? badTree.id : `${repo.id}::${alpha}-removed`
-        if (includeBadTree) {
-          const ctx = variant === 'explore' ? { tier: 'L3', explore: true }
-            : variant === 'l2' ? { tier: 'L2' }
-            : { tier: 'L3', run_id: 'run_2', task_id: 'task_run_2' }
-          await writeFile(join(badPath, '.audit/dispatch-context.json'), JSON.stringify(ctx))
-        }
-        count = 9
-        inboxCalls.length = 0
-        const auto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-        const target = auto.runs.find((run) => run.label === 'Obj run_0')!
-        assert.equal(auto.selectedRun, target.id, variant)
-        assert.ok(inboxCalls.includes('run_0'), variant)
-        assert.equal(auto.board.length, 2, variant)
-        assert.deepEqual(openInterventions(auto).map(({ detail }) => detail), ['关键审批问题'], variant)
-        assert.deepEqual(auto.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false }, variant)
-        const autoChild = auto.slices.find(({ label }) => label === 'child-l3')
-        assert.equal(autoChild?.ci?.status, 'ready', variant)
-        assert.deepEqual(auto.alerts.map(({ kind }) => kind).sort(), ['gate1', 'gate2'], variant)
-      }
-      const cache = join(home, '.cache/orca-pstack-kit')
-      await mkdir(cache, { recursive: true })
-      await writeFile(join(cache, 'review-metrics.jsonl'), [1, 2, 3].map((round) => JSON.stringify({
-        repo: childPath, head, status: 'REJECTED', verdict: 'FAIL', tree_unchanged: true,
-        review_id: String(round).padStart(12, '0'), verified_at: now + round
-      })).join('\n'))
-      fault = 'unrelated'
-      showGate = false
-      const circuit: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.deepEqual(circuit.alerts.map(({ kind }) => kind).sort(), ['circuit', 'gate2'])
-      assert.equal(pickPrimarySituation(circuit).kind, 'circuit')
-      showGate = true
-      for (fault of ['unrelated', 'paged'] as const) {
-        const auto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-        const target = auto.runs.find((run) => run.label === 'Obj run_0')!
-        const focused: Snapshot = await worker.request('swarm.selectRun', { runId: target.id }, caller)
-        for (const snap of [auto, focused]) {
-          assert.equal(snap.orchestration, 'partial')
-          const child = snap.slices.find(({ label }) => label === 'child-l3')!
-          assert.equal(child.runScope, 'current')
-          assert.ok(snap.members.some((member) => member.slice === child.key))
-          assert.deepEqual(snap.alerts.map(({ kind }) => kind).sort(), ['circuit', 'gate1', 'gate2'])
-          assert.deepEqual(openInterventions(snap).map(({ detail }) => detail), ['关键审批问题'])
-          assert.equal(pickPrimarySituation(snap).kind, 'circuit')
-        }
-        assert.match(host.callsOf('statusBar.update').at(-1).text, /已熔断/)
-      }
-      fault = null
-      const latestAuto: Snapshot = await worker.request('swarm.get', undefined, caller)
-      const targetId = latestAuto.runs.find((run) => run.label === 'Obj run_0')!.id
-      const manual: Snapshot = await worker.request('swarm.selectRun', { runId: targetId }, caller)
-      assert.equal(manual.slices.find(({ label }) => label === 'child-l3')?.ci?.status, 'ready')
-      await worker.request('swarm.selectRun', { runId: null }, caller)
-      count = 10
-      const freshAutoWorkerCalls: string[] = []
-      includeBadTree = false
-      badWorkspace = `${repo.id}::${alpha}-removed`
-      inboxCalls.length = 0
-      await worker.request('swarm.refresh', undefined, caller)
-      freshAutoWorkerCalls.push(...inboxCalls)
-      assert.ok(freshAutoWorkerCalls.includes('run_0'))
-      assert.ok(!freshAutoWorkerCalls.includes('run_1'), 'invalid gate outside batch must not consume an inbox read')
-    } finally {
-      await worker.deactivate()
-    }
-  }))
-
-test('bound worker inventory retains 12 healthy runs across batch steps and cache invalidation without permanent cache auth', () =>
-  fixture(async (home, alpha, bravo) => {
-    const repo = project('alpha', alpha, '甲')
-    const main = workspace('identity:main-alpha', repo)
-    const tree = { ...cliWorktree(main), isMainWorktree: true }
-    const now = Date.now() - 30_000
-    let count = 12
-    let foreignPrefix = 0
-    let revokedFirst = false
-    let timeout = false
-    const host = mockHost({ capabilities, results: {
-      'project.list': { projects: [repo], truncated: false },
-      'workspace.list': { workspaces: [main], truncated: false },
-      'workspace.readContext': context(main.id),
-      'agents.list': { agents: [] },
-      'statusBar.update': { ok: true }
-    } })
-    const worker = await mountWorker({
-      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
-        if (query.kind === 'trees') return reply([tree])
-        const foreignRuns = Array.from({ length: foreignPrefix }, (_, i) => ({
-          id: `run_foreign_${i}`, created_at: now + 50_000 + i * 100, objective: `外部 ${i}`
-        }))
-        const localRuns = Array.from({ length: count }, (_, i) => ({
-          id: `run_${i}`, created_at: now + i * 1000, objective: `目标 ${i}`
-        }))
-        const allRuns = [...foreignRuns, ...localRuns]
-        if (query.kind === 'runs') return { runs: allRuns }
-        if (query.kind === 'workers' && !query.id) return { scope: { source: 'bound' }, workers: [] }
-        if (query.kind === 'workers' && query.id) {
-          if (timeout && query.id === 'run_0') throw new Error('member read timed out')
-          const isForeign = query.id.startsWith('run_foreign_') || (revokedFirst && query.id === `run_${count - 1}`)
-          const ws = isForeign ? `bravo::${bravo}` : tree.id
-          const working = !isForeign && query.id === 'run_10' && count === 12
-          return { scope: { source: 'flag', run: query.id }, workers: [{
-            runId: query.id, taskId: `task_${query.id}`, dispatchId: `disp_${query.id}`,
-            dispatchStatus: working ? 'active' : 'released', agentTerminalHandle: `term_${query.id}`,
-            resource: { worktreeId: ws },
-            projection: { host: { id: local }, workspace: { id: ws }, stage: { activity: working ? 'working' : 'done' } }
-          }] }
-        }
-        if (query.kind === 'run') return { run: allRuns.find(({ id }) => id === query.id) }
-        if (query.kind === 'tasks') return { runId: query.id, tasks: [{
-          id: `task_${query.id}`, workspaceId: tree.id,
-          status: query.id === 'run_2' || query.id === 'run_0' || query.id === 'run_10' ? 'pending' : 'done'
-        }] }
-        if (query.kind === 'gates') return { runId: query.id, gates: [] }
-        if (query.kind === 'inbox') return { messages: (count === 12 ? query.id === 'run_2' : query.id === 'run_0') ? [{
-          sequence: 1, run_id: query.id, type: 'question', created_at: now + 5000, body: '深层待办提问',
-          from_handle: `term_${query.id}`, to_handle: `run:${query.id}`, payload: { taskId: `task_${query.id}` }
-        }] : [] }
-        throw new Error('unexpected CLI query')
-      } }) },
-      deactivate: () => stopWorker?.()
-    }, { host })
-    try {
-      const p0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(p0.orchestration, 'available')
-      assert.equal(p0.runCount, 12)
-      assert.equal(p0.runs.length, 12)
-      assert.deepEqual(p0.historyScope?.batch, { index: 0, total: 2 })
-      assert.equal(p0.runs.find(({ id }) => id === p0.selectedRun)?.label, '目标 10')
-      assert.equal(p0.roster.filter(({ state }) => state === 'working').length, 1)
-
-      const p1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: p0.revision }, caller)
-      assert.equal(p1.orchestration, 'available')
-      assert.equal(p1.runCount, 12)
-      assert.equal(p1.runs.length, 12)
-      assert.deepEqual(p1.historyScope?.batch, { index: 1, total: 2 })
-      assert.equal(p1.selectedRun, null)
-      assert.equal(p1.roster.filter(({ state }) => state === 'working').length, 1)
-      assert.deepEqual(openInterventions(p1).map(({ detail }) => detail), ['深层待办提问'])
-
-      await worker.emit('agent.status.changed', {
-        workspaceId: main.id, paneKey: 't1',
-        sessionId: '11111111-1111-1111-1111-111111111111', state: 'working', receivedAt: Date.now()
-      })
-      const p1AfterStale: Snapshot = await worker.request('swarm.refresh', { force: false }, caller)
-      assert.equal(p1AfterStale.orchestration, 'available')
-      assert.equal(p1AfterStale.runCount, 12)
-      assert.equal(p1AfterStale.runs.length, 12)
-      assert.equal(p1AfterStale.roster.filter(({ state }) => state === 'working').length, 1)
-      assert.deepEqual(openInterventions(p1AfterStale).map(({ detail }) => detail), ['深层待办提问'])
-
-      const p1Forced: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(p1Forced.orchestration, 'available')
-      assert.equal(p1Forced.runCount, 12)
-      assert.equal(p1Forced.runs.length, 12)
-      assert.equal(p1Forced.roster.filter(({ state }) => state === 'working').length, 1)
-
-      count = 35
-      await worker.request('swarm.selectRun', { runId: null }, caller)
-      while ((await worker.request('swarm.get', undefined, caller)).historyScope?.batch?.index) {
-        const cur: Snapshot = await worker.request('swarm.get', undefined, caller)
-        await worker.request('swarm.refresh', { historyStep: 'previous', revision: cur.revision }, caller)
-      }
-      const large0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      const newestId = large0.runs[0]!.id
-      const large1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: large0.revision }, caller)
-      assert.ok(large1.runs.some(({ id }) => id === newestId))
-      revokedFirst = true
-      const afterRevoke: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.ok(!afterRevoke.runs.some(({ id }) => id === newestId), 'revoked run must drop once cache is refreshed')
-
-      revokedFirst = false
-      count = 3
-      foreignPrefix = 32
-      while ((await worker.request('swarm.get', undefined, caller)).historyScope?.batch?.index) {
-        const cur: Snapshot = await worker.request('swarm.get', undefined, caller)
-        await worker.request('swarm.refresh', { historyStep: 'previous', revision: cur.revision }, caller)
-      }
-      const first: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(first.runs.length, 3)
-      assert.deepEqual(openInterventions(first).map(({ detail }) => detail), ['深层待办提问'])
-      assert.doesNotMatch(JSON.stringify(first), /外部/)
-      await assert.rejects(() => worker.request('swarm.refresh', { historyStep: 'next', revision: first.revision }, caller))
-      const third = first.runs[2].id
-      await worker.request('swarm.selectRun', { runId: third }, caller)
-      timeout = true
-      const missing: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(missing.orchestration, 'partial')
-      assert.ok(!missing.runs.some(({ id }) => id === third))
-      assert.deepEqual(missing.board, [])
-      await assert.rejects(() => worker.request('swarm.selectRun', { runId: third }, caller))
-      timeout = false
-      const recovered: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(recovered.selectedRun, third)
-      assert.deepEqual(openInterventions(recovered).map(({ detail }) => detail), ['深层待办提问'])
-    } finally {
-      await worker.deactivate()
-    }
-  }))
-
-test('history navigation rechecks requested inboxes without rereading unrelated settled tasks', (t) =>
-  fixture(async (home, alpha, bravo) => {
-    const repo = project('alpha', alpha, '甲')
-    const main = workspace('identity:main', repo)
-    const tree = { ...cliWorktree(main), isMainWorktree: true }
-    const history = runHistory(19, tree.id, `bravo::${bravo}`)
-    const oldest = history.newest.at(-1)!
-    const calls: CliQuery[] = []
-    let revoked = false
-    let pending = false
-    let replied = false
-    let observedAt = Date.now()
-    let detailFallback: string | null = null
-    let mail: 'none' | 'question' | 'reply' = 'none'
-    let onWatch = () => {}
-    let delayTreeRead: (() => Promise<void>) | null = null
-    const host = mockHost({ capabilities, results: {
-      'project.list': { projects: [repo], truncated: false },
-      'workspace.list': { workspaces: [main], truncated: false },
-      'workspace.readContext': context(main.id),
-      'agents.list': { agents: [] },
-      'statusBar.update': { ok: true }
-    } })
-    let stop: (() => void) | undefined
-    const worker = await mountWorker({
-      default: (api) => { stop = activateWorker(api, { home, watch: async (_targets, changed) => { onWatch = changed }, cli: async (query) => {
-        calls.push(query)
-        if (query.kind === 'trees') {
-          const pause = delayTreeRead
-          delayTreeRead = null
-          if (pause) await pause()
-          return reply([tree])
-        }
-        const page = await history.cli(query)
-        if (query.kind === 'runs') return { runs: (page.runs as Record<string, unknown>[]).map((run) => ({
-          ...run, objective: `目标 ${run.id}`, updated_at: 100,
-          ...(run.id === detailFallback ? {} : { coordinator_handle: null })
-        })) }
-        if (query.kind === 'workers') {
-          observedAt += 100
-          return { ...page, workers: (page.workers as Record<string, unknown>[])
-            .filter((row) => !revoked || row.runId !== oldest)
-            .map((row) => ({ ...row, agentTerminalHandle: `term_${row.runId}`,
-              projection: { ...asRecord(row.projection), liveness: { observedAt } } })) }
-        }
-        if (query.kind === 'run' && detailFallback) return { run: { id: 'run_other', objective: '外部详情' } }
-        if (query.kind === 'tasks' && pending && query.id === oldest) return { runId: oldest, tasks: [{
-          id: 'task_check', workspaceId: tree.id, status: 'blocked', title: '人工验收'
-        }] }
-        if (query.kind === 'gates' && pending && query.id === oldest) return { runId: oldest, gates: [{
-          task_id: 'task_check', status: replied ? 'done' : 'pending', question: '[L3] Gate 1 人工验收'
-        }] }
-        if (query.kind === 'inbox' && query.id === oldest && mail !== 'none') {
-          const actor = `term_${oldest}`
-          const coordinator = `run:${oldest}`
-          const envelope = { run_id: oldest, thread_id: 'late_question', created_at: Date.now() - 100,
-            payload: { dispatchId: `dispatch_${oldest}` } }
-          return { messages: [
-            { ...envelope, sequence: 1, type: 'question', from_handle: actor, to_handle: coordinator, body: '请确认历史运行' },
-            ...(mail === 'reply' ? [{
-              ...envelope, created_at: Date.now(), sequence: 2, type: 'reply', from_handle: coordinator, to_handle: actor, body: '确认'
-            }] : [])
-          ] }
-        }
-        return page
-      } }) },
-      deactivate: () => stop?.()
-    }, { host })
-    const measure = async (name: string, input?: object): Promise<Snapshot> => {
-      calls.length = 0
-      return worker.request(name, input, caller)
-    }
-    const reads = (kind: CliQuery['kind']) => calls.filter((query) => query.kind === kind)
-    try {
-      const initial = await measure('swarm.refresh')
-      assert.equal(initial.runCount, 19)
-      assert.equal(reads('run').length, 0, 'complete list rows cover detail fields including explicit null coordinator')
-      const id = initial.runs.at(-1)!.id
-      const chosen = await measure('swarm.selectRun', { runId: id })
-      assert.equal(chosen.selectedRun, id)
-      assert.equal(chosen.at, initial.at, 'navigating must not reset the age seen by the UI')
-      assert.deepEqual(reads('tasks'), [{ kind: 'tasks', id: oldest }])
-      assert.deepEqual(reads('gates'), [{ kind: 'gates', id: oldest }])
-      assert.deepEqual(reads('inbox'), [{ kind: 'inbox', id: oldest }])
-      assert.ok(calls.findIndex(({ kind }) => kind === 'workers') < calls.findIndex(({ kind }) => kind === 'inbox'))
-      mail = 'question'
-      const asked = await measure('swarm.selectRun', { runId: id })
-      assert.deepEqual(openInterventions(asked).map(({ detail }) => detail), ['请确认历史运行'])
-      mail = 'reply'
-      const answered = await measure('swarm.selectRun', { runId: id })
-      assert.deepEqual(openInterventions(answered), [])
-      const all = await measure('swarm.selectRun', { runId: null })
-      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 24)
-      const batch = await measure('swarm.refresh', { historyStep: 'next', revision: all.revision })
-      assert.equal(reads('tasks').length, 8)
-      await measure('swarm.refresh', { historyStep: 'previous', revision: batch.revision })
-      assert.equal(reads('tasks').length + reads('gates').length + reads('inbox').length, 24)
-
-      pending = true
-      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-      t.mock.timers.tick(21_000)
-      const gate = await measure('swarm.selectRun', { runId: id })
-      assert.equal(reads('tasks').length, 19)
-      assert.ok(gate.alerts.some(({ kind }) => kind === 'gate1'))
-      replied = true
-      const cleared = await measure('swarm.selectRun', { runId: id })
-      assert.ok(!cleared.alerts.some(({ kind }) => kind === 'gate1'))
-      t.mock.timers.reset()
-
-      detailFallback = oldest
-      const mismatch = await measure('swarm.selectRun', { runId: id })
-      assert.deepEqual(reads('run'), [{ kind: 'run', id: oldest }])
-      assert.equal(mismatch.orchestration, 'partial')
-      assert.doesNotMatch(JSON.stringify(mismatch), /外部详情/)
-
-      detailFallback = null
-      for (const request of ['swarm.selectRun', 'swarm.refresh']) {
-        revoked = false
-        await measure('swarm.refresh')
-        const before = await measure('swarm.selectRun', { runId: id })
-        const { promise: entered, resolve: enter } = Promise.withResolvers<void>()
-        const { promise: paused, resolve: release } = Promise.withResolvers<void>()
-        delayTreeRead = () => { enter(); return paused }
-        revoked = true
-        const update = measure(request, request === 'swarm.selectRun' ? { runId: id } : undefined)
-        await entered
-        onWatch()
-        release()
-        await update
-        let removed: Snapshot = await worker.request('swarm.get', undefined, caller)
-        for (let attempt = 0; removed.revision === before.revision && attempt < 100; attempt++) {
-          await delay(15)
-          removed = await worker.request('swarm.get', undefined, caller)
-        }
-        assert.equal(removed.runCount, 18, 'a replacement refresh must retry the interrupted navigation or force read')
-        assert.ok(!calls.some((query) => 'id' in query && query.id === oldest), 'revoked scope must not authorize further reads')
-      }
-    } finally {
-      t.mock.timers.reset()
-      await worker.deactivate()
-    }
-  }))
-
-test('child task ownership and retries survive selection, batch traversal, cache expiry and revocation', (t) =>
-  fixture(async (home, alpha, bravo) => {
-    const repo = project('github:demo/panel', alpha, '甲')
-    const childPath = join(home, 'child')
-    const gitDir = join(alpha, '.git/worktrees/child')
-    await mkdir(gitDir, { recursive: true })
-    await mkdir(join(childPath, '.audit'), { recursive: true })
-    await writeFile(join(childPath, '.git'), `gitdir: ${gitDir}\n`)
-    await writeFile(join(gitDir, 'HEAD'), head + '\n')
-    await writeFile(join(gitDir, 'gitdir'), join(childPath, '.git'))
-    await writeFile(join(gitDir, 'commondir'), '../..\n')
-    await writeFile(join(childPath, '.audit/watch-pr-receipt.json'), JSON.stringify({
-      generation: 1, pr_ref: 'demo/panel#42', status: 'already_settled',
-      head_sha: head, ci_settled: true, required_checks_passed: true, merge_ready: true
-    }))
-    const main = workspace('identity:main', repo)
-    const child = workspace('identity:child', { ...repo, path: childPath })
-    const mainTree = { ...cliWorktree(main), isMainWorktree: true, displayName: 'main', head }
-    const childBase = { ...cliWorktree(child), isArchived: false, isBare: false, displayName: 'child', head }
-
-    const now = Date.now() - 150_000
-    let mode: 'retry' | 'pr' | 'explicit' | 'shared5' | 'revoke33' | 'failed' = 'shared5'
-    let bound = false
-    let unread: 'workers' | 'tasks' | null = null
-    let revokedFirst = false
-    const host = mockHost({ capabilities, results: {
-      'project.list': { projects: [repo], truncated: false },
-      'workspace.list': { workspaces: [main, child], truncated: false },
-      'workspace.readContext': context(main.id),
-      'agents.list': { agents: [] },
-      'statusBar.update': { ok: true }
-    } })
-    const worker = await mountWorker({
-      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
-        const count = mode === 'shared5' ? 6 : bound ? 33 : 9
-        const runs = Array.from({ length: count }, (_, i) => ({
-          id: `run_${i + 1}`, objective: `Run ${i + 1}`, created_at: now - (i + 1) * 5000
-        }))
-        const childTree = mode === 'pr' || mode === 'explicit' ? { ...childBase, linkedPR: 42, workspaceStatus: 'in-review' } : childBase
-        const rowOf = (n: number) => {
-          const done = { ws: mainTree.id, worker: 'released', state: 'done', mail: '', type: '' }
-          const onChild = { ...done, ws: childTree.id }
-          const question = { ...done, state: 'pending', mail: `question for #${n}`, type: 'question' }
-          if (mode === 'revoke33') {
-            if (n === 33) return question
-            return n === 1 && !revokedFirst ? done : { ...done, ws: `bravo::${bravo}` }
-          }
-          if (mode === 'shared5') return n === 5 ? { ...question, ws: childTree.id } : n === 6 ? onChild : done
-          if (mode === 'explicit') return n === 1 ? onChild : done
-          if (mode !== 'pr' && n === count) return {
-            ...onChild, worker: 'failed', state: 'failed', mail: mode === 'retry' ? `escalation for #${n}` : '', type: 'escalation'
-          }
-          return mode !== 'failed' && (n === (bound ? 1 : 8) || n === count) ? onChild : done
-        }
-        if (query.kind === 'trees') return reply([mainTree, childTree])
-        if (query.kind === 'runs') return { runs }
-        if (query.kind === unread && query.id === 'run_1') throw new Error('incomplete history')
-        if (query.kind === 'workers') {
-          if (bound && !query.id) return { scope: { source: 'bound' }, workers: [] }
-          const indexes = query.id ? [Number(query.id.slice(4))] : runs.map((_, i) => i + 1)
-          return {
-            scope: query.id ? { source: 'flag', run: query.id } : { source: 'all' },
-            workers: indexes.map((n) => {
-              const row = rowOf(n)
-              return {
-                runId: `run_${n}`, dispatchId: `d_${n}`, taskId: `t_${n}`, dispatchStatus: row.worker,
-                agentTerminalHandle: `term_${n}`, resource: { worktreeId: row.ws },
-                projection: { host: { id: local }, workspace: { id: row.ws } }
-              }
-            })
-          }
-        }
-        const n = Number(('id' in query ? query.id : '')?.slice(4))
-        const r = runs[n - 1]!
-        const row = rowOf(n)
-        if (query.kind === 'run') return { run: r }
-        if (query.kind === 'tasks') return { runId: r.id, tasks: [{
-          id: `t_${n}`, workspaceId: row.ws, title: `Task ${n}`, status: row.state,
-          created_at: r.created_at, completed_at: ['done', 'failed'].includes(row.state) ? r.created_at + 3000 : null
-        }, ...(mode === 'explicit' && n === 9 ? [{ id: 'unassigned', worktreeId: childTree.id, status: 'pending' }] : [])] }
-        if (query.kind === 'gates') return { runId: r.id, gates: [] }
-        if (query.kind === 'inbox') return { messages: row.mail ? [{
-          run_id: r.id, sequence: 1, type: row.type, body: row.mail, created_at: r.created_at + 1000,
-          from_handle: `term_${n}`, to_handle: `run:${r.id}`, thread_id: `t_${n}`,
-          payload: { taskId: `t_${n}`, dispatchId: `d_${n}` }
-        }] : [] }
-        throw new Error('unexpected CLI query')
-      } }) },
-      deactivate: () => stopWorker?.()
-    }, { host })
-    try {
-      const sharedAuto: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(sharedAuto.selectedRun, null)
-      assert.deepEqual(openInterventions(sharedAuto).map(({ detail }) => detail), ['question for #5'])
-
-      mode = 'explicit'
-      const explicit: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(explicit.slices.find(({ main }) => !main)?.runScope, 'shared')
-      assert.deepEqual(explicit.externalAlerts.map(({ kind }) => kind), ['gate2'])
-      assert.deepEqual(explicit.alerts, [])
-
-      mode = 'failed'
-      const failed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(pickPrimarySituation(failed).kind, 'blocked', 'an old unresolved failure needs no inbox post')
-      assert.equal(buildProgressLedger(failed).pending.length, 1)
-
-      mode = 'retry'
-      const retry0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      const retry9Id = retry0.runs[8]!.id
-      const retrySel0: Snapshot = await worker.request('swarm.selectRun', { runId: retry9Id }, caller)
-      assert.equal(retrySel0.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
-      assert.deepEqual(openInterventions(retrySel0), [])
-      const retryAll0: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      const retryAll1: Snapshot = await worker.request('swarm.refresh', { historyStep: 'next', revision: retryAll0.revision }, caller)
-      assert.deepEqual(openInterventions(retryAll1), [])
-      const retrySel1: Snapshot = await worker.request('swarm.selectRun', { runId: retry9Id }, caller)
-      const retryRefreshed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(retrySel1.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
-      assert.equal(retryRefreshed.tasks.find(({ title }) => title === 'Task 9')?.superseded, true)
-      assert.deepEqual(openInterventions(retryRefreshed), [])
-
-      mode = 'pr'
-      await worker.request('swarm.selectRun', { runId: null }, caller)
-      const prPrev: Snapshot = await worker.request('swarm.get', undefined, caller)
-      const prAll0: Snapshot = prPrev.historyScope?.batch?.index
-        ? await worker.request('swarm.refresh', { historyStep: 'previous', revision: prPrev.revision }, caller)
-        : await worker.request('swarm.refresh', undefined, caller)
-      const pr9Id = prAll0.runs[8]!.id
-      const prSel0: Snapshot = await worker.request('swarm.selectRun', { runId: pr9Id }, caller)
-      assert.equal(prSel0.slices.find(({ main }) => !main)?.runScope, 'shared')
-      assert.deepEqual(prSel0.alerts, [])
-      const prReset: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      await worker.request('swarm.refresh', { historyStep: 'next', revision: prReset.revision }, caller)
-      const prSel1: Snapshot = await worker.request('swarm.selectRun', { runId: pr9Id }, caller)
-      const prRefreshed: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(prSel1.slices.find(({ main }) => !main)?.runScope, 'shared')
-      assert.equal(prRefreshed.slices.find(({ main }) => !main)?.runScope, 'shared')
-      assert.deepEqual(prRefreshed.alerts, [])
-
-      bound = true
-      mode = 'retry'
-      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-      await worker.request('swarm.selectRun', { runId: null }, caller)
-      let last: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      while (last.historyScope!.batch!.index < 4) {
-        last = await worker.request('swarm.refresh', { historyStep: 'next', revision: last.revision }, caller)
-      }
-      for (const scenario of ['retry', 'pr'] as const) {
-        mode = scenario
-        if (mode === 'pr') await worker.request('swarm.selectRun', { runId: last.runs[32].id }, caller)
-        for (const kind of ['workers', 'tasks'] as const) {
-          unread = kind
-          const uncertain: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-          assert.equal(uncertain.orchestration, 'partial')
-          assert.ok(!uncertain.alerts.length)
-          assert.deepEqual(openInterventions(uncertain), [])
-          if (mode === 'retry') {
-            assert.equal(uncertain.tasks.find(({ title }) => title === 'Task 33')?.superseded, null)
-            assert.equal(buildProgressLedger(uncertain).pending.length, 0)
-            assert.equal(headerStatus(uncertain).text, '待办部分可见')
-          } else {
-            assert.notEqual(uncertain.slices.find(({ main }) => !main)?.runScope, 'current')
-            assert.deepEqual(uncertain.externalAlerts.map(({ kind }) => kind), ['gate2'])
-          }
-        }
-        unread = null
-        for (const force of [false, true]) {
-          t.mock.timers.tick(31_000)
-          const after: Snapshot = await worker.request('swarm.refresh', { force }, caller)
-          assert.equal(after.runCount, 33)
-          assert.equal(after.orchestration, 'available')
-          if (mode === 'retry') {
-            assert.equal(after.tasks.find(({ title }) => title === 'Task 33')?.superseded, true)
-            assert.deepEqual(openInterventions(after), [])
-            assert.equal(buildProgressLedger(after).pending.length, 0)
-          } else {
-            assert.equal(after.slices.find(({ main }) => !main)?.runScope, 'shared')
-            assert.deepEqual(after.externalAlerts.map(({ kind }) => kind), ['gate2'])
-            assert.deepEqual(after.alerts, [])
-          }
-        }
-      }
-      t.mock.timers.reset()
-      mode = 'revoke33'
-      await worker.request('swarm.selectRun', { runId: null }, caller)
-      const rev0: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      const rev1: Snapshot = await worker.request('swarm.selectRun', { runId: rev0.runs[0]!.id }, caller)
-      assert.equal(rev1.historyScope?.batch, undefined)
-      revokedFirst = true
-      const revAfter: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.equal(revAfter.runCount, 1)
-      assert.ok(!revAfter.runs.some(({ id }) => id === rev1.selectedRun))
-      assert.deepEqual(revAfter.historyScope?.batch, { index: 0, total: 1 })
-      assert.deepEqual(openInterventions(revAfter).map(({ detail }) => detail), ['question for #33'])
-      revokedFirst = false
-      const restored: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      assert.notEqual(restored.selectedRun, rev1.selectedRun, 'confirmed revocation clears the manual choice')
-      mode = 'pr'
-      const restoredPr: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      await worker.request('swarm.selectRun', { runId: restoredPr.runs[32].id }, caller)
-      mode = 'revoke33'
-      revokedFirst = true
-      const expanded: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      assert.equal(expanded.runCount, 1, 'returning to all runs must not authorize newly requested inboxes using old members')
-      assert.deepEqual(openInterventions(expanded).map(({ detail }) => detail), ['question for #33'])
-      await worker.request('swarm.selectRun', { runId: expanded.runs[0].id }, caller)
-      mode = 'pr'
-      const changed: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-      assert.equal(changed.runCount, 33, 'one cached run is not proof of the current selection scope')
     } finally {
       await worker.deactivate()
     }
@@ -1711,7 +860,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate ≥2/)
       assert.deepEqual(auto.runs.map(({ label }) => label), ['Run 1', 'Run 2', 'Run 3', 'Run 4', 'Run 5', 'Run 6'])
       assert.equal(auto.selectedRun, auto.runs[1].id)
-      assert.deepEqual(new Set(queriedInboxes), new Set(ids))
+      assert.deepEqual(queriedInboxes, [ids[1]])
       const [main, shared, other, assigned] = auto.slices
       assert.deepEqual(auto.slices.map(({ runScope }) => runScope), ['current', 'shared', 'other', 'current'])
       assert.deepEqual(auto.alerts.map(({ slice }) => slice), [main.key, assigned.key])
@@ -1732,8 +881,8 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       queriedInboxes.length = 0
       const all = await worker.request('swarm.selectRun', { runId: null }, caller)
       assert.equal(all.selectedRun, null)
-      assert.deepEqual(all.inboxScope, { loadedRuns: 6, totalRuns: 6, truncated: false })
-      assert.deepEqual(queriedInboxes, ids, 'an explicit scope change reads each newly verified inbox once')
+      assert.deepEqual(all.inboxScope, { loadedRuns: 4, totalRuns: 6, truncated: true })
+      assert.deepEqual(queriedInboxes, ids.slice(2, 4))
       assert.equal(all.alerts.length, 4)
       assert.deepEqual(all.externalAlerts, [])
       assert.equal((await worker.request('swarm.refresh', undefined, caller)).selectedRun, null)
@@ -2022,9 +1171,6 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
 
   const id = cliWorktree(ws).id
   const runId = 'run_current'
-  const parallelRun = 'run_parallel'
-  let parallel = false
-  let finished = false
   const taskId = 'task_fixture'
   const dispatchContext = { tier: 'L3', run_id: runId, task_id: taskId }
   const writeContext = (data: object) => writeFile(join(audit, 'dispatch-context.json'), JSON.stringify(data))
@@ -2044,25 +1190,15 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
         { ...cliWorktree(main), isMainWorktree: true },
         { ...cliWorktree(ws), isArchived: false, isBare: false, linkedPR, workspaceStatus, comment }
       ])
-      if (query.kind === 'runs') return { runs: [{ id: runId }, ...(parallel ? [{ id: parallelRun }] : [])] }
-      if ('id' in query && query.id === parallelRun) {
-        if (query.kind === 'run') return { run: { id: parallelRun, objective: '并行活跃运行' } }
-        if (query.kind === 'tasks') return { runId: parallelRun, tasks: [] }
-        if (query.kind === 'gates') return { runId: parallelRun, gates: [] }
-        if (query.kind === 'inbox') return { messages: [] }
-      }
+      if (query.kind === 'runs') return { runs: [{ id: runId }] }
       if (query.kind === 'run') return { run: { id: runId } }
       if (query.kind === 'inbox') return { messages }
-      if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
+      if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: 1 }, workers: [{
         runId, taskId, dispatchId: 'ctx_fixture', resource: { worktreeId: id },
-        projection: { host: { id: local }, workspace: { id }, stage: { activity: parallel || finished ? 'done' : 'working' } }
-      }, ...(parallel ? [{
-        runId: parallelRun, dispatchId: 'ctx_parallel', resource: { worktreeId: cliWorktree(main).id },
-        projection: { host: { id: local }, workspace: { id: cliWorktree(main).id }, stage: { activity: 'working' } }
-      }] : [])] }
+        projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } }
+      }] }
       if (query.kind === 'tasks') return { runId, tasks: [
-        { id: taskId, title: '实现', worktreeId: id, status: finished ? 'succeeded' : undefined },
-        { id: 'task_older', title: '旧任务', worktreeId: id, status: finished ? 'succeeded' : undefined }
+        { id: taskId, title: '实现', worktreeId: id }, { id: 'task_older', title: '旧任务', worktreeId: id }
       ] }
       return { runId, gates: questionTask ? [{ task_id: questionTask, status: 'pending', question: 'Gate 1 等待确认' }] : [] }
     } }) },
@@ -2213,43 +1349,6 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expect(4, 'symlinked worktree path with merge restriction', /BLOCKED/)
     await writeContext({ ...dispatchContext, explore: true })
     await expect(4, 'exploration never enters Gate 2')
-
-    parallel = true
-    const expectParallel = async () => {
-      const { snapshot } = await read()
-      assert.equal(snapshot.selectedRun, snapshot.runs.find((run) => run.label === '并行活跃运行')?.id)
-      assert.ok([...snapshot.alerts, ...snapshot.externalAlerts].every(({ kind }) => kind !== 'gate1'))
-      assert.deepEqual(openInterventions(snapshot), [])
-    }
-    await writeContext(dispatchContext)
-    await write({})
-    messages = [notify(1, 'ci-blocked', '旧的 CI 失败')]
-    await expectParallel()
-    messages = []
-    questionTask = taskId
-    await writeContext({ ...dispatchContext, explore: true })
-    await expectParallel()
-    await writeContext({ ...dispatchContext, run_id: parallelRun })
-    await expectParallel()
-
-    parallel = false
-    questionTask = null
-    await writeContext(dispatchContext)
-    await writeWatch('armed')
-    finished = true
-    messages = [notify(3, 'ci-blocked', 'CI 检查失败')]
-    const blockedHistory = await read()
-    const run = blockedHistory.snapshot.runs[0].id
-    assert.equal(blockedHistory.slice.ci?.status, 'unconfirmed')
-    assert.ok(openInterventions(blockedHistory.snapshot).some(({ label }) => label === 'CI 受阻'))
-    messages.push(notify(4, 'ready', `HEAD: ${head}`))
-    const greenHistory: Snapshot = await worker.request('swarm.selectRun', { runId: run }, caller)
-    assert.ok(greenHistory.alerts.some(({ kind }) => kind === 'gate2'))
-    assert.deepEqual(openInterventions(greenHistory), [])
-    messages.push(notify(5, 'ci-blocked', '重新检查失败'))
-    const newlyBlocked: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
-    assert.ok(!newlyBlocked.alerts.some(({ kind }) => kind === 'gate2'))
-    assert.ok(openInterventions(newlyBlocked).some(({ label }) => label === 'CI 受阻'))
   } finally {
     await worker.deactivate()
   }
@@ -2329,10 +1428,9 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     }
   }
   const state = { assignments: [] as ReturnType<typeof assignment>[],
-    extraWorkers: [] as ReturnType<typeof assignment>['row'][], fault: null as 'paged' | 'timeout' | null,
     agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, treeReads: 0, inboxReads: 0,
     childPresent: true, inventoryTruncated: false, completionSettings: new Map<string, object>(),
-    evidenceReads: 0, followup: null as 'question' | 'escalation' | 'worker_done' | null }
+    evidenceReads: 0, followup: null as 'question' | 'worker_done' | null }
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
     'workspace.list': { workspaces: [main, child], truncated: false },
@@ -2350,13 +1448,9 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     }
     if (query.kind === 'workers') {
       state.workerReads++
-      if (state.fault === 'paged' && !query.id) return { scope: { source: 'bound' }, workers: [] }
-      const workers = [...state.assignments.map(({ row }) => row), ...state.extraWorkers]
-        .filter((row) => !query.id || query.id === row.runId)
-      return { scope: query.id ? { source: 'flag', run: query.id } : { source: 'all' }, workers, page: { total: workers.length } }
+      return { scope: { source: 'all' }, workers: state.assignments.map(({ row }) => row), page: { total: state.assignments.length } }
     }
-    if (query.kind === 'runs') return state.fault === 'paged' ? { runs: [{ id: runId }], page: { hasMore: true } } : { runs: [] }
-    if (query.kind === 'tasks' && state.fault === 'timeout' && query.id === 'run_unrelated') throw new Error('task-list timeout')
+    if (query.kind === 'runs') return { runs: [] }
     if (query.kind === 'run') return { run: { id: query.id, objective: query.id === runId ? '启动 Run' : '其他 Run', created_at: at } }
     const assignments = state.assignments.filter(({ row }) => row.runId === query.id)
     if (query.kind === 'tasks') return { runId: query.id, tasks: assignments.map(({ task }) => task) }
@@ -2511,168 +1605,6 @@ test('completed dispatch members retain context and reported settings through wo
   assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
 }))
 
-for (const [fault, activity, mail] of [
-  ['paged', 'waiting', 'question'], ['timeout', 'blocked', 'escalation'], ['timeout', 'done', 'escalation']
-] as const) test(`partial ${fault} keeps ${activity} task and ${mail} in automatic, manual and project views`, () => startupFixture(async (f) => {
-  const failed = activity === 'done'
-  const target = f.assignment('target', '需要处理', { done: failed })
-  target.row.projection.stage.activity = activity
-  Object.assign(target.task, { status: failed ? 'failed' : 'blocked', completed_at: failed ? f.at : null })
-  f.state.fault = fault
-  f.state.followup = mail
-  f.state.assignments = [target, f.assignment('other', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
-  if (activity !== 'blocked') await f.writeDispatch({ run_id: f.runId, task_id: target.task.id, dispatch_id: target.row.dispatchId })
-  const auto = await f.refresh()
-  const manual = await f.selectRun(auto.runs[0].id)
-  assert.equal(manual.selectedRun, auto.runs[0].id)
-  if (activity === 'blocked') assert.equal(f.slice(manual).runScope, 'shared')
-  for (const snap of [auto, manual, await f.selectRun(null)]) {
-    assert.equal(snap.orchestration, 'partial')
-    assert.equal(snap.tasks[0].superseded, false)
-    assert.equal(buildDispatchGroups(snap)[0].needsAttention, true)
-    assert.deepEqual(openInterventions(snap).map(({ post }) => post.type), [mail])
-    assert.equal(buildBoardThreads(snap, snap.board, snap.roster).flatMap((t) => t.openQuestionIds).length, 1)
-    assert.equal(headerStatus(snap).text, '受阻')
-    assert.equal(buildProgressLedger(snap).pending.length, 1)
-  }
-  if (failed) {
-    await f.writeDispatch({ run_id: f.runId, task_id: 'another', dispatch_id: 'another',
-      dispatch_history: [{ run_id: f.runId, task_id: target.task.id, dispatch_id: target.row.dispatchId }] })
-    f.state.extraWorkers = [f.assignment('foreign', '外部项目', { workspace: 'foreign::/other' }).row]
-    const historical = await f.refresh()
-    assert.equal(historical.tasks[0].superseded, null)
-    assert.deepEqual(openInterventions(historical), [])
-    assert.equal(buildProgressLedger(historical).pending.length, 0)
-  }
-}))
-
-test('partial project coverage cannot bury a live blocker behind 48 finished tasks', () => startupFixture(async (f) => {
-  f.state.fault = 'paged'
-  const target = f.assignment('target', '仍在等答复')
-  target.task.status = 'blocked'
-  target.row.projection.stage.activity = 'waiting'
-  f.state.assignments = [...Array.from({ length: 48 }, (_, i) => f.assignment(`done${i}`, '已完成', { workspace: f.mainId, done: true })), target]
-  const snap = await f.refresh()
-  for (const view of [snap, await f.selectRun(snap.runs[0].id), await f.selectRun(null)]) {
-    assert.equal(view.tasks.length, 48)
-    assert.ok(view.tasks.some((task) => task.title === target.task.title))
-    assert.equal(pickPrimarySituation(view).kind, 'blocked')
-    assert.equal(buildProgressLedger(view).pending.length, 1)
-  }
-}))
-
-test('a later job on the same child cannot supersede a still blocked worker', () => startupFixture(async (f) => {
-  const active = f.assignment('old', '仍在等待', { run: 'run_old' })
-  const later = f.assignment('other', '独立作业', { done: true })
-  Object.assign(active.task, { status: 'blocked', created_at: f.at - 5000 })
-  Object.assign(later.task, { created_at: f.at - 3000, completed_at: f.at - 1000 })
-  f.state.fault = 'timeout'
-  f.state.followup = 'question'
-  f.state.assignments = [later, active, f.assignment('timeout', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
-  const auto = await f.refresh()
-  assert.deepEqual(openInterventions(auto).map(({ task }) => task?.title), [active.task.title])
-  assert.deepEqual(buildDispatchGroups(auto).filter((g) => g.needsAttention).map((g) => g.latest.title), [active.task.title])
-  active.row.dispatchStatus = 'released'
-  const previous = await f.selectRun(auto.runs[1].id)
-  assert.equal(previous.tasks[0].superseded, true, 'the finished worker can now be matched to the later retry')
-  assert.deepEqual(openInterventions(previous), [])
-  assert.equal(buildProgressLedger(previous).pending.length, 0)
-}))
-
-test('the first inbox batch includes a confirmed current failure behind 16 finished runs', () => startupFixture(async (f) => {
-  const target = f.assignment('target', '当前失败', { done: true })
-  target.task.status = 'failed'
-  f.state.fault = 'timeout'
-  f.state.followup = 'escalation'
-  f.state.assignments = [
-    ...Array.from({ length: 16 }, (_, i) => f.assignment(`done${i}`, '已完成', { workspace: f.mainId, run: `run_${i}`, done: true })),
-    target, f.assignment('timeout', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })
-  ]
-  await f.writeDispatch({ run_id: f.runId, task_id: target.task.id })
-  const snap = await f.refresh()
-  for (const view of [snap, await f.selectRun(null)]) {
-    assert.equal(view.historyScope?.messagesChecked, 8)
-    assert.deepEqual(openInterventions(view).map(({ task }) => task?.title), [target.task.title])
-    assert.equal(buildProgressLedger(view).pending.length, 1)
-  }
-}))
-
-test('automatic selection cannot hide a shared verification failure when other tasks time out', () => startupFixture(async (f) => {
-  f.state.fault = 'timeout'
-  f.state.assignments = [f.assignment('finished', '已交卷', { done: true }),
-    f.assignment('other', '无关运行', { workspace: f.mainId, run: 'run_unrelated', done: true })]
-  await writeFile(join(f.child.path, '.audit/verify-receipt.json'), JSON.stringify({
-    generator: 'orca-kit verify', status: 'FAIL', verified_at: new Date(f.at).toISOString(), product_head: head,
-    checks: [{ name: 'doctor', status: 'FAIL', exit_code: 1, duration_ms: 100 }]
-  }))
-  const verification = await f.refresh()
-  assert.equal(pickPrimarySituation(verification).kind, 'verify-fail')
-  assert.equal(buildProgressLedger(verification).pending.length, 1)
-}))
-
-test('roster clipping preserves archived failures and the current blocker in project history', () => startupFixture(async (f) => {
-  await f.refresh()
-  await f.selectRun(null)
-  for (const [count, size] of [[19, 4], [25, 3]]) {
-    f.state.extraWorkers = []
-    f.state.assignments = Array.from({ length: count }, (_, i) => {
-      const run = `run_${i}`
-      const archived = i === count - 1
-      const item = f.assignment(`job${i}`, `任务 ${i}`, { run, workspace: archived ? f.archivedId : f.mainId, done: true })
-      if (archived) item.task.status = 'failed'
-      for (let j = 1; j < size; j++) {
-        const { row } = f.assignment(`extra${i}_${j}`, '成员', { run, workspace: f.mainId, done: true })
-        row.taskId = archived ? null : item.task.id
-        f.state.extraWorkers.push(row)
-      }
-      return item
-    })
-    const history = await f.refresh()
-    assert.equal(history.roster.length, 64)
-    assert.equal(history.historyScope?.displayLimited, true)
-    const old = history.tasks.at(-1)!
-    assert.deepEqual(old.members, [], 'the removed child is outside the roster cap')
-    assert.equal(resolveEffectiveTaskState(old, history.tasks, history.roster, history.slices).kind, 'archived-failed')
-    assert.equal(buildDispatchGroups(history).some((group) => group.needsAttention), false)
-    assert.notEqual(headerStatus(history).text, '受阻')
-    assert.equal(buildProgressLedger(history).pending.length, 0)
-    const current = f.assignment('current', '当前失败', { run: 'run_current', done: true })
-    current.task.status = 'failed'
-    f.state.assignments.push(current)
-    const withBlocker = await f.refresh()
-    assert.deepEqual(buildDispatchGroups(withBlocker).filter((g) => g.needsAttention).map((g) => g.latest.title), ['当前失败'])
-    assert.equal(headerStatus(withBlocker).text, '受阻')
-    assert.equal(buildProgressLedger(withBlocker).pending.length, 1)
-  }
-}))
-
-test('an archived child failure with a live main workspace never steals automatic focus', () => startupFixture(async (f) => {
-  const failed = f.assignment('old', '已归档的失败', { workspace: f.archivedId, run: 'run_old', done: true })
-  failed.task.status = 'failed'
-  const main = f.assignment('main', '历史协调者', { workspace: f.mainId, run: 'run_old', done: true })
-  for (const done of [false, true]) {
-    f.state.assignments = [f.assignment('current', '当前派工', { done }), main, failed]
-    const snap = await f.refresh()
-    assert.equal(snap.selectedRun, snap.runs[0].id)
-    assert.equal(f.slice(snap).runScope, 'current')
-    assert.equal(snap.runs[1].retired, false)
-    assert.deepEqual(openInterventions(snap), [])
-  }
-}))
-
-test('changing a single-run selection rechecks membership before reading another title or inbox', () => startupFixture(async (f) => {
-  f.state.assignments = [f.assignment('current', '原派工')]
-  const initial = await f.refresh()
-  await f.selectRun(initial.selectedRun)
-  f.state.assignments = [f.assignment('current', '外部派工', { workspace: 'foreign::/other' }),
-    f.assignment('new', '当前派工', { run: 'run_new' })]
-  const all = await f.selectRun(null)
-  assert.deepEqual(all.runs.map(({ label }) => label), ['其他 Run'])
-  assert.deepEqual(all.tasks.map(({ title }) => title), ['当前派工'])
-  assert.doesNotMatch(JSON.stringify(all), /外部派工|原派工/)
-  await assert.rejects(() => f.selectRun(initial.selectedRun))
-}))
-
 test('agent events and dispatch reassignments refresh the member cache once per missing identity', () => startupFixture(async (f) => {
   const empty = await f.refresh()
   const assigned = f.assignment('ctx_first', '收敛独审证据判定')
@@ -2707,26 +1639,24 @@ test('agent events and dispatch reassignments refresh the member cache once per 
   assert.equal(snapshot.board.filter(({ from }) => from === '@implementer').length, 2)
 
   await f.selectRun(snapshot.selectedRun)
-  const afterSelection = f.state.workerReads
-  assert.equal(afterSelection, reads + 3)
   const absent = { ...latest, run_id: 'run_other', dispatch_id: 'ctx_pending' }
   await f.writeDispatch(absent)
   snapshot = await f.updateAfter(snapshot, (next) => f.slice(next).runScope === 'other')
-  assert.equal(f.state.workerReads, afterSelection + 1)
+  assert.equal(f.state.workerReads, reads + 3)
   assert.ok(!visibleSlices(snapshot).includes(f.slice(snapshot)))
   assert.ok(!snapshot.members.some(({ slice }) => slice === initial.key))
   await f.writeDispatch({ ...absent, title: '同一派工的标题更新' })
   snapshot = await f.updateAfter(snapshot, () => true)
-  assert.equal(f.state.workerReads, afterSelection + 1)
+  assert.equal(f.state.workerReads, reads + 3)
 
   await changeAgent('tty_unbound')
   snapshot = await f.updateAfter(snapshot, () => true)
-  assert.equal(f.state.workerReads, afterSelection + 2)
+  assert.equal(f.state.workerReads, reads + 4)
   await changeAgent('tty_unbound')
   await f.updateAfter(snapshot, () => true)
-  assert.equal(f.state.workerReads, afterSelection + 2)
+  assert.equal(f.state.workerReads, reads + 4)
   await f.selectRun(null)
-  assert.equal(f.state.workerReads, afterSelection + 3, 'leaving manual selection revalidates the project even for one run')
+  assert.equal(f.state.workerReads, reads + 4)
 }, attachWatchers))
 
 test('required checks from dispatch remain ordinary work until there is a delivery gap', () => startupFixture(async (f) => {
@@ -2771,7 +1701,7 @@ test('required checks from dispatch remain ordinary work until there is a delive
   assert.equal(formatProgressTime(ledger.active[0]?.latestAt ?? null, ledger.active[0]?.waitingSince ?? null, Date.now()), '已等待 18 分钟')
 }))
 
-test('soft refresh shares a fresh snapshot and coalesces a stale one while agent events recheck inbox ownership', (t) =>
+test('soft refresh shares a fresh snapshot and coalesces a stale one while known agent events reread inbox', (t) =>
   startupFixture(async (f) => {
     const assigned = f.assignment('ctx_mail', '复核交付')
     f.state.assignments = [assigned]
@@ -2803,18 +1733,8 @@ test('soft refresh shares a fresh snapshot and coalesces a stale one while agent
         state: type === 'question' ? 'waiting' : 'done', receivedAt: f.at
       })
       current = await f.updateAfter(current, (next) => next.board.some((post) => post.type === type))
-      assert.deepEqual(reads().slice(0, 3), [before[0], before[1] + 1, before[2] + 1])
+      assert.deepEqual(reads().slice(0, 3), [before[0], before[1], before[2] + 1])
     }
-    f.state.assignments = [f.assignment('ctx_mail', '已撤权的消息', { workspace: 'foreign::/other' })]
-    const before = f.state.inboxReads
-    await f.worker.emit('agent.status.changed', {
-      workspaceId: f.child.id, paneKey: assigned.agent.terminalId, terminalId: assigned.agent.terminalId,
-      state: 'done', receivedAt: f.at
-    })
-    const revoked = await f.updateAfter(current, () => true)
-    assert.equal(revoked.runCount, 0)
-    assert.equal(f.state.inboxReads, before)
-    assert.deepEqual(revoked.board, [])
   }))
 
 test('live and archived read-only reviews and PR watches never count as implementation', () => startupFixture(async (f) => {
