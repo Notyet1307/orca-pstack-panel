@@ -619,7 +619,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             const matching = membersOfTree.filter((member) => matchesAgent(member, agent))
             const attached = observation && matching.length === 1 && (!session || observation.session === session) &&
               (!observation.owner || observation.owner === observation.dispatch) &&
-              (observation.state !== 'done' || agent.state === 'done') ? observation : undefined
+              (!observation.settled || agent.state === 'done') ? observation : undefined
             const projection = modelSettings({ agent: agent.agent })
             if ((role === 'implementer' || role === 'member') && (agent.state !== 'done' || terminalId || agent.sessionId)) {
               liveImplementation = true
@@ -627,7 +627,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             members.push({
               member: {
                 key: opaque(`${tree.id}:${terminalId ?? session ?? memberIndex}`), slice: key, role,
-                ...memberModel(attached?.modelEvidence ?? (projection ? { observed: projection } : {})),
+                ...memberModel({ ...(projection && { observed: projection }), ...attached?.modelEvidence }),
                 state: agentState(agent.state), since: timestamp(agent.stateStartedAt), jump: terminalId ? 'terminal' : 'workspace'
               },
               jump: { workspaceId: workspace, terminalId },
@@ -728,7 +728,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
               const entry = liveRoster.get(aligned)
               if (entry) {
                 alignedMember.role = entry.role
-                Object.assign(alignedMember, memberModel(entry.modelEvidence ?? {}))
+                const model = memberModel({ ...alignedMember.modelEvidence, ...entry.modelEvidence })
+                Object.assign(alignedMember, model)
+                Object.assign(entry, model)
                 if (entry.since === null && alignedMember.since !== null) entry.since = alignedMember.since
                 if (alignedMember.since === null && entry.since !== null) alignedMember.since = entry.since
                 if (alignedMember.state !== 'unknown') entry.state = alignedMember.state

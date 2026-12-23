@@ -3176,6 +3176,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       modelEvidence: { observed: { engine: 'antigravity', model: 'gemini-4-neon', effort: null } },
       endpoint: null,
       owner: null,
+      settled: !i,
       state: i ? 'working' : 'done'
     }]
   }))
@@ -3207,6 +3208,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       modelEvidence: { observed: { engine: 'codex', model: 'gpt-6.3-astra', effort: null } },
       endpoint: null,
       owner: null,
+      settled: true,
       state: 'done'
     })
   }
@@ -4380,7 +4382,8 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
     since: base,
     modelEvidence: { observed: { engine: 'codex', model: null, effort: null } },
     endpoint: null,
-    owner: null
+    owner: null,
+    settled: status !== 'running'
   }))
   const run: RunObservation = {
     id: 'run1',
@@ -4838,7 +4841,7 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
     const members: MemberObservation[] = tasks.map(({ id, status }) => ({
       workspace, dispatch: `d-${id}`, run: 'dag', task: id, handles: [id],
       session: null, terminal: null, role: 'implementer', state: status === 'running' ? 'working' : 'done',
-      since: redlineTime, endpoint: null, owner: null,
+      since: redlineTime, endpoint: null, owner: null, settled: status !== 'running',
       modelEvidence: { observed: { engine: 'codex', model: null, effort: null } }
     }))
     const run: RunObservation = {

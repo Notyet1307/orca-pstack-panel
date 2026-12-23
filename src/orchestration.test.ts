@@ -6,6 +6,8 @@ import type { CliQuery } from './local.ts'
 import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness } from './orchestration.ts'
 import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
+import { launchEvidence } from './model-evidence.ts'
+import { formatModelEvidence } from './views/format.ts'
 
 const at = Date.now() - 10_000
 const project = 'repo-a'
@@ -232,6 +234,71 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   assert.equal(old.goal, 'Review ~/demo [已脱敏]')
   assert.ok(old.board.every(({ sequence }) => sequence === null))
   assert.ok(old.roster.every(({ retired }) => retired))
+  assert.deepEqual(old.board.map(({ type }) => type), ['CIRCUIT_UNLOCK', 'VERIFIED', 'REJECTED', 'STARTED'])
+  assert.ok(old.board.every(({ member, dispatchId, taskId }) => !member && !dispatchId && !taskId))
+
+  const withOtherOwner = { ...data, members: [
+    ...data.members, { ...data.runs[1].members[0], run, dispatch: 'ctx_prior' }
+  ] }
+  const withOtherAssignment = { ...data, runs: data.runs.map((item) =>
+    item.id === run ? { ...item, taskWorkspaces: new Set([removed]) } : item) }
+  for (const [source, fullInventory] of [
+    [withOtherOwner, true], [withOtherAssignment, true], [{ ...data, state: 'partial' as const }, true], [data, false]
+  ] as const) {
+    assert.deepEqual(swarmView(source, history, trees, metrics, inbox, key, fullInventory).board, [])
+  }
+  const laterRun = { ...data, runs: data.runs.map((item) =>
+    item.id === history ? { ...item, at: at + 501 } : item) }
+  assert.deepEqual(swarmView(laterRun, history, trees, metrics, inbox, key, true).board.map(({ type }) => type),
+    ['CIRCUIT_UNLOCK', 'VERIFIED'])
+})
+
+test('completed Antigravity records retain requested CLI and recognize the matching launch alias without worker-show', async () => {
+  const initial = worker(run, main, 'review')
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
+      ...initial, dispatchStatus: 'completed', projection: { ...initial.projection, provider: null }
+    }] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [{ id: initial.taskId, title: 'Fresh Cross-Family Read-Only Review' }] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return { runs: [] }
+  }, project, signal)
+  const message = {
+    run_id: run, type: 'worker_done', from_handle: initial.agentTerminalHandle, to_handle: `run:${run}`, created_at: at,
+    sequence: 1, payload: { taskId: initial.taskId, dispatchId: initial.dispatchId, outcome: 'succeeded',
+      workerSettings: { requested: { model: 'gemini-4-neon-xhigh' }, configured: { model: 'gemini-4-neon', effort: 'xhigh' } } }
+  }
+  const tree = { path: current, label: 'main', jump: null }
+  const render = (known: boolean) => {
+    const reviewDispatches = new Map(known
+      ? [[initial.dispatchId, { agent: 'antigravity', model: 'gemini-4-neon-xhigh' }]] : [])
+    return swarmView(data, null, new Map([[main, { ...tree, reviewDispatches }]]), parseMetrics(null),
+      new Map([[run, [message]]]), key, true).roster[0].modelEvidence!
+  }
+  const known = render(true)
+  assert.equal(known.runtime, undefined)
+  assert.equal(known.configured?.engine, null)
+  assert.equal(known.requested?.engine, 'antigravity')
+  assert.deepEqual(formatModelEvidence(known), ['已配置 · gemini-4-neon · xhigh', '请求 CLI · antigravity'])
+  assert.deepEqual(formatModelEvidence(render(false)), ['已配置 · gemini-4-neon · xhigh'])
+  assert.deepEqual(formatModelEvidence({ ...known, configured: { ...known.configured!, effort: 'high' } }),
+    ['已配置 · gemini-4-neon · high', '仅请求 · antigravity / gemini-4-neon-xhigh'])
+})
+
+test('reused terminals preserve the effective CLI and Pi runtime provider', () => {
+  for (const [agent, engine, model, provider, expected] of [
+    ['codex', 'codex', 'gpt-6.2-sol', undefined, 'gpt-6.2-sol'],
+    ['pi', 'pi', 'gemini-4-carbon', 'google-ai-ultra', 'google-ai-ultra/gemini-4-carbon']
+  ]) {
+    const evidence = launchEvidence({
+      agent: null, launch: { effective: { agent }, requested: { agent: null, model: null, effort: null } },
+      runtime: { source: 'admitted', model, provider, effort: 'max' }
+    })
+    assert.deepEqual(evidence.runtime, { engine, model: expected, effort: 'max', reported: false })
+    assert.deepEqual(formatModelEvidence({ ...evidence, requested: { engine, model: expected, effort: 'max' } }),
+      [`运行记录 · ${engine} / ${expected} · max`])
+  }
 })
 
 test('query args and pagination failure remain bounded and do not claim completeness', async () => {

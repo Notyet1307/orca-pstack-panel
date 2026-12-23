@@ -108,7 +108,8 @@ async function modelFixtures() {
       if (!found?.detail.worker.startOptions) throw new Error('worker-show unavailable')
       return { ...found.detail, projection: found.row.projection }
     }
-    if (query.kind === 'run') return { run: { id: query.id, objective: query.id === live ? '模型分工' : '历史模型分工', created_at: at } }
+    if (query.kind === 'run') return { run: { id: query.id,
+      objective: query.id === live ? '模型分工' : '历史模型分工', created_at: query.id === live ? at : at - 1000 } }
     if (query.kind === 'gates') return { runId: query.id, gates: [] }
     if (query.kind === 'tasks') return { runId: query.id, tasks: rows.filter(({ row }) => row.runId === query.id).map(({ task }) => task) }
     const { row } = rows[2]
@@ -123,9 +124,15 @@ async function modelFixtures() {
   const signal = new AbortController().signal
   const source = await readOrchestration(cli, 'demo', signal)
   const trees = new Map([[workspace, { label: '模型工作树', path: null, jump: null }]])
+  const metrics = parseMetrics({ partial: false, text: [
+    { repo: '/fixture/models-archived', head: 'a'.repeat(40), status: 'STARTED', verdict: 'PENDING',
+      verified_at: at - 800, review_id: '123456789abc' },
+    { repo: '/fixture/models-archived', head: 'a'.repeat(40), status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+      verified_at: at - 500, reason: '隔离复核完成' }
+  ].map((row) => JSON.stringify(row)).join('\n') })
   const views = await Promise.all(source.runs.map(async (run) => {
     const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, run, signal)])
-    return [key(run.id), swarmView(source, run.id, trees, parseMetrics(null), new Map([[run.id, inbox]]),
+    return [key(run.id), swarmView(source, run.id, trees, metrics, new Map([[run.id, inbox]]),
       key, true, undefined, undefined, evidence)]
   }))
   return { initial: key(live), retired: key(history), slice: key(workspace), views: Object.fromEntries(views) }

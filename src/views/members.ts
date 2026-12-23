@@ -162,11 +162,12 @@ function makeMemberRow(
     ? formatModelEvidence(member.modelEvidence) : [formatEngineModel(member)]
   const metaEl = element('span', undefined, 'member-meta muted' + (member.modelEvidence ? ' member-model-evidence' : ''))
   for (const line of settings) metaEl.append(element('span', line, 'member-model-setting'))
+  const lastSetting = metaEl.lastElementChild!
   if (seq) {
-    metaEl.append(document.createTextNode(' · '), element('span', seq, seq.startsWith('#') ? 'mono' : undefined))
+    lastSetting.append(document.createTextNode(' · '), element('span', seq, seq.startsWith('#') ? 'mono' : undefined))
   }
   if (member.retired && (completion?.outcome === 'succeeded' || completion?.outcome === 'failed')) {
-    metaEl.append(document.createTextNode(completion.outcome === 'succeeded' ? ' · 回报成功' : ' · 回报失败'))
+    lastSetting.append(document.createTextNode(completion.outcome === 'succeeded' ? ' · 回报成功' : ' · 回报失败'))
   }
   top.append(titleGroup, metaEl)
   info.append(top)

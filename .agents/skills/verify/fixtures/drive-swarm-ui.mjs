@@ -2015,6 +2015,12 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   `${surface}: history did not preserve sourced records: ${JSON.stringify(retired)}`)
   await assertCleanLayout(`${surface}-model-evidence-retired`)
   await capture(`${surface}-model-evidence-retired`, width, 850, scale)
+  await page.click('#tab-board', { label: 'open retired run handoffs' })
+  await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'show retired review events' })
+  const events = await page.evaluate(() => document.querySelector('.board-feed')?.textContent ?? '')
+  assert(events.includes('历史回报') && events.includes('已发起独立跨家族终审轮次') &&
+    events.includes('已解除熔断') && events.includes('隔离复核完成'),
+    `${surface}: unexpected retired handoffs: ${events}`)
 }
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})

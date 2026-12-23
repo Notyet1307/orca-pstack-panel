@@ -3109,9 +3109,12 @@ export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'>
   return '引擎未知'
 }
 
-function comparableSettings(value: ModelSettings, otherEngine: string | null): ModelSettings {
-  const embedded = (value.engine ?? otherEngine) === 'antigravity' && value.model?.match(/^(.+)-(low|medium|high|xhigh|max)$/)
-  return embedded && (!value.effort || value.effort === embedded[2])
+function comparableSettings(value: ModelSettings, other: ModelSettings): ModelSettings {
+  const engine = value.engine ?? other.engine
+  const embedded = value.model?.match(/^(.+)-(low|medium|high|xhigh|max)$/)
+  const alias = embedded && (engine === 'antigravity' ||
+    (!engine && embedded[1].startsWith('gemini-') && embedded[1] === other.model && embedded[2] === other.effort))
+  return alias && (!value.effort || value.effort === embedded[2])
     ? { ...value, model: embedded[1], effort: embedded[2] }
     : value
 }
@@ -3119,11 +3122,14 @@ function comparableSettings(value: ModelSettings, otherEngine: string | null): M
 export function formatModelEvidence(evidence: ModelEvidence): string[] {
   const { runtime, configured, requested, observed } = evidence
   const compare = (known: ModelSettings, other: ModelSettings) => {
-    const first = comparableSettings(known, other.engine)
-    const second = comparableSettings(other, known.engine)
+    const first = comparableSettings(known, other)
+    const second = comparableSettings(other, known)
     const fields = ['engine', 'model', 'effort'] as const
+    const settingsCovered = (second.model === null || first.model === second.model) &&
+      (second.effort === null || first.effort === second.effort)
     return {
-      covered: fields.every((field) => second[field] === null || first[field] === second[field]),
+      settingsCovered,
+      covered: settingsCovered && (second.engine === null || first.engine === second.engine),
       different: fields.some((field) => first[field] !== null && second[field] !== null && first[field] !== second[field])
     }
   }
@@ -3134,9 +3140,13 @@ export function formatModelEvidence(evidence: ModelEvidence): string[] {
   if (configured && (!runtime || !compare(runtime, configured).covered)) {
     rows.push(line(runtime && compare(runtime, configured).different ? '启动配置有差异' : '已配置', configured))
   }
-  const confirmed = configured ?? runtime
-  if (requested && (!confirmed || !compare(confirmed, requested).covered)) rows.push(line('仅请求', requested))
-  if (!confirmed && requested && observed && !compare(requested, observed).covered) rows.push(line('未确认', observed))
+  const confirmed = [runtime, configured].filter((record) => record !== undefined)
+  if (requested && !confirmed.some((record) => compare(record, requested).covered)) {
+    const requestOnlyEngine = requested.engine && confirmed.every((record) => !record.engine) &&
+      confirmed.some((record) => compare(record, requested).settingsCovered)
+    rows.push(requestOnlyEngine ? `请求 CLI · ${requested.engine}` : line('仅请求', requested))
+  }
+  if (!confirmed.length && requested && observed && !compare(requested, observed).covered) rows.push(line('未确认', observed))
   if (!rows.length) rows.push(observed ? line('未确认', observed) : '模型未确认')
   return rows
 }

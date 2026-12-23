@@ -37,7 +37,7 @@ export function launchEvidence(value: unknown): ModelEvidence {
   const configured = modelSettings(launch.effective, engine)
   const requested = modelSettings(launch.requested, engine)
   const runtime = asRecord(options.runtime)
-  const admitted = runtime.source === 'admitted' ? modelSettings(runtime, engine) : undefined
+  const admitted = runtime.source === 'admitted' ? modelSettings(runtime, configured?.engine ?? engine) : undefined
   return {
     ...(configured && { configured }), ...(requested && { requested }),
     ...(admitted && { runtime: { ...admitted, reported: false } })
@@ -46,13 +46,23 @@ export function launchEvidence(value: unknown): ModelEvidence {
 
 export function completionEvidence(value: unknown, engine: string | null): ModelEvidence {
   const settings = asRecord(value)
-  const runtime = modelSettings(settings.runtime, engine)
+  const reported = asRecord(settings.runtime)
+  const runtime = reported.source == null || reported.source === 'admitted' ? modelSettings(reported, engine) : undefined
   const configured = modelSettings(settings.configured, engine)
   const requested = modelSettings(settings.requested, engine)
   return {
     ...(runtime && { runtime: { ...runtime, reported: true } }),
     ...(configured && { configured }), ...(requested && { requested })
   }
+}
+
+export function mergeCompletion(base: ModelEvidence, completion: ModelEvidence): ModelEvidence {
+  const requested = completion.requested
+  const prior = base.requested
+  if (requested && !requested.engine && prior?.engine && requested.model === prior.model) {
+    return { ...base, ...completion, requested: { ...requested, engine: prior.engine } }
+  }
+  return { ...base, ...completion }
 }
 
 export function memberModel(modelEvidence: ModelEvidence) {

@@ -1426,6 +1426,7 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
         } },
       task: { id: taskId, title, status: options.done ? 'succeeded' : 'running' },
       agent: { terminalId: `tty_${dispatchId}`, state: options.done ? 'done' : 'working',
+        sessionId: options.endpoint?.replace(/^structured:/, ''),
         stateStartedAt: at, agent: 'codex', task: { title }, title: null }
     }
   }
@@ -1696,6 +1697,36 @@ test('selected runs use whole Orca model records and isolate retries and termina
   assert.equal(f.slice(snapshot).verify, 'unknown')
   assert.equal(f.slice(snapshot).crossReview, 'unknown')
 }))
+
+test('a turn-idle live dispatch keeps its CLI, terminal and roster identity on wake-up without worker details', () =>
+  startupFixture(async (f) => {
+    const active = f.assignment('ctx_turn_idle', '实现运行事实', {
+      endpoint: 'structured:abc00001-0000-0000-0000-000000000001'
+    })
+    active.row.projection.stage.activity = 'done'
+    active.agent.state = 'done'
+    f.state.assignments = [active]
+    f.state.agents = [active.agent]
+    const idle = await f.refresh()
+    const key = idle.roster[0].key
+    assert.equal(idle.roster[0].state, 'done')
+    assert.equal(idle.members.find((member) => member.key === key)?.engine, 'codex')
+    assert.deepEqual(idle.roster[0].modelEvidence, { observed: { engine: 'codex', model: null, effort: null } })
+    const reads = f.state.workerReads
+    active.agent.state = 'working'
+    await f.worker.emit('agent.status.changed', {
+      workspaceId: f.child.id, paneKey: active.agent.terminalId, terminalId: active.agent.terminalId,
+      sessionId: active.agent.sessionId, state: 'working', receivedAt: f.at
+    })
+    const awake = await f.updateAfter(idle, (next) => next.members.some(({ state }) => state === 'working'))
+    assert.equal(f.state.workerReads, reads)
+    assert.equal(awake.roster.find((member) => member.key === key)?.jump, 'terminal')
+    assert.equal(awake.roster.find((member) => member.key === key)?.state, 'working')
+    assert.equal(awake.members.find((member) => member.key === key)?.jump, 'terminal')
+    const all = await f.selectRun(null)
+    assert.deepEqual(normalizedRoster(all).filter(({ role }) => role !== 'main').map((member) => [member.key, member.engine, member.jump]),
+      [[key, 'codex', 'terminal']])
+  }))
 
 test('agent events and dispatch reassignments refresh the member cache once per missing identity', () => startupFixture(async (f) => {
   const empty = await f.refresh()

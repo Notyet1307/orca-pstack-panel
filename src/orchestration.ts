@@ -18,6 +18,7 @@ export type MemberObservation = {
   modelEvidence: ModelEvidence
   endpoint: string | null
   owner: string | null
+  settled: boolean
   state: AgentState
 }
 
@@ -126,7 +127,7 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
   const handles = workerHandles(row)
   const stages = [row.dispatchStatus, stage.worker, stage.dispatch]
-  const done = stages.some((value) => typeof value === 'string' &&
+  const settled = stages.some((value) => typeof value === 'string' &&
     ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
   const activity = agentState(stage.activity)
   const observed = modelSettings({ agent: provider.id, model: provider.model })
@@ -137,7 +138,7 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
     role: projection.role === 'coordinator' ? 'main' : 'member', handles,
     endpoint: idOrNull(resource.endpointIncarnation), owner: idOrNull(resource.ownerDispatchId),
     modelEvidence: observed ? { observed } : {},
-    state: done ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
+    settled, state: settled ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
     since: timestamp(asRecord(projection.liveness).observedAt)
   }
 }
@@ -238,9 +239,10 @@ export async function readOrchestration(
       const workspace = projectWorkspace(projectId, ...workspacesOf(task))
       if (workspace) taskWorkspaces.add(workspace)
     }
+    const coordinator = exclusive ? idOrNull(metadata?.coordinator_handle) : null
     for (const member of members) {
       if (member.role === 'member') {
-        member.role = exclusive && member.handles.includes(String(metadata?.coordinator_handle))
+        member.role = coordinator && member.handles.includes(coordinator)
           ? 'main' : taskRole(titles.get(member.task))
       }
     }
@@ -263,7 +265,7 @@ export async function readOrchestration(
     return {
       id, members, exclusive, tasks, taskWorkspaces, waitingGate1, at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
-      coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
+      coordinator, foreignHandles
     }
   }))
   result.runs.sort((a, b) => newestFirst(a.at, b.at))
