@@ -5,6 +5,7 @@ import type { BoardPost, ModelEvidence, ModelSettings, RosterMember, Slice, Snap
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
   clipPathLine,
+  currentTaskMemberKeys,
   EVENT_LABELS,
   formatClock,
   formatEngineModel,
@@ -34,7 +35,6 @@ export type TaskSelection = { scope: string; choice: 'auto' } |
   { scope: string; choice: 'manual' | 'closed'; target: string }
 
 type TaskOption = { task: SwarmTask; progress?: ProgressItem; intervention?: OpenIntervention; priority: number }
-type TaskDetail = NonNullable<SwarmTask['detail']>
 
 export type DeliveryEntry = {
   id: string
@@ -121,9 +121,8 @@ function bestTaskForProgressItem(
   item: ProgressItem,
   roster: readonly RosterMember[]
 ): SwarmTask | null {
-  const bound = snapshot.tasks.filter((task) => task.detail?.sliceKey === item.slice.key)
-  const legacy = item.tasks.filter((task) => !task.detail)
-  const candidates = bound.length ? bound : legacy
+  const bound = item.tasks.filter((task) => task.detail)
+  const candidates = bound.length ? bound : item.tasks
   if (!candidates.length) return null
   const rank = (task: SwarmTask) => {
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
@@ -741,43 +740,25 @@ function buildDeliveryConclusion(entry: DeliveryEntry): string | null {
   return null
 }
 
-function resolveParticipants(snapshot: Snapshot, entry: DeliveryEntry): {
-  implementer: RosterMember | null
-  reviewer: RosterMember | null
-  watchPr: RosterMember | null
-} {
+function resolveParticipants(snapshot: Snapshot, entry: DeliveryEntry) {
+  const { task, slice } = entry
   const roster = normalizedRoster(snapshot)
-  const slice = entry.slice
-  const detail: TaskDetail | undefined = entry.task?.detail
-
-  const attemptMember = detail?.attemptMember
-    ? roster.find((person) => person.key === detail.attemptMember) ?? null
-    : null
-  const sliceMembers = slice ? roster.filter((person) => person.slice === slice.key) : []
-  const taskMembers = entry.task
-    ? entry.task.members.map((id) => roster.find((person) => person.key === id)).filter((p): p is RosterMember => Boolean(p))
-    : []
-
-  const pickRole = (role: RosterMember['role']) => {
-    const live = (list: RosterMember[]) => list.find((m) => m.role === role && !m.retired)
-    const any = (list: RosterMember[]) => list.find((m) => m.role === role)
-    return live(taskMembers) ?? live(sliceMembers) ?? any(taskMembers) ?? any(sliceMembers) ?? null
+  const keys = task ? currentTaskMemberKeys(task) : []
+  const assigned = roster.filter((person) => keys.includes(person.key))
+  const team = (entry.progress?.members ?? []).filter((person) => !task?.members.includes(person.key))
+  const pick = (role: RosterMember['role'], people: RosterMember[]) => {
+    const matches = people.filter((person) => person.role === role)
+    const live = matches.filter((person) => !person.retired)
+    if (live.length === 1) return live[0]
+    return matches.length === 1 ? matches[0] : undefined
   }
-
-  const implementer = attemptMember && attemptMember.role !== 'reviewer'
-    ? attemptMember
-    : pickRole('implementer') ?? attemptMember ?? taskMembers[0] ?? sliceMembers.find((m) => m.role !== 'reviewer' && m.role !== 'main') ?? null
-
-  const reviewPost = slice?.reviewMessageId
-    ? snapshot.board.find((post) => post.id === slice.reviewMessageId) ?? null
-    : null
-  const reviewPostMember = reviewPost?.member
-    ? roster.find((person) => person.key === reviewPost.member) ?? null
-    : null
-  const reviewer = detail?.canPreviewReview ? null : (reviewPostMember ?? pickRole('reviewer'))
-  const watchPr = pickRole('watch-pr')
-
-  return { implementer, reviewer, watchPr }
+  const implementer = pick('implementer', assigned) ??
+    (task?.detail?.attemptMember === undefined ? pick('implementer', team) : undefined)
+  const reviewKey = slice?.reviewMessageId && snapshot.board.find((post) => post.id === slice.reviewMessageId)?.member
+  const reviewer = task?.detail?.canPreviewReview ? undefined :
+    pick('reviewer', assigned) ?? team.find((person) => person.key === reviewKey && person.role === 'reviewer') ?? pick('reviewer', team)
+  const watchPr = pick('watch-pr', assigned) ?? pick('watch-pr', team)
+  return { implementer, reviewer, watchPr, coordinator: pick('main', assigned), member: pick('member', assigned) }
 }
 
 type RecentProgressEvent = {
@@ -1144,7 +1125,7 @@ export function renderFocusDeliveryCard(
   }
   assignmentSection.append(assignmentHead)
 
-  const { implementer, reviewer, watchPr } = resolveParticipants(ctx.snapshot, entry)
+  const { implementer, reviewer, watchPr, coordinator, member } = resolveParticipants(ctx.snapshot, entry)
   const list = element('div', undefined, 'assignment-list')
   if (implementer) {
     list.append(renderProvenanceRows('执行', implementer))
@@ -1190,9 +1171,9 @@ export function renderFocusDeliveryCard(
     list.append(planRow)
   }
 
-  if (watchPr) {
-    list.append(renderProvenanceRows('PR 监听', watchPr))
-  }
+  if (watchPr) list.append(renderProvenanceRows('PR 监听', watchPr))
+  if (coordinator) list.append(renderProvenanceRows('主控', coordinator))
+  if (member) list.append(renderProvenanceRows('成员', member))
   assignmentSection.append(list)
 
   if (entry.ended) {

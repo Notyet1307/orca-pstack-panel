@@ -409,12 +409,18 @@ function taskEndTime(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null
   return task.completedAt ?? task.at
 }
 
+export function currentTaskMemberKeys(task: SwarmTask): readonly string[] {
+  const key = task.detail?.attemptMember
+  // Only legacy snapshots lack this field. Null explicitly rules out every historical attempt.
+  return key === undefined ? task.members : key === null ? [] : [key]
+}
+
 function resolveTaskChildSliceKey(
   task: SwarmTask,
   rosterByKey: ReadonlyMap<string, RosterMember>,
   sliceByKey?: ReadonlyMap<string, Slice>
 ): string | null {
-  for (const memberId of task.members) {
+  for (const memberId of currentTaskMemberKeys(task)) {
     const member = rosterByKey.get(memberId)
     if (!member || !member.slice || member.role === 'main') continue
     if (sliceByKey?.get(member.slice)?.main) continue
@@ -632,10 +638,10 @@ function partitionTaskAttemptChains(
 }
 
 function areAllTaskMembersWaiting(
-  task: Pick<SwarmTask, 'members'>,
+  task: SwarmTask,
   rosterByKey: ReadonlyMap<string, RosterMember>
 ): boolean {
-  const members = task.members
+  const members = currentTaskMemberKeys(task)
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
   return members.length > 0 && members.every((m) => !m.retired && m.state === 'waiting')
@@ -651,7 +657,8 @@ export function resolveEffectiveTaskState(
   if (base.kind !== 'blocked') return base
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const taskMembers = task.members
+  const memberKeys = currentTaskMemberKeys(task)
+  const taskMembers = memberKeys
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
   const { priorTaskIds } = partitionTaskAttemptChains(tasks, roster, slices)
@@ -660,7 +667,7 @@ export function resolveEffectiveTaskState(
     return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
   }
 
-  if (taskMembers.length > 0 && taskMembers.length === task.members.length && taskMembers.every((m) => m.retired)) {
+  if (taskMembers.length > 0 && taskMembers.length === memberKeys.length && taskMembers.every((m) => m.retired)) {
     return { label: '已归档·未完成', tone: 'neutral', kind: 'archived-failed' }
   }
 
@@ -1892,7 +1899,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   }
   const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
     if (!task) return { member: null, slice: null }
-    for (const memberId of task.members) {
+    for (const memberId of currentTaskMemberKeys(task)) {
       const member = rosterByKey.get(memberId)
       if (member) return { member, slice: resolveSliceForMember(member) }
     }
@@ -2134,7 +2141,7 @@ function resolveChildSliceKey(
   if (post.taskId) {
     const task = taskById.get(post.taskId)
     if (task) {
-      for (const memberKey of task.members) {
+      for (const memberKey of currentTaskMemberKeys(task)) {
         const member = rosterByKey.get(memberKey)
         if (member && isChildSlice(member.slice)) return member.slice
       }
@@ -2743,18 +2750,20 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     }
 
     const sliceKey = raw.sliceKey
-    const ownedSlice = sliceKey ? ownedSliceByKey.get(sliceKey) ?? null : null
+    const latestMembers = currentTaskMemberKeys(latest)
+    const workspace = sliceKey ? ownedSliceByKey.get(sliceKey) ?? null : null
+    const ownedSlice = latest.detail && latest.detail.sliceKey !== sliceKey ? null : workspace
     const sliceLabel = sliceKey
       ? ownedSlice?.label ?? allSliceByKey.get(sliceKey)?.label ??
-        latest.members.map((id) => rosterByKey.get(id)).find((m) => m && m.role !== 'main')?.label ?? null
+        latestMembers.map((id) => rosterByKey.get(id)).find((m) => m && m.role !== 'main')?.label ?? null
       : null
-    const governed = Boolean(ownedSlice && !ownedSlice.explore && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
+    const governed = Boolean(workspace && !workspace.explore && (workspace.tier !== null || workspace.verify !== 'unknown'))
     const worktreeRemoved = Boolean(sliceKey !== null && snapshot.slices.every((s) => s.key !== sliceKey))
 
     const latestRaw = taskStateBadge(latest)
     const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, snapshot.slices)
     const intervention = interventions.find(({ post, slice }) => post.taskId === latest.id ||
-      (post.taskId === null && (post.member !== null ? latest.members.includes(post.member) : slice?.key === sliceKey)))
+      (post.taskId === null && (post.member !== null ? latestMembers.includes(post.member) : slice?.key === sliceKey)))
     const allMembersWaiting = areAllTaskMembersWaiting(latest, rosterByKey)
     let executionBadge: DispatchBadge
     if (intervention && !['reported', 'cancelled', 'archived-failed'].includes(latestEffective.kind)) {

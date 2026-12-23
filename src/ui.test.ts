@@ -6170,6 +6170,49 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
   assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
 }))
 
+test('Delivery assignments use the current attempt, not the task history or a different role', () => withStubDocument(() => {
+  const old = { ...redlineMember(redlineSlice, 'old', 'done'), model: 'previous-model',
+    modelEvidence: { runtime: { engine: 'codex', model: 'previous-model', effort: 'high', reported: true } } }
+  const current = { ...redlineMember(redlineSlice, 'new', 'working'), model: 'current-model' }
+  const detail = { sliceKey: null, attemptMember: null, goal: '重派', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  const assignment = (task: SwarmTask, roster: RosterMember[]) => {
+    const ctx = makeStubCtx(redlineSnapshot({ tasks: [task], roster }))
+    renderProgress(ctx)
+    const row = redlineNodes(ctx.contentEl).find((n) => n.dataset.taskId === task.id && redlineHasClass(n, 'delivery-queue-row'))
+    if (row) redlineNodes(row).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+    const card = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
+    assert.equal(card.dataset.taskId, task.id)
+    if (task.detail?.sliceKey === null) assert.equal(card.dataset.sliceKey, undefined)
+    return redlineNodes(card).filter((n) => redlineHasClass(n, 'assignment-row')).map((n) => n.textContent)
+  }
+  const retry = redlineTask('retry', 'running', { members: ['old', 'new'], detail })
+  assert.deepEqual(assignment(retry, [old, current]), ['执行归属未确认'])
+  assert.deepEqual(assignment({ ...retry, detail: { ...detail, attemptMember: 'missing' } }, [old]), ['执行归属未确认'])
+  for (const sliceKey of [null, redlineSlice.key]) {
+    const rows = assignment({ ...retry, detail: { ...detail, sliceKey, attemptMember: 'new' } }, [old, current])
+    assert.match(rows[0]!, /^执行.*current-model/)
+    assert.doesNotMatch(rows.join(), /previous-model/)
+  }
+  const legacy = redlineTask('legacy', 'running', { members: ['new'] })
+  assert.match(assignment(legacy, [current])[0]!, /^执行.*current-model/)
+}))
+
+test('Delivery assignments never promote review, watch or coordination into execution', () => withStubDocument(() => {
+  for (const role of ['reviewer', 'watch-pr', 'main'] as const) {
+    const person = { ...redlineMember(redlineSlice, 'worker', 'working', role), model: 'specialist' }
+    const task = redlineTask('task', 'running', { detail: {
+      sliceKey: redlineSlice.key, attemptMember: person.key, goal: '核对', report: null,
+      gateQuestion: null, canPreviewReview: false, recentPosts: []
+    } })
+    const ctx = makeStubCtx(redlineSnapshot({ tasks: [task], roster: [person] }))
+    renderProgress(ctx)
+    const rows = redlineNodes(ctx.contentEl).filter((n) => redlineHasClass(n, 'assignment-row'))
+    assert.equal(rows[0]?.textContent, '执行归属未确认', role)
+    assert.equal(rows.filter((n) => n.textContent.includes('specialist')).length, 1, role)
+    assert.match(rows[1]!.textContent, role === 'reviewer' ? /^终审/ : role === 'main' ? /^主控/ : /^PR 监听/)
+  }
+}))
+
 test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=null without inheriting old worktree checks, and wide slice switcher overrides active filter without bounce', () => withStubDocument(() => {
   const now = Date.UTC(2026, 11, 23, 14, 35, 0)
   const prevSlice = mkSlice({

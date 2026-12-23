@@ -6,6 +6,7 @@ import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   buildDispatchGroups,
+  currentTaskMemberKeys,
   formatClock,
   formatDecision,
   formatDispatchHeaderCounter,
@@ -138,8 +139,9 @@ function focusedSlice(ctx: SwarmViewContext): Slice | null {
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
-  const first = task.members[0] ? rosterByKey.get(task.members[0]) : undefined
-  if (!first) return '引擎未知'
+  const key = currentTaskMemberKeys(task)[0]
+  const first = key && rosterByKey.get(key)
+  if (!first) return '归属未确认'
   const tree = first.label || sliceName(ctx.snapshot, first.slice)
   const engine = formatEngineModel(first)
   return `${tree} · ${engine}`

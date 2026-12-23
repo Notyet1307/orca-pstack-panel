@@ -8,6 +8,7 @@ import {
   buildDispatchGroups,
   buildPendingCandidates,
   clipPathLine,
+  currentTaskMemberKeys,
   describeBoardReviewPost,
   describeReviewState,
   disambiguateMemberLabels,
@@ -191,6 +192,12 @@ function boundBlockingExcerpt(
   return clipPathLine(slice.blockingFindings[0], 120)
 }
 
+function tasksForSlice(snapshot: Snapshot, slice: Slice, memberKeys: ReadonlySet<string>) {
+  return snapshot.tasks.filter((task) => task.detail
+    ? task.detail.sliceKey === slice.key
+    : task.members.some((id) => memberKeys.has(id)))
+}
+
 export function buildCausalChain(
   snapshot: Snapshot,
   slice: Slice,
@@ -204,9 +211,7 @@ export function buildCausalChain(
   const nonMainMemberKeys = new Set(
     sliceMembers.filter((m) => slice.main || m.role !== 'main').map((m) => m.key)
   )
-  const sliceTasks = snapshot.tasks.filter((task) =>
-    task.members.some((id) => nonMainMemberKeys.has(id))
-  )
+  const sliceTasks = tasksForSlice(snapshot, slice, nonMainMemberKeys)
   const sliceTaskIds = new Set(sliceTasks.map((t) => t.id))
   const raw: CausalChainItem[] = []
 
@@ -489,7 +494,7 @@ function resolveSliceLatestGroup(
   roster: readonly RosterMember[],
   slices: readonly Slice[]
 ): DispatchGroup | null {
-  const matching = groups.filter((group) => group.sliceKey === slice.key)
+  const matching = groups.filter((group) => group.ownedSlice?.key === slice.key)
   if (!matching.length) return null
   const rankOf = (group: DispatchGroup): number => {
     const eff = resolveEffectiveTaskState(group.latest, tasks, roster, slices)
@@ -546,7 +551,9 @@ function formatActiveStageWithMeta(
     stage = `终审中 R${judgment.round}`
   }
 
-  const activeMembers = item.members.filter((m) => !m.retired)
+  const assigned = latestGroup?.latest
+  const activeMembers = item.members.filter((m) => !m.retired &&
+    (!assigned?.detail || !assigned.members.includes(m.key) || currentTaskMemberKeys(assigned).includes(m.key)))
   const hasProvider = (m: RosterMember) => {
     const raw = m.engine?.trim() ?? ''
     return Boolean((raw && raw.toLowerCase() !== 'local') || m.model?.trim())
@@ -718,7 +725,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const candidate = slicePending.get(slice.key)
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
-    const tasks = snapshot.tasks.filter((t) => t.members.some((id) => nonMainKeys.has(id)))
+    const tasks = tasksForSlice(snapshot, slice, nonMainKeys)
     const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'waiting' || k === 'pending')
