@@ -15,6 +15,7 @@ import {
   hasBlockingDeliveryGap,
   hasSliceLiveRunEvidence,
   iconSvg,
+  isCiBoundToHead,
   isDirtyWorktreeInProgress,
   isLiveOpenStartedReview,
   isRunningVerification,
@@ -1511,16 +1512,7 @@ export function buildExecutionTree(
     isCiBlocked || Boolean(slice.mergeRestriction) || Boolean(progress?.hasPr) || Boolean(progress?.hasCiReady)
   if (showCi) {
     const prLabel = formatSlicePr(slice) ?? 'PR / CI'
-    const latestCommitAt = slice.head
-      ? snapshot.timeline
-          .filter((ev) => ev.slice === slice.key && ev.kind === 'commit' && ev.at !== null)
-          .reduce<number | null>((latest, ev) => latest === null || ev.at! > latest ? ev.at! : latest, null)
-      : null
-    const ciBoundToHead = Boolean(
-      slice.head &&
-      slice.ci?.at != null &&
-      (latestCommitAt === null || latestCommitAt <= slice.ci.at)
-    )
+    const ciBoundToHead = isCiBoundToHead(slice, snapshot)
     let ciMark: TreeMarkKind = 'dim'
     let ciResult = 'PR 已关联'
     let ciNote: string | null = null
@@ -1549,7 +1541,7 @@ export function buildExecutionTree(
       ciResult = '等待 CI'
       ciNote = ciBoundToHead
         ? `正在监听 ${slice.head} 的 CI 检查结果。`
-        : `正在等待 ${prLabel} 的 CI 检查结果（当前本地提交尚未确认绑定到监听回执）。`
+        : `${prLabel} 尚无 CI 结论，监听回执未确认对应本地提交。`
     } else if (slice.ci?.status === 'ready' || (!slice.ci && progress?.hasCiReady)) {
       if (verifiedPass) {
         ciMark = 'pass'
@@ -1787,7 +1779,7 @@ function nextStageHint(snapshot: Snapshot, slice: Slice | null, entry: DeliveryE
     return '验证齐备后发起独立终审'
   }
   if (review?.kind === 'in-progress') return '主控核对终审报告'
-  if (slice.ci?.status === 'waiting') return 'CI 就绪后核对放行条件'
+  if (slice.ci?.status === 'waiting' && isCiBoundToHead(slice, snapshot)) return 'CI 就绪后由主控核对放行条件'
   return null
 }
 
@@ -1808,7 +1800,7 @@ function buildNormalCallout(
         tone: 'pass',
         headline: pr ? `${pr} 已合并入目标分支` : 'PR 已合并入目标分支',
         body: rawReport && rawReport !== entry.title ? rawReport : null,
-        sub: null,
+        sub: isCiBoundToHead(slice, snapshot) ? null : '尚未确认是否包含当前提交。',
         reportPost
       }
     }
@@ -1895,11 +1887,9 @@ function buildNormalCallout(
       const pr = formatSlicePr(slice)
       return {
         tone: 'neutral',
-        headline: pr ? `${pr} 正在等待 CI 检查` : '正在等待 CI 检查',
-        body: detail.resolvedPriorBlocking
-          ? `复审已确认解决 ${detail.resolvedPriorBlocking} 项原阻塞，等待 CI 结论。`
-          : guidance.action,
-        sub: 'CI 就绪后由主控核对放行条件。',
+        headline: pr ? `${pr} 等待 CI` : '等待 PR 的 CI 结果',
+        body: detail.resolvedPriorBlocking ? `复审已确认解决 ${detail.resolvedPriorBlocking} 项原阻塞。` : null,
+        sub: isCiBoundToHead(slice, snapshot) && isSliceVerifiedPass(slice) ? null : guidance.action,
         reportPost: null
       }
     }

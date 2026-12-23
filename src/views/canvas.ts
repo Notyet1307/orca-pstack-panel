@@ -685,9 +685,6 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const dl = element('dl', undefined, 'inspector-dl')
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
-    if (prLabel) {
-      dd.append(document.createTextNode(' · '), element('span', prLabel, 'mono'))
-    }
   })
 
   if (!readOnly && vTone && rTone && rPalette) {

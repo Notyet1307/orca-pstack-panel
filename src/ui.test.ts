@@ -6368,6 +6368,38 @@ function renderDeliveryEvidence(snapshot: Snapshot) {
   })
 }
 
+test('PR watch scope stays separate from locally verified commits in progress and evidence', () => {
+  const head = 'bbbbbbbb'.repeat(5)
+  const previous = 'aaaaaaaa'.repeat(5)
+  const at = redlineTime + 10_000
+  const render = (watched: string | null, merged = false, commitAt = redlineTime) => {
+    const ci = watchPrReadiness({ pr_ref: 'demo/repo#74', generation: 1, head_sha: watched, armed_at: at,
+      status: merged ? 'closed' : 'armed', pr_state: merged ? 'MERGED' : 'OPEN' }, null, 74, 'demo/repo', head)
+    const slice = mkSlice({ stage: 4, head: head.slice(0, 8), pr: 74, ci,
+      verify: 'pass', verifyHead: head.slice(0, 8), crossReview: 'pass', receiptHead: head.slice(0, 8) })
+    return renderDeliveryEvidence(redlineSnapshot({ slices: [slice], roster: [],
+      timeline: [{ slice: slice.key, kind: 'commit', at: commitAt, head: slice.head, round: null }] }))
+  }
+  for (const view of [render(previous), render(null), render(head, false, at + 1)]) {
+    assert.match(view.hero, /PR #74.*等待 CI/)
+    for (const text of [view.hero, view.entry.guidance.action, view.inspector]) {
+      assert.doesNotMatch(text, /等待当前提交的 CI|已推送|正在监听 bbbbbbbb|当前提交已合并/)
+      assert.match(text, /核对.*监听回执.*当前提交/)
+    }
+    assert.equal(view.entry.waitingSince, null)
+    assert.match(view.tree, /已验审:bbbbbbbb/)
+    assert.doesNotMatch(view.tree, /正在监听 bbbbbbbb/)
+  }
+  const current = render(head)
+  assert.equal(current.entry.waitingSince, at)
+  assert.match(current.tree, /正在监听 bbbbbbbb/)
+  assert.match(current.inspector, /等待当前提交的 CI/)
+  const merged = render(previous, true)
+  assert.match(merged.hero, /PR #74 已合并/)
+  assert.match(merged.inspector, /PR 已合并/)
+  assert.doesNotMatch(merged.hero + merged.tree + merged.inspector, /(?:当前提交|bbbbbbbb) 已合[并入]|已推送/)
+})
+
 test('Editing during verification changes applicability, never the recorded check outcome', () => withAuditFixture(async (root) => {
   const head = '612da303'.repeat(5)
   const doctor = { name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }

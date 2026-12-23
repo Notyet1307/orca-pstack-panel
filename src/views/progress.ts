@@ -23,6 +23,7 @@ import {
   formatSliceStageSummary,
   hasBlockingDeliveryGap,
   iconSvg,
+  isCiBoundToHead,
   isDirtyWorktreeInProgress,
   isReadOnlyMainSlice,
   isRunningVerification,
@@ -514,7 +515,7 @@ function stageWaitingSince(slice: Slice, events: Snapshot['timeline'], snapshot?
       check.status === 'RUNNING' && check.head === slice.head && check.startedAt != null ? [check.startedAt] : [])
     if (starts.length) return Math.min(...starts)
   }
-  if (slice.ci?.status === 'waiting' && slice.ci.armedAt !== null) {
+  if (slice.ci?.status === 'waiting' && slice.ci.armedAt !== null && isCiBoundToHead(slice, snapshot)) {
     const commits = events.filter((event) => event.kind === 'commit').flatMap(({ at }) => at === null ? [] : [at])
     if (commits.length && slice.ci.armedAt >= Math.max(...commits)) return slice.ci.armedAt
   }

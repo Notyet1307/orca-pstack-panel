@@ -2981,8 +2981,17 @@ const EXPLORE_LABEL = '探索模式 · 不参与正式交付'
 const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
 const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 
+export function isCiBoundToHead(slice: Slice, snapshot?: Snapshot): boolean {
+  // watchPrReadiness keeps armedAt for older PR watches; only at is scoped to HEAD.
+  const at = slice.ci?.at
+  return !!slice.head && at != null && !snapshot?.timeline.some((event) =>
+    event.slice === slice.key && event.kind === 'commit' && event.at !== null && event.at > at)
+}
+
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
-  if (slice.ci?.merged) return 'PR 已合并，保留本次验证与终审记录供回溯。'
+  if (slice.ci?.merged) return isCiBoundToHead(slice, snapshot)
+    ? 'PR 已合并，保留本次验证与终审记录供回溯。'
+    : 'PR 已合并，尚未确认是否包含当前提交。'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
@@ -3049,6 +3058,9 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (hasBlockingDeliveryGap(slice)) {
     return '请补齐交付缺口后复核放行条件。'
   }
+  if (slice.ci?.status === 'waiting') return isCiBoundToHead(slice, snapshot)
+    ? '等待当前提交的 CI 检查完成。'
+    : '请核对 PR 监听回执是否对应当前提交。'
   if (slice.stage === 5) {
     if (isSliceVerifiedPass(slice) && slice.baselineStatus === 'remote_unverified') {
       return '放行前联网确认远端基线并复核交付门禁。'
@@ -3057,7 +3069,6 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
       ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
-  if (slice.ci?.status === 'waiting') return '等待当前提交的 CI 检查完成。'
   if (slice.ci?.status === 'closed') return '关联的 PR 已关闭或合并。'
   if (slice.stage === 4) return slice.baselineStatus === 'remote_unverified'
     ? 'PR 已关联。远端基线待联网核验，请复核当前提交的 CI 和评审状态。'
