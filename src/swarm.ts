@@ -4,8 +4,8 @@ import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
 import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
-import { idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
-import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerEvidence } from './orchestration.ts'
+import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail, WorkerEvidence } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, ModelEvidence, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
@@ -124,10 +124,9 @@ export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>
 type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[] }
 
 function acceptedReport(run: RunObservation, member: MemberObservation, row: Record<string, unknown>,
-  at: number, sender: string, outcome: unknown, details?: WorkerEvidence) {
+  at: number, sender: string, outcome: unknown, detail?: WorkerDetail) {
   const task = run.tasks.find((task) => task.id === member.task)
-  const detail = details?.get(member)
-  if (detail === null || !task || task.run_id !== run.id ||
+  if (!task || task.run_id !== run.id ||
       (task.dispatch_id != null && task.dispatch_id !== member.dispatch) ||
       !['completed', 'succeeded', 'failed'].includes(String(task.status))) return false
   const record = typeof task.result === 'string' ? json(task.result) : asRecord(task.result)
@@ -186,16 +185,16 @@ function inboxPosts(
     const fromWorker = (value: string) => value === (history?.terminal ?? completed?.terminal) ||
       (session != null && sessionUuid(value) === session)
     if (completed) {
-      const exact = row.run_id === run.id && task && task === completed.task && completed.settled &&
+      const detail = detailFor(completed, workerEvidence)
+      const exact = detail !== null && row.run_id === run.id && task && task === completed.task && completed.settled &&
         !foreignHandle(run, from) && !foreignHandle(run, to)
       if (completed.transferred || history) {
         if (!history || !exact || !fromWorker(from) || (sender && sender.dispatch !== history.owner) ||
-            !acceptedReport(run, completed, row, at, from, payload.outcome, workerEvidence)) return []
+            !acceptedReport(run, completed, row, at, from, payload.outcome, detail)) return []
         sender = completed
       }
       if ((task && task !== completed.task) || (sender && sender !== completed)) return []
-      const detail = workerEvidence?.get(completed)
-      if (exact && detail !== null && sender === completed && (!completed.owner || completed.owner === dispatch) &&
+      if (exact && sender === completed && (!completed.owner || completed.owner === dispatch) &&
           (fromWorker(from) || from === `dispatch:${dispatch}`)) {
         const settings = completionEvidence(payload.workerSettings,
           detail?.settings.runtime?.engine ?? detail?.settings.configured?.engine ?? completed.modelEvidence.observed?.engine ?? null)
@@ -383,7 +382,7 @@ export function swarmView(
     const role = effectiveRole(member, trees)
     roster.set(id, {
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
-      ...memberModel(mergeModelEvidence(recorded, workerEvidence?.get(member)?.settings ?? {})),
+      ...memberModel(mergeModelEvidence(recorded, detailFor(member, workerEvidence)?.settings ?? {})),
       state: member.state, since: member.since,
       retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })

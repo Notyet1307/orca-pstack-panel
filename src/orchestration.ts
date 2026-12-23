@@ -20,13 +20,21 @@ export type MemberObservation = {
   owner: string | null
   settled: boolean
   transferred?: true
-  history?: { terminal: string; endpoint: string; owner: string; prior: string[]; next?: string }
+  history?: { terminal: string; endpoint: string; owner: string; prior: string[]; next?: MemberObservation }
   state: AgentState
 }
 
-type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number }
-// Absent details add no evidence. A contradictory observation vetoes the binding.
+export type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number }
 export type WorkerEvidence = ReadonlyMap<MemberObservation, WorkerDetail | null>
+
+// A contradiction on any later hop breaks the chain. An unread hop is not a contradiction.
+export function detailFor(member: MemberObservation, evidence?: WorkerEvidence) {
+  if (!evidence) return
+  for (let next = member.history?.next; next; next = next.history?.next) {
+    if (evidence.get(next) === null) return null
+  }
+  return evidence.get(member)
+}
 
 export type RunObservation = {
   id: string
@@ -203,7 +211,7 @@ export async function readOrchestration(
       continue
     }
     seen.add(key)
-    const identified = !workers.has(member.dispatch) && row.taskId && matchesProjection(member, asRecord(row.projection))
+    const identified = !workers.has(member.dispatch) && member.task && matchesProjection(member, asRecord(row.projection))
     workers.set(member.dispatch, identified ? { member, row } : null)
     const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
       dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
@@ -333,7 +341,8 @@ function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed
     const times = [...prior, owner].flatMap((id) => workers.get(id)?.completedAt ?? [])
     if (times.some((time, i) => i > 0 && time < times[i - 1])) continue
     const history = { terminal, endpoint, owner, prior }
-    // Walk backwards: a broken link invalidates its predecessors, not later dispatches.
+    let next = member
+    member.history = history
     for (let i = prior.length - 1; i >= 0; i--) {
       const previous = workers.get(prior[i])
       if (!previous) break
@@ -343,9 +352,9 @@ function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed
           (row.dispatchStatus !== 'completed' && row.dispatchStatus !== 'failed') ||
           (stage.dispatch != null && stage.dispatch !== row.dispatchStatus) ||
           (stage.worker != null && stage.worker !== 'succeeded' && stage.worker !== 'failed')) break
-      old.history = { ...history, next: prior[i + 1] ?? owner }
+      old.history = { ...history, next }
+      next = old
     }
-    member.history = history
   }
 }
 
@@ -356,18 +365,10 @@ export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, sign
     .sort((a, b) => Number(a.settled) - Number(b.settled) || newestFirst(a.since, b.since))
     .slice(0, MAX_WORKER_DETAILS)
   const details = new Map<MemberObservation, WorkerDetail | null>()
-  const conflicts = new Set<string>()
   await Promise.all(selected.map(async (member) => {
     const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)
-    if (!result) return
-    const detail = workerDetail(member, result)
-    details.set(member, detail)
-    if (!detail && member.history) {
-      const { prior } = member.history
-      for (const id of member.transferred ? prior.slice(0, prior.indexOf(member.dispatch)) : prior) conflicts.add(id)
-    }
+    if (result) details.set(member, workerDetail(member, result))
   }))
-  for (const member of run.members) if (conflicts.has(member.dispatch)) details.set(member, null)
   return details
 }
 
@@ -394,7 +395,7 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   if (!member.transferred) return { settings }
   const startedAt = timestamp(dispatch.dispatchedAt)
   const completedAt = timestamp(dispatch.completedAt)
-  if (!history || result.handedOnTo !== history.next || worker.stage !== 'settled' ||
+  if (!history?.next || result.handedOnTo !== history.next.dispatch || worker.stage !== 'settled' ||
       (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
       startedAt === null || completedAt === null || completedAt < startedAt) return null
   return { settings, startedAt, completedAt }

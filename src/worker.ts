@@ -10,7 +10,7 @@ import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, 
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { memberModel, modelSettings } from './model-evidence.ts'
 import { agentState, configuredReviewer, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
-import type { MemberObservation, Orchestration, RunObservation } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
@@ -200,7 +200,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let status = ''
   let memberCache: {
     at: number; source: Orchestration; dispatches: Map<string, string>; stale: boolean
-    details?: { run: RunObservation; evidence: Awaited<ReturnType<typeof readWorkerEvidence>> }
+    queried: Set<RunObservation>; details: Map<MemberObservation, WorkerDetail | null>
   } | null = null
   const agentRetries = new Map<string, number>()
   const agentCache = new Map<string, { at: number; agents: HostResult<'agents.list'>['agents'] }>()
@@ -458,7 +458,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           Date.now() - cachedMembers.at < ORCHESTRATION_INTERVAL
         const orchestration = reuseMembers ? cachedMembers.source : await readOrchestration(sources.cli, project.id, signal, identities)
         if (!current() || !await checkAdmission()) return
-        if (!reuseMembers) memberCache = { at: Date.now(), source: orchestration, dispatches, stale: false }
+        if (!reuseMembers) memberCache = {
+          at: Date.now(), source: orchestration, dispatches, stale: false, queried: new Set(), details: new Map()
+        }
         next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
@@ -467,9 +469,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const visibleRun = selected === null ? undefined : orchestration.runs.find((run) => run.id === selected) ??
           orchestration.runs.find((run) => run.members.some((member) => member.state !== 'done')) ?? orchestration.runs[0]
         const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
-        const details = memberCache?.details
-        const selectedDetails = !visibleRun || details?.run === visibleRun
-          ? details?.evidence : readWorkerEvidence(sources.cli, visibleRun, signal)
+        const selectedDetails = visibleRun && !memberCache?.queried.has(visibleRun)
+          ? readWorkerEvidence(sources.cli, visibleRun, signal) : undefined
         const loadingInbox = Promise.all(inboxRuns.map(async ({ id }) => {
           const cached = inboxCache.get(id)
           if (reuseMembers && cached && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
@@ -477,9 +478,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (current()) inboxCache.set(id, { at: Date.now(), rows })
           return [id, rows] as const
         }))
-        const [inboxRows, workerEvidence] = await Promise.all([loadingInbox, selectedDetails])
+        const [inboxRows, details] = await Promise.all([loadingInbox, selectedDetails])
         if (!current()) return
-        if (memberCache && visibleRun && workerEvidence) memberCache.details = { run: visibleRun, evidence: workerEvidence }
+        if (memberCache && visibleRun && details) {
+          memberCache.queried.add(visibleRun)
+          for (const [member, detail] of details) memberCache.details.set(member, detail)
+        }
         const inbox = new Map(inboxRows.flatMap(([id, rows]) => rows ? [[id, rows] as const] : []))
         const handoffs = inboxRuns.flatMap((run) => (inbox.get(run.id) ?? []).flatMap((row) => {
           const handoff = watchPrHandoff(run, row, prRepository)
@@ -681,7 +685,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
-          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, workerEvidence)
+          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details)
         Object.assign(next, view)
         const liveRoster = new Map(view.roster.map((row) => [row.key, row]))
         for (const row of rows) {

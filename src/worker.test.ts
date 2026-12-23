@@ -1721,13 +1721,20 @@ test('selected runs use whole Orca model records and isolate retries and termina
   assert.equal(failed?.modelEvidence?.configured?.effort, 'max')
   assert.equal(failed?.modelEvidence?.runtime?.reported, true)
   assert.equal(failed?.modelEvidence?.requested?.effort, 'high')
-  assert.doesNotMatch(JSON.stringify(snapshot), /wrong-attempt|迟到的旧请求|ctx_runtime|deadbeef|\/private\/key/)
+  assert.ok(!/wrong-attempt|迟到的旧请求|ctx_runtime|deadbeef|\/private\/key/.test(JSON.stringify(snapshot)))
   assert.deepEqual(f.state.detailReads.sort(), [current.row.dispatchId, old.row.dispatchId, reviewer.row.dispatchId].sort())
   snapshot = await f.selectRun(null)
   expectRuntime()
   snapshot = await f.selectRun(selected)
   expectRuntime()
   assert.equal(f.state.detailReads.length, 3)
+  const other = await f.selectRun(snapshot.runs.find(({ id }) => id !== selected)!.id)
+  assert.ok(other.roster.every(({ model }) => model !== 'gpt-6.2-sol'))
+  snapshot = await f.selectRun(null)
+  expectRuntime()
+  snapshot = await f.selectRun(selected)
+  expectRuntime()
+  assert.equal(f.state.detailReads.length, 4)
 
   current.row.resource.ownerDispatchId = 'ctx_replacement'
   current.row.resource.endpointIncarnation = 'structured:deadbeef-0000-0000-0000-000000000002'

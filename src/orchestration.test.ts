@@ -585,6 +585,16 @@ test('terminal history rejects unproven identities, receipts and windows without
   }
 })
 
+test('a contradicted intermediate hop also vetoes its predecessors in other runs of the same snapshot', async () => {
+  const input = transferHistory([run, history], 'run_holder', main, at)
+  input.previous[1].detail.handedOnTo = 'ctx_unrelated'
+  const { data, details } = await historyView(input, history)
+  const inbox = new Map(input.previous.map(({ message }) => [message.run_id, [message]]))
+  const all = swarmView(data, null, new Map(), parseMetrics(null), inbox, key, true, undefined, undefined, details)
+  assert.deepEqual(all.board, [])
+  assert.ok(all.roster.every((member) => !member.modelEvidence?.runtime))
+})
+
 test('reused terminals preserve the effective CLI and Pi runtime provider', () => {
   assert.deepEqual(launchEvidence({ agent: 'pi:google-ai-ultra', runtime: { source: 'admitted', model: 'gemini-4-carbon' } }).runtime,
     { engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', effort: null, reported: false })
