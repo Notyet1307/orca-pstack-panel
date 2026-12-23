@@ -108,16 +108,12 @@ export type SwarmRunSummary = { id: string; label: string; at: number | null; re
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
-  superseded?: boolean | null
-  archived?: boolean
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'
 
-export const blockedTaskStatus = (state: string) => /^(failed|fail|blocked|rejected|error|timed_out|timeout)$/i.test(state.trim())
-
 export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskOutcome {
   const state = task.state.trim()
-  if (blockedTaskStatus(state) || /^(abandoned|cancelled|canceled)$/i.test(state)) return 'failed'
+  if (/^(fail|failed|rejected|blocked|error|abandoned|cancelled|canceled|timed_out|timeout)$/i.test(state)) return 'failed'
   if (/^(done|complete|completed|succeeded|verified|pass|passed)$/i.test(state)) return 'passed'
   if (/^(running|working|started|pending|queued|in_progress|open|waiting|circuit_unlock|circuit_ack)$/i.test(state)) {
     return 'active'
@@ -134,7 +130,6 @@ export type BoardPost = {
   round: number | null; sliceKey: string | null; head: string | null
   tamperKind: string | null; unlock: CircuitReset | null
   attribution?: ReviewAttribution | null
-  pending?: boolean
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -147,8 +142,7 @@ export type SwarmView = {
   runs: SwarmRunSummary[]
   runCount: number
   selectedRun: string | null
-  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean; failedRuns?: number; limitedRuns?: number }
-  historyScope?: { gatesChecked: number; messagesChecked: number; displayLimited: boolean; batch?: { index: number; total: number } }
+  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean }
   goal: string | null
   tasks: SwarmTask[]
   threads: SwarmThread[]
@@ -200,7 +194,7 @@ export function unlockReason(value: unknown): string | null {
 declare module 'orca' {
   interface PluginRequests {
     'swarm.get': { output: Snapshot }
-    'swarm.refresh': { input: { force?: boolean } | { historyStep: 'previous' | 'next'; revision: number } | undefined; output: Snapshot }
+    'swarm.refresh': { input: { force?: boolean } | undefined; output: Snapshot }
     'swarm.select': { input: { key: string | null }; output: Snapshot }
     'swarm.selectRun': { input: { runId: string | null }; output: Snapshot }
     'swarm.openCanvas': { input: CanvasIntent; output: { opened: boolean } }

@@ -47,7 +47,6 @@ import {
   statusGlyphForTone,
   verifyBadgeLabel,
   verifyBadgeTone,
-  partialProjectAttention,
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
@@ -106,7 +105,7 @@ type UnmappedProgressItem = {
   label: string
   detail: string
   tone: 'danger' | 'warn'
-  post: BoardPost | null
+  post: BoardPost
   task: SwarmTask | null
   latestAt: number | null
   waitingSince: number | null
@@ -709,7 +708,6 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       latestAt: Math.max(post.at, task?.at ?? -1, task?.completedAt ?? -1),
       waitingSince: tone === 'warn' ? post.at : null
     }))
-  const mappedTasks = new Set(interventions.map(({ task }) => task?.id))
   const passed: ProgressItem[] = []
   const archived: ProgressItem[] = []
 
@@ -727,7 +725,6 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
     const allMembersRetired = members.length > 0 && members.every((m) => m.retired)
     const sliceTaskIds = new Set(tasks.map((t) => t.id))
-    for (const id of sliceTaskIds) mappedTasks.add(id)
     const hasWorkerDonePost = snapshot.board.some((p) =>
       p.kind === 'inbox' &&
       p.type.toLowerCase() === 'worker_done' &&
@@ -808,11 +805,6 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     else archived.push(item)
   }
 
-  for (const task of snapshot.tasks) {
-    if (mappedTasks.has(task.id) || resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind !== 'blocked') continue
-    pending.push({ slice: null, task, post: null, title: task.title, label: '受阻', tone: 'danger',
-      detail: task.summary || `派工受阻：${task.title}`, latestAt: task.completedAt ?? task.at, waitingSince: null })
-  }
   const severityRank = (tone: SemanticTone) =>
     tone === 'danger' ? 0 : tone === 'warn' ? 1 : tone === 'active' ? 2 : tone === 'pass' ? 3 : 4
   pending.sort((a, b) => severityRank(a.tone) - severityRank(b.tone) || (b.latestAt ?? -1) - (a.latestAt ?? -1))
@@ -1190,8 +1182,7 @@ function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgress
   const card = element('article', undefined, `surface-card progress-card is-${item.tone}`)
   card.dataset.progressTier = 'pending'
   card.dataset.tone = item.tone
-  const { post } = item
-  if (post) card.dataset.postId = post.id
+  card.dataset.postId = item.post.id
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
@@ -1211,7 +1202,6 @@ function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgress
   const summary = element('p', item.detail, item.tone === 'warn' ? 'progress-summary is-quote' : 'progress-summary')
   summary.title = item.detail
   card.append(summary)
-  if (!post) return card
 
   const actions = createGlassButtonGroup({
     ariaLabel: '待处理操作',
@@ -1223,7 +1213,7 @@ function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgress
         iconSize: 13,
         className: 'toolbar-btn',
         dataset: { action: 'open-intervention-board' },
-        onClick: () => openInterventionInBoard(ctx, post, item.task, item.title)
+        onClick: () => openInterventionInBoard(ctx, item.post, item.task, item.title)
       },
       {
         label: '查看交接',
@@ -1231,7 +1221,7 @@ function renderUnmappedPendingCard(ctx: SwarmViewContext, item: UnmappedProgress
         iconSize: 13,
         className: 'toolbar-btn',
         dataset: { action: 'open-intervention-detail' },
-        onClick: () => void ctx.openPostDetail(post)
+        onClick: () => void ctx.openPostDetail(item.post)
       }
     ]
   })
@@ -1384,8 +1374,7 @@ function renderProgressSummaryBar(
       : `progress-summary-num is-${stat.tone}`
     btn.append(
       element('span', stat.label, 'progress-summary-label'),
-      element('strong', stat.key === 'pending' && partialProjectAttention(ctx.snapshot)
-        ? (stat.count ? `≥${stat.count}` : '未知') : String(stat.count), numClass)
+      element('strong', String(stat.count), numClass)
     )
     btn.addEventListener('click', () => {
       if (ctx.progressFilter === stat.key) return
@@ -1682,8 +1671,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     if (emptyCount === 0) {
       const emptyLabels = { pending: '待处理', active: '进行中', passed: '已交卷' } as const
       const emptyBox = element('div', undefined, 'progress-filter-empty muted')
-      emptyBox.append(element('span', filter === 'pending' && partialProjectAttention(ctx.snapshot)
-        ? '已检查范围内暂无待处理项。' : `当前筛选下暂无${emptyLabels[filter]}项。`))
+      emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[filter]}项。`))
       const resetBtn = element('button', '查看全部', 'link-btn')
       resetBtn.type = 'button'
       resetBtn.dataset.action = 'reset-progress-filter'
