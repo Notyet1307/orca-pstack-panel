@@ -113,9 +113,13 @@ for (const theme of ['light', 'dark']) {
       await has(focusCard, visible)
       const state = await page.evaluate(() => {
         const card = document.querySelector('.focus-task-card')
-        return { taskId: card?.dataset.taskId, attention: card?.dataset.attention, text: card?.textContent ?? '' }
+        return {
+          taskId: card?.dataset.taskId, attention: card?.dataset.attention,
+          summaryAttention: document.querySelector('.progress-summary-bar')?.dataset.attention,
+          text: card?.textContent ?? ''
+        }
       })
-      ensure(state.taskId === 't-lc' && state.attention === attention &&
+      ensure(state.taskId === 't-lc' && state.attention === attention && state.summaryAttention === attention &&
         includes.every((text) => state.text.includes(text)) && excludes.every((text) => !state.text.includes(text)),
         `continuous delivery ${scene}: ${JSON.stringify(state)}`)
       log.journeys.push({ name: `delivery-${scene}`, ...state })

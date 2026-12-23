@@ -41,9 +41,12 @@ export const NO_WORKTREE_EVIDENCE = '暂无可归属到本次派工的工作树�
 export type TaskSelection = { scope: string; choice: 'auto'; target?: string } |
   { scope: string; choice: 'manual' | 'closed'; target: string }
 
+export type DeliveryAttention = 'human' | 'exception' | 'normal'
+
 export type DeliveryEntry = {
   id: string
   lane: ProgressTier
+  attention: DeliveryAttention
   tone: SemanticTone
   title: string
   worktreeLabel: string | null
@@ -128,7 +131,7 @@ function taskHeading(text: string | undefined): string {
   return /^(?:kickoff bar(?:\s*\([^)]*\))?|orca delivery contract|\[?task\]?|任务目标|工作约定)$/i.test(line) ? '' : line
 }
 
-type DeliveryTarget = Omit<DeliveryEntry, 'guidance' | 'participants' | 'jumpMember'>
+type DeliveryTarget = Omit<DeliveryEntry, 'attention' | 'guidance' | 'participants' | 'jumpMember'>
 type DeliveryEntries = { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[] }
 
 export function filterDeliveryEntries(entries: DeliveryEntries, filter: ProgressFilter): DeliveryEntries {
@@ -248,11 +251,13 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
   const raw = targets.map((entry): DeliveryEntry => {
     const participants = resolveParticipants(snapshot, entry)
     const guidance = resolveDeliveryNextStep(snapshot, entry)
+    const attention = entry.ended ? 'normal' : guidance.isWaitingOnHuman ? 'human'
+      : entry.lane === 'pending' || guidance.decisionHeadline !== null ? 'exception' : 'normal'
     const primary = guidance.owner === '终审成员' ? participants.reviewer
       : guidance.owner === 'PR 监听' ? participants.watchPr : participants.implementer
     const assignedJump = primary?.jump && !primary.retired ? primary : null
     const jumpMember = entry.ended ? null : entry.task?.detail ? assignedJump : entry.progress?.activeJumpMember ?? null
-    return { ...entry, participants, guidance, jumpMember }
+    return { ...entry, attention, participants, guidance, jumpMember }
   })
   raw.sort((a, b) =>
     a.priority - b.priority ||
@@ -783,6 +788,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
     ? slice.lastRound.attribution?.priorBlockingResolved ?? null : null
   return {
+    attention: entry.attention,
     guidance,
     stages,
     checks: slice ? buildKeyChecks(slice, entry) : [],
@@ -880,7 +886,8 @@ export function renderFocusDeliveryCard(
 ): HTMLElement {
   const { slice, progress, task, intervention } = entry
   const detail = task?.detail
-  const { guidance, recent, stages, checks, participants, conclusion } = buildDeliveryDetail(ctx.snapshot, entry)
+  const { attention, guidance, recent, stages, checks, participants, conclusion } = buildDeliveryDetail(ctx.snapshot, entry)
+  const needsDecision = attention === 'human'
   const showCardSelected = cb.isSelected && !cb.isMultiItem
 
   const card = element(
@@ -896,8 +903,8 @@ export function renderFocusDeliveryCard(
   card.dataset.tone = entry.tone
   card.dataset.focusEntryId = entry.id
 
-  card.dataset.attention = guidance.isWaitingOnHuman ? 'human' : guidance.decisionHeadline ? 'exception' : 'normal'
-  const hero = element('div', undefined, `focus-section focus-hero${guidance.isWaitingOnHuman ? ' is-decide' : ''}`)
+  card.dataset.attention = attention
+  const hero = element('div', undefined, `focus-section focus-hero${needsDecision ? ' is-decide' : ''}`)
 
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
@@ -963,7 +970,7 @@ export function renderFocusDeliveryCard(
     hero.append(callout)
 
     if (slice) {
-      const audit = guidance.isWaitingOnHuman ? callout : element('div', undefined, 'muted')
+      const audit = needsDecision ? callout : element('div', undefined, 'muted')
       if (slice.implicitDecisions.length > 0) {
         const p = element('p', undefined, 'focus-audit-line')
         p.append(element('strong', '主要取舍 · '), document.createTextNode(slice.implicitDecisions.join('；')))
@@ -1021,7 +1028,7 @@ export function renderFocusDeliveryCard(
   }
 
   if (guidance.action && guidance.action !== guidance.decisionHeadline && !(entry.ended && conclusion)) {
-    const nextRow = element('p', undefined, `focus-next${guidance.isWaitingOnHuman ? ' is-human' : ''}`)
+    const nextRow = element('p', undefined, `focus-next${needsDecision ? ' is-human' : ''}`)
     nextRow.append(
       element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'),
       document.createTextNode(` · ${guidance.action}`)

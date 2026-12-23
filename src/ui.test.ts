@@ -6519,3 +6519,47 @@ test('A failed worker report keeps its original record and the archive stays inc
     assert.ok(detail.recent.items.some(({ post }) => post?.id === report.id))
   }
 })
+
+test('Delivery attention agrees across the summary, queue, selected detail and view data', () => withStubDocument(() => {
+  const slices = [
+    mkSlice({ key: 'verify-fail', verify: 'fail' }),
+    mkSlice({ key: 'verify-invalid', verify: 'invalid' }),
+    mkSlice({ key: 'review-invalid', stage: 3, verify: 'pass', crossReview: 'invalid' }),
+    mkSlice({ key: 'review-void', stage: 3, verify: 'pass', crossReview: 'pending',
+      lastRound: { round: 1, head: 'abcdef01', at: redlineTime, status: 'TAMPERED', verdict: 'NONE', reasonCode: 'TAMPERED' } }),
+    mkSlice({ key: 'task-blocked', stage: 1 }),
+    mkSlice({ key: 'ci-wait', stage: 4, pr: 48, verify: 'pass', crossReview: 'pass',
+      ci: { status: 'waiting', at: redlineTime, armedAt: redlineTime } }),
+    mkSlice({ key: 'gate', stage: 5, pr: 49, verify: 'pass', crossReview: 'pass',
+      ci: { status: 'ready', at: redlineTime, armedAt: redlineTime } }),
+    mkSlice({ key: 'merged', stage: 5, pr: 50, verify: 'pass', crossReview: 'pass',
+      ci: { status: 'closed', at: redlineTime, armedAt: null, merged: true } })
+  ]
+  const blocked = redlineTask('blocked', 'blocked', { detail: {
+    sliceKey: 'task-blocked', attemptMember: 'worker', goal: '核对', report: null, gateQuestion: null,
+    recentPosts: [], canPreviewReview: false
+  } })
+  const snapshot = redlineSnapshot({ slices, tasks: [blocked], roster: [] })
+  const ctx = makeStubCtx(snapshot)
+  renderProgress(ctx)
+
+  for (const slice of slices) {
+    const attention = slice.key === 'gate' ? 'human' : ['ci-wait', 'merged'].includes(slice.key) ? 'normal' : 'exception'
+    const row = redlineNodes(ctx.contentEl).find((node) =>
+      redlineHasClass(node, 'delivery-queue-row') && node.dataset.sliceKey === slice.key)!
+    assert.equal(row.dataset.attention, attention, slice.key)
+    redlineNodes(row).find((node) => node.dataset.action === 'select-progress-slice')!.click()
+    const selected = ctx.progressMount?.active
+    assert.equal(selected?.slice?.key, slice.key)
+    assert.equal(buildDeliveryDetail(snapshot, selected!).attention, attention, slice.key)
+    assert.equal(redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'focus-task-card'))?.dataset.attention,
+      attention, slice.key)
+
+    const single = makeStubCtx({ ...snapshot, slices: [slice], tasks: slice.key === 'task-blocked' ? [blocked] : [] })
+    renderProgress(single)
+    const summary = redlineNodes(single.contentEl).find((node) => redlineHasClass(node, 'progress-summary-bar'))
+    const label = attention === 'exception' ? /有异常/ : attention === 'human' ? /等你决定/ : /进行中|已结束/
+    assert.equal(summary?.dataset.attention, attention, slice.key)
+    assert.match(summary?.textContent ?? '', label, slice.key)
+  }
+}))

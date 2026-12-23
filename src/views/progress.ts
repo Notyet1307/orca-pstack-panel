@@ -1048,11 +1048,12 @@ function renderSingleContextBar(
   onRerender: () => void
 ): HTMLElement {
   const bar = element('div', undefined, 'progress-summary-bar is-single')
+  bar.dataset.attention = entry.attention
   const summaryText = entry.ended
     ? '历史运行 · 已结束'
-    : entry.guidance.isWaitingOnHuman
+    : entry.attention === 'human'
       ? '等你决定 · 1 项'
-      : entry.lane === 'pending'
+      : entry.attention === 'exception'
         ? '有异常 · 1 项'
         : entry.lane === 'passed'
           ? '本次运行 · 已交卷 1'
@@ -1190,7 +1191,7 @@ function renderDeliveryQueueRow(
   row.dataset.focusEntryId = entry.id
   row.dataset.progressTier = entry.lane
   row.dataset.tone = entry.tone
-  row.dataset.attention = entry.guidance.isWaitingOnHuman ? 'human' : entry.guidance.decisionHeadline ? 'exception' : 'normal'
+  row.dataset.attention = entry.attention
 
   const mainBtn = element('button', undefined, 'delivery-queue-main')
   mainBtn.type = 'button'
