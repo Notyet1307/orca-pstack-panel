@@ -2009,6 +2009,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       .some((button) => /定位终端|打开工作区/.test(button.textContent))
   }))
   assert(retired.text.includes('运行回报 · pi / google-ai-ultra/gemini-4-carbon · max') &&
+    retired.text.includes('已配置 · claude-opus-5-5 · high') && !retired.text.includes('仅请求 · claude-opus-5-5-high') &&
     retired.text.includes('归属检查完成。') && retired.text.includes('回报成功') &&
     retired.text.includes('未确认 · codex') && !retired.liveMain && !retired.retiredJump &&
     !retired.text.includes('已合并') && !retired.text.includes('gpt-6.2-sol'),

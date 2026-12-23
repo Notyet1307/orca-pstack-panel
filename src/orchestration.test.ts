@@ -266,22 +266,34 @@ test('completed Antigravity records retain requested CLI and recognize the match
   }, project, signal)
   const message = {
     run_id: run, type: 'worker_done', from_handle: initial.agentTerminalHandle, to_handle: `run:${run}`, created_at: at,
-    sequence: 1, payload: { taskId: initial.taskId, dispatchId: initial.dispatchId, outcome: 'succeeded',
-      workerSettings: { requested: { model: 'gemini-4-neon-xhigh' }, configured: { model: 'gemini-4-neon', effort: 'xhigh' } } }
+    sequence: 1, payload: { taskId: initial.taskId, dispatchId: initial.dispatchId, outcome: 'succeeded' }
   }
   const tree = { path: current, label: 'main', jump: null }
-  const render = (known: boolean) => {
-    const reviewDispatches = new Map(known
-      ? [[initial.dispatchId, { agent: 'antigravity', model: 'gemini-4-neon-xhigh' }]] : [])
-    return swarmView(data, null, new Map([[main, { ...tree, reviewDispatches }]]), parseMetrics(null),
-      new Map([[run, [message]]]), key, true).roster[0].modelEvidence!
+  const render = (model: string, effort: string, known: boolean) => {
+    const reviewDispatches = new Map([[initial.dispatchId, { agent: 'antigravity', model, effort }]])
+    const trees = known ? new Map([[main, { ...tree, reviewDispatches }]]) : new Map()
+    const mail = { ...message, payload: { ...message.payload, workerSettings: {
+      requested: { model: `${model}-${effort}` }, configured: { model, effort }
+    } } }
+    return swarmView(data, null, trees, parseMetrics(null), new Map([[run, [mail]]]), key, true).roster[0].modelEvidence!
   }
-  const known = render(true)
+  const known = render('gemini-4-neon', 'xhigh', true)
   assert.equal(known.runtime, undefined)
   assert.equal(known.configured?.engine, null)
   assert.equal(known.requested?.engine, 'antigravity')
   assert.deepEqual(formatModelEvidence(known), ['已配置 · gemini-4-neon · xhigh', '请求 CLI · antigravity'])
-  assert.deepEqual(formatModelEvidence(render(false)), ['已配置 · gemini-4-neon · xhigh'])
+  assert.deepEqual(formatModelEvidence(render('gemini-4-neon', 'xhigh', false)), ['已配置 · gemini-4-neon · xhigh'])
+  const claude = render('claude-opus-5-5', 'high', false)
+  assert.deepEqual(claude.requested, { engine: null, model: 'claude-opus-5-5-high', effort: null })
+  assert.deepEqual(formatModelEvidence(claude), ['已配置 · claude-opus-5-5 · high'])
+  for (const request of [
+    { ...claude.requested!, model: 'claude-opus-5-4-high' },
+    { ...claude.requested!, model: 'claude-opus-5-5-xhigh' },
+    { ...claude.requested!, effort: 'xhigh' },
+    { ...claude.requested!, engine: 'pi' }
+  ]) {
+    assert.ok(formatModelEvidence({ ...claude, requested: request })[1]?.startsWith('仅请求'))
+  }
   assert.deepEqual(formatModelEvidence({ ...known, configured: { ...known.configured!, effort: 'high' } }),
     ['已配置 · gemini-4-neon · high', '仅请求 · antigravity / gemini-4-neon-xhigh'])
 })
@@ -330,7 +342,11 @@ test('worker details are bounded and require the same local dispatch, task, work
   const endpoint = 'structured:12345678-1111-2222-3333-123456789012'
   const rows = Array.from({ length: 20 }, (_, index) => {
     const row = worker(run, main, `detail_${index}`)
-    return { ...row, resource: { ...row.resource, ownerDispatchId: row.dispatchId, endpointIncarnation: endpoint } }
+    return {
+      ...row, dispatchStatus: index >= 7 && index < 19 ? 'completed' : 'dispatched',
+      resource: { ...row.resource, ownerDispatchId: row.dispatchId, endpointIncarnation: endpoint },
+      projection: { ...row.projection, stage: { activity: index === 19 ? 'done' : 'working' } }
+    }
   })
   const otherProject = worker(run, foreign, 'wrong_project')
   const observed = await readOrchestration(async (query) => {
@@ -358,9 +374,9 @@ test('worker details are bounded and require the same local dispatch, task, work
         startOptions: { agent: 'codex', runtime: { model: 'gpt-6.2-sol', effort: 'ultra', source: 'admitted' } } }
     }
   }, observed.runs[0], signal)
-  assert.deepEqual(calls, rows.slice(0, 8).map(({ dispatchId }) => dispatchId))
+  assert.deepEqual(calls, [...rows.slice(0, 7), rows[19]].map(({ dispatchId }) => dispatchId))
   assert.deepEqual([...result].map(([member, value]) => [member.dispatch, value.runtime]), [
-    [rows[7].dispatchId, { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false }]
+    [rows[19].dispatchId, { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false }]
   ])
   assert.equal(observed.runs[0].members[0].modelEvidence.observed?.model, 'gpt-6')
 })

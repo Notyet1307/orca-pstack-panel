@@ -1,4 +1,4 @@
-import { asRecord } from './protocol.ts'
+import { asRecord, sameEmbeddedModel } from './protocol.ts'
 import type { ModelEvidence, ModelSettings } from './protocol.ts'
 import { publicLabel } from './redaction.ts'
 
@@ -59,7 +59,8 @@ export function completionEvidence(value: unknown, engine: string | null): Model
 export function mergeCompletion(base: ModelEvidence, completion: ModelEvidence): ModelEvidence {
   const requested = completion.requested
   const prior = base.requested
-  if (requested && !requested.engine && prior?.engine && requested.model === prior.model) {
+  if (requested && !requested.engine && prior?.engine &&
+      (requested.model === prior.model || sameEmbeddedModel(prior, requested))) {
     return { ...base, ...completion, requested: { ...requested, engine: prior.engine } }
   }
   return { ...base, ...completion }

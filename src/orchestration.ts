@@ -278,7 +278,7 @@ const MAX_WORKER_DETAILS = 8
 export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, signal: AbortSignal) {
   const selected = run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch) && !run.foreignHandles.has(`dispatch:${member.dispatch}`))
-    .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done') || newestFirst(a.since, b.since))
+    .sort((a, b) => Number(a.settled) - Number(b.settled) || newestFirst(a.since, b.since))
     .slice(0, MAX_WORKER_DETAILS)
   const rows = await Promise.all(selected.map(async (member) => {
     const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)

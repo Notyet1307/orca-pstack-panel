@@ -86,9 +86,12 @@ async function modelFixtures() {
       agent: 'antigravity', launch: { requested: { agent: 'antigravity', model: 'gemini-4-neon-xhigh' },
         effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } }
     }],
-    [history, 'history', archived, 'completed', { id: 'pi' }, '修复历史派工', null],
-    [history, 'old_record', archived, 'completed', { id: 'codex' }, '整理旧记录', null]
-  ].map(([runId, id, worktreeId, dispatchStatus, provider, title, options]) => {
+    [history, 'history', archived, 'completed', { id: 'pi' }, '修复历史派工', null,
+      { runtime: { model: 'google-ai-ultra/gemini-4-carbon', effort: 'max' } }],
+    [history, 'old_record', archived, 'completed', { id: 'codex' }, '整理旧记录', null],
+    [history, 'historical_review', archived, 'completed', null, 'Fresh Cross-Family Read-Only Review', null,
+      { requested: { model: 'claude-opus-5-5-high' }, configured: { model: 'claude-opus-5-5', effort: 'high' } }]
+  ].map(([runId, id, worktreeId, dispatchStatus, provider, title, options, workerSettings]) => {
     const dispatchId = `ctx_${id}`
     const taskId = `task_${id}`
     const agentTerminalHandle = `dispatch:${dispatchId}`
@@ -98,6 +101,7 @@ async function modelFixtures() {
       detail: { dispatch: { id: dispatchId, runId, taskId },
         worker: { dispatchId, worktreeId, agentTerminalHandle, startOptions: options } },
       task: { id: taskId, title, dispatch_id: dispatchId, status: dispatchStatus === 'completed' ? 'succeeded' : 'running' },
+      workerSettings
     }
   })
   const cli = async (query) => {
@@ -112,14 +116,13 @@ async function modelFixtures() {
       objective: query.id === live ? '模型分工' : '历史模型分工', created_at: query.id === live ? at : at - 1000 } }
     if (query.kind === 'gates') return { runId: query.id, gates: [] }
     if (query.kind === 'tasks') return { runId: query.id, tasks: rows.filter(({ row }) => row.runId === query.id).map(({ task }) => task) }
-    const { row } = rows[2]
-    return { messages: query.id !== history ? [] : [{
-      run_id: history, sequence: 1, type: 'worker_done', created_at: at,
-      from_handle: row.agentTerminalHandle, to_handle: `run:${history}`,
-      subject: '历史回报', body: '归属检查完成。',
-      payload: { dispatchId: row.dispatchId, taskId: row.taskId, outcome: 'succeeded',
-        workerSettings: { runtime: { model: 'google-ai-ultra/gemini-4-carbon', effort: 'max' } } }
-    }] }
+    return { messages: rows.filter(({ row, workerSettings }) => row.runId === query.id && workerSettings)
+      .map(({ row, workerSettings }, index) => ({
+        run_id: row.runId, sequence: index + 1, type: 'worker_done', created_at: at,
+        from_handle: row.agentTerminalHandle, to_handle: `run:${row.runId}`,
+        subject: '历史回报', body: '归属检查完成。',
+        payload: { dispatchId: row.dispatchId, taskId: row.taskId, outcome: 'succeeded', workerSettings }
+      })) }
   }
   const signal = new AbortController().signal
   const source = await readOrchestration(cli, 'demo', signal)

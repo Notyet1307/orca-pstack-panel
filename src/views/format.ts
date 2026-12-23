@@ -1,6 +1,6 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, taskOutcome } from '../protocol.ts'
+import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -3109,36 +3109,26 @@ export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'>
   return '引擎未知'
 }
 
-function comparableSettings(value: ModelSettings, other: ModelSettings): ModelSettings {
-  const engine = value.engine ?? other.engine
-  const embedded = value.model?.match(/^(.+)-(low|medium|high|xhigh|max)$/)
-  const alias = embedded && (engine === 'antigravity' ||
-    (!engine && embedded[1].startsWith('gemini-') && embedded[1] === other.model && embedded[2] === other.effort))
-  return alias && (!value.effort || value.effort === embedded[2])
-    ? { ...value, model: embedded[1], effort: embedded[2] }
-    : value
-}
-
 export function formatModelEvidence(evidence: ModelEvidence): string[] {
   const { runtime, configured, requested, observed } = evidence
   const compare = (known: ModelSettings, other: ModelSettings) => {
-    const first = comparableSettings(known, other)
-    const second = comparableSettings(other, known)
-    const fields = ['engine', 'model', 'effort'] as const
-    const settingsCovered = (second.model === null || first.model === second.model) &&
-      (second.effort === null || first.effort === second.effort)
+    const alias = sameEmbeddedModel(known, other)
+    const fields = ['model', 'effort'] as const
+    const settingsCovered = alias || fields.every((field) => other[field] === null || known[field] === other[field])
     return {
       settingsCovered,
-      covered: settingsCovered && (second.engine === null || first.engine === second.engine),
-      different: fields.some((field) => first[field] !== null && second[field] !== null && first[field] !== second[field])
+      covered: settingsCovered && (other.engine === null || known.engine === other.engine),
+      different: (known.engine !== null && other.engine !== null && known.engine !== other.engine) ||
+        (!alias && fields.some((field) => known[field] !== null && other[field] !== null && known[field] !== other[field]))
     }
   }
   const line = (label: string, setting: ModelSettings) =>
     [label, [setting.engine, setting.model].filter(Boolean).join(' / '), setting.effort].filter(Boolean).join(' · ')
   const rows: string[] = []
   if (runtime) rows.push(line(runtime.reported ? '运行回报' : '运行记录', runtime))
-  if (configured && (!runtime || !compare(runtime, configured).covered)) {
-    rows.push(line(runtime && compare(runtime, configured).different ? '启动配置有差异' : '已配置', configured))
+  const configuration = runtime && configured ? compare(runtime, configured) : null
+  if (configured && !configuration?.covered) {
+    rows.push(line(configuration?.different ? '启动配置有差异' : '已配置', configured))
   }
   const confirmed = [runtime, configured].filter((record) => record !== undefined)
   if (requested && !confirmed.some((record) => compare(record, requested).covered)) {
