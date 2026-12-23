@@ -827,6 +827,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
       ? { reviewId: latestCurrent.id, head, ...(latestCurrent.head === head ? {} : { anchorHead: latestCurrent.head }) }
       : null,
     latestReview: latestCurrent && { at: latestCurrent.at, dispatch: preDispatchId(latestCurrent.pre) },
+    hasReviewHistory: hasActive || !!receiptFile || files.some((file) => file.startsWith('cross-review-pre-')) ||
+      events.some((event) => event.effect !== 'reset'),
     tier: contextTier ?? latestCurrent?.tier ?? latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     dispatch: scopedContext?.current ?? null,
     dispatchHistory: scopedContext?.history ?? [],

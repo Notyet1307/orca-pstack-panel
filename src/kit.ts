@@ -4,6 +4,8 @@ import { lstat, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { cliEnvironment, gitHash, json } from './local.ts'
 import { asRecord } from './protocol.ts'
+import { parseRoutes } from './route-query.ts'
+import type { RouteAuthor, Routes } from './routes.ts'
 
 export type KitProcess = (file: string, args: string[], options: ExecFileOptionsWithStringEncoding,
   callback: (error: ExecFileException | null, stdout: string, stderr: string) => void) => unknown
@@ -70,6 +72,53 @@ export function kitEnvironment(home: string) {
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
     PYTHONDONTWRITEBYTECODE: '1'
   }
+}
+
+export type ReadRoutes = ((root: string, author?: RouteAuthor) => Promise<Routes | null>) & { invalidate: () => void }
+
+export function createRouteReader(home: string, execute: KitProcess = execFile): ReadRoutes {
+  type Entry = { key: string; at: number; result: Promise<Routes | null> }
+  const cache = new Map<'project' | 'author', Entry>()
+  let lifetime = new AbortController()
+  let running = 0
+
+  async function query(root: string, signal: AbortSignal, author?: RouteAuthor): Promise<Routes | null> {
+    const kit = await trustedKit(home)
+    if (!kit || signal.aborted) return null
+    const args = ['-p', `${PROFILE} (deny file-write*)`, kit, 'models', 'routes', '--repo', root, '--assume-pi-gemini-enabled']
+    if (author) {
+      args.push('--tier', author.tier, '--author', author.cli)
+      if (author.model) args.push('--author-model', author.model)
+    }
+    return new Promise((resolve) => {
+      execute(SANDBOX, args, {
+        cwd: root, env: { ...kitEnvironment(home), PYTHONNOUSERSITE: '1' }, signal, shell: false, encoding: 'utf8',
+        timeout: 3000, maxBuffer: 128 * 1024, killSignal: 'SIGKILL'
+      }, (error, stdout) => resolve(error || signal.aborted ? null : parseRoutes(json(stdout), author)))
+    })
+  }
+
+  const read: ReadRoutes = (root, author) => {
+    const slot = author ? 'author' : 'project'
+    const key = JSON.stringify([root, author])
+    const entry = cache.get(slot)
+    if (entry?.key === key && Date.now() - entry.at < 20_000) return entry.result
+    if (!isAbsolute(root) || running >= 2) return Promise.resolve(null)
+    running += 1
+    const result = query(root, lifetime.signal, author).catch(() => null).then((routes) => {
+      running -= 1
+      if (!routes && cache.get(slot)?.result === result) cache.delete(slot)
+      return routes
+    })
+    cache.set(slot, { key, at: Date.now(), result })
+    return result
+  }
+  read.invalidate = () => {
+    lifetime.abort()
+    lifetime = new AbortController()
+    cache.clear()
+  }
+  return read
 }
 
 export function createApplicabilityReader(home: string, execute: KitProcess = execFile): ReadApplicability {

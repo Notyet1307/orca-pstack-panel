@@ -3,17 +3,18 @@ import { join } from 'node:path'
 import type { HostResult } from 'orca/host'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
-import { createApplicabilityReader } from './kit.ts'
-import type { ReadApplicability } from './kit.ts'
+import { createApplicabilityReader, createRouteReader } from './kit.ts'
+import type { ReadApplicability, ReadRoutes } from './kit.ts'
 import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
-import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, MODELS, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
+import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { memberModel, modelSettings } from './model-evidence.ts'
-import { agentState, configuredReviewer, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
+import { agentState, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
+import type { RouteAuthor } from './routes.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
 import { readInbox, rosterKey, swarmView, watchPrHandoff } from './swarm.ts'
@@ -32,6 +33,7 @@ type Sources = {
   watch: typeof attachWatchers
   evidence?: typeof readEvidence
   readApplicability?: ReadApplicability
+  readRoutes?: ReadRoutes
   unlock?: UnlockRunner
 }
 
@@ -219,12 +221,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let storageWrite = Promise.resolve()
   let selections = 0
   let unlockTargets = new Map<string, UnlockTarget>()
+  let routeContext: { root: string; authors: Map<string, RouteAuthor> } | null = null
   const homeDir = sources.home
   const cache = sources.home === HOME ? CACHE : join(homeDir, '.cache/orca-pstack-kit')
-  const models = sources.home === HOME ? MODELS : join(homeDir, '.agents/pstack-models.md')
   const metricsPath = join(cache, 'review-metrics.jsonl')
   const healthPath = join(cache, 'last-orca-health.json')
-  const baseTargets = [metricsPath, healthPath, models, ignoreReposPath(homeDir)].map((path) => ({ root: homeDir, path }))
+  const baseTargets = [metricsPath, healthPath, ignoreReposPath(homeDir)].map((path) => ({ root: homeDir, path }))
   const readTreeEvidence = sources.evidence ?? readEvidence
 
   async function stillAdmitted(root: string) {
@@ -300,6 +302,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
 
   function reset() {
     sources.readApplicability?.invalidate?.()
+    sources.readRoutes?.invalidate()
+    routeContext = null
     unlock?.invalidate()
     unlockTargets.clear()
     controller.abort()
@@ -323,13 +327,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
 
   async function refresh(generation: number, force: boolean, signal: AbortSignal) {
     const current = () => !stopping && !signal.aborted && generation === serial
-    const [projectData, workspaceData, context, healthFile, metricsFile, modelFile, ignored] = await Promise.all([
+    const [projectData, workspaceData, context, healthFile, metricsFile, ignored] = await Promise.all([
       orca.host.call('project.list', {}, { signal }).catch(() => null),
       orca.host.call('workspace.list', {}, { signal }).catch(() => null),
       orca.host.call('workspace.readContext', {}, { signal }).catch(() => null),
       readFile(homeDir, healthPath),
       readFile(homeDir, metricsPath, 2 * 1024 * 1024, true),
-      readFile(homeDir, models),
       readIgnoredProjects(homeDir)
     ])
     if (!current()) return
@@ -356,12 +359,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       projects: [...projects].map(([key, row], i) => ({ key, label: safeLabel(row.name, `项目 ${i + 1}`) })),
       project: project ? opaque(project.id) : null, pinned: pin ? opaque(pin) : null,
       at: Date.now(), health: healthStatus(json(healthFile?.text), Date.now()),
-      configuredReviewer: configuredReviewer(modelFile?.text ?? ''),
       availability: !projectData || !workspaceData || !ignored || (pin && !project) || (candidate && !mainRoot) ? 'unavailable'
         : project ? 'ready' : candidate ? 'non-pstack' : 'no-project'
     }
     if (project?.id !== selectedId) {
       sources.readApplicability?.invalidate?.()
+      sources.readRoutes?.invalidate()
+      routeContext = null
       unlock?.invalidate()
       unlockTargets.clear()
       jumps = new Map()
@@ -379,6 +383,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const nextUnlockTargets = new Map<string, UnlockTarget>()
     const nextReportTargets = new Map<string, ReportTarget>()
     const nextPostSources = new Map<string, InboxPostSource>()
+    const reviewAuthors = new Map<string, RouteAuthor>()
     const nextWorkspaceIds = new Set<string>()
     if (project && mainRoot && next.availability === 'ready') {
       const checkAdmission = async () => {
@@ -511,7 +516,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const slice: Slice = {
             ...emptyEvidence(),
             explore, mergeRestriction: readiness?.mergeRestriction ?? null,
-            ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } : undefined,
+            ci: readiness ? { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt,
+              ...(readiness.merged && { merged: true }) } : undefined,
             key, label: main ? 'main' : safeLabel(tree.displayName, `工作树 ${index + 1}`), main,
             botManaged: tree.botManaged,
             head: consistent ? head.slice(0, 8) : null, pr: linked, tier: tier ?? null, stage: null,
@@ -664,7 +670,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             path: checkout ? root : null, label: slice.label, jump: workspace ? 'workspace' : null,
             runScope, roles, events: evidence?.events,
             reviewDispatches: evidence?.reviewDispatches,
-            reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId
+            reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId,
+            delivery: tree.active && workspace && checkout && dispatch ? {
+              dispatch, slice,
+              reviewUnstarted: consistent && !explore && slice.crossReview === 'unknown' &&
+                !slice.reviewRestartRequired && !slice.circuitOpen && evidence?.hasReviewHistory === false &&
+                slice.lastRound === null && slice.receiptHead === null && linked === null && !gate1
+            } : undefined
           }
           const rosterJumps = new Map<string, Jump>()
           const attachedTerminals = new Map(members.flatMap(({ live, rosterKey, jump }) =>
@@ -685,7 +697,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
-          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details)
+          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details, reviewAuthors)
         Object.assign(next, view)
         const liveRoster = new Map(view.roster.map((row) => [row.key, row]))
         for (const row of rows) {
@@ -769,6 +781,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     reportTargets = nextReportTargets
     postSources = nextPostSources
     workspaceIds = nextWorkspaceIds
+    routeContext = mainRoot && next.availability === 'ready' ? { root: mainRoot, authors: reviewAuthors } : null
     publish(next)
     const alerts = new Set(next.alerts.map(({ kind, slice }) => `${slice}:${kind}`))
     const notify = alertsFor === selectedId && [...alerts].some((alert) => !previousAlerts.has(alert))
@@ -784,7 +797,11 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
 
   let inFlight: Promise<void> | undefined
   function run(generation: number, force: boolean) {
-    if (force) sources.readApplicability?.invalidate?.()
+    if (force) {
+      sources.readApplicability?.invalidate?.()
+      sources.readRoutes?.invalidate()
+      routeContext = null
+    }
     const signal = controller.signal
     const request = refresh(generation, force, signal).catch(() => {
       if (stopping || signal.aborted || generation !== serial) return
@@ -792,6 +809,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       unlockTargets.clear()
       reportTargets.clear()
       postSources.clear()
+      routeContext = null
       publish({ ...emptySnapshot(), projects: snapshot.projects, pinned: snapshot.pinned, availability: 'unavailable' })
     }).finally(() => {
       if (inFlight === request) inFlight = undefined
@@ -972,6 +990,23 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 || !opaqueKey(postId)) throw invalid()
       return postDetail(revision, postId, context.signal)
     }),
+    orca.panels.handle('swarm.routes', async (value, context) => {
+      assertCaller(context)
+      const { revision, taskId } = validInput(value, ['revision'], ['taskId'])
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
+          (taskId !== undefined && !opaqueKey(taskId))) throw invalid()
+      const source = routeContext
+      const author = typeof taskId === 'string' && source?.authors.get(taskId) || undefined
+      const fresh = () => readyRevision(revision) && routeContext === source && !context.signal.aborted
+      if (!source || !sources.readRoutes || (taskId !== undefined && !author) || !fresh()) return null
+      try {
+        if (!await stillAdmitted(source.root) || !fresh()) return null
+        const routes = await sources.readRoutes(source.root, author)
+        return fresh() ? routes : null
+      } catch {
+        return null
+      }
+    }),
     orca.panels.handle('swarm.selectRun', async (value, context) => {
       await pinReady
       assertCaller(context)
@@ -980,6 +1015,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       const run = memberCache?.source.runs.find((item) => typeof runId === 'string' && opaque(item.id) === runId)
       if (runId !== null && (!run || !snapshot.runs.some((item) => item.id === runId))) throw invalid()
       runSelections.set(selectedId, run?.id ?? null)
+      routeContext = null
       return reload(false)
     }),
     orca.panels.handle('swarm.get', (value, context) => {
@@ -1086,6 +1122,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     stopping = true
     if (timer) clearTimeout(timer)
     controller.abort()
+    sources.readRoutes?.invalidate()
     watchController.abort()
     unlock?.dispose()
     for (const item of disposables) item.dispose()
@@ -1097,6 +1134,7 @@ let stop: (() => void) | undefined
 export default function activate(orca: OrcaWorkerApi) {
   stop = activateWorker(orca, {
     cli: readCli, home: HOME, watch: attachWatchers, readApplicability: createApplicabilityReader(HOME),
+    readRoutes: createRouteReader(HOME),
     unlock: createUnlockRunner(HOME)
   })
 }

@@ -1068,6 +1068,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
     progressFilter: 'all',
+    taskSelection: { scope: '', choice: 'auto' },
     boardFiltersOpen: false,
     boardHandoffMode: 'all',
     boardQuery: '',
@@ -1108,6 +1109,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     syncSourceNotice() {},
     async openCanvas() {},
     async openReport() {},
+    openRoutes() {},
     async openPostDetail() {},
     ...overrides
   }

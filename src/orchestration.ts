@@ -1,6 +1,6 @@
 import { dispatchId, gitHash, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
-import { launchEvidence, modelSettings, safeModel } from './model-evidence.ts'
+import { launchEvidence, modelSettings } from './model-evidence.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
 import type { AgentState, ModelEvidence, Role, Slice } from './protocol.ts'
 import { publicLabel as safeLabel } from './redaction.ts'
@@ -45,7 +45,7 @@ export type RunObservation = {
   tasks: Record<string, unknown>[]
   members: MemberObservation[]
   taskWorkspaces: Set<string>
-  waitingGate1: { workspace: string; task: string; explicitL3: boolean }[]
+  waitingGate1: { workspace: string; task: string; explicitL3: boolean; question?: string }[]
   exclusive: boolean
 }
 
@@ -289,7 +289,7 @@ export async function readOrchestration(
       const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
       if (taskWorkspace) workspaces.add(taskWorkspace)
       if (workspaces.size === 1) for (const workspace of workspaces) {
-        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(question) })
+        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(question), question })
       }
     }
     return {
@@ -401,11 +401,6 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   return { settings, startedAt, completedAt }
 }
 
-export function configuredReviewer(text: string) {
-  const line = text.split('\n').find((row) => /^\s*- codex .*L3/i.test(row))
-  return safeModel(line?.match(/--model\s+([\w./-]+)\s+on L3/)?.[1])
-}
-
 export function parsePrRef(value: unknown) {
   if (typeof value !== 'string') return null
   const ref = /^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?|([\w.-]+\/[\w.-]+)#([1-9]\d*))$/i.exec(value.trim())
@@ -470,7 +465,11 @@ export function watchPrReadiness(
   const armedAt = valid && repo !== null && !closed && (status === 'armed' || status === 'cancelled')
     ? timestamp(row.armed_at) : null
   const waiting = { status: 'waiting', at: checkedAt ?? (current ? armedAt : null), armedAt, mergeRestriction: null } as const
-  if (closed) return { ...waiting, status: 'closed' }
+  if (closed) {
+    const merged = valid && repo !== null && (row.pr_state === 'merged' || row.pr_state === 'MERGED' ||
+      row.reason === 'pr_merged' || row.reason === 'PR_MERGED')
+    return { ...waiting, status: 'closed', ...(merged && { merged: true }) }
+  }
   const commentReady = readyPr(comment, linked, repo)
   if (valid && repo !== null && commentReady && (status === 'armed' || (status === 'cancelled' && armedAt !== null))) {
     if (head_sha != null) return { ...waiting, status: current ? 'ready' : 'unconfirmed' }

@@ -1,3 +1,5 @@
+import type { Routes } from './routes.ts'
+
 export const PANEL = 'pstack-panel'
 export const CANVAS = 'swarm-canvas'
 export const OPEN_CANVAS = 'pstack.openCanvas'
@@ -73,7 +75,7 @@ export type Slice = EvidenceSummary & {
   pr?: number | null
   tier: Tier | null
   stage: number | null
-  ci?: { status: 'waiting' | 'unconfirmed' | 'restricted' | 'ready' | 'closed'; at: number | null; armedAt: number | null }
+  ci?: { status: 'waiting' | 'unconfirmed' | 'restricted' | 'ready' | 'closed'; at: number | null; armedAt: number | null; merged?: true }
   implementation: number | null
   review: number | null
   failures: number | null
@@ -125,6 +127,15 @@ export type SwarmRunSummary = { id: string; label: string; at: number | null; re
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   at: number | null; completedAt: number | null
+  detail?: {
+    sliceKey: string | null
+    attemptMember: string | null
+    goal: string
+    report: string | null
+    gateQuestion: string | null
+    canPreviewReview: boolean
+    recentPosts: string[]
+  }
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'
 
@@ -175,7 +186,6 @@ export type Snapshot = SwarmView & {
   projects: { key: string; label: string }[]
   availability: 'loading' | 'ready' | 'no-project' | 'non-pstack' | 'unavailable'
   at: number | null
-  configuredReviewer: string | null
   health: Health
   metrics: 'available' | 'partial' | 'unknown'
   metricsReason: 'size-limit' | 'malformed' | null
@@ -218,6 +228,7 @@ declare module 'orca' {
     'swarm.consumeIntent': { output: CanvasNavigation | null }
     'swarm.openReport': { input: FocusInput; output: { opened: boolean } }
     'swarm.post.detail': { input: { revision: number; postId: string }; output: PostDetail }
+    'swarm.routes': { input: { revision: number; taskId?: string }; output: Routes | null }
     'swarm.focus': { input: FocusInput; output: FocusResult }
     'swarm.unlock.prepare': { input: FocusInput; output: UnlockResult }
     'swarm.unlock.confirm': { input: { token: string; reason: string; action?: UnlockAction; confirmed: true }; output: UnlockResult }
@@ -269,7 +280,7 @@ export function unlockQuotaAvailable(slice: Pick<Slice, 'unlocksUsed' | 'unlockL
 export function emptySnapshot(): Snapshot {
   return {
     ...emptySwarm(),
-    stream: '', revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null, configuredReviewer: null,
+    stream: '', revision: 0, project: null, pinned: null, projects: [], availability: 'loading', at: null,
     health: 'unknown', metrics: 'unknown', metricsReason: null, orchestration: 'unknown', inventoryTruncated: false,
     slices: [], members: [], timeline: [], decisions: [], alerts: [], externalAlerts: []
   }

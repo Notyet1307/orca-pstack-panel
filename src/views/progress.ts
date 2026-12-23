@@ -52,6 +52,7 @@ import {
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
+import { renderTaskDetail } from './task-detail.ts'
 
 export type ProgressTier = 'pending' | 'active' | 'passed' | 'archived'
 
@@ -1554,8 +1555,10 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   host.replaceChildren()
   const ledger = buildProgressLedger(ctx.snapshot)
   const rerender = () => renderProgressList(ctx, host)
+  const detail = renderTaskDetail(ctx, ledger, rerender)
 
   if (ledger.totalCount === 0) {
+    if (detail) host.append(detail)
     const extBtn = renderExternalAlertButton(ctx, rerender)
     if (extBtn) {
       const extBar = element('div', undefined, 'progress-empty-external-bar')
@@ -1603,6 +1606,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   }
 
   host.append(renderProgressSummaryBar(ctx, ledger, rerender))
+  if (detail) host.append(detail)
   const extPanel = renderExternalAlertsPanel(ctx, rerender)
   if (extPanel) host.append(extPanel)
 

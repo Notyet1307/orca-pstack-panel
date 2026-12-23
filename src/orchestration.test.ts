@@ -188,7 +188,7 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   const data = await readOrchestration(cli, project, signal)
   assert.equal(data.state, 'available')
   assert.deepEqual(calls.filter(({ kind }) => kind === 'workers'), [{ kind: 'workers' }, { kind: 'workers', cursor: 'next-fixture' }])
-  assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [{ workspace: main, task: 'task_active', explicitL3: true }])
+  assert.deepEqual([...(data.runs.find(({ id }) => id === run)?.waitingGate1 ?? [])], [{ workspace: main, task: 'task_active', explicitL3: true, question: '[L3] Gate 1' }])
   assert.deepEqual(data.runs.map(({ id }) => id), [run, history])
   assert.ok(calls.every((call) => !('id' in call) || call.id !== 'run_unrelated'))
   assert.equal(projectWorkspace(project, main, foreign), null)

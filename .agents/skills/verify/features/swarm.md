@@ -16,6 +16,8 @@ Run `node scripts/verify-drive.mjs` for rendered verification. It checks zero ho
 
 The model evidence journey opens Members & Worktrees at 240 px and 1440 px. It checks the admitted runtime, a conflicting launch configuration, Antigravity's matching embedded effort, and the retired run's Pi completion, partial record, and lack of a live terminal jump. Worker tests exercise late requests, missing details, dispatch and endpoint mismatches, and the detail request limit.
 
+The task detail journey checks default selection from pending and active work, manual selection and collapse across refreshes, filter changes, and route access from the three tabs. The detail uses attempt-bound evidence in `src/views/task-detail.ts`, with an author-specific review preview when the dispatch and review history support it.
+
 ## Gotchas
 
 The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.

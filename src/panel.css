@@ -3256,6 +3256,12 @@ dialog:modal {
 
 .post-detail-dialog { max-width: 640px; }
 .post-detail-body { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-detail, .routes-dialog { overflow-wrap: anywhere; }
+.task-detail select, .routes-dialog select { max-width: 100%; }
+.task-detail ul, .routes-dialog ul { padding-inline-start: 18px; }
+.routes-dialog > .dialog-actions { margin-top: 0; justify-content: flex-start; }
+#routes { width: auto; padding-inline: 6px; white-space: nowrap; }
+#routes[hidden] { display: none; }
 .evidence-excerpts { padding-inline-start: 18px; overflow-wrap: anywhere; }
 
 dialog::backdrop {
