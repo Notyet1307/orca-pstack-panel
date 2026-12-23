@@ -1362,10 +1362,10 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const rerender = () => ctx.renderActiveTab()
   const scope = progressScope(ctx.snapshot, ctx.progressFilter)
   const selectable = ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
-  const { selection, selected, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
+  const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
   ctx.taskSelection = selection
   mount.entries = allDelivery.all
-  mount.active = selected ?? collapsedTarget
+  mount.active = focusEntry ?? collapsedTarget
 
   if (allDelivery.all.length === 0) {
     const extBtn = renderExternalAlertButton(ctx, rerender)
@@ -1447,8 +1447,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         const latestGroup = entry.slice
           ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
           : null
-        const activeId = selected?.id ?? collapsedTarget?.id ?? null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, activeId === entry.id, () => selectEntry(entry)))
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
       }
       section.append(head, stack)
       queueWrap.append(section)
@@ -1461,7 +1460,6 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     host.append(queueWrap)
   }
 
-  const focusEntry = isParallel ? selected : mount.active
   if (focusEntry) {
     const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
     focusSection.dataset.tier = focusEntry.lane
@@ -1483,7 +1481,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
       onRerender: rerender
     }))
     host.append(focusSection)
-  } else if (isParallel && selection.choice === 'closed' && collapsedTarget) {
+  } else if (collapsedTarget) {
     const bar = element('div', undefined, 'surface-card focus-collapsed-bar')
     bar.dataset.focusEntryId = collapsedTarget.id
     bar.append(element('span', `已收起任务详情 · ${collapsedTarget.title}`, 'focus-collapsed-text muted'))
@@ -1522,8 +1520,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         const latestGroup = entry.slice
           ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
           : null
-        const activeId = selected?.id ?? collapsedTarget?.id ?? null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, activeId === entry.id, () => selectEntry(entry)))
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
       }
       section.append(stack)
     }

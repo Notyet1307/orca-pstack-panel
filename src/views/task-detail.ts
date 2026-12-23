@@ -159,7 +159,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
   const makeFromUnmapped = (item: UnmappedProgressItem): DeliveryEntry => {
     if (item.task) usedTaskIds.add(item.task.id)
     return {
-      id: item.task?.detail ? item.task.id : `post:${item.post.id}`,
+      id: `post:${item.post.id}`,
       lane: 'pending',
       tone: item.tone,
       title: item.title,

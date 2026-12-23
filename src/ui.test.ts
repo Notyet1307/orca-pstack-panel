@@ -6168,6 +6168,40 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
   assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
 }))
 
+test('A manually collapsed task stays collapsed when the other queue item disappears', () => withStubDocument(() => {
+  const task = redlineTask('queued', 'pending', { members: [], detail: {
+    sliceKey: null, attemptMember: null, goal: '等派工', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: []
+  } })
+  const ctx = makeStubCtx(redlineSnapshot({ tasks: [task] }))
+  renderProgress(ctx)
+  const row = redlineNodes(ctx.contentEl).find((n) => n.dataset.taskId === 'queued')!
+  redlineNodes(row).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+  redlineNodes(ctx.contentEl).find((n) => n.dataset.action === 'collapse-task-detail')!.click()
+  ctx.snapshot = { ...ctx.snapshot, slices: [], roster: [] }
+  renderProgress(ctx)
+  const expand = redlineNodes(ctx.contentEl).find((n) => n.dataset.action === 'expand-task-detail')
+  assert.ok(expand, 'the remaining task must not be forced open')
+  expand.click()
+  assert.match(ctx.contentEl.textContent ?? '', /等派工/)
+}))
+
+test('Distinct unbound escalations on a task remain individually selectable', () => withStubDocument(() => {
+  const task = redlineTask('task', 'running', { members: [], detail: {
+    sliceKey: null, attemptMember: null, goal: '排查', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: []
+  } })
+  const board = [1, 2].map((n) => redlinePost(`post-${n}`, 'escalation', `受阻 ${n}`, n, { member: null }))
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [], roster: [], tasks: [task], board }))
+  renderProgress(ctx)
+  const rows = redlineNodes(ctx.contentEl).filter((n) => redlineHasClass(n, 'delivery-queue-row'))
+  assert.equal(rows.length, 2)
+  for (const row of rows) {
+    redlineNodes(row).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+    const nodes = redlineNodes(ctx.contentEl)
+    assert.equal(nodes.find((n) => redlineHasClass(n, 'focus-task-card'))?.dataset.postId, row.dataset.postId)
+    assert.equal(nodes.filter((n) => redlineHasClass(n, 'delivery-queue-row') && redlineHasClass(n, 'is-selected')).length, 1)
+  }
+}))
+
 test('Closing the selected archive immediately returns both panes to the visible unbound task', () => withStubDocument(() => {
   const archived = mkSlice({ key: 'old', label: '历史树', stage: null })
   const task = redlineTask('queued', 'pending', { members: [], detail: {
