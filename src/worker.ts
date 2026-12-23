@@ -221,7 +221,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let storageWrite = Promise.resolve()
   let selections = 0
   let unlockTargets = new Map<string, UnlockTarget>()
-  let routeContext: { root: string; generation: number; authors: Map<string, RouteAuthor> } | null = null
+  let routeContext: { root: string; authors: Map<string, RouteAuthor> } | null = null
   const homeDir = sources.home
   const cache = sources.home === HOME ? CACHE : join(homeDir, '.cache/orca-pstack-kit')
   const metricsPath = join(cache, 'review-metrics.jsonl')
@@ -781,7 +781,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     reportTargets = nextReportTargets
     postSources = nextPostSources
     workspaceIds = nextWorkspaceIds
-    routeContext = mainRoot && next.availability === 'ready' ? { root: mainRoot, generation, authors: reviewAuthors } : null
+    routeContext = mainRoot && next.availability === 'ready' ? { root: mainRoot, authors: reviewAuthors } : null
     publish(next)
     const alerts = new Set(next.alerts.map(({ kind, slice }) => `${slice}:${kind}`))
     const notify = alertsFor === selectedId && [...alerts].some((alert) => !previousAlerts.has(alert))
@@ -800,6 +800,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     if (force) {
       sources.readApplicability?.invalidate?.()
       sources.readRoutes?.invalidate()
+      routeContext = null
     }
     const signal = controller.signal
     const request = refresh(generation, force, signal).catch(() => {
@@ -995,10 +996,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
           (taskId !== undefined && !opaqueKey(taskId))) throw invalid()
       const source = routeContext
-      const generation = serial
       const author = typeof taskId === 'string' && source?.authors.get(taskId) || undefined
-      const fresh = () => source?.generation === generation && serial === generation && readyRevision(revision) &&
-        routeContext === source && !context.signal.aborted
+      const fresh = () => readyRevision(revision) && routeContext === source && !context.signal.aborted
       if (!source || !sources.readRoutes || (taskId !== undefined && !author) || !fresh()) return null
       try {
         if (!await stillAdmitted(source.root) || !fresh()) return null

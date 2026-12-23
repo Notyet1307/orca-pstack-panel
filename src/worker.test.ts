@@ -81,12 +81,14 @@ test('route requests use the admitted project, discard late results and leave sn
     const calls: string[] = []
     const started = Promise.withResolvers<void>()
     const late = Promise.withResolvers<void>()
+    const background = Promise.withResolvers<void>()
+    let holdBackground = false
     let rejectKit = false
     let stop: (() => void) | undefined
     const worker = await mountWorker({
       default: (api) => {
         stop = activateWorker(api, {
-          home, watch: async () => {},
+          home, watch: async () => { if (holdBackground) await background.promise },
           cli: async (query) => query.kind === 'trees' ? reply([
             { ...cliWorktree(workspaces.find((item) => item.path === query.projectPath)!), isMainWorktree: true }
           ]) : { workers: [], scope: { source: 'all' }, page: { total: 0 } },
@@ -115,11 +117,16 @@ test('route requests use the admitted project, discard late results and leave sn
       late.resolve()
       assert.equal(await stale, null)
       assert.deepEqual(calls, [alpha, bravo])
+      holdBackground = true
+      await worker.emit('workspace.changed', { context: context(focused.id) })
+      assert.deepEqual(await worker.request('swarm.routes', { revision: second.revision }, caller), routes,
+        'same-project background activity alone does not invalidate the published snapshot')
       rejectKit = true
       assert.equal(await worker.request('swarm.routes', { revision: second.revision }, caller), null)
       assert.deepEqual(await worker.request('swarm.get', undefined, caller), second)
     } finally {
       late.resolve()
+      background.resolve()
       await worker.deactivate()
     }
   }))
@@ -132,7 +139,7 @@ test('the route reader bounds calls, caches by project and author, and degrades 
     await writeFile(kit, '', { mode: 0o700 })
     await mkdir(join(home, '.local/bin'), { recursive: true })
     await symlink(kit, join(home, '.local/bin/orca-kit'))
-    const started = Promise.withResolvers<void>()
+    const started = Array.from({ length: 4 }, () => Promise.withResolvers<void>())
     const callbacks: Parameters<KitProcess>[3][] = []
     const read = createRouteReader(home, (file, args, options, callback) => {
       assert.equal(file, SANDBOX)
@@ -145,13 +152,13 @@ test('the route reader bounds calls, caches by project and author, and degrades 
       assert.equal(options.env?.HOME, home)
       assert.equal(options.env?.ORCA_MODEL_POOLS_FILE, undefined)
       callbacks.push(callback)
-      if (callbacks.length === 2) started.resolve()
+      started[callbacks.length - 1]?.resolve()
     })
     const projectQuery = read(alpha)
     assert.equal(read(alpha), projectQuery)
     const author = { cli: 'antigravity', model: 'gemini-4-carbon-high', tier: 'L3' } as const
     const actualQuery = read(alpha, author)
-    await started.promise
+    await started[1].promise
     assert.equal(await read(bravo), null, 'third simultaneous request is bounded')
     read.invalidate()
     callbacks[0](null, JSON.stringify(routeResponse()), '')
@@ -159,6 +166,15 @@ test('the route reader bounds calls, caches by project and author, and degrades 
     assert.equal(await projectQuery, null, 'a late answer cannot restore an invalidated entry')
     assert.equal(await actualQuery, null)
     assert.equal(callbacks.length, 2)
+    const failed = read(bravo)
+    await started[2].promise
+    callbacks[2](Object.assign(new Error('private local diagnostics'), { killed: true }), '', '/Users/private')
+    assert.equal(await failed, null)
+    const retry = read(bravo)
+    assert.notEqual(retry, failed, 'failed reads are evicted')
+    await started[3].promise
+    callbacks[3](null, JSON.stringify(routeResponse()), '')
+    assert.ok(await retry, 'a failed process does not poison the cache')
   }))
 
 test('a focus change fences a delayed old project, filters foreign rows and rejects forged frame messages', () =>

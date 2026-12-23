@@ -7,7 +7,7 @@ import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, saf
 import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail, WorkerEvidence } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, sameEmbeddedModel, taskOutcome, timestamp } from './protocol.ts'
-import type { BoardPost, ModelEvidence, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
+import type { BoardPost, ModelEvidence, ModelSettings, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 import { routeAuthor } from './route-query.ts'
 import type { RouteAuthor } from './routes.ts'
@@ -348,13 +348,22 @@ function taskResultSummary(value: unknown): string {
   return firstSentence(result.body) || firstSentence(result.subject)
 }
 
-function actualAuthor(evidence: ModelEvidence, tier: RouteAuthor['tier'], launch?: ModelEvidence): RouteAuthor | null {
-  const { runtime, configured, observed } = evidence
-  const actual = runtime ?? configured
-  if (!actual?.engine || [configured, observed, launch?.configured, launch?.runtime]
-    .some((source) => source?.engine && source.engine !== actual.engine)) return null
-  if (runtime?.model && configured?.model && runtime.model !== configured.model && !sameEmbeddedModel(runtime, configured)) return null
-  return routeAuthor(actual.engine, actual.model, tier)
+function actualAuthor(tier: RouteAuthor['tier'], launch: ModelEvidence | undefined,
+  report: ModelEvidence | undefined, observed: ModelSettings | undefined): RouteAuthor | null {
+  const effective = [report?.runtime, launch?.runtime, report?.configured, launch?.configured]
+    .filter((source) => source !== undefined)
+  const engine = effective.find((source) => source.engine)?.engine
+  const sources = observed ? [...effective, observed] : effective
+  if (!engine || sources.some((source) => source.engine && source.engine !== engine)) return null
+
+  const models = sources.filter((source): source is ModelSettings & { model: string } => source.model !== null)
+  const agree = (first: typeof models[number], second: typeof models[number]) =>
+    first.model === second.model || sameEmbeddedModel(first, second) ||
+    (engine === 'pi' && (first.model.split('/')[1] === second.model || second.model.split('/')[1] === first.model))
+  if (models.some((source, index) => models.slice(index + 1).some((other) => !agree(source, other)))) return null
+
+  const known = effective.flatMap((source) => source.model ? [source.model] : [])
+  return routeAuthor(engine, known.find((model) => model.includes('/')) ?? known[0] ?? null, tier)
 }
 
 export function swarmView(
@@ -468,7 +477,7 @@ export function swarmView(
         (current.endpoint || current.owner === current.dispatch || launch?.settings.runtime || reported) &&
         taskOutcome({ state, completedAt }) !== 'failed' &&
         !orchestration.members.some((other) => other.workspace === current.workspace && effectiveRole(other, trees) === 'reviewer')
-        ? actualAuthor({ observed: current.modelEvidence.observed, ...launch?.settings, ...reported }, tier, launch?.settings) : null
+        ? actualAuthor(tier, launch?.settings, reported, current.modelEvidence.observed) : null
       if (author) reviewAuthors?.set(id, author)
       tasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,

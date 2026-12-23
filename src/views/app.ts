@@ -111,6 +111,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const projectSelect = document.querySelector<HTMLSelectElement>('#project')
   const runSelect = document.querySelector<HTMLSelectElement>('#run')!
   const refreshBtn = document.querySelector<HTMLButtonElement>('#refresh')!
+  const routesBtn = document.querySelector<HTMLButtonElement>('#routes')!
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
   const sourceNoticeEl = document.querySelector<HTMLElement>('#source-notice')
   const runCoverageEl = document.querySelector<HTMLElement>('#run-coverage')
@@ -144,11 +145,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     (revision, taskId) => orca.plugin.request('swarm.routes', taskId ? { revision, taskId } : { revision }),
     () => request(() => orca.plugin.request('swarm.refresh'))
   )
-  const routesBtn = element('button', '路由预览', 'toolbar-btn glass-group-item')
-  routesBtn.type = 'button'
-  routesBtn.id = 'routes'
-  routesBtn.hidden = true
-  headerActionGroupEl?.append(routesBtn)
   const syncRoutesButton = () => {
     routesBtn.hidden = ctx.snapshot.availability !== 'ready'
     routesBtn.disabled = routesBtn.hidden || pending || ctx.ui.unlockDialog !== 'closed'

@@ -313,6 +313,19 @@ switch (scenario) {
     window.routesCalls = 0
     window.routeReplies = []
     window.deferRoutes = false
+    window.showTaskCiBlock = () => {
+      Object.assign(failed, { stage:4, pr:42, verify:'pass', crossReview:'pass' })
+      const task = snapshot.tasks[0]
+      snapshot.tasks = [{ ...task, state:'completed', completedAt:Date.now(),
+        detail:{ ...task.detail, canPreviewReview:false } }]
+      const post = { ...postDefaults, id:'p-ci-task', sequence:1, at:Date.now(), type:'handoff',
+        subject:'[ci-blocked] demo/panel#42', body:'[ci-blocked] demo/panel#42 的 Doctor 检查失败',
+        from:'@watch-pr', to:'@main', member:null, recipient:'m-main', taskId:null, dispatchId:null, sliceKey:failed.key, outcome:null }
+      snapshot.board = [post]
+      snapshot.threads = [{ id:'ci-triage', subject:post.subject, posts:[post.id] }]
+      snapshot.revision += 1
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
     window.switchTaskProject = () => {
       snapshot.project = 'other'
       snapshot.tasks = []

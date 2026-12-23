@@ -44,6 +44,8 @@ try {
     assert.equal(scenario.existingReview.primary.target.model, 'baizhi-responses/gpt-6.3-astra')
     assert.equal(scenario.existingReview.primary.target.effort, 'max')
   }
+  const claude = await query(first, { cli: 'antigravity', model: 'claude-opus-5-5-high', tier: 'L3' })
+  assert.equal(claude.scenarios[0].existingReview.family, 'anthropic')
   const unknownPi = await query(first, { cli: 'pi', model: 'unknown-family', tier: 'L3' })
   assert.equal(unknownPi.scenarios[0].existingReview.primary.status, 'indeterminate')
 

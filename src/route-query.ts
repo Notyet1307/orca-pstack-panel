@@ -15,7 +15,7 @@ function token(value: unknown): string | null {
 export function routeAuthor(cli: unknown, model: unknown, tier: Tier): RouteAuthor | null {
   const engine = oneOf(cli, CLIS)
   const id = token(model)
-  if (!engine || (engine === 'pi' && !id) || (model != null && !id)) return null
+  if (!engine || (!id && (engine !== 'codex' || model != null))) return null
   return { cli: engine, model: id, tier }
 }
 

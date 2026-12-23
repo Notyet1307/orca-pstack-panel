@@ -105,7 +105,11 @@ export function createRouteReader(home: string, execute: KitProcess = execFile):
     if (entry?.key === key && Date.now() - entry.at < 20_000) return entry.result
     if (!isAbsolute(root) || running >= 2) return Promise.resolve(null)
     running += 1
-    const result = query(root, lifetime.signal, author).catch(() => null).finally(() => { running -= 1 })
+    const result = query(root, lifetime.signal, author).catch(() => null).then((routes) => {
+      running -= 1
+      if (!routes && cache.get(slot)?.result === result) cache.delete(slot)
+      return routes
+    })
     cache.set(slot, { key, at: Date.now(), result })
     return result
   }

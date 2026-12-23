@@ -4,11 +4,12 @@ import { parseRoutes } from './route-query.ts'
 import type { RouteAuthor } from './routes.ts'
 import { swarmView } from './swarm.ts'
 import type { WorktreeView } from './swarm.ts'
-import type { MemberObservation, Orchestration, WorkerDetail } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
 import { parseMetrics } from './evidence.ts'
-import { emptyEvidence } from './protocol.ts'
+import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { Slice } from './protocol.ts'
-import { resolveTaskSelection } from './views/task-detail.ts'
+import { buildProgressLedger } from './views/progress.ts'
+import { resolveTaskSelection, taskOptions } from './views/task-detail.ts'
 import type { TaskSelection } from './views/task-detail.ts'
 
 test('route projection drops arbitrary diagnostics and rejects a malformed or future envelope', () => {
@@ -36,9 +37,11 @@ test('task preview requires a bound effective author and a worktree with no revi
   const workspace = 'repo-a::/Users/example/project'
   const taskId = 'task_implement'
   const dispatch = 'ctx_implement'
+  const sender = `dispatch:${dispatch}`
+  const now = Date.now()
   const model = { engine: 'antigravity', model: 'gemini-4-carbon-high', effort: null }
   const member: MemberObservation = {
-    workspace, dispatch, task: taskId, run: runId, session: null, terminal: null, handles: [],
+    workspace, dispatch, task: taskId, run: runId, session: null, terminal: sender, handles: [sender],
     since: null, role: 'implementer', endpoint: null, owner: dispatch, settled: false, state: 'working',
     modelEvidence: {
       requested: { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' },
@@ -46,8 +49,8 @@ test('task preview requires a bound effective author and a worktree with no revi
     }
   }
   const currentTask = { id: taskId, run_id: runId, dispatch_id: dispatch, title: '实现导航',
-    spec: '# 任务目标\n保护 /Users/example/private.txt 的调用边界', status: 'running' }
-  const run = { id: runId, goal: null, at: null, coordinator: null, tasks: [currentTask], members: [member],
+    spec: '# 任务目标\n保护 /Users/example/private.txt 的调用边界', status: 'running', created_at: now - 2000 }
+  const run: RunObservation = { id: runId, goal: null, at: null, coordinator: null, tasks: [currentTask], members: [member],
     waitingGate1: [], foreignHandles: new Set<string>(), taskWorkspaces: new Set([workspace]), exclusive: true }
   const source: Orchestration = { runs: [run], runCount: 1, members: [member], state: 'available' }
   const slice: Slice = {
@@ -60,9 +63,19 @@ test('task preview requires a bound effective author and a worktree with no revi
   const trees = new Map<string, WorktreeView>([[workspace, { path: '/Users/example/project', label: '演示工作树',
     jump: 'workspace', runScope: 'current', delivery }]])
   const details = new Map<MemberObservation, WorkerDetail | null>()
-  function view() {
+  function view(report?: Record<string, unknown>) {
     const authors = new Map<string, RouteAuthor>()
-    const result = swarmView(source, runId, trees, parseMetrics(null), new Map(), (id) => id, true,
+    member.settled = Boolean(report)
+    run.tasks = [report ? {
+      ...currentTask, status: 'completed', completed_at: now,
+      result: { provenance: 'worker_report', messageId: 'msg_completed', reportedBy: sender, completedBy: sender, outcome: 'succeeded' }
+    } : currentTask]
+    const inbox = new Map([[runId, report ? [{
+      id: 'msg_completed', run_id: runId, sequence: 1, created_at: now - 1000, type: 'worker_done',
+      from_handle: sender, to_handle: `run:${runId}`, subject: '已交卷', body: '本次执行结束',
+      payload: { taskId, dispatchId: dispatch, outcome: 'succeeded', workerSettings: report }
+    }] : []]])
+    const result = swarmView(source, runId, trees, parseMetrics(null), inbox, (id) => id, true,
       undefined, undefined, details, authors)
     const task = result.tasks[0]
     assert.doesNotMatch(task.detail!.goal, /Users\/example/)
@@ -75,6 +88,31 @@ test('task preview requires a bound effective author and a worktree with no revi
     configured: model, runtime: { ...model, engine: 'codex', reported: true }
   } })
   assert.equal(view().author, undefined, 'conflicting effective sources')
+
+  const google = { engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', effort: 'high' }
+  const openai = { engine: 'pi', model: 'baizhi-responses/gpt-6.3-astra', effort: 'max' }
+  member.modelEvidence.observed = { ...google, model: null }
+  details.set(member, { settings: { configured: google } })
+  const conflict = view({ configured: openai })
+  assert.equal(conflict.task.report, '本次执行结束')
+  assert.equal(conflict.author, undefined, 'completion cannot overwrite a conflicting launch configuration')
+  details.set(member, { settings: { runtime: { ...google, reported: false } } })
+  assert.equal(view({ runtime: openai }).author, undefined, 'runtime reports from different families conflict')
+  member.modelEvidence.observed = google
+  details.set(member, { settings: { configured: openai } })
+  assert.equal(view().author, undefined, 'projection contradicts the configured family')
+  member.modelEvidence.observed = { ...google, model: 'gemini-4-carbon' }
+  details.set(member, { settings: { configured: google } })
+  assert.equal(view().author?.model, google.model, 'a matching bare Pi model agrees with its provider-qualified record')
+  member.modelEvidence.observed = { ...model, model: null }
+  const claude = { ...model, model: 'claude-opus-5-5-high' }
+  details.set(member, { settings: { configured: claude } })
+  assert.deepEqual(view({ runtime: { engine: 'antigravity' } }).author,
+    { cli: 'antigravity', model: claude.model, tier: 'L3' }, 'omitting the model leaves the known Anthropic identity intact')
+  details.set(member, { settings: { runtime: { ...model, model: null, reported: false } } })
+  assert.equal(view().author, undefined, 'multi-family CLI without a known model')
+
+  member.modelEvidence.observed = model
   details.set(member, { settings: { configured: model } })
   delivery.reviewUnstarted = false
   assert.equal(view().author, undefined, 'previous review')
@@ -86,6 +124,16 @@ test('task preview requires a bound effective author and a worktree with no revi
   trees.clear()
   assert.equal(view().task.sliceKey, null)
   assert.equal(view().author, undefined, 'retired run')
+})
+
+test('a queued task without worktree evidence remains in the active filter', () => {
+  const snapshot = emptySnapshot()
+  snapshot.tasks.push({
+    id: 'queued', title: '等派工', summary: '', state: 'pending', members: [], dependsOn: [], at: null, completedAt: null,
+    detail: { sliceKey: null, attemptMember: null, goal: '核对路由', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const options = taskOptions(snapshot, buildProgressLedger(snapshot), 'active')
+  assert.equal(options[0]?.priority, 1)
 })
 
 test('all task selection modes respect scope changes and disappearing tasks', () => {

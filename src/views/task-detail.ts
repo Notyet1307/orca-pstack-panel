@@ -7,11 +7,12 @@ import {
   nextStepSuggestion, openInterventions, renderReviewExcerpts, renderVerifySummary, resolveEffectiveTaskState,
   resolveSliceReviewJudgment, verifyBadgeLabel
 } from './format.ts'
+import type { OpenIntervention } from './format.ts'
 import type { ProgressItem, ProgressLedger } from './progress.ts'
 
 export type TaskSelection = { scope: string; choice: 'auto' } |
   { scope: string; choice: 'manual' | 'closed'; target: string }
-type TaskOption = { task: SwarmTask; progress?: ProgressItem; priority: number }
+type TaskOption = { task: SwarmTask; progress?: ProgressItem; intervention?: OpenIntervention; priority: number }
 type TaskDetail = NonNullable<SwarmTask['detail']>
 
 export function resolveTaskSelection(previous: TaskSelection, scope: string, options: readonly TaskOption[]) {
@@ -25,17 +26,20 @@ export function resolveTaskSelection(previous: TaskSelection, scope: string, opt
 export function taskOptions(snapshot: Snapshot, ledger: ProgressLedger, filter: ProgressFilter): TaskOption[] {
   const rows = [...ledger.pending, ...ledger.active, ...ledger.passed, ...ledger.archived]
   const progress = new Map(rows.flatMap((row) => row.slice ? [[row.slice.key, row] as const] : []))
-  const interventions = new Set(openInterventions(snapshot).flatMap(({ task }) => task ? [task.id] : []))
+  const interventions = openInterventions(snapshot)
   const roster = normalizedRoster(snapshot)
   const archived = snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
   return snapshot.tasks.flatMap((task): TaskOption[] => {
     if (!task.detail) return []
     const item = task.detail.sliceKey ? progress.get(task.detail.sliceKey) : undefined
+    const intervention = interventions.find((entry) => entry.task ? entry.task.id === task.id :
+      item !== undefined && entry.slice?.key === item.slice.key)
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
-    const lane = archived ? 'archived' : interventions.has(task.id) || task.detail?.gateQuestion || state === 'blocked'
-      ? 'pending' : item?.tier ?? (state === 'reported' ? 'passed' : state === 'active' || state === 'waiting' ? 'active' : 'archived')
+    const ongoing = state === 'active' || state === 'waiting' || state === 'pending'
+    const lane = archived ? 'archived' : intervention || task.detail.gateQuestion || state === 'blocked'
+      ? 'pending' : item?.tier ?? (state === 'reported' ? 'passed' : ongoing ? 'active' : 'archived')
     if (filter !== 'all' && filter !== lane) return []
-    return [{ task, progress: item, priority: lane === 'pending' ? 0 : lane === 'active' ? 1 : 2 }]
+    return [{ task, progress: item, intervention, priority: lane === 'pending' ? 0 : lane === 'active' ? 1 : 2 }]
   }).sort((a, b) => a.priority - b.priority || Number(Boolean(b.progress)) - Number(Boolean(a.progress)) ||
     (b.progress?.latestAt ?? b.task.at ?? -1) - (a.progress?.latestAt ?? a.task.at ?? -1))
 }
@@ -45,13 +49,12 @@ function appendLine(host: HTMLElement, label: string, value: string) {
 }
 
 function displayTask(ctx: SwarmViewContext, option: TaskOption, host: HTMLElement) {
-  const { task, progress } = option
+  const { task, progress, intervention } = option
   const detail: TaskDetail | undefined = task.detail
   const snapshot = ctx.snapshot
   const roster = normalizedRoster(snapshot)
   const member = roster.find(({ key }) => key === detail?.attemptMember)
   const slice = progress?.slice
-  const intervention = openInterventions(snapshot).find((item) => item.task?.id === task.id)
   const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices)
   const title = element('strong', task.title)
   host.append(title)
@@ -77,7 +80,7 @@ function displayTask(ctx: SwarmViewContext, option: TaskOption, host: HTMLElemen
   if (!related.length) appendLine(host, '任务成员', '归属未确认')
 
   if (slice) {
-    appendLine(host, '阶段', slice.ci?.merged ? 'PR 已合并' : slice.stage === null ? '未知' : formatSliceStageSummary(slice))
+    appendLine(host, '阶段', slice.ci?.merged ? 'PR 已合并' : formatSliceStageSummary(slice))
     if (slice.diffScope && slice.crossReview !== 'pass') appendLine(host, '改动', `${slice.diffScope.files} 个文件 · 新增 ${slice.diffScope.added} 行`)
     appendLine(host, '本地验证', slice.explore ? '不适用' : verifyBadgeLabel(slice))
     if (!slice.explore) renderVerifySummary(host, slice)
