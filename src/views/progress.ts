@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
-import type { SwarmViewContext } from './context.ts'
+import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   buildDispatchGroups,
@@ -50,8 +50,11 @@ import {
   analyzeDeliveryRelationships,
   animateTwigboxToggle,
   buildDeliveryEntries,
+  DELIVERY_RESULT_LABELS,
   deliveryStage,
   filterDeliveryEntries,
+  isRetiredDeliveryRun,
+  matchesDeliveryFilter,
   progressScope,
   renderFocusDeliveryCard,
   resolveDeliverySelection,
@@ -746,8 +749,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
   const roster = normalizedRoster(snapshot)
   const slicePending = new Map(buildPendingCandidates(snapshot).map((item) => [item.slice.key, item]))
   const interventions = openInterventions(snapshot)
-  const selectedRunObj = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
-  const isRetiredRun = selectedRunObj?.retired === true
+  const isRetiredRun = isRetiredDeliveryRun(snapshot)
 
   const nonReadOnlySlices = slices.filter((s) => !isReadOnlyMainSlice(s))
   const readOnlyMain = slices.find((s) => isReadOnlyMainSlice(s)) ??
@@ -987,14 +989,15 @@ function renderSingleContextBar(
 ): HTMLElement {
   const bar = element('div', undefined, 'progress-summary-bar is-single')
   bar.dataset.attention = entry.attention
-  const summaryText = entry.ended
-    ? '历史运行 · 已结束'
+  const runLabel = isRetiredDeliveryRun(ctx.snapshot) ? '历史运行' : entry.lane === 'archived' ? '历史记录' : '本次运行'
+  const summaryText = entry.ended && entry.result
+    ? `${runLabel} · ${DELIVERY_RESULT_LABELS[entry.result]}`
     : entry.attention === 'human'
       ? '等你决定 · 1 项'
       : entry.attention === 'exception'
         ? '有异常 · 1 项'
-        : entry.lane === 'passed'
-          ? '本次运行 · 已交卷 1'
+        : entry.lane === 'passed' && entry.result
+          ? `本次运行 · ${DELIVERY_RESULT_LABELS[entry.result]}`
           : '本次运行 · 进行中 1'
   bar.append(element('span', summaryText, 'progress-single-context muted'))
   const indicators = element('div', undefined, 'progress-baseline-indicators')
@@ -1005,48 +1008,48 @@ function renderSingleContextBar(
   return bar
 }
 
+const CURRENT_FILTER_LABELS = {
+  all: '全部', pending: '待处理', active: '进行中', passed: '已通过 / 已交卷'
+} as const
+const RETIRED_FILTER_LABELS = {
+  all: '全部', reported: DELIVERY_RESULT_LABELS.reported, verified: DELIVERY_RESULT_LABELS.verified,
+  merged: DELIVERY_RESULT_LABELS.merged, unfinished: DELIVERY_RESULT_LABELS.unfinished,
+  unconfirmed: DELIVERY_RESULT_LABELS.unconfirmed
+} as const
+
 function renderProgressSummaryBar(
   ctx: SwarmViewContext,
   allEntries: readonly DeliveryEntry[],
+  retired: boolean,
   onRerender: () => void
 ): HTMLElement {
   const bar = element('div', undefined, 'progress-summary-bar')
-  const pending = allEntries.filter((e) => e.lane === 'pending')
-  const active = allEntries.filter((e) => e.lane === 'active')
-  const passed = allEntries.filter((e) => e.lane === 'passed')
-  const pendingTone = pending.some((item) => item.tone === 'danger')
-    ? 'danger'
-    : pending.length > 0
-      ? 'warn'
-      : 'neutral'
-  const hasLiveActive = active.some((item) => item.tone === 'active')
-  const filters = [
-    { key: 'all' as const, label: '全部', count: allEntries.length, tone: 'neutral' as const },
-    { key: 'pending' as const, label: '待处理', count: pending.length, tone: pendingTone },
-    { key: 'active' as const, label: '进行中', count: active.length, tone: hasLiveActive ? 'active' as const : 'neutral' as const },
-    { key: 'passed' as const, label: '已交卷', count: passed.length, tone: 'neutral' as const }
-  ]
-
   const filterGroup = element('div', undefined, 'progress-filter-group')
   filterGroup.setAttribute('role', 'group')
-  filterGroup.setAttribute('aria-label', '按进展状态筛选')
-  for (const stat of filters) {
-    const pressed = ctx.progressFilter === stat.key
+  filterGroup.setAttribute('aria-label', retired ? '按历史结果筛选' : '按进展状态筛选')
+  const labels: Partial<Record<ProgressFilter, string>> = retired ? RETIRED_FILTER_LABELS : CURRENT_FILTER_LABELS
+  for (const key of Object.keys(labels) as ProgressFilter[]) {
+    const entries = allEntries.filter((entry) => matchesDeliveryFilter(entry, key, retired))
+    const pressed = ctx.progressFilter === key
+    if (retired && entries.length === 0 && !pressed) continue
+    const tone = key === 'pending' && entries.length
+      ? (entries.some((entry) => entry.tone === 'danger') ? 'danger' : 'warn')
+      : key === 'active' && entries.some((entry) => entry.tone === 'active') ? 'active' : 'neutral'
     const btn = element('button', undefined, 'progress-filter-pill')
     btn.type = 'button'
-    btn.dataset.stat = stat.key
-    btn.dataset.progressFilter = stat.key
+    btn.dataset.stat = key
+    btn.dataset.progressFilter = key
     btn.setAttribute('aria-pressed', String(pressed))
-    const numClass = stat.tone === 'neutral'
+    const numClass = tone === 'neutral'
       ? 'progress-summary-num'
-      : `progress-summary-num is-${stat.tone}`
+      : `progress-summary-num is-${tone}`
     btn.append(
-      element('span', stat.label, 'progress-summary-label'),
-      element('strong', String(stat.count), numClass)
+      element('span', labels[key], 'progress-summary-label'),
+      element('strong', String(entries.length), numClass)
     )
     btn.addEventListener('click', () => {
-      if (ctx.progressFilter === stat.key) return
-      ctx.progressFilter = stat.key
+      if (ctx.progressFilter === key) return
+      ctx.progressFilter = key
       onRerender()
     })
     filterGroup.append(btn)
@@ -1110,7 +1113,7 @@ function renderDeliveryQueueRow(
       ? 'progress-row-active'
       : 'progress-row-passed'
   const { palette: stagePalette, label: stageLabel } = deliveryStage(ctx.snapshot, entry)
-  const glyphPalette: BadgePalette = progress?.verifiedPass && (entry.lane === 'passed' || entry.lane === 'archived')
+  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
     ? 'pass'
     : progress?.reportedOnly
       ? 'submitted'
@@ -1151,23 +1154,23 @@ function renderDeliveryQueueRow(
   }
   head.append(lead)
 
-  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.lane === 'pending'
-    ? {
-        label: slice && isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : stageLabel,
-        palette: stagePalette,
-        tone: entry.tone
-      }
-    : entry.lane === 'passed' && slice && progress
-      ? slice.ci?.merged
-        ? { label: 'PR 已合并', palette: 'pass', tone: 'pass' }
-        : progress.verifiedPass
+  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.ended
+    ? { label: stageLabel, palette: stagePalette }
+    : entry.lane === 'pending'
+      ? {
+          label: slice && isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : stageLabel,
+          palette: stagePalette,
+          tone: entry.tone
+        }
+      : entry.lane === 'passed'
+        ? entry.result === 'verified'
           ? { label: '已验审', palette: 'pass', tone: 'pass' }
-          : hasBlockingDeliveryGap(slice)
+          : slice && hasBlockingDeliveryGap(slice)
             ? { label: '有交付缺口', palette: 'warn', tone: 'warn' }
-            : progress.hasReportedEvidence
-              ? { label: (slice.tier !== null || slice.verify !== 'unknown') ? '已交卷（待验审）' : '已交卷', palette: 'submitted', tone: 'neutral' }
+            : entry.result === 'reported'
+              ? { label: slice && (slice.tier !== null || slice.verify !== 'unknown') ? '已交卷（待验审）' : '已交卷', palette: 'submitted', tone: 'neutral' }
               : null
-      : null
+        : null
   if (badgeSpec) {
     head.append(renderStatusBadge(badgeSpec))
   }
@@ -1215,7 +1218,7 @@ function renderDeliveryQueueRow(
     }
     const prLabel = formatSlicePr(slice)
     if (prLabel) metaParts.push(prLabel)
-  } else if (entry.task) {
+  } else if (entry.task && !badgeSpec) {
     metaParts.push(resolveEffectiveTaskState(entry.task, ctx.snapshot.tasks, roster, ctx.snapshot.slices).label)
   }
   const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
@@ -1311,9 +1314,9 @@ export function targetWorktree(ctx: SwarmViewContext, key: string) {
   const entries = ctx.progressMount?.entries ?? buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all
   const entry = entries.find((item) => item.slice?.key === key)
   if (!entry) return
-  if (ctx.progressFilter !== entry.lane) ctx.progressFilter = 'all'
+  if (!matchesDeliveryFilter(entry, ctx.progressFilter, isRetiredDeliveryRun(ctx.snapshot))) ctx.progressFilter = 'all'
   if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
-  ctx.taskSelection = { scope: progressScope(ctx.snapshot, ctx.progressFilter), choice: 'manual', target: entry.id }
+  ctx.taskSelection = { scope: progressScope(ctx.snapshot), choice: 'manual', target: entry.id }
 }
 
 function captureMotionState(host: HTMLElement): ProgressMotionState {
@@ -1407,7 +1410,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
   const filteredDelivery = filterDeliveryEntries(allDelivery, ctx.progressFilter)
   const rerender = () => ctx.renderActiveTab()
-  const scope = progressScope(ctx.snapshot, ctx.progressFilter)
+  const scope = progressScope(ctx.snapshot)
   const selectable = ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
   const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
   ctx.taskSelection = selection
@@ -1440,15 +1443,15 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   host.append(
     isSingleOverall
       ? renderSingleContextBar(ctx, allDelivery.all[0]!, rerender)
-      : renderProgressSummaryBar(ctx, allDelivery.all, rerender)
+      : renderProgressSummaryBar(ctx, allDelivery.all, allDelivery.retired, rerender)
   )
   const extPanel = renderExternalAlertsPanel(ctx, rerender)
   if (extPanel) host.append(extPanel)
 
   if (filteredDelivery.primary.length === 0 && filteredDelivery.archived.length === 0) {
-    const emptyLabels = { pending: '待处理', active: '进行中', passed: '已交卷' } as const
+    const emptyLabels: Partial<Record<ProgressFilter, string>> = allDelivery.retired ? RETIRED_FILTER_LABELS : CURRENT_FILTER_LABELS
     const emptyBox = element('div', undefined, 'progress-filter-empty muted')
-    emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[ctx.progressFilter as keyof typeof emptyLabels] ?? ''}项。`))
+    emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[ctx.progressFilter] ?? ''}项。`))
     const resetBtn = element('button', '查看全部', 'link-btn')
     resetBtn.type = 'button'
     resetBtn.dataset.action = 'reset-progress-filter'
@@ -1470,8 +1473,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
   const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
     if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
-    const currentScope = progressScope(ctx.snapshot, ctx.progressFilter)
-    ctx.taskSelection = { scope: currentScope, choice: 'manual', target: entry.id }
+    ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
       ctx.inspectorMode = 'default'
       ctx.inspectorPinned = false
@@ -1529,6 +1531,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   }
 
   if (isMultiItem) {
+    ctx.queueCollapsed ??= ctx.surface === 'panel' && ctx.isDrawerViewport() && allDelivery.primary.length > 6
     const queueWrap = element('div', undefined, `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`)
     queueWrap.setAttribute('aria-label', '任务列表')
 

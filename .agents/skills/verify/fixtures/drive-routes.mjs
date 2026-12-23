@@ -139,7 +139,7 @@ for (const theme of ['light', 'dark']) {
     const transitions = [
       ['returned', 'R1 退回', 'exception', ['接手未确认', '快速切换批次', '终审 R1 · 终审未通过'], ['返工中', '历史验证记录']],
       ['rework', '返工中', 'exception', ['已接手返工'], ['接手未确认', '工作树执行者 · 工作树执行者', '历史验证记录']],
-      ['submitted', 'ca46e219', 'normal', ['上次提交', 'R1 曾退回', '快速切换批次', 'doctor 旧 HEAD 612da303', '待重验'], ['doctor 已通过', '已接手返工，提交后']],
+      ['submitted', 'ca46e219', 'normal', ['上次提交', 'R1 曾退回', '快速切换批次', 'doctor 当时已通过', '待重验'], ['doctor 已通过', '已接手返工，提交后']],
       ['reverify', 'drive 运行中', 'normal', ['上次提交', 'doctor 已通过', 'lint 缺结果'], ['同树复用']],
       ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', 'R2 复审 进行中', 'doctor 已通过'], ['已验审:']],
       ['ci', '等待 CI', 'normal', ['PR #74', '已验审:ca46e219', '解决 1 项'], ['待确认事项']],
@@ -172,6 +172,36 @@ for (const theme of ['light', 'dark']) {
         await page.click('[data-action="focus-open-rework-post"]')
         await has('dialog.post-detail-dialog[open]', '已接手本轮返工。先确认批次标题的清空时机。')
         await page.click('dialog.post-detail-dialog[open] button')
+      }
+      if (scene === 'submitted') {
+        const compact = await page.evaluate(() => {
+          const card = document.querySelector('.focus-task-card')
+          return {
+            oldHeadMentions: (card.innerText.match(/612da303/g) ?? []).length,
+            warnings: [...card.querySelectorAll('.tree-mark.is-wait')].filter((mark) => mark.getClientRects().length).length,
+            banner: card.querySelector('.focus-callout')?.innerText,
+            historyClosed: card.querySelector('[data-stage-phase="history"]')?.dataset.stageOpen === 'false'
+          }
+        })
+        ensure(compact.oldHeadMentions === 1 && compact.warnings === 0 && compact.historyClosed &&
+          compact.banner.includes('新提交待重验，上轮 3 项检查仅适用于 612da303'), JSON.stringify(compact))
+        await capture('submitted-old-checks-collapsed-340x1380-light', 340, 1380, s340)
+        await page.click('[data-stage-phase="history"] .tree-rail-bar')
+        const history = await page.evaluate(() => {
+          const node = document.querySelector('[data-stage-phase="history"]')
+          return { text: node.innerText, checks: [...node.querySelectorAll('.tree-twig.is-check')].map((row) => row.innerText) }
+        })
+        ensure(history.checks.length === 3 && ['doctor', 'drive', 'lint'].every((name, index) =>
+          history.checks[index].includes(name) && history.checks[index].includes('当时已通过')) &&
+          history.text.includes('快速切换批次') && history.text.includes('已接手返工'), JSON.stringify(history))
+        await page.click('[data-stage-phase="history"] [data-action="tree-open-post"]')
+        await has('dialog.post-detail-dialog[open]', '快速切换批次')
+        await page.click('dialog.post-detail-dialog[open] button')
+        await page.click('[data-stage-phase="history"] .tree-rail-bar')
+        log.journeys.push({ name: 'submitted-check-history', compact, history })
+      }
+      if (scene === 'ci' || scene === 'gate') {
+        ensure(!state.text.includes('PR 已合并'), `${scene} has no merge receipt: ${state.text}`)
       }
       if (scene === 'review-2') {
         ensure(state.hero.includes('antigravity') && state.hero.match(/报告/g)?.length === 1 &&
@@ -623,6 +653,88 @@ await page.click('#tab-progress')
 await checkPair('tab return', '', '')
 log.journeys.push({ name: 'evidence-targets', evidenceStates, reviewRows })
 
+// The retired run uses the recorded results even when a task has no worktree.
+await navigate(URL + 'canvas?scenario=single-ended&theme=light')
+await has(focusCard, '简化交接记录')
+await page.evaluate(async () => {
+  const snap = await window.orca.plugin.request('swarm.get')
+  const [sample] = snap.tasks
+  const tree = snap.slices.find((slice) => !slice.main)
+  const unbound = { ...sample.detail, sliceKey: null, attemptMember: null, report: null }
+  const tasks = [
+    { ...sample, id: 't-report-a', title: '历史交卷甲', members: [], detail: unbound },
+    { ...sample, id: 't-report-b', title: '历史交卷乙', members: [], detail: unbound }
+  ]
+  const slices = snap.slices.filter((slice) => slice.main)
+  const base = { ...snap, tasks, slices, board: [], timeline: [], roster: [], threads: [] }
+  window.replaySnapshot(base)
+  window.showMixedHistory = () => window.replaySnapshot({
+    ...base,
+    tasks: [...tasks.slice(0, 2),
+      { ...sample, id: 't-ended-fail', title: '历史未完成', state: 'failed', members: [], detail: unbound },
+      { ...sample, id: 't-ended-unknown', title: '历史无证据', state: 'running', members: [], completedAt: null, detail: unbound }],
+    slices: [...slices, tree, { ...tree, key: 'slice-verified', label: 'verified-tree', ci: null, pr: null }]
+  })
+  window.toggleRunRetired = (retired) => window.replaySnapshot({
+    ...base,
+    runs: base.runs.map((run) => ({ ...run, retired })),
+    roster: [{ ...snap.roster[0], retired: true }],
+    tasks: [
+      { ...tasks[0], state: retired ? 'completed' : 'running', completedAt: retired ? sample.completedAt : null },
+      tasks[1],
+      { ...sample, id: 't-archive', title: '已归档的旧尝试', state: 'failed',
+        detail: { ...unbound, attemptMember: snap.roster[0].key, gateQuestion: '旧问题' } }
+    ]
+  })
+})
+const historyState = () => page.evaluate(() => ({
+  pills: [...document.querySelectorAll('.progress-filter-pill')].map((p) => p.innerText.replace(/\s/g, '')),
+  pressed: document.querySelector('.progress-filter-pill[aria-pressed="true"]')?.dataset.progressFilter,
+  rows: [...document.querySelectorAll('.delivery-queue-row')].map((row) => row.innerText),
+  task: document.querySelector('.focus-task-card')?.dataset.taskId,
+  slice: document.querySelector('.focus-task-card')?.dataset.sliceKey,
+  evidence: document.querySelector('#inspector')?.innerText
+}))
+await page.click('[data-progress-filter="reported"]')
+const reports = await historyState()
+ensure(reports.pills.includes('已交卷2') && reports.rows.length === 2 &&
+  reports.rows.every((row) => row.includes('已交卷')), JSON.stringify(reports))
+await page.click('.delivery-queue-row[data-task-id="t-report-b"] button[data-action="select-progress-slice"]')
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+await has(focusCard, '历史交卷乙')
+ensure((await historyState()).evidence.includes('暂无可归属'), 'unbound history must clear worktree evidence')
+
+await page.evaluate(() => window.showMixedHistory())
+await page.click('[data-progress-filter="all"]')
+const mixed = await historyState()
+ensure(mixed.task === 't-report-b' && mixed.rows.length === 6 &&
+  ['已交卷2', '验审通过1', 'PR已合并1', '已归档·未完成1', '无交付证据1'].every((label) => mixed.pills.includes(label)),
+  JSON.stringify(mixed))
+for (const [filter, key, label] of [
+  ['verified', 'slice-verified', '验审通过'], ['merged', 'slice-end', 'PR 已合并'],
+  ['unfinished', undefined, '已归档·未完成'], ['unconfirmed', undefined, '无交付证据']
+]) {
+  await page.click(`[data-progress-filter="${filter}"]`)
+  await has(focusCard, label)
+  const view = await historyState()
+  ensure(view.pressed === filter && view.slice === key && view.evidence.includes(
+    key ? (key === 'slice-end' ? 'time-display' : 'verified-tree') : '暂无可归属'), JSON.stringify(view))
+}
+await page.evaluate(() => window.toggleRunRetired(false))
+await page.click('[data-progress-filter="active"]')
+await has(focusCard, '历史交卷甲')
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+const active = await historyState()
+ensure(active.pressed === 'active' && active.task === 't-report-a' &&
+  active.pills.includes('待处理0') && active.pills.includes('进行中1') &&
+  active.pills.includes('已通过/已交卷1'), JSON.stringify(active))
+await page.evaluate(() => window.toggleRunRetired(true))
+const retired = await historyState()
+ensure(retired.pressed === 'all' && retired.task === 't-report-a' &&
+  retired.pills.includes('已交卷2') && retired.pills.includes('已归档·未完成1') &&
+  retired.evidence.includes('暂无可归属'), JSON.stringify(retired))
+log.journeys.push({ name: 'run-outcomes', reports, mixed, active, retired })
+
 // Ended and pending decisions use the same guidance on both sides.
 await navigate(URL + 'canvas?scenario=single-ended&theme=light')
 await has(focusCard, 'PR 已合并')
@@ -723,9 +835,56 @@ ensure(await page.evaluate(() => !document.querySelector('.canvas-inner [inert]'
   document.activeElement.dataset.action === 'progress-inspect-evidence'), 'second Escape restores evidence trigger without submitting')
 
 // 7. Parallel branches, narrow collapsible queue, 3-column wide layout, and dirty-worktree re-dispatch counterexample
+const sParShort = await viewport(340, 900)
 await navigate(URL + '?scenario=parallel-branches&theme=light')
-const sParNarrow = await viewport(340, 1380)
 await has(focusCard, '确认 Gate 2 放行范围')
+const compactGeometry = () => page.evaluate(() => {
+  const box = (selector) => {
+    const { top, bottom } = document.querySelector(selector).getBoundingClientRect()
+    return [Math.round(top), Math.round(bottom)]
+  }
+  return {
+    width: innerWidth, height: innerHeight, selected: document.querySelector('.focus-task-card')?.dataset.taskId,
+    detail: box('.focus-task-card'), action: box('.focus-callout'), urgent: box('[data-action="queue-jump-urgent"]'),
+    collapsed: document.querySelector('.delivery-queue-body')?.hidden
+  }
+})
+const assertCompact = (geometry, width, height) => ensure(geometry.width === width && geometry.height === height &&
+  geometry.collapsed && geometry.detail[0] >= 0 && [geometry.action, geometry.urgent]
+    .every(([top, bottom]) => top >= 0 && bottom <= height), JSON.stringify(geometry))
+const shortInitial = await compactGeometry()
+assertCompact(shortInitial, 340, 900)
+for (let i = 0; i < 9; i++) {
+  if (await page.evaluate(() => document.querySelector('.focus-task-card')?.dataset.taskId === 't-par-a')) break
+  await page.click('[data-action="queue-next"]')
+}
+await has('.focus-callout', '正在运行 drive')
+const shortSelected = await compactGeometry()
+ensure(shortSelected.selected === 't-par-a', JSON.stringify(shortSelected))
+assertCompact(shortSelected, 340, 900)
+const shortRefresh = await page.evaluate(() => {
+  const scrollHost = document.querySelector('.canvas-inner')
+  scrollHost.scrollTop = 24
+  const before = scrollHost.scrollTop
+  window.pushStatusOnlySnapshot()
+  return { before, after: scrollHost.scrollTop, focus: document.activeElement?.dataset.action,
+    task: document.querySelector('.focus-task-card')?.dataset.taskId }
+})
+ensure(shortRefresh.before > 0 && shortRefresh.before === shortRefresh.after && shortRefresh.focus === 'queue-next' &&
+  shortRefresh.task === 't-par-a', `short sidebar refresh: ${JSON.stringify(shortRefresh)}`)
+await page.evaluate(() => { document.querySelector('.canvas-inner').scrollTop = 0 })
+await assertNoOverflow('parallel-collapsed-340x900-light')
+await capture('parallel-compact-340x900-light', 340, 900, sParShort)
+
+const sParNarrow = await viewport(340, 1380)
+await navigate(URL + '?scenario=parallel-branches&theme=light')
+await has(focusCard, '确认 Gate 2 放行范围')
+const tallInitial = await compactGeometry()
+assertCompact(tallInitial, 340, 1380)
+await page.click('[data-action="toggle-queue-collapse"]')
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+ensure(await page.evaluate(() => document.querySelector('.delivery-queue-body')?.hidden === false &&
+  document.activeElement?.dataset.action === 'toggle-queue-collapse'), 'manual expand must survive refresh')
 const forkAudit = await page.evaluate(() => {
   const forks = [...document.querySelectorAll('.queue-fork-group')]
   const forkTaskIds = forks.flatMap((g) => [...g.querySelectorAll('.delivery-queue-row')].map((r) => r.dataset.taskId))
@@ -781,8 +940,8 @@ await capture('after-parallel-collapsed-340-light', 340, 1380, sParNarrow)
 await page.click('[data-action="toggle-queue-collapse"]')
 
 // Full-width 1440px 3-column canvas (Queue | Selected Progress | Evidence) + branch switch + unbound partial task
-await navigate(URL + 'canvas?scenario=parallel-branches&theme=light')
 const sParWide = await viewport(1440, 900)
+await navigate(URL + 'canvas?scenario=parallel-branches&theme=light')
 await has(focusCard, '确认 Gate 2 放行范围')
 const threeCol = await page.evaluate(() => {
   const q = document.querySelector('.progress-queue-column')?.getBoundingClientRect()
@@ -811,7 +970,7 @@ ensure(await page.evaluate(() =>
   document.querySelector('#inspector')?.textContent?.includes('暂无可归属') === true &&
   !document.querySelector('.inspector-evidence-card .inspector-dl')
 ), 'selecting unbound partial task must clear stale worktree evidence')
-log.journeys.push({ name: 'parallel-branches', forkAudit, collapsedAudit, threeCol })
+log.journeys.push({ name: 'parallel-branches', shortInitial, shortSelected, shortRefresh, tallInitial, forkAudit, collapsedAudit, threeCol })
 
 // Dirty-worktree re-dispatch counterexample (phase B active development with uncommitted changes)
 for (const [label, path, w, h] of [

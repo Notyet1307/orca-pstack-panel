@@ -21,7 +21,7 @@ export type RoutesReturnState = {
   drawerWasOpen: boolean
 }
 
-export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed'
+export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
 
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId
@@ -33,7 +33,7 @@ export type SwarmViewContext = {
   retiredExpanded: boolean
   externalAlertsExpanded: boolean
   archivedProgressExpanded: boolean
-  queueCollapsed: boolean
+  queueCollapsed: boolean | null
   progressFilter: ProgressFilter
   taskSelection: TaskSelection
   readonly stageToggleOverrides: Map<string, boolean>

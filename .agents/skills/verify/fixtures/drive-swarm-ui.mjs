@@ -559,7 +559,7 @@ for (const theme of ['light', 'dark']) {
         { key: 'all', text: '全部2', pressed: 'true' },
         { key: 'pending', text: '待处理1', pressed: 'false' },
         { key: 'active', text: '进行中0', pressed: 'false' },
-        { key: 'passed', text: '已交卷1', pressed: 'false' }
+        { key: 'passed', text: '已通过 / 已交卷1', pressed: 'false' }
       ]) &&
       wideAudit.mainIndicatorText === 'main 主控在线' &&
       wideAudit.tierCountBubbles === 0 &&
@@ -1743,7 +1743,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       { key: 'all', text: '全部8', pressed: 'true' },
       { key: 'pending', text: '待处理3', pressed: 'false' },
       { key: 'active', text: '进行中3', pressed: 'false' },
-      { key: 'passed', text: '已交卷1', pressed: 'false' }
+      { key: 'passed', text: '已通过 / 已交卷1', pressed: 'false' }
     ]) &&
       layeredWide.mainIndicator === 'main 主控在线' &&
       layeredWide.externalBtn === '! 外部提醒 1' &&
@@ -1899,6 +1899,9 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   await navigate(`${URL}?scenario=layered&theme=${theme}`)
   const scale280 = await setViewport(280, 760)
   await page.waitForSelector('.progress-summary-bar')
+  if (await page.evaluate(() => document.querySelector('.delivery-queue-body')?.hidden)) {
+    await page.click('[data-action="toggle-queue-collapse"]', { label: 'expand the sidebar task queue' })
+  }
   await page.waitForSelector('.progress-row-active')
   await assertSummaryBarContrast(`sidebar-layered-280-${theme}`)
   await assertCleanLayout(`sidebar-layered-280-${theme}`)
