@@ -17,9 +17,18 @@ async function checkGapFixtures() {
   try {
     const audit = join(root, '.audit')
     await mkdir(audit)
-    const head = '90a43bc1'.repeat(5)
+    const defaultHead = '90a43bc1'.repeat(5)
     const stale = { name: 'drive', stale_head: '11335577'.repeat(5), exit_code: 0 }
+    const partial = (head) => ({
+      product_head: head.repeat(5), missing_checks: ['lint'],
+      checks: [
+        { name:'doctor', status:'PASS', exit_code:0, duration_ms:42 },
+        { name:'drive', status:'RUNNING', exit_code:null, started_at:new Date().toISOString() }
+      ]
+    })
     const cases = [
+      ['check-lifecycle', partial('612da303'), []],
+      ['check-lifecycle-reverify', partial('ca46e219'), []],
       ['check-missing', { missing_checks: ['drive'] }, ["MISSING_CHECKS=['drive']"]],
       ['check-stale', { stale_checks: [stale] }, [
         `STALE_CHECKS=[{'name': 'drive', 'stale_head': '${stale.stale_head}', 'exit_code': 0}]`,
@@ -31,6 +40,7 @@ async function checkGapFixtures() {
     ]
     const fixtures = {}
     for (const [name, fields, delivery_gaps] of cases) {
+      const head = fields.product_head ?? defaultHead
       await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
         generator: 'orca-kit verify', product_head: head, verified_at: new Date().toISOString(), status: 'FAIL',
         checks: [{ name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }], ...fields
@@ -276,6 +286,7 @@ const snapshot = {
 const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
+const checkEvidence = ${JSON.stringify(checkGaps)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
 const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
   {cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}))}
@@ -303,16 +314,13 @@ switch (scenario) {
   case 'single-lifecycle': {
     noAlert()
     const nowTs = Date.now() - 15 * 60_000
+    const { timeline: initialTimeline, ...initialVerification } = structuredClone(checkEvidence['check-lifecycle'])
     const lcSlice = {
       ...failed, ...ordinary, key:'slice-lc', label:'revert-44-history', head:'612da303', pr:null, tier:'L3', stage:2,
-      runScope:'current', verify:'pending', crossReview:'unknown', verifyHead:null, receiptHead:null,
-      verifyChecks:[
-        { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'612da303' },
-        { name:'drive', status:'RUNNING', exitCode:null, durationMs:null, head:'612da303', startedAt:nowTs - 2 * 60_000 }
-      ],
-      deliveryGaps:['缺失检查 · lint'],
+      ...initialVerification, runScope:'current', crossReview:'unknown', receiptHead:null,
       diffScope:{ added:48, files:4 }
     }
+    lcSlice.verifyChecks.find((check) => check.status === 'RUNNING').startedAt = nowTs - 2 * 60_000
     snapshot.at = nowTs
     snapshot.goal = '交付单任务生命周期与模型路由体验'
     snapshot.slices = [{ ...mainSlice }, lcSlice]
@@ -340,6 +348,7 @@ switch (scenario) {
     ]
     snapshot.threads = [{ id:'th-lc', subject:'恢复到手动翻批前的版本', posts:['p-lc-1'] }]
     snapshot.timeline = [
+      ...initialTimeline,
       { slice:'slice-lc', at:nowTs - 8 * 60_000, kind:'commit', head:'612da303', round:null },
       { slice:'slice-lc', at:nowTs - 4 * 60_000, kind:'verify-pass', head:'612da303', round:null }
     ]
@@ -402,9 +411,9 @@ switch (scenario) {
         snapshot.timeline.push({ slice:lcSlice.key, at, kind:'commit', head:updated, round:null })
       },
       reverify: (at) => {
-        Object.assign(lcSlice, { verify:'pending', verifyHead:null, crossReview:'unknown', deliveryGaps:['缺失检查 · lint'],
-          verifyChecks:[checksFor(updated)[0], { name:'drive', status:'RUNNING', exitCode:null, durationMs:null,
-            head:updated, startedAt:at }] })
+        const { verify, verifyHead, verifyChecks, verifySummary, deliveryGaps } = structuredClone(checkEvidence['check-lifecycle-reverify'])
+        verifyChecks.find((check) => check.status === 'RUNNING').startedAt = at
+        Object.assign(lcSlice, { verify, verifyHead, verifyChecks, verifySummary, deliveryGaps })
       },
       'review-2': (at) => startReview(2, at),
       ci: (at) => {
@@ -479,6 +488,10 @@ switch (scenario) {
         key:'m-end-rev', slice:'slice-end', label:'time-display', role:'reviewer', engine:'pi', model:'baizhi-responses/gpt-6.3-astra',
         modelEvidence:{ runtime:{ engine:'pi', model:'baizhi-responses/gpt-6.3-astra', effort:'high', reported:true } },
         state:'done', since:nowTs - 35 * 60_000, retired:true, jump:null
+      },
+      {
+        key:'m-end-watch', slice:'slice-end', label:'time-display', role:'watch-pr', engine:'codex', model:'gpt-6.2-sol',
+        state:'done', since:nowTs - 33 * 60_000, retired:true, jump:null
       }
     ]
     snapshot.tasks = [structuredClone(endTask)]
@@ -663,7 +676,7 @@ switch (scenario) {
   case 'check-missing':
   case 'check-stale':
   case 'check-pr-gap': {
-    const { timeline, ...verification } = ${JSON.stringify(checkGaps)}[scenario]
+    const { timeline, ...verification } = checkEvidence[scenario]
     snapshot.slices = [{ ...passed, ...ordinary, stage:2, ...verification }]
     snapshot.timeline = timeline
     noAlert()

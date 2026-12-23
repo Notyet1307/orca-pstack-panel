@@ -172,10 +172,14 @@ export type VerificationCheckView = {
 export function verificationCheckViews(slice: Slice): VerificationCheckView[] {
   const gaps = slice.deliveryGaps.flatMap((gap) => {
     const match = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
-    return match ? [{ name: match[2].trim(), stale: match[1] === '过期检查' }] : []
+    if (!match) return []
+    const stale = match[1] === '过期检查'
+    return match[2].split('、').map((name) => name.trim()).filter(Boolean).map((name) => ({ name, stale }))
   })
   const checks: NonNullable<VerificationCheckView['check']>[] = slice.verifyChecks.length
     ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
+  const receiptPending = slice.verify === 'pending' && slice.verifyHead &&
+    (!isRunningVerification(slice) || slice.deliveryGaps.includes('本机验审适用性待复核'))
   const rows = checks.map((check): VerificationCheckView => {
     const name = check.name?.trim() || '本地验证'
     const status = 'status' in check ? check.status
@@ -195,7 +199,7 @@ export function verificationCheckViews(slice: Slice): VerificationCheckView[] {
     }
     if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
       label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
-    if (slice.verify === 'pending' && slice.verifyHead && status !== 'RUNNING') {
+    if (receiptPending && status !== 'RUNNING') {
       return { ...row, applicability: 'pending', label: '回执适用性待核验', tone: 'warn' }
     }
     if (reused) return { ...row, applicability: 'reused', label: `已通过（复用 ${head}）`, tone: 'pass' }
@@ -724,6 +728,11 @@ export function resolveEffectiveTaskState(
   }
 
   return base
+}
+
+export function isSuccessfulWorkReport(post: BoardPost): boolean {
+  return post.kind === 'inbox' && post.type.toLowerCase() === 'worker_done' &&
+    post.outcome?.trim().toLowerCase() === 'succeeded'
 }
 
 export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'kind' | 'type'>): { label: string; tone: SemanticTone } | null {

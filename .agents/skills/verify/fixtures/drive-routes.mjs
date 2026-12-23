@@ -63,7 +63,7 @@ for (const theme of ['light', 'dark']) {
       hasStageRail: Boolean(document.querySelector('.stage-rail')),
       hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 缺结果'),
       noAggregatePass: !card?.querySelector('.focus-events')?.textContent.includes('验证通过') &&
-        !card?.querySelector('.stage-step[data-stage-id*=verification]')?.classList.contains('is-ok'),
+        card?.querySelector('.stage-step[data-stage-id*=verification]')?.classList.contains('is-current') === true,
       hasProvenance: text.includes('运行回报') && text.includes('启动配置有差异'),
       hasPreviewBtn: Boolean(document.querySelector('[data-action="focus-preview-review"]')),
       hasRoutesText: document.querySelector('#routes')?.textContent?.includes('模型路由') ?? false,
@@ -160,11 +160,13 @@ for (const [mode, expected] of [
     return {
       mode,
       hasHistoricalRole: text.includes('当时分工'),
+      hasMergedRoles: mode !== 'merged' || (
+        text.includes('baizhi-responses/gpt-6.3-astra') && text.includes('PR 监听')),
       noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|打开工作区/.test(b.textContent ?? '')),
       noFalseMerged: mode === 'merged' || !text.includes('已合并')
     }
   }, mode)
-  ensure(check.hasHistoricalRole && check.noLiveJump && check.noFalseMerged, `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
+  ensure(check.hasHistoricalRole && check.hasMergedRoles && check.noLiveJump && check.noFalseMerged, `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
   endedOutcomes.push(check)
   if (mode === 'merged') await capture('after-single-ended-340x1380-light', 340, 1380, sEnded)
 }
@@ -179,7 +181,8 @@ const incomplete = await page.evaluate(() => {
   }
 })
 ensure(incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '--:--' &&
-  !incomplete.text.includes('Kickoff Bar') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
+  !incomplete.text.includes('Kickoff Bar') && !incomplete.text.includes('已交卷') &&
+  incomplete.text.includes('未见交付完成记录') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
 log.journeys.push({ name: 'incomplete-history', ...incomplete })
 log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
 

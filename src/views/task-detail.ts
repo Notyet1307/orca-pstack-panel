@@ -12,7 +12,9 @@ import {
   formatSlicePr,
   formatSliceStageSummary,
   hasBlockingDeliveryGap,
+  isLiveOpenStartedReview,
   isRunningVerification,
+  isSuccessfulWorkReport,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   nextStepSuggestion,
@@ -292,7 +294,7 @@ function isFailedReview(judgment: ReturnType<typeof resolveSliceReviewJudgment>)
 function repairAcknowledgment(snapshot: Snapshot, entry: DeliveryTarget, judgment: ReturnType<typeof resolveSliceReviewJudgment>) {
   const { task, slice } = entry
   if (entry.ended || !task?.detail?.attemptMember || taskOutcome(task) !== 'active' ||
-      !slice?.head || judgment.kind !== 'settled-fail' || judgment.at === null) return null
+      !slice?.head || slice.lastRound?.head !== slice.head || judgment.kind !== 'settled-fail' || judgment.at === null) return null
   const { attemptMember, recentPosts } = task.detail
   const rejectedAt = judgment.at
   const currentDispatch = currentTaskDispatch(snapshot, task)
@@ -300,7 +302,7 @@ function repairAcknowledgment(snapshot: Snapshot, entry: DeliveryTarget, judgmen
     (recentPosts.includes(post.id) || (currentDispatch !== null && post.dispatchId === currentDispatch)) &&
     post.member === attemptMember && post.at > rejectedAt &&
     (!post.sliceKey || post.sliceKey === slice.key) && (!post.head || post.head === slice.head) &&
-    /^(?:message|status|handoff)$/i.test(post.type) &&
+    /^(?:message|status|handoff|reply)$/i.test(post.type) &&
     /^(?:我)?(?:已接手(?:本轮)?返工|已开始(?:本轮)?修复)(?:[。！：，\s]|$)/.test(post.body.trim())) ?? null
 }
 
@@ -643,7 +645,11 @@ function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
     if (slice.ci?.status === 'ready') return '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'
     return '已通过 · 本地验证与跨家族终审均通过，尚无合并记录'
   }
-  if (progress?.hasReportedEvidence || task?.detail?.report) {
+  const reported = task ? taskOutcome({ state: task.state, completedAt: null }) === 'passed' ||
+    (taskOutcome(task) !== 'failed' && progress?.chain.some(({ post }) => post?.taskId === task.id &&
+      isSuccessfulWorkReport(post)))
+    : progress?.hasReportedEvidence
+  if (reported) {
     return ended
       ? '任务回报 · 执行者已交卷，运行已结束且未见合并记录'
       : '任务回报 · 执行者已交卷，尚无双验或合并记录'
@@ -666,19 +672,41 @@ function resolveParticipants(snapshot: Snapshot, entry: DeliveryTarget) {
   }
   const implementer = pick('implementer', assigned) ??
     (task?.detail?.attemptMember === undefined ? pick('implementer', team) : undefined)
-  const judgment = slice && resolveSliceReviewJudgment(slice)
-  const reviewPost = slice && judgment && judgment.kind !== 'stale' && judgment.kind !== 'not-started'
-    ? snapshot.board.find((post) => post.id === slice.reviewMessageId &&
-        (!post.sliceKey || post.sliceKey === slice.key) && (!post.head || post.head === slice.head))
-      ?? snapshot.board.find((post) => post.kind === 'review' && post.sliceKey === slice.key &&
-        post.head === slice.head && judgment.round !== null && post.round === judgment.round && post.member)
-    : undefined
   const reviewTeam = team.filter((person) => person.role === 'reviewer')
   const reviewer = task?.detail?.canPreviewReview ? undefined
-    : pick('reviewer', assigned) ?? reviewTeam.find((person) => person.key === reviewPost?.member)
+    : pick('reviewer', assigned) ?? (slice ? reviewParticipant(snapshot, slice, reviewTeam, task) : undefined)
       ?? (task?.detail ? undefined : pick('reviewer', reviewTeam))
-  const watchPr = pick('watch-pr', assigned) ?? pick('watch-pr', !task?.detail ? team : slice?.ci ? team.filter((person) => !person.retired) : [])
+  const watchTeam = !task?.detail || entry.ended ? team : slice?.ci ? team.filter((person) => !person.retired) : []
+  const watchPr = pick('watch-pr', assigned) ?? pick('watch-pr', watchTeam)
   return { implementer, reviewer, watchPr, coordinator: pick('main', assigned), member: pick('member', assigned) }
+}
+
+function reviewParticipant(snapshot: Snapshot, slice: Slice, reviewers: readonly RosterMember[], task: SwarmTask | null) {
+  const judgment = resolveSliceReviewJudgment(slice)
+  if (judgment.kind === 'stale' || judgment.kind === 'not-started' || !slice.head) return undefined
+  const sourceHead = judgment.kind === 'pass' ? slice.reviewReusedFrom : null
+  const matchesHead = (post: BoardPost) => post.head === slice.head || (sourceHead !== null && post.head === sourceHead)
+  const message = snapshot.board.find((post) => post.id === slice.reviewMessageId && post.kind === 'inbox' &&
+    (!post.sliceKey || post.sliceKey === slice.key) && (!post.head || matchesHead(post)))
+  const author = reviewers.find((person) => person.key === message?.member)
+  if (author) return author
+
+  const reviewPosts = snapshot.board.filter((post) => post.kind === 'review' && post.sliceKey === slice.key && post.member !== null)
+  const roundMembers = new Set(reviewPosts.filter((post) => matchesHead(post) &&
+    (judgment.kind !== 'in-progress' || isLiveOpenStartedReview(snapshot, slice, post)) &&
+    (judgment.round !== null ? post.round === judgment.round : judgment.at !== null && post.at === judgment.at))
+    .map((post) => post.member))
+  if (roundMembers.size > 0) {
+    return roundMembers.size === 1 ? reviewers.find((person) => roundMembers.has(person.key)) : undefined
+  }
+
+  const earlierReviewers = new Set(reviewPosts.map((post) => post.member))
+  const startedAt = judgment.kind === 'in-progress' && slice.lastRound?.head === slice.head ? judgment.at : null
+  const candidates = reviewers.filter((person) => !earlierReviewers.has(person.key) &&
+    (task?.at == null || person.since === null || person.since >= task.at) &&
+    (judgment.kind !== 'in-progress' || (!person.retired && (person.state === 'working' || person.state === 'waiting') &&
+      startedAt !== null && person.since !== null && person.since >= startedAt)))
+  return candidates.length === 1 ? candidates[0] : undefined
 }
 
 function reportMatchesPost(report: string | null | undefined, post: BoardPost | null): boolean {

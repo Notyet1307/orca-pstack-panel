@@ -25,6 +25,7 @@ import {
   iconSvg,
   isReadOnlyMainSlice,
   isRunningVerification,
+  isSuccessfulWorkReport,
   circuitBadgeText,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
@@ -747,9 +748,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
     const allMembersRetired = members.length > 0 && members.every((m) => m.retired)
     const hasWorkerDonePost = snapshot.board.some((p) =>
-      p.kind === 'inbox' &&
-      p.type.toLowerCase() === 'worker_done' &&
-      inboxBelongsToSlice(snapshot, slice, p, tasks, nonMainKeys)
+      isSuccessfulWorkReport(p) && inboxBelongsToSlice(snapshot, slice, p, tasks, nonMainKeys)
     )
     const hasReportedEvidence = hasReportedTask || hasWorkerDonePost
     const chain = buildCausalChain(snapshot, slice, roster)
@@ -774,7 +773,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       tier = 'active'
     } else if (verifiedPass) {
       tier = 'passed'
-    } else if (allTasksReported) {
+    } else if (hasReportedEvidence && allTasksReported) {
       tier = 'passed'
     } else if (allMembersRetired && !hasActiveTask) {
       tier = 'archived'
@@ -784,7 +783,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       tier = 'archived'
     }
 
-    const reportedOnly = tier === 'passed' && !verifiedPass
+    const reportedOnly = tier === 'passed' && hasReportedEvidence && !verifiedPass
     const itemTone: SemanticTone = tier === 'pending' ?
       blocked || intervention?.tone === 'danger' || (candidate?.priority ?? Infinity) <= 3 ? 'danger' : 'warn'
       : tier === 'active' ? paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot)) : verifiedPass ? 'pass' : 'neutral'

@@ -6342,7 +6342,7 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   const head = '1234abcd'
   const at = redlineTime + 8_000
   const slice = mkSlice({
-    head, stage: 2, verify: 'pending', verifyHead: null,
+    head, stage: 2, verify: 'pending', verifyHead: head,
     deliveryGaps: ['缺失检查 · lint'],
     verifyChecks: [
       { name: 'Doctor', head, status: 'PASS', exitCode: 0, durationMs: 42 },
@@ -6363,13 +6363,23 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   assert.equal(detail.recent.items[0]?.detail, head)
   assert.equal(detail.review?.kind, 'not-started')
 
-  const pendingReceipt = redlineSnapshot({ slices: [{ ...slice, verifyHead: head }] })
+  const pendingReceipt = redlineSnapshot({ slices: [{
+    ...slice, verifyChecks: [slice.verifyChecks[0]!]
+  }] })
   const pending = buildDeliveryEntries(pendingReceipt, buildProgressLedger(pendingReceipt), 'all').all[0]!
   assert.equal(buildDeliveryDetail(pendingReceipt, pending).verification[0]?.applicability, 'pending')
 
   const behindSnapshot = redlineSnapshot({ slices: [{ ...slice, baselineStatus: 'base_behind', verify: 'stale' }] })
   const behind = buildDeliveryEntries(behindSnapshot, buildProgressLedger(behindSnapshot), 'all').all[0]!
   assert.equal(buildDeliveryDetail(behindSnapshot, behind).verification[0]?.applicability, 'base-behind')
+
+  const gapSnapshot = redlineSnapshot({ slices: [{
+    ...slice, verify: 'fail', verifyChecks: [slice.verifyChecks[0]!], deliveryGaps: ['过期检查 · Doctor、Drive', '缺失检查 · lint、unit']
+  }] })
+  const gaps = buildDeliveryEntries(gapSnapshot, buildProgressLedger(gapSnapshot), 'all').all[0]!
+  assert.deepEqual(buildDeliveryDetail(gapSnapshot, gaps).verification.map(({ name, applicability }) => [name, applicability]), [
+    ['Doctor', 'stale'], ['Drive', 'stale'], ['lint', 'missing'], ['unit', 'missing']
+  ])
 })
 
 test('Delivery repair requires an acknowledgment from the bound attempt after the rejected round', () => {
@@ -6385,7 +6395,7 @@ test('Delivery repair requires an acknowledgment from the bound attempt after th
   const other = redlinePost('other-repair', 'message', '已接手本轮返工。', 7, { taskId: 'other', sliceKey: slice.key })
   const retired = redlinePost('old-decision', 'question', '是否放弃并归档？', 8, { dispatchId: 'old', member: 'old', sliceKey: slice.key })
   const before = redlinePost('before-reject', 'message', '已接手本轮返工。', 3, { sliceKey: slice.key })
-  const current = redlinePost('current-repair', 'message', '已接手本轮返工。', 9, { sliceKey: slice.key })
+  const current = redlinePost('current-repair', 'reply', '已接手本轮返工。', 9, { sliceKey: slice.key })
   const board = [redlineDispatch, old, other, retired, before]
   const snapshot = redlineSnapshot({ slices: [slice], tasks: [{ ...task, detail: { ...task.detail!, recentPosts: ['dispatch', before.id] } }], board })
   const onlyEntry = (snap: Snapshot) => buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all[0]!
@@ -6449,4 +6459,63 @@ test('An open question on an unbound attempt does not acquire the sender’s for
   assert.equal(waiting.guidance.isWaitingOnHuman, true)
   assert.equal(buildDeliveryDetail(snapshot, waiting).verification.length, 0)
   assert.ok(entries.some((entry) => entry.slice?.key === redlineSlice.key && entry.lane !== 'pending'))
+})
+
+test('A current reviewer is traceable through verified reuse and a round with no ordinal', () => {
+  const head = 'abcd1234'
+  const sourceHead = 'edba1234'
+  const at = redlineTime + 5_000
+  const task = redlineTask('task', 'running', { detail: {
+    sliceKey: 's-1', attemptMember: 'worker', goal: '核对', report: null, gateQuestion: null,
+    recentPosts: [], canPreviewReview: false
+  } })
+  const current = mkSlice({
+    head, stage: 3, verify: 'pass', crossReview: 'pass', reviewReusedFrom: sourceHead, receiptHead: sourceHead,
+    lastRound: { round: 1, head, status: 'VERIFIED', verdict: 'PASS', reasonCode: null, at }
+  })
+  const reviewer = { ...redlineMember(current, 'reviewer', 'done', 'reviewer'), retired: true }
+  const reviewPost = redlinePost('review-proof', 'VERIFIED', '', 5, {
+    kind: 'review', taskId: null, sliceKey: current.key, head: sourceHead, round: 1,
+    outcome: 'PASS', member: reviewer.key, at: at - 1_000
+  })
+  const snapshot = redlineSnapshot({ slices: [current], roster: [reviewer], tasks: [task], board: [reviewPost] })
+  const entryFor = (snap: Snapshot) => buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all[0]!
+  assert.equal(entryFor(snapshot).participants.reviewer?.key, reviewer.key)
+
+  const active: Slice = { ...current, crossReview: 'pending', reviewReusedFrom: null, receiptHead: null,
+    lastRound: { round: null, head, status: 'STARTED', verdict: 'PENDING', reasonCode: null, at } }
+  const live = { ...redlineMember(active, 'new-reviewer', 'working', 'reviewer'), since: at, jump: 'terminal' as const }
+  const old = { ...reviewer, since: at, retired: false, state: 'working' as const }
+  const started = { ...reviewPost, id: 'review-start', type: 'STARTED', outcome: 'PENDING', head, round: null, at, member: live.key }
+  const partial: Snapshot = { ...snapshot, metrics: 'partial', slices: [active], roster: [old, live],
+    board: [reviewPost, started] }
+  const entry = entryFor(partial)
+  assert.equal(entry.participants.reviewer?.key, live.key)
+  assert.equal(entry.jumpMember?.key, live.key)
+  assert.equal(buildDeliveryDetail(partial, entry).review?.round, null)
+  assert.equal(entryFor({ ...partial, board: [reviewPost] }).jumpMember?.key, live.key)
+  assert.equal(entryFor({ ...partial, roster: [old], board: [reviewPost] }).participants.reviewer, undefined)
+  assert.equal(entryFor({ ...partial, slices: [{ ...active, stage: 2, crossReview: 'stale' }] }).participants.reviewer, undefined)
+})
+
+test('A failed worker report keeps its original record and the archive stays incomplete with or without a worktree', () => {
+  for (const sliceKey of ['s-1', null]) {
+    const slice = mkSlice({ stage: null, runScope: 'current' })
+    const task = redlineTask('task', 'failed', { completedAt: redlineTime + 4_000, detail: {
+      sliceKey, attemptMember: 'worker', goal: '', report: '交付未完成。', gateQuestion: null,
+      recentPosts: ['report'], canPreviewReview: false
+    } })
+    const report = redlinePost('report', 'worker_done', '交付未完成。', 3, { sliceKey, outcome: 'failed' })
+    const snapshot = redlineSnapshot({
+      slices: sliceKey ? [slice] : [], tasks: [task], board: [report], selectedRun: 'archived',
+      runs: [{ id: 'archived', label: '已结束', retired: true, at: redlineTime }],
+      roster: [{ ...redlineMember(slice, 'worker', 'done'), retired: true }]
+    })
+    const entry = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all[0]!
+    const detail = buildDeliveryDetail(snapshot, entry)
+    assert.equal(entry.progress?.hasReportedEvidence, sliceKey ? false : undefined)
+    assert.match(detail.conclusion ?? '', /已归档，未见交付完成记录/)
+    assert.doesNotMatch(detail.guidance.action, /已交卷/)
+    assert.ok(detail.recent.items.some(({ post }) => post?.id === report.id))
+  }
 })
