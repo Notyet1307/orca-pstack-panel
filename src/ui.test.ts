@@ -5025,7 +5025,7 @@ test('verification gaps stay visible while the completed check remains PASS', ()
 }))
 
 test('active review and pending verification keep their tree stage states', () => withStubDocument(() => {
-  for (const [verify, phase, label] of [['pass', 'review', 'R2 · 终审中'], ['pending', 'verification', '待核验']] as const) {
+  for (const [verify, phase, label] of [['pass', 'review', 'R2 复审 进行中'], ['pending', 'verification', '待核验']] as const) {
     const slice: Slice = {
       ...redlineSlice, stage: 3, verify, crossReview: 'pending', deliveryGaps: ['缺失检查 · unit'],
       lastRound: { round: 2, head: redlineSlice.head, status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: redlineTime }
@@ -6479,8 +6479,10 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   assert.deepEqual(detail.verification.map(({ name, tone, applicability }) => [name, tone, applicability]), [
     ['Doctor', 'pass', 'current'], ['Drive', 'running', 'current'], ['lint', 'warn', 'missing']
   ])
-  assert.equal(detail.recent.items[0]?.label, '历史验证记录')
-  assert.equal(detail.recent.items[0]?.detail, head)
+  const history = entry.progress!.chain.find((event) => event.kind === 'verify')!
+  assert.equal(history.title, '历史验证记录')
+  assert.equal(history.head, head)
+  assert.ok(!detail.recent.items.some((event) => event.id === history.id))
   assert.equal(detail.review?.kind, 'not-started')
 
   const pendingReceipt = redlineSnapshot({ slices: [{
@@ -6500,6 +6502,24 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   assert.deepEqual(buildDeliveryDetail(gapSnapshot, gaps).verification.map(({ name, applicability }) => [name, applicability]), [
     ['Doctor', 'stale'], ['Drive', 'stale'], ['lint', 'missing'], ['unit', 'missing']
   ])
+})
+
+test('Review summary explains the next action once; recent progress dates the launch', () => {
+  const at = redlineTime + 12_000
+  const head = 'bbbbbbbb'
+  const slice = mkSlice({ stage: 3, head, verify: 'pass', crossReview: 'pending',
+    lastRound: { head, round: 2, at, status: 'STARTED', verdict: 'PENDING', reasonCode: null } })
+  const reviewer = { ...redlineMember(slice, 'reviewer', 'working', 'reviewer'), since: at }
+  const started = redlinePost('r2', 'STARTED', '', 12, { kind: 'review', head, round: 2, at,
+    from: '@reviewer', outcome: 'PENDING', sliceKey: slice.key, taskId: null, member: reviewer.key })
+  const view = renderDeliveryEvidence(redlineSnapshot({ slices: [slice], roster: [reviewer], board: [started],
+    timeline: [{ slice: slice.key, head, at, round: 2, kind: 'review-start' }] }))
+  assert.match(view.hero, /codex.*R2.*报告.*核验.*暂不需要你答复/)
+  assert.doesNotMatch(view.hero, /独立终审进行中|等待终审报告/)
+  assert.equal(view.hero.match(/报告/g)?.length, 1)
+  assert.match(view.tree, /R2 复审.*复核中/)
+  assert.match(view.recent, new RegExp(`${formatClock(at)}.*发起 R2 复审`))
+  assert.doesNotMatch(view.recent, /终审中|已发起独立跨家族终审轮次/)
 })
 
 test('Delivery repair requires an acknowledgment from the bound attempt after the rejected round', () => {
@@ -6532,6 +6552,21 @@ test('Delivery repair requires an acknowledgment from the bound attempt after th
   const acknowledged = onlyEntry(ackSnapshot)
   assert.equal(deliveryStage(ackSnapshot, acknowledged).label, '返工中')
   assert.equal(buildDeliveryDetail(ackSnapshot, acknowledged).repair?.acknowledgment?.id, current.id)
+  withStubDocument(() => {
+    const opened: string[] = []
+    const ctx = makeStubCtx({ ...ackSnapshot, board: [redlineDispatch, current] }, {
+      openPostDetail: async (post) => { opened.push(post.id) }
+    })
+    renderProgress(ctx)
+    const nodes = redlineNodes(ctx.contentEl)
+    const hero = nodes.find((node) => redlineHasClass(node, 'focus-hero'))!
+    assert.equal(hero.textContent.match(/接手/g)?.length, 1)
+    assert.match(hero.textContent, new RegExp(`${formatClock(current.at)}.*codex 已接手返工`))
+    assert.match(hero.textContent, /重新验证.*复审/)
+    assert.equal(nodes.find((node) => redlineHasClass(node, 'focus-events'))?.textContent.includes('接手') ?? false, false)
+    redlineNodes(hero).find((node) => node.dataset.postId === current.id)!.click()
+    assert.deepEqual(opened, [current.id])
+  })
 
   const nextHead = '2345abcd'
   const nextSlice: Slice = { ...slice, stage: 2, head: nextHead, verify: 'stale', crossReview: 'stale',
@@ -6638,7 +6673,8 @@ test('A failed worker report keeps its original record and the archive stays inc
     assert.equal(entry.progress?.hasReportedEvidence, sliceKey ? false : undefined)
     assert.match(detail.conclusion ?? '', /已归档，未见交付完成记录/)
     assert.doesNotMatch(detail.guidance.action, /已交卷/)
-    assert.ok(detail.recent.items.some(({ post }) => post?.id === report.id))
+    assert.equal(detail.heroReportPost?.id, report.id)
+    assert.ok(!detail.recent.items.some(({ post }) => post?.id === report.id))
   }
 })
 

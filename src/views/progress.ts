@@ -84,6 +84,7 @@ export type CausalChainItem = {
   post: BoardPost | null
   commitCount: number
   round?: number | null
+  reviewStarted?: boolean
 }
 
 export type ProgressItem = {
@@ -305,6 +306,7 @@ export function buildCausalChain(
         tone: desc.tone,
         title: tag,
         meta: post.head,
+        reviewStarted: desc.code === 'STARTED',
         detail: clipPathLine(desc.detail, 110),
         blockingExcerpt,
         head: post.head,
@@ -406,6 +408,7 @@ export function buildCausalChain(
         at: ev.at,
         tone: isFail ? 'danger' : isCurrentPass ? 'pass' : ev.kind === 'review-start' ? 'active' : 'neutral',
         title: ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
+        reviewStarted: ev.kind === 'review-start',
         meta: ev.head,
         detail: null,
         blockingExcerpt: isFail ? boundBlockingExcerpt(slice, ev.round, ev.head, isLatestFail) : null,
@@ -456,6 +459,7 @@ export function buildCausalChain(
       tone: roundTone,
       title: slice.lastRound.round !== null ? `终审 R${slice.lastRound.round} · ${desc.label}` : desc.label,
       meta: slice.lastRound.head,
+      reviewStarted: desc.code === 'STARTED',
       detail: clipPathLine(desc.detail, 110),
       blockingExcerpt: isFail ? boundBlockingExcerpt(slice, slice.lastRound.round, slice.lastRound.head, true) : null,
       head: slice.lastRound.head,

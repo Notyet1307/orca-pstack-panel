@@ -3050,7 +3050,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
       : '当前 HEAD 晚于终审回执，请重新验证并再次发起独立终审。'
   }
   if (judgment.kind === 'in-progress') {
-    return '独立终审进行中，待终审报告落盘后运行终审核验。'
+    return '收到报告后核验本轮终审结论。'
   }
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'

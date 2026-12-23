@@ -141,7 +141,7 @@ for (const theme of ['light', 'dark']) {
       ['rework', '返工中', 'exception', ['已接手返工'], ['接手未确认', '工作树执行者 · 工作树执行者', '历史验证记录']],
       ['submitted', 'ca46e219', 'normal', ['上次提交', 'R1 曾退回', '快速切换批次', 'doctor 旧 HEAD 612da303', '待重验'], ['doctor 已通过', '已接手返工，提交后']],
       ['reverify', 'drive 运行中', 'normal', ['上次提交', 'doctor 已通过', 'lint 缺结果'], ['同树复用']],
-      ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', 'R2 · 终审中', 'doctor 已通过'], ['已验审:']],
+      ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', 'R2 复审 进行中', 'doctor 已通过'], ['已验审:']],
       ['ci', '等待 CI', 'normal', ['PR #74', '已验审:ca46e219', '解决 1 项'], ['待确认事项']],
       ['gate', '是否放行并合并 PR #74？', 'human', ['主要取舍', '未查证', '原会话'], ['PR 已合并']],
       ['merged', 'PR 已合并', 'normal', ['当时分工', '上次提交'], ['待确认事项']]
@@ -156,6 +156,8 @@ for (const theme of ['light', 'dark']) {
           taskId: card?.dataset.taskId, attention: card?.dataset.attention,
           summaryAttention: document.querySelector('.progress-summary-bar')?.dataset.attention,
           glyph,
+          hero: card?.querySelector('.focus-hero')?.innerText ?? '',
+          recent: card?.querySelector('.focus-events')?.innerText ?? '',
           text: card?.textContent ?? ''
         }
       })
@@ -164,6 +166,18 @@ for (const theme of ['light', 'dark']) {
         noFalseBang &&
         includes.every((text) => state.text.includes(text)) && excludes.every((text) => !state.text.includes(text)),
         `continuous delivery ${scene}: ${JSON.stringify(state)}`)
+      if (scene === 'rework') {
+        ensure(state.hero.match(/接手/g)?.length === 1 && /\d\d:\d\d · codex 已接手返工/.test(state.hero) &&
+          !state.recent.includes('接手'), `rework citation: ${state.hero} / ${state.recent}`)
+        await page.click('[data-action="focus-open-rework-post"]')
+        await has('dialog.post-detail-dialog[open]', '已接手本轮返工。先确认批次标题的清空时机。')
+        await page.click('dialog.post-detail-dialog[open] button')
+      }
+      if (scene === 'review-2') {
+        ensure(state.hero.includes('antigravity') && state.hero.match(/报告/g)?.length === 1 &&
+          state.hero.includes('暂不需要你答复') && state.recent.includes('发起 R2 复审'),
+          `review summary: ${state.hero} / ${state.recent}`)
+      }
       log.journeys.push({ name: `delivery-${scene}`, ...state })
     }
   }

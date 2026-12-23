@@ -506,7 +506,7 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
       return {
         owner: acknowledgment ? '工作树执行者' : '主控 / 工作树执行者',
         action: acknowledgment
-          ? '已接手返工，提交修复后重新验证并发起复审。'
+          ? '提交修复后重新验证并发起复审。'
           : `接手未确认。${nextStepSuggestion(slice, snapshot)}`,
         isWaitingOnHuman: false,
         decisionHeadline: slice.blockingFindings[0] ?? judgment.label,
@@ -729,6 +729,7 @@ type RecentProgressEvent = {
   kind?: string
   head?: string | null
   round?: number | null
+  reviewStarted?: boolean
   at: number | null
   label: string
   detail: string | null
@@ -739,9 +740,9 @@ type RecentProgressEvent = {
 function buildRecentProgressEvents(
   snapshot: Snapshot,
   entry: DeliveryEntry,
-  options: { suppressHeroReport?: boolean; suppressGenericVerifyHistory?: boolean } = {}
+  heroReport: BoardPost | null,
+  acknowledgment: BoardPost | null
 ) {
-  const { suppressHeroReport = false, suppressGenericVerifyHistory = false } = options
   const { task, progress, intervention } = entry
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const sourcePosts = (task?.detail?.recentPosts ?? []).flatMap((id) => {
@@ -755,13 +756,18 @@ function buildRecentProgressEvents(
     if (task && node.kind === 'task' && node.id !== `task:${task.id}`) return []
     if (task && task.at !== null && node.at !== null && node.at < task.at) return []
     if (task && node.post?.kind === 'inbox' && node.post.taskId !== null && node.post.taskId !== task.id) return []
+    if (node.kind === 'verify' && node.title === '历史验证记录' && !node.detail) return []
+    let label = node.title
     let detail = node.kind === 'task' && task?.detail ? null : node.blockingExcerpt ?? node.detail ?? node.meta
-    if (node.kind === 'review' && decisionHeadline && detail === decisionHeadline) {
+    if (node.reviewStarted) {
+      label = node.round == null ? '发起独立终审' : `发起 R${node.round} ${node.round > 1 ? '复审' : '终审'}`
+      detail = null
+    } else if (node.kind === 'review' && decisionHeadline && detail === decisionHeadline) {
       detail = node.detail && node.detail !== decisionHeadline ? node.detail : null
     }
     return [{
       id: node.id, kind: node.kind, head: node.head, round: node.round ?? null, at: node.at,
-      label: node.title, detail, tone: node.tone, post: node.post
+      label, detail, reviewStarted: node.reviewStarted, tone: node.tone, post: node.post
     }]
   }) ?? []
   for (const post of sourcePosts) {
@@ -775,32 +781,21 @@ function buildRecentProgressEvents(
   }
   events.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
 
-  const newerVerifyHeads = new Set<string>()
   const settledReviewKeys = new Set<string>()
   for (const ev of events) {
-    if (ev.kind === 'verify' && ev.head && ev.label !== '历史验证记录') {
-      newerVerifyHeads.add(ev.head)
-    }
-    if (ev.kind === 'review' && ev.round != null && !/终审派发|终审中/.test(ev.label)) {
+    if (ev.kind === 'review' && ev.round != null && !ev.reviewStarted) {
       settledReviewKeys.add(`${ev.round}:${ev.head ?? ''}`)
     }
   }
 
   const seen = new Set<string>()
   const report = task?.detail?.report
-  const repair = entry.slice && repairAcknowledgment(snapshot, entry, resolveSliceReviewJudgment(entry.slice))
   const items = events.filter((event) => {
     const { post, label, detail, kind, head, round } = event
-    if (repair && post?.id === repair.id) return false
-    if (kind === 'verify' && label === '历史验证记录' && (
-      (head && newerVerifyHeads.has(head)) ||
-      (suppressGenericVerifyHistory && (!detail || detail === head))
-    )) {
-      return false
-    }
-    if (kind === 'review' && round != null && /终审派发/.test(label) && settledReviewKeys.has(`${round}:${head ?? ''}`)) return false
+    if (acknowledgment && post?.id === acknowledgment.id) return false
+    if (event.reviewStarted && round != null && settledReviewKeys.has(`${round}:${head ?? ''}`)) return false
     if (decisionHeadline && kind !== 'review' && (detail === decisionHeadline || post?.body.trim() === decisionHeadline)) return false
-    if (suppressHeroReport && (reportMatchesPost(report, post) || (entry.ended && kind === 'task' && !detail))) return false
+    if (heroReport && (reportMatchesPost(report, post) || (kind === 'task' && !detail))) return false
     const key = reportMatchesPost(report, post) ? `report:${report}` : event.id
     if (seen.has(key)) return false
     seen.add(key)
@@ -858,7 +853,7 @@ export function analyzeDeliveryRelationships(
     return Boolean(attemptMember && !attemptMember.retired && attemptMember.state === 'working')
   }
 
-  // Derive credible execution interval from actual execution records (NEVER from task.at / created_at alone)
+  // Creation time alone doesn't establish that two tasks ran concurrently.
   const executionIntervalFor = (entry: DeliveryEntry): { start: number; end: number } | null => {
     const task = entry.task
     if (!task || !hasBoundAttribution(entry)) return null
@@ -923,13 +918,10 @@ export function analyzeDeliveryRelationships(
   for (const [parentId, candidates] of byParent) {
     const parentTask = taskById.get(parentId)
     if (!parentTask || candidates.length < 2) continue
-    // Exclude downstream tasks that depend (directly or transitively) on another candidate under the same parent
     const directCandidates = candidates.filter((candidate) =>
       candidate.task && !candidates.some((other) => other !== candidate && other.task && dependsOnTask(candidate.task!.id, other.task.id))
     )
     if (directCandidates.length < 2) continue
-    // Deduplicate by sliceKey (two attempts on the same slice are succession, never parallel)
-    // and ensure no direct/transitive serial dependency between siblings, plus provable concurrency
     const picked: DeliveryEntry[] = []
     for (const candidate of directCandidates) {
       if (assignedParallel.has(candidate.id) || !candidate.task) continue
@@ -1081,7 +1073,7 @@ export function buildExecutionTree(
             rosterByKey.get(post.member)?.slice === slice.key &&
             rosterByKey.get(post.member)?.role === 'reviewer'
           )
-          // Bound review dispatch owns its own review task (separate from the implementer's task) and reports worker_done before review verify settles REJECTED.
+          // Reviewers report on their own task before the rejection is recorded.
           if (matchesReviewDispatch) {
             if (priorReviewPost?.member && post.member && post.member !== priorReviewPost.member) return false
             if (roundStartAt !== null && post.at < roundStartAt) return false
@@ -1394,7 +1386,7 @@ export function buildExecutionTree(
     } else if (circuit) {
       reviewResult = circuitBadgeText(slice)
     } else if (review.kind === 'in-progress') {
-      reviewResult = currentRound !== null ? `R${currentRound} · 终审中` : '终审中'
+      reviewResult = currentRound === null ? '终审中' : currentRound > 1 ? '进行中' : `R${currentRound} · 终审中`
     } else if (isFailedReview(review)) {
       const count = slice.blockingFindings.length
       reviewResult = currentRound !== null
@@ -1439,7 +1431,7 @@ export function buildExecutionTree(
       })
     }
     if (!dirtyReviewRestart && detail.repair) {
-      if (detail.repair.reason) {
+      if (detail.repair.reason && detail.repair.reason !== guidance.decisionHeadline) {
         twigs.push({
           id: `rev:blocking:${detail.repair.reason.slice(0, 24)}`,
           mark: 'fail',
@@ -1448,16 +1440,7 @@ export function buildExecutionTree(
           tone: 'fail'
         })
       }
-      if (detail.repair.acknowledgment) {
-        const implName = entry.participants.implementer?.engine?.trim() || '执行者'
-        twigs.push({
-          id: `rev:rework:ack:${detail.repair.acknowledgment.id}`,
-          mark: 'run',
-          label: implName,
-          status: '返工中',
-          tone: 'running'
-        })
-      } else {
+      if (!detail.repair.acknowledgment) {
         twigs.push({
           id: 'rev:rework:unconfirmed',
           mark: 'dim',
@@ -1484,7 +1467,7 @@ export function buildExecutionTree(
       ? ['派工规格已变更，旧终审仅属历史；提交改动并重新本地验证后需重新发起独立终审。']
       : [
           detail.reviewReusedFrom ? `同树复用 · 来自 ${detail.reviewReusedFrom}` : null,
-          review.kind === 'in-progress' && slice.head ? `针对 ${slice.head} 进行独立跨家族终审。` : null,
+          review.kind === 'in-progress' && slice.head ? `送审提交 · ${slice.head}` : null,
           !circuit && slice.failures !== null && slice.failures > 0 && reviewFail
             ? `当前连续失败 ${slice.failures} / ${CIRCUIT_LIMIT} 轮。`
             : null,
@@ -1605,6 +1588,10 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
     ? slice.lastRound.attribution?.priorBlockingResolved ?? null : null
   const heroReportPost = entry.ended ? findHeroReportPost(snapshot, entry) : null
+  const repair = slice && review && isFailedReview(review) ? {
+    acknowledgment: repairAcknowledgment(snapshot, entry, review),
+    reason: slice.blockingFindings[0] ?? null
+  } : null
   return {
     attention: entry.attention,
     guidance,
@@ -1616,13 +1603,10 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
       roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
     })) : [],
     resolvedPriorBlocking,
-    repair: slice && review && isFailedReview(review) ? {
-      acknowledgment: repairAcknowledgment(snapshot, entry, review),
-      reason: slice.blockingFindings[0] ?? null
-    } : null,
+    repair,
     participants: entry.participants,
     heroReportPost,
-    recent: buildRecentProgressEvents(snapshot, entry),
+    recent: buildRecentProgressEvents(snapshot, entry, heroReportPost, repair?.acknowledgment ?? null),
     conclusion: buildDeliveryConclusion(entry)
   }
 }
@@ -1778,7 +1762,7 @@ function nextStageHint(snapshot: Snapshot, slice: Slice | null, entry: DeliveryE
   if (slice.stage === 2 && (isRunningVerification(slice) || slice.verify === 'stale' || slice.verify === 'pending')) {
     return '验证齐备后发起独立终审'
   }
-  if (review?.kind === 'in-progress') return '主控核对终审报告'
+  if (review?.kind === 'in-progress') return null
   if (slice.ci?.status === 'waiting' && isCiBoundToHead(slice, snapshot)) return 'CI 就绪后由主控核对放行条件'
   return null
 }
@@ -1879,7 +1863,7 @@ function buildNormalCallout(
         tone: 'run',
         headline: `${revName ? `${revName} 正在进行` : '正在进行'}独立终审${roundTag}`,
         body: guidance.action,
-        sub: '等待终审报告，暂不需要你答复。',
+        sub: '暂不需要你答复。',
         reportPost: null
       }
     }
@@ -1920,6 +1904,15 @@ function buildNormalCallout(
     sub: null,
     reportPost: null
   }
+}
+
+function sourceLink(ctx: SwarmViewContext, post: BoardPost, action: string, label = '查看原文 ›') {
+  const button = element('button', label, 'link-btn focus-source-link')
+  button.type = 'button'
+  button.dataset.action = action
+  button.dataset.postId = post.id
+  button.addEventListener('click', () => void ctx.openPostDetail(post))
+  return button
 }
 
 export function renderFocusDeliveryCard(
@@ -2030,7 +2023,7 @@ export function renderFocusDeliveryCard(
           : guidance.decisionKind === 'gate'
             ? '待确认事项'
             : repair?.acknowledgment
-              ? '返工中 · 原阻塞项'
+              ? '原阻塞项'
               : '阻塞项'
     const blockerSuffix = slice && slice.blockingFindings.length > 1 && guidance.decisionKind !== 'question'
       ? `（共 ${slice.blockingFindings.length} 项阻塞）`
@@ -2076,20 +2069,19 @@ export function renderFocusDeliveryCard(
     }
 
     if (repair?.acknowledgment) {
+      const post = repair.acknowledgment
+      const actor = participants.implementer?.key === post.member && participants.implementer.engine?.trim()
       const ackLine = element('p', undefined, 'focus-callout-inline muted')
       ackLine.append(
         treeIcon('clock', 12),
-        document.createTextNode(`${formatClock(repair.acknowledgment.at)} · 执行者已在本轮交接中确认接手`)
+        document.createTextNode(`${formatClock(post.at)} · ${actor || '执行者'} 已接手返工`),
+        sourceLink(ctx, post, 'focus-open-rework-post')
       )
       callout.append(ackLine)
     }
 
     if (intervention?.post) {
-      const srcBtn = element('button', '查看交接原文 ›', 'link-btn focus-source-link')
-      srcBtn.type = 'button'
-      srcBtn.dataset.action = 'focus-open-post-detail'
-      srcBtn.addEventListener('click', () => void ctx.openPostDetail(intervention.post))
-      callout.append(srcBtn)
+      callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
     }
 
     if (guidance.decisionKind === 'question' || guidance.decisionKind === 'gate') {
@@ -2121,12 +2113,7 @@ export function renderFocusDeliveryCard(
           element('span', formatClock(post.at), 'focus-report-time mono'),
           document.createTextNode(` · ${sourceName}`)
         )
-        const openBtn = element('button', '查看原文 ›', 'link-btn focus-source-link')
-        openBtn.type = 'button'
-        openBtn.dataset.action = 'focus-open-report-post'
-        openBtn.dataset.postId = post.id
-        openBtn.addEventListener('click', () => void ctx.openPostDetail(post))
-        inline.append(openBtn)
+        inline.append(sourceLink(ctx, post, 'focus-open-report-post'))
         callout.append(inline)
       }
       calloutSig = JSON.stringify([summary.tone, summary.headline, summary.body, summary.sub])
@@ -2323,10 +2310,7 @@ export function renderFocusDeliveryCard(
     support.append(assignmentSection)
   }
 
-  const visibleRecent = buildRecentProgressEvents(ctx.snapshot, entry, {
-    suppressHeroReport: Boolean(delivery.heroReportPost),
-    suppressGenericVerifyHistory: Boolean(treeNodes && treeNodes.length > 0)
-  }).items
+  const visibleRecent = delivery.recent.items
   if (visibleRecent.length > 0) {
     const eventsSection = element('div', undefined, 'focus-section focus-events')
     const eventsHead = element('div', undefined, 'focus-section-head')
