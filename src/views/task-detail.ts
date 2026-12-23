@@ -122,7 +122,8 @@ function bestTaskForProgressItem(
   roster: readonly RosterMember[]
 ): SwarmTask | null {
   const bound = snapshot.tasks.filter((task) => task.detail?.sliceKey === item.slice.key)
-  const candidates = bound.length ? bound : item.tasks
+  const legacy = item.tasks.filter((task) => !task.detail)
+  const candidates = bound.length ? bound : legacy
   if (!candidates.length) return null
   const rank = (task: SwarmTask) => {
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
@@ -355,7 +356,7 @@ export function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryEntry
         decisionKind: null
       }
     }
-    if (entry.ended && !isSliceCircuitOpen(slice) && slice.stage !== 5) {
+    if (entry.ended && !isSliceCircuitOpen(slice)) {
       const doneText = isSliceVerifiedPass(slice)
         ? '本轮验审均已通过，暂无进一步操作。'
         : entry.progress?.hasReportedEvidence
@@ -919,7 +920,11 @@ export function renderFocusDeliveryCard(
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
   const rawStagePalette: BadgePalette = slice
-    ? (slice.ci?.merged ? 'pass' : resolveSliceStagePalette(slice, ctx.snapshot))
+    ? (slice.ci?.merged
+      ? 'pass'
+      : entry.ended && !isSliceCircuitOpen(slice)
+        ? (isSliceVerifiedPass(slice) ? 'pass' : 'neutral')
+        : resolveSliceStagePalette(slice, ctx.snapshot))
     : entry.tone === 'danger'
       ? 'danger'
       : entry.tone === 'warn'
@@ -956,7 +961,11 @@ export function renderFocusDeliveryCard(
   const badgeLabel = detail?.gateQuestion
     ? '待决定'
     : slice
-      ? (slice.ci?.merged ? 'PR 已合并' : rawStageLabel === '实现 / 修复' ? '实现中' : rawStageLabel!)
+      ? (slice.ci?.merged
+        ? 'PR 已合并'
+        : entry.ended && !isSliceCircuitOpen(slice)
+          ? (isSliceVerifiedPass(slice) ? '已通过' : '已结束')
+          : rawStageLabel === '实现 / 修复' ? '实现中' : rawStageLabel!)
       : intervention?.label ?? (task ? resolveEffectiveTaskState(task, ctx.snapshot.tasks, normalizedRoster(ctx.snapshot), ctx.snapshot.slices).label : '已结束')
   titleRow.append(renderStatusBadge({ label: badgeLabel, palette: stagePalette, tone: stageTone }))
 
@@ -1036,7 +1045,7 @@ export function renderFocusDeliveryCard(
     hero.append(callout)
   }
 
-  const rawGoal = detail?.goal?.trim() || task?.summary?.trim() || progress?.summaryLine?.trim() || ''
+  const rawGoal = detail?.goal?.trim() || task?.summary?.trim() || (!entry.ended ? progress?.summaryLine?.trim() : '') || ''
   if (rawGoal && rawGoal !== entry.title && rawGoal !== guidance.decisionHeadline && rawGoal !== guidance.action) {
     const goalP = element('p', undefined, 'focus-goal')
     goalP.append(element('span', '目标 · ', 'focus-meta-key muted'), document.createTextNode(rawGoal))

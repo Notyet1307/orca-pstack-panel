@@ -240,17 +240,25 @@ for (const [tabId, expectedBack] of [
     })
     ensure(orderAndFocus.priorityFirst && orderAndFocus.focusedBefore, `priority-first & focus setup failed: ${JSON.stringify(orderAndFocus)}`)
 
-    // Trigger same-project background refresh while <select> has focus
-    const callsBeforeBg = await page.evaluate(() => window.routesCalls)
-    await page.evaluate(() => window.pushStatusOnlySnapshot())
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    const afterBgRefresh = await page.evaluate((before) => ({
-      sameNode: document.querySelector('.routes-kind-select') === window.__routeSelectRef,
-      focusKept: document.activeElement === window.__routeSelectRef,
-      refreshedInPlace: window.routesCalls > before
-    }), callsBeforeBg)
-    ensure(afterBgRefresh.sameNode && afterBgRefresh.focusKept && afterBgRefresh.refreshedInPlace,
-      `background refresh lost dropdown focus or recreated select: ${JSON.stringify(afterBgRefresh)}`)
+    // Trigger same-project background refresh while <select> AND disclosure <summary> have focus
+    for (const focusSel of ['.routes-kind-select', '[data-routes-section="coordinator"] summary']) {
+      const callsBeforeBg = await page.evaluate((sel) => {
+        const el = document.querySelector(sel)
+        window.__routeFocusRef = el
+        el?.focus()
+        const calls = window.routesCalls
+        window.pushStatusOnlySnapshot()
+        return { calls, focusedBefore: document.activeElement === el }
+      }, focusSel)
+      await page.waitForFunction((n) => window.routesCalls > n, callsBeforeBg.calls)
+      const afterBgRefresh = await page.evaluate((sel) => ({
+        sameNode: document.querySelector(sel) === window.__routeFocusRef,
+        focusKept: document.activeElement === window.__routeFocusRef,
+        connected: Boolean(window.__routeFocusRef?.isConnected)
+      }), focusSel)
+      ensure(callsBeforeBg.focusedBefore && afterBgRefresh.sameNode && afterBgRefresh.focusKept && afterBgRefresh.connected,
+        `background refresh lost focus on ${focusSel}: ${JSON.stringify(afterBgRefresh)}`)
+    }
 
     // Keyboard select + tier button + simulate Pi Gemini recovery (must make zero extra worker calls)
     const callsBeforePreview = await page.evaluate(() => window.routesCalls)
@@ -346,6 +354,27 @@ for (const theme of ['dark', 'light']) {
       document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice' &&
       document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
     ), 'filter updates left focus card and right evidence inspector in lockstep')
+
+    // Selecting an out-of-filter slice from the right slice switcher clears filter and syncs both sides without bounce
+    await page.selectOption('.inspector-slice-select', 'slice-a')
+    await has(focusCard, '是否保留旧版回调字段？')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice-a' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === 'issue-1a' &&
+      document.querySelector('[data-progress-filter="all"]')?.getAttribute('aria-pressed') === 'true'
+    ), 'inspector slice switcher selecting out-of-filter slice updates left focus, right evidence, and filter without bounce')
+
+    // Opening wide routes on slice-a, clicking slice on the left, then pressing Escape keeps both sides locked on slice
+    await page.click('#routes')
+    await has(routesPanel, '按当前规则预计')
+    await page.click('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]')
+    await has(focusCard, '核对模型来源')
+    await page.press('body', 'Escape')
+    await page.waitForSelector('.inspector-evidence-card')
+    ensure(await page.evaluate(() =>
+      document.querySelector('.focus-task-card')?.getAttribute('data-slice-key') === 'slice' &&
+      document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === '演示工作树'
+    ), 'closing wide routes after changing left task syncs evidence inspector immediately')
 
     // Wide temporary routes inspector from all 3 tabs + Esc focus restore + returns to exact evidence view
     for (const tab of ['#tab-progress', '#tab-board', '#tab-members']) {

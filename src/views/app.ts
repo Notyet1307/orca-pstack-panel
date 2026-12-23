@@ -297,14 +297,16 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.routesReturnFocus = null
     ctx.inspectorMode = prev?.mode ?? 'default'
     ctx.inspectorPinned = prev?.pinned ?? false
-    if (prev && prev.sliceKey !== undefined) ctx.inspectorSliceKey = prev.sliceKey
-    if (isDrawerBreakpoint()) {
-      ctx.inspectorDrawerOpen = Boolean(prev?.drawerWasOpen)
-    } else {
+    const isWideProgress = !isDrawerBreakpoint() && ctx.ui.tab === 'progress'
+    if (isWideProgress) {
       ctx.inspectorDrawerOpen = false
+      renderProgress(ctx)
+      renderInspector()
+    } else {
+      if (prev && prev.sliceKey !== undefined) ctx.inspectorSliceKey = prev.sliceKey
+      ctx.inspectorDrawerOpen = isDrawerBreakpoint() ? Boolean(prev?.drawerWasOpen) : false
+      renderInspector()
     }
-    renderInspector()
-    if (!isDrawerBreakpoint() && ctx.ui.tab === 'progress') renderProgress(ctx)
     if (restoreFocus) {
       const target = resolveDrawerReturnFocus(savedFocus) ?? (!routesBtn.hidden && !routesBtn.disabled ? routesBtn : null)
       target?.focus()

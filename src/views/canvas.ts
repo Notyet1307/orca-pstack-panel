@@ -186,8 +186,21 @@ function renderExternalAlertsBox(ctx: SwarmViewContext): HTMLElement | null {
 }
 
 function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLElement {
-  const slices = visibleSlices(ctx.snapshot)
-  const pickerSlices = slices.some((s) => s.key === activeSlice.key) ? slices : [activeSlice, ...slices]
+  const isWideProgress = !ctx.isDrawerViewport() && ctx.ui.tab === 'progress'
+  let pickerSlices = visibleSlices(ctx.snapshot)
+  if (isWideProgress) {
+    const ledger = buildProgressLedger(ctx.snapshot)
+    const deliveryKeys = new Set(
+      buildDeliveryEntries(ctx.snapshot, ledger, 'all').all
+        .map((entry) => entry.slice?.key)
+        .filter((key): key is string => Boolean(key))
+    )
+    const switchable = pickerSlices.filter((s) => deliveryKeys.has(s.key))
+    if (switchable.length > 0) pickerSlices = switchable
+  }
+  if (!pickerSlices.some((s) => s.key === activeSlice.key)) {
+    pickerSlices = [activeSlice, ...pickerSlices]
+  }
   if (pickerSlices.length <= 1) {
     return element('span', activeSlice.label, 'inspector-slice-name')
   }
@@ -200,18 +213,31 @@ function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLEle
   }
   select.value = activeSlice.key
   select.addEventListener('change', () => {
-    ctx.inspectorSliceKey = select.value
+    const nextKey = select.value
+    ctx.inspectorSliceKey = nextKey
     if (ctx.ui.tab === 'progress') {
       const ledger = buildProgressLedger(ctx.snapshot)
-      const entries = buildDeliveryEntries(ctx.snapshot, ledger, ctx.progressFilter).all
-      const matched = entries.find((entry) => entry.slice?.key === select.value)
+      let matched = buildDeliveryEntries(ctx.snapshot, ledger, ctx.progressFilter).all
+        .find((entry) => entry.slice?.key === nextKey)
+      const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
+      if (!matched && ctx.progressFilter !== 'all') {
+        matched = allDelivery.all.find((entry) => entry.slice?.key === nextKey)
+        if (matched) ctx.progressFilter = 'all'
+      }
       if (matched) {
+        if (ctx.progressFilter === 'all' && allDelivery.archived.some((entry) => entry.id === matched!.id)) {
+          ctx.archivedProgressExpanded = true
+        }
         const scope = JSON.stringify([ctx.snapshot.stream, ctx.snapshot.project, ctx.snapshot.selectedRun, ctx.progressFilter])
         ctx.taskSelection = { scope, choice: 'manual', target: matched.id }
       }
     }
-    ctx.renderInspector()
-    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
+    if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') {
+      ctx.renderActiveTab()
+      ctx.renderInspector()
+    } else {
+      ctx.renderInspector()
+    }
   })
   return select
 }

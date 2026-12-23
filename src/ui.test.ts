@@ -85,6 +85,7 @@ import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handof
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
 import { createRoutesController } from './views/routes.ts'
+import { buildDeliveryEntries } from './views/task-detail.ts'
 import { routeResponse } from './fixtures/routes.ts'
 import { parseRoutes } from './route-query.ts'
 import { gotoFixture } from '../.agents/skills/verify/fixtures/fixture-page.mjs'
@@ -6046,14 +6047,33 @@ test('Delivery Progress C: persistent routes controller preserves select node ac
   assert.match(host.textContent, /假设恢复 Pi Gemini/)
   assert.match(host.textContent, /仅预览/)
 
-  // Background refresh in same scope must preserve the exact <select> DOM node
+  // Background refresh in same scope must preserve the exact <select> AND <details><summary> DOM nodes
+  const summaryBefore = redlineNodes(host).find((n) => n.tagName.toLowerCase() === 'summary')!
+  assert.ok(summaryBefore, 'reference disclosure summary mounted')
   snap = { ...snap, revision: 2 }
   ctx.snapshot = snap
   ctrl.update(snap)
   pendingLoads.shift()!(routesData)
   await flush()
   const selectAfter = redlineNodes(host).find((n) => n.tagName.toLowerCase() === 'select')!
+  const summaryAfter = redlineNodes(host).find((n) => n.tagName.toLowerCase() === 'summary')!
   assert.strictEqual(selectAfter, selectBefore, 'same-scope background refresh must keep the exact select DOM node to preserve keyboard focus')
+  assert.strictEqual(summaryAfter, summaryBefore, 'same-scope background refresh must keep the exact summary DOM node to preserve disclosure focus')
+
+  // Even when routes payload changes on background refresh, disclosure summary shells remain the same nodes
+  const rawChanged = routeResponse()
+  rawChanged.scenarios[0]!.other_disabled_pool_count = 1
+  const changedRoutes = parseRoutes(rawChanged)!
+  snap = { ...snap, revision: 2.5 }
+  ctx.snapshot = snap
+  ctrl.update(snap)
+  pendingLoads.shift()!(changedRoutes)
+  await flush()
+  assert.strictEqual(
+    redlineNodes(host).find((n) => n.tagName.toLowerCase() === 'summary'),
+    summaryBefore,
+    'changed background refresh must update disclosure body in place without replacing summary node'
+  )
 
   // Simulate Pi Gemini toggle shows real-vs-simulated diff without touching snapshot
   const checkbox = redlineNodes(host).find((n) => n.tagName.toLowerCase() === 'input')!
@@ -6148,4 +6168,76 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
   }))
   assert.match(reused.focus.textContent, /doctor 已通过（复用 aaaa1111）/)
   assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
+}))
+
+test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=null without inheriting old worktree checks, and wide slice switcher overrides active filter without bounce', () => withStubDocument(() => {
+  const now = Date.UTC(2026, 11, 23, 14, 35, 0)
+  const prevSlice = mkSlice({
+    key: 's-prev', label: '演示工作树', tier: 'L3', stage: 3, head: 'aaaabbbb', runScope: 'current',
+    verify: 'pass', verifyHead: 'aaaabbbb',
+    verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 100, head: 'aaaabbbb' }]
+  })
+  const prevMember: RosterMember = {
+    key: 'm-prev', slice: 's-prev', label: '演示工作树', role: 'implementer', engine: 'antigravity',
+    model: 'gemini-4-carbon-high', state: 'working', since: now - 20_000, retired: false, jump: 'workspace'
+  }
+  const retryTask = {
+    id: 'task_retry', title: '实现导航', summary: '实现导航', state: 'running' as const,
+    members: ['m-prev'], dependsOn: [], at: now - 2_000, completedAt: null,
+    detail: {
+      sliceKey: null, attemptMember: null, goal: '实现导航', report: null,
+      gateQuestion: null, canPreviewReview: false, recentPosts: []
+    }
+  }
+  const retrySnap = redlineSnapshot({
+    at: now, slices: [prevSlice], roster: [prevMember], tasks: [retryTask]
+  })
+  const ledger = buildProgressLedger(retrySnap)
+  const entries = buildDeliveryEntries(retrySnap, ledger, 'all').all
+  const retryEntry = entries.find((e) => e.task?.id === 'task_retry')
+  const sliceEntry = entries.find((e) => e.slice?.key === 's-prev')
+  assert.ok(retryEntry, 'retry task must be present as its own delivery entry')
+  assert.equal(retryEntry.slice, null, 'retry task with detail.sliceKey=null must never inherit previous worktree')
+  assert.equal(retryEntry.progress, null, 'retry task with detail.sliceKey=null must not inherit previous progress ledger item')
+  assert.ok(sliceEntry && sliceEntry.task === null, 'previous worktree stays listed separately without stealing retry task')
+
+  // Wide inspector slice switcher selecting an out-of-filter slice clears filter cleanly and stays synced
+  const sliceA = mkSlice({ key: 's-a', label: 'issue-1a', tier: 'L3', stage: 1, head: '1111aaaa', runScope: 'current' })
+  const sliceB = mkSlice({ key: 's-b', label: '演示工作树', tier: 'L3', stage: 1, head: '2222bbbb', runScope: 'current' })
+  const snap = redlineSnapshot({
+    at: now,
+    slices: [sliceA, sliceB],
+    roster: [
+      { key: 'm-a', slice: 's-a', label: 'issue-1a', role: 'implementer', engine: 'antigravity', model: 'gemini-4-neon', state: 'waiting', since: now - 5_000, retired: false, jump: null },
+      { key: 'm-b', slice: 's-b', label: '演示工作树', role: 'implementer', engine: 'codex', model: 'gpt-6.2-sol', state: 'working', since: now - 5_000, retired: false, jump: null }
+    ],
+    tasks: [
+      {
+        id: 't-a', title: '待决定任务', summary: '待决定', state: 'waiting', members: ['m-a'], dependsOn: [], at: now - 5_000, completedAt: null,
+        detail: { sliceKey: 's-a', attemptMember: 'm-a', goal: '待决定', report: null, gateQuestion: '是否继续？', canPreviewReview: false, recentPosts: [] }
+      },
+      {
+        id: 't-b', title: '进行中任务', summary: '进行中', state: 'running', members: ['m-b'], dependsOn: [], at: now - 5_000, completedAt: null,
+        detail: { sliceKey: 's-b', attemptMember: 'm-b', goal: '进行中', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+      }
+    ]
+  })
+  const inspHost = new StubDomNode('aside')
+  const ctx = makeStubCtx(snap, {
+    progressFilter: 'active',
+    inspectorSliceKey: 's-b',
+    isDrawerViewport: () => false,
+    renderActiveTab: () => renderProgress(ctx),
+    renderInspector: () => renderCanvasInspector(ctx, inspHost as unknown as HTMLElement, null, null)
+  })
+  ctx.renderActiveTab()
+  ctx.renderInspector()
+  const select = redlineNodes(inspHost).find((n) => redlineHasClass(n, 'inspector-slice-select'))!
+  assert.ok(select, 'wide evidence inspector renders slice switcher')
+  ;(select as unknown as { value: string }).value = 's-a'
+  select.dispatch('change')
+  assert.equal(ctx.progressFilter, 'all', 'selecting out-of-filter slice clears restrictive progress filter')
+  assert.equal(ctx.inspectorSliceKey, 's-a', 'inspector slice updates without bouncing back')
+  const focusedCard = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
+  assert.equal(focusedCard.dataset.sliceKey, 's-a', 'left focus card switches in lockstep with right slice switcher')
 }))

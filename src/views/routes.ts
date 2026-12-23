@@ -191,7 +191,14 @@ export function createRoutesController(deps: {
   let lastOutputSig = ''
   const openDetails = new Set<string>()
 
-  // Persistent DOM elements so background refreshes never destroy interactive controls or drop focus
+  type DisclosureNodes = {
+    details: HTMLDetailsElement
+    summary: HTMLElement
+    body: HTMLElement
+  }
+
+  // Interactive controls and disclosure shells are mounted once per session so
+  // same-scope refreshes update body content without replacing focused nodes.
   let rootEl: HTMLElement | null = null
   let backBtnEl: HTMLButtonElement | null = null
   let closeBtnEl: HTMLButtonElement | null = null
@@ -209,10 +216,27 @@ export function createRoutesController(deps: {
   let resultHostEl: HTMLElement | null = null
   let policyHostEl: HTMLElement | null = null
   let refsHostEl: HTMLElement | null = null
+  let coordinatorDisclosure: DisclosureNodes | null = null
+  let defaultsDisclosure: DisclosureNodes | null = null
+  let legendDisclosure: DisclosureNodes | null = null
   let mountOpts: RoutesMountOptions | null = null
   let mountedKindsSig = ''
 
   const snapshotScope = (snapshot: Snapshot) => JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun])
+
+  function createPersistentDisclosure(key: string, summaryText: string): DisclosureNodes {
+    const details = element('details', undefined, 'inspector-card routes-disclosure')
+    details.dataset.routesSection = key
+    details.open = openDetails.has(key)
+    details.addEventListener('toggle', () => {
+      if (details.open) openDetails.add(key)
+      else openDetails.delete(key)
+    })
+    const summary = element('summary', summaryText, 'routes-disclosure-summary')
+    const body = element('div', undefined, 'routes-disclosure-body')
+    details.append(summary, body)
+    return { details, summary, body }
+  }
 
   function ensureDom() {
     if (rootEl) return
@@ -339,6 +363,26 @@ export function createRoutesController(deps: {
 
     policyHostEl = element('div', undefined, 'routes-policy-host')
     refsHostEl = element('div', undefined, 'routes-refs-host')
+    coordinatorDisclosure = createPersistentDisclosure('coordinator', '主控与 PR 监听建议')
+    defaultsDisclosure = createPersistentDisclosure('defaults', `查看 ${tier} 各类任务默认分工`)
+    legendDisclosure = createPersistentDisclosure('legend', '来源标记与路由差异说明')
+
+    const legendList = element('dl', undefined, 'routes-facts-dl')
+    const legendRows: [string, string][] = [
+      ['运行回报 / 运行记录', '来自 Orca 实际运行事实；若与启动配置不同会单独标注「启动配置有差异」。'],
+      ['已配置', '仅核实了启动配置参数，尚未收到运行回报。'],
+      ['仅请求', '派工请求里指定的参数，尚未确认实际生效值。'],
+      ['预计', '按本机 Kit 规则推演的下次派工或未启动终审，尚未实际派工。'],
+      ['未确认', '缺少足够记录，无法确认真实模型或 effort。']
+    ]
+    for (const [k, v] of legendRows) {
+      legendList.append(element('dt', k), element('dd', v))
+    }
+    legendDisclosure.body.append(
+      legendList,
+      element('p', '仓库模型表、显式指定模型、本机池开关与真实启动可用性都会改变默认选择；显式指定已停用池会被拒绝。', 'routes-boundary-note muted')
+    )
+    refsHostEl.append(coordinatorDisclosure.details, defaultsDisclosure.details, legendDisclosure.details)
 
     rootEl.append(topbar, headBlock, controlsCardEl, policyHostEl, refsHostEl)
   }
@@ -389,22 +433,22 @@ export function createRoutesController(deps: {
       }
       controlsCardEl.hidden = true
       policyHostEl.replaceChildren()
-      refsHostEl.replaceChildren()
+      refsHostEl.hidden = true
+      lastOutputSig = ''
       return
     }
 
     if (loadState === 'unavailable' || !routesData) {
       if (statusEl) statusEl.hidden = true
       controlsCardEl.hidden = true
-      policyHostEl.replaceChildren(
-        element('section', undefined, 'inspector-card routes-unavailable-card')
-      )
-      const card = policyHostEl.firstElementChild as HTMLElement
+      const card = element('section', undefined, 'inspector-card routes-unavailable-card')
       card.append(
         element('h3', '项目路由暂不可用', 'inspector-subheading'),
         element('p', '未能读取本机模型表或 Kit 路由，当前交付进展不受影响。可点击上方「重新读取」检查本机配置。', 'evidence-note')
       )
-      refsHostEl.replaceChildren()
+      policyHostEl.replaceChildren(card)
+      refsHostEl.hidden = true
+      lastOutputSig = ''
       return
     }
 
@@ -421,6 +465,7 @@ export function createRoutesController(deps: {
     controlsCardEl.hidden = false
     kindFieldEl.hidden = isTaskMode
     simWrapEl.hidden = false
+    refsHostEl.hidden = false
 
     const currentScenario: Scenario = routesData.scenarios[0]
     const simulatedScenario: Scenario = routesData.scenarios[1]
@@ -544,31 +589,21 @@ export function createRoutesController(deps: {
     )
     policyHostEl.append(policyCard)
 
-    refsHostEl.replaceChildren()
-    const makeDetails = (key: string, summaryText: string, populate: (box: HTMLElement) => void) => {
-      const details = element('details', undefined, 'inspector-card routes-disclosure')
-      details.dataset.routesSection = key
-      details.open = openDetails.has(key)
-      details.addEventListener('toggle', () => {
-        if (details.open) openDetails.add(key)
-        else openDetails.delete(key)
-      })
-      const summary = element('summary', summaryText, 'routes-disclosure-summary')
-      const body = element('div', undefined, 'routes-disclosure-body')
-      populate(body)
-      details.append(summary, body)
-      return details
+    if (coordinatorDisclosure) {
+      coordinatorDisclosure.details.open = openDetails.has('coordinator')
+      coordinatorDisclosure.body.replaceChildren()
+      for (const entry of routesData.coordinator) {
+        coordinatorDisclosure.body.append(renderCandidateBlock('主控', entry))
+      }
+      coordinatorDisclosure.body.append(renderCandidateBlock('PR 监听', routesData.watchPr))
     }
 
-    refsHostEl.append(makeDetails('coordinator', '主控与 PR 监听建议', (box) => {
-      for (const entry of routesData!.coordinator) {
-        box.append(renderCandidateBlock('主控', entry))
-      }
-      box.append(renderCandidateBlock('PR 监听', routesData!.watchPr))
-    }))
-
-    if (!isTaskMode) {
-      refsHostEl.append(makeDetails('defaults', `查看 ${tier} 各类任务默认分工`, (box) => {
+    if (defaultsDisclosure) {
+      defaultsDisclosure.details.hidden = isTaskMode
+      defaultsDisclosure.details.open = openDetails.has('defaults')
+      defaultsDisclosure.summary.textContent = `查看 ${tier} 各类任务默认分工`
+      defaultsDisclosure.body.replaceChildren()
+      if (!isTaskMode) {
         const list = element('dl', undefined, 'routes-facts-dl routes-defaults-dl')
         const rows = activeScenario.tasks.filter((row) => row.tier === tier)
         for (const row of rows) {
@@ -582,27 +617,13 @@ export function createRoutesController(deps: {
           if (revText) dd.append(element('p', revText, 'routes-fact-sub muted mono'))
           list.append(dd)
         }
-        box.append(list)
-      }))
+        defaultsDisclosure.body.append(list)
+      }
     }
 
-    refsHostEl.append(makeDetails('legend', '来源标记与路由差异说明', (box) => {
-      const list = element('dl', undefined, 'routes-facts-dl')
-      const rows: [string, string][] = [
-        ['运行回报 / 运行记录', '来自 Orca 实际运行事实；若与启动配置不同会单独标注「启动配置有差异」。'],
-        ['已配置', '仅核实了启动配置参数，尚未收到运行回报。'],
-        ['仅请求', '派工请求里指定的参数，尚未确认实际生效值。'],
-        ['预计', '按本机 Kit 规则推演的下次派工或未启动终审，尚未实际派工。'],
-        ['未确认', '缺少足够记录，无法确认真实模型或 effort。']
-      ]
-      for (const [k, v] of rows) {
-        list.append(element('dt', k), element('dd', v))
-      }
-      box.append(
-        list,
-        element('p', '仓库模型表、显式指定模型、本机池开关与真实启动可用性都会改变默认选择；显式指定已停用池会被拒绝。', 'routes-boundary-note muted')
-      )
-    }))
+    if (legendDisclosure) {
+      legendDisclosure.details.open = openDetails.has('legend')
+    }
   }
 
   function syncDom() {
@@ -637,7 +658,7 @@ export function createRoutesController(deps: {
     }
     routesData = result
     loadState = result ? 'ready' : 'unavailable'
-    lastOutputSig = ''
+    if (!result) lastOutputSig = ''
     syncDom()
   }
 

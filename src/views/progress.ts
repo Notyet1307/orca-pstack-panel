@@ -1388,7 +1388,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   )
   ctx.taskSelection = selection
 
-  // Lock Left Focus selection and Right Evidence Inspector to the exact same slice
+  // Keep inspectorSliceKey aligned with the active progress entry when routes is not open
   const nextSliceKey = selected?.slice?.key ?? collapsedTarget?.slice?.key ?? null
   if (ctx.inspectorMode !== 'routes' && nextSliceKey !== ctx.inspectorSliceKey) {
     ctx.inspectorSliceKey = nextSliceKey
@@ -1429,7 +1429,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     ctx.inspectorSliceKey = entry.slice?.key ?? null
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
       ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = false
+      ctx.inspectorPinned = !entry.slice
     }
     rerender()
     ctx.renderInspector()
