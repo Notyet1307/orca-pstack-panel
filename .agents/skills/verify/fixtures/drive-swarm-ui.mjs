@@ -1986,6 +1986,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   }
 }
 
+report.modelHistory = []
 for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)
   const scale = await setViewport(width, 850)
@@ -2019,7 +2020,6 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       .some((button) => /定位终端|打开工作区/.test(button.textContent))
   }))
   assert(retired.text.includes('运行回报 · pi / google-ai-ultra/gemini-4-carbon · max') &&
-    retired.text.includes('运行回报 · codex / gpt-6.2-sol · ultra') && retired.text.includes('初始实现已完成。') &&
     retired.text.includes('已配置 · claude-opus-5-5 · high') && !retired.text.includes('仅请求 · claude-opus-5-5-high') &&
     retired.text.includes('归属检查完成。') && retired.text.includes('回报成功') &&
     retired.text.includes('未确认 · codex') && !retired.liveMain && !retired.retiredJump &&
@@ -2027,10 +2027,23 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   `${surface}: history did not preserve sourced records: ${JSON.stringify(retired)}`)
   await assertCleanLayout(`${surface}-model-evidence-retired`)
   await capture(`${surface}-model-evidence-retired`, width, 850, scale)
+  const history = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('.retired-list .member-row')].filter((item) =>
+      item.textContent.includes('运行回报 · codex / gpt-6.2-sol'))
+    rows[0]?.scrollIntoView({ block: 'center', inline: 'nearest' })
+    return rows.map((item) => ({ settings: item.querySelector('.member-model-setting')?.textContent,
+      summary: item.querySelector('.member-summary')?.textContent }))
+  })
+  assert(history.length === 2 && [['ultra', '初始实现已完成。'], ['high', '后续修复已完成。']].every(([effort, body]) =>
+    history.some(({ settings, summary }) => settings.includes(` · ${effort} · `) && settings.includes('回报成功') && summary === body)),
+  `${surface}: wrong historical owner: ${JSON.stringify(history)}`)
+  await capture(`${surface}-terminal-history`, width, 850, scale)
+  report.modelHistory.push({ surface, width, rerouted, history })
   await page.click('#tab-board', { label: 'open retired run handoffs' })
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'show retired review events' })
   const events = await page.evaluate(() => document.querySelector('.board-feed')?.textContent ?? '')
-  assert(events.includes('历史回报') && events.includes('执行已交卷') && events.includes('已发起独立跨家族终审轮次') &&
+  assert(events.includes('历史回报') && events.includes('执行已交卷') && events.includes('修复已交卷') &&
+    events.includes('已发起独立跨家族终审轮次') &&
     events.includes('已解除熔断') && events.includes('隔离复核完成'),
     `${surface}: unexpected retired handoffs: ${events}`)
 }

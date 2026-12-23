@@ -16,48 +16,41 @@ export function safeModel(value: unknown): string | null {
     !(parts.length === 2 && /^(?:users|home|private|tmp|var|volumes|opt|etc|bin|usr)$/i.test(parts[0])) ? value : null
 }
 
-function parseSettings(value: unknown, executionEngine?: string | null): ModelSettings | undefined {
+export function modelSettings(value: unknown, executionAgent?: unknown): ModelSettings | undefined {
   const row = asRecord(value)
-  const cli = row.agent ?? row.engine
+  const recorded = row.agent ?? row.engine
+  const cli = recorded ?? executionAgent
   const piProvider = typeof cli === 'string' && cli.startsWith('pi:') ? modelToken(cli.slice(3)) : null
-  const recordedEngine = piProvider ? 'pi' : cli === 'local' ? null : modelToken(cli)
-  const engine = cli == null ? executionEngine ?? null : recordedEngine
-  const provider = engine === 'pi' ? piProvider ?? modelToken(row.provider) : null
+  const engine = piProvider ? 'pi' : cli === 'local' ? null : modelToken(cli)
+  const provider = engine === 'pi' || cli == null ? piProvider ?? modelToken(row.provider) : null
   const rawModel = safeModel(row.model)
   const model = provider && rawModel && !rawModel.includes('/') ? safeModel(`${provider}/${rawModel}`) : rawModel
   const effort = modelToken(row.effort)
-  if (!recordedEngine && !model && !effort) return undefined
+  if (!(recorded && engine) && !model && !effort) return undefined
   return { engine, model, effort }
 }
 
-export function modelSettings(value: unknown): ModelSettings | undefined {
-  return parseSettings(value)
+function evidence(request: unknown, configuration: unknown, run: unknown, agent: unknown, reported: boolean): ModelEvidence {
+  const requested = modelSettings(request)
+  const configured = modelSettings(configuration, agent)
+  const { source } = asRecord(run)
+  const runtime = source === 'admitted' || (reported && source == null) ? modelSettings(run, agent) : undefined
+  return {
+    ...(runtime && { runtime: { ...runtime, reported } }),
+    ...(configured && { configured }), ...(requested && { requested })
+  }
 }
 
 export function launchEvidence(value: unknown): ModelEvidence {
   const options = asRecord(value)
-  const launch = asRecord(options.launch)
-  const engine = modelSettings(options)?.engine
-  const configured = parseSettings(launch.effective, engine)
-  const requested = modelSettings(launch.requested)
-  const runtime = asRecord(options.runtime)
-  const admitted = runtime.source === 'admitted' ? parseSettings(runtime, configured?.engine ?? engine) : undefined
-  return {
-    ...(configured && { configured }), ...(requested && { requested }),
-    ...(admitted && { runtime: { ...admitted, reported: false } })
-  }
+  const { requested, effective } = asRecord(options.launch)
+  const { agent, engine } = asRecord(effective)
+  return evidence(requested, effective, options.runtime, agent ?? engine ?? options.agent ?? options.engine, false)
 }
 
 export function completionEvidence(value: unknown, executionEngine: string | null): ModelEvidence {
-  const settings = asRecord(value)
-  const reported = asRecord(settings.runtime)
-  const runtime = reported.source == null || reported.source === 'admitted' ? parseSettings(reported, executionEngine) : undefined
-  const configured = parseSettings(settings.configured, executionEngine)
-  const requested = modelSettings(settings.requested)
-  return {
-    ...(runtime && { runtime: { ...runtime, reported: true } }),
-    ...(configured && { configured }), ...(requested && { requested })
-  }
+  const { requested, configured, runtime } = asRecord(value)
+  return evidence(requested, configured, runtime, executionEngine, true)
 }
 
 export function mergeModelEvidence(base: ModelEvidence, newer: ModelEvidence): ModelEvidence {

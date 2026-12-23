@@ -20,13 +20,13 @@ export type MemberObservation = {
   owner: string | null
   settled: boolean
   transferred?: true
+  history?: { terminal: string; endpoint: string; owner: string; prior: string[]; next?: string }
   state: AgentState
 }
 
-export type WorkerDetail = {
-  settings: ModelEvidence
-  transfer?: { terminal: string; session: string | null; owner: string; startedAt: number; completedAt: number }
-}
+type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number }
+// Absent details add no evidence. A contradictory observation vetoes the binding.
+export type WorkerEvidence = ReadonlyMap<MemberObservation, WorkerDetail | null>
 
 export type RunObservation = {
   id: string
@@ -181,6 +181,7 @@ export async function readOrchestration(
   if (globalPage.bound && scopeIds.length) {
     state = scopeIds.length === completeRuns.size ? 'available' : 'partial'
   }
+  const workers = new Map<string, ListedWorker | null>()
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
@@ -188,14 +189,22 @@ export async function readOrchestration(
     if (!runId(row.runId)) continue
     const member = localWorker(row, projectId)
     if (!member) {
+      if (dispatchId(row.dispatchId)) workers.set(row.dispatchId, null)
       const rows = foreign.get(row.runId) ?? []
       rows.push(row)
       foreign.set(row.runId, rows)
       continue
     }
     const key = `${member.run}\u0000${member.dispatch}`
-    if (seen.has(key)) continue
+    if (seen.has(key)) {
+      const earlier = workers.get(member.dispatch)?.member
+      if (earlier && (earlier.workspace !== member.workspace || earlier.task !== member.task ||
+          earlier.endpoint !== member.endpoint || earlier.terminal !== member.terminal)) workers.set(member.dispatch, null)
+      continue
+    }
     seen.add(key)
+    const identified = !workers.has(member.dispatch) && row.taskId && matchesProjection(member, asRecord(row.projection))
+    workers.set(member.dispatch, identified ? { member, row } : null)
     const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
       dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
     member.task ??= match?.task ?? null
@@ -241,16 +250,22 @@ export async function readOrchestration(
       const workspaces = workspacesOf(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
-    const titles = new Map(tasks.map((task) => [task.id, taskTitle(task)]))
+    const byId = new Map(tasks.map((task) => [task.id, task]))
     for (const task of tasks) {
       const workspace = projectWorkspace(projectId, ...workspacesOf(task))
       if (workspace) taskWorkspaces.add(workspace)
     }
     const coordinator = exclusive ? idOrNull(metadata?.coordinator_handle) : null
     for (const member of members) {
+      const task = byId.get(member.task)
+      const listed = workers.get(member.dispatch)
+      if (listed && task) {
+        if (workspacesOf(task).some((id) => id !== member.workspace)) workers.set(member.dispatch, null)
+        else listed.completedAt = timestamp(task.completed_at)
+      }
       if (member.role === 'member') {
         member.role = coordinator && member.handles.includes(coordinator)
-          ? 'main' : taskRole(titles.get(member.task))
+          ? 'main' : taskRole(task && taskTitle(task))
       }
     }
     if (found.id !== id || gates?.runId !== id || !Array.isArray(gates.gates) || !gateRows.every(belongsToRun) ||
@@ -275,6 +290,10 @@ export async function readOrchestration(
       coordinator, foreignHandles
     }
   }))
+  bindTerminalHistory(workers, new Set([...foreign.values()].flat().flatMap((row) => {
+    const prior = asRecord(row.resource).priorOwnerDispatchIds
+    return workerHandles(row).concat(Array.isArray(prior) ? prior : [])
+  })))
   result.runs.sort((a, b) => newestFirst(a.at, b.at))
   if (incomplete && result.state === 'available') result.state = 'partial'
   return result
@@ -282,62 +301,103 @@ export async function readOrchestration(
 
 const MAX_WORKER_DETAILS = 8
 
-function transferredTerminal(member: MemberObservation, members: readonly MemberObservation[], detail: Record<string, unknown>):
-  WorkerDetail['transfer'] {
-  const dispatch = asRecord(detail.dispatch)
-  const worker = asRecord(detail.worker)
-  const projection = asRecord(detail.projection)
-  const resource = asRecord(detail.terminalResource)
-  const { ownerDispatchId: owner, priorOwnerDispatchIds: priorOwners } = resource
-  const terminal = idOrNull(resource.terminalHandle)
-  const endpoint = idOrNull(resource.endpointIncarnation)
-  const startedAt = timestamp(dispatch.dispatchedAt)
-  const completedAt = timestamp(dispatch.completedAt)
-  const owners = members.filter((candidate) => candidate.dispatch === owner)
-  const successor = owners[0]
-  if (!member.settled || !member.transferred || asRecord(projection.resource).state !== 'transferred' ||
-      (dispatch.status !== 'completed' && dispatch.status !== 'failed') || worker.stage !== 'settled' ||
-      !dispatchId(owner) || owner === member.dispatch || detail.handedOnTo !== owner ||
-      owners.length !== 1 || successor.transferred || successor.owner !== owner || successor.workspace !== member.workspace ||
-      successor.terminal !== terminal || successor.endpoint !== endpoint ||
-      !Array.isArray(priorOwners) || !priorOwners.includes(member.dispatch) ||
-      resource.worktreeId !== member.workspace || !terminal || terminal !== dispatch.assigneeHandle ||
-      terminal !== worker.agentTerminalHandle || !endpoint || endpoint !== dispatch.processIncarnation ||
-      startedAt === null || completedAt === null || completedAt < startedAt) return undefined
-  return { terminal, session: sessionUuid(endpoint), owner, startedAt, completedAt }
+function matchesProjection(member: MemberObservation, projection: Record<string, unknown>) {
+  return projection.dispatchId === member.dispatch && projection.runId === member.run && projection.taskId === member.task &&
+    asRecord(projection.host).id === 'local' && asRecord(projection.workspace).id === member.workspace
 }
 
-export async function readWorkerEvidence(
-  cli: ReadCli, run: RunObservation, signal: AbortSignal, members: readonly MemberObservation[] = run.members
-) {
+type ListedWorker = { member: MemberObservation; row: Record<string, unknown>; completedAt?: number | null }
+
+function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed: Set<string>) {
+  const claims = new Set<string>()
+  for (const listed of workers.values()) {
+    if (!listed) continue
+    const prior = asRecord(listed.row.resource).priorOwnerDispatchIds
+    for (const id of [listed.member.terminal, listed.member.endpoint, ...(Array.isArray(prior) ? prior : [])]) {
+      if (!id) continue
+      if (claims.has(id)) disputed.add(id)
+      claims.add(id)
+    }
+  }
+  for (const listed of workers.values()) {
+    if (!listed) continue
+    const { member, row } = listed
+    const { owner, workspace, terminal, endpoint } = member
+    const resource = asRecord(row.resource)
+    const prior = resource.priorOwnerDispatchIds
+    if (!Array.isArray(prior) || !prior.length || prior.some((id) => !dispatchId(id) || disputed.has(id)) || prior.includes(owner) ||
+        (resource.originDispatchId != null && resource.originDispatchId !== prior[0]) ||
+        !dispatchId(owner) || owner !== member.dispatch || member.transferred || resource.worktreeId !== workspace ||
+        !terminal || terminal !== row.agentTerminalHandle || terminal !== resource.terminalHandle ||
+        !endpoint || member.handles.some((handle) => disputed.has(handle))) continue
+    const times = [...prior, owner].flatMap((id) => workers.get(id)?.completedAt ?? [])
+    if (times.some((time, i) => i > 0 && time < times[i - 1])) continue
+    const history = { terminal, endpoint, owner, prior }
+    // Walk backwards: a broken link invalidates its predecessors, not later dispatches.
+    for (let i = prior.length - 1; i >= 0; i--) {
+      const previous = workers.get(prior[i])
+      if (!previous) break
+      const { member: old, row } = previous
+      const stage = asRecord(asRecord(row.projection).stage)
+      if (!old.transferred || !old.settled || old.workspace !== workspace || old.terminal || old.endpoint || old.owner ||
+          (row.dispatchStatus !== 'completed' && row.dispatchStatus !== 'failed') ||
+          (stage.dispatch != null && stage.dispatch !== row.dispatchStatus) ||
+          (stage.worker != null && stage.worker !== 'succeeded' && stage.worker !== 'failed')) break
+      old.history = { ...history, next: prior[i + 1] ?? owner }
+    }
+    member.history = history
+  }
+}
+
+export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, signal: AbortSignal): Promise<WorkerEvidence> {
   const selected = run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
     !run.foreignHandles.has(`dispatch:${member.dispatch}`))
     .sort((a, b) => Number(a.settled) - Number(b.settled) || newestFirst(a.since, b.since))
     .slice(0, MAX_WORKER_DETAILS)
-  const rows = await Promise.all(selected.map(async (member) => {
+  const details = new Map<MemberObservation, WorkerDetail | null>()
+  const conflicts = new Set<string>()
+  await Promise.all(selected.map(async (member) => {
     const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)
-    const dispatch = asRecord(result?.dispatch)
-    const projection = asRecord(result?.projection)
-    const worker = asRecord(result?.worker)
-    const resource = asRecord(result?.terminalResource)
-    if (dispatch.id !== member.dispatch || dispatch.runId !== member.run || dispatch.taskId !== member.task ||
-        (dispatch.task_id != null && dispatch.task_id !== member.task) ||
-        projection.dispatchId !== member.dispatch || projection.runId !== member.run || projection.taskId !== member.task ||
-        asRecord(projection.host).id !== 'local' || asRecord(projection.workspace).id !== member.workspace ||
-        worker.dispatchId !== member.dispatch || worker.worktreeId !== member.workspace ||
-        (resource.worktreeId != null && resource.worktreeId !== member.workspace) ||
-        (member.endpoint && resource.endpointIncarnation !== member.endpoint) ||
-        (member.terminal && worker.agentTerminalHandle !== member.terminal)) return null
-    const needsTransfer = member.transferred || asRecord(projection.resource).state === 'transferred' ||
-      (resource.ownerDispatchId != null && resource.ownerDispatchId !== member.dispatch)
-    const transfer = needsTransfer && result && !run.foreignHandles.has(`dispatch:${resource.ownerDispatchId}`)
-      ? transferredTerminal(member, members, result) : undefined
-    if (needsTransfer && !transfer) return null
-    const evidence: WorkerDetail = { settings: launchEvidence(worker.startOptions), ...(transfer && { transfer }) }
-    return [member, evidence] as const
+    if (!result) return
+    const detail = workerDetail(member, result)
+    details.set(member, detail)
+    if (!detail && member.history) {
+      const { prior } = member.history
+      for (const id of member.transferred ? prior.slice(0, prior.indexOf(member.dispatch)) : prior) conflicts.add(id)
+    }
   }))
-  return new Map(rows.filter((row) => row !== null))
+  for (const member of run.members) if (conflicts.has(member.dispatch)) details.set(member, null)
+  return details
+}
+
+function workerDetail(member: MemberObservation, result: Record<string, unknown>): WorkerDetail | null {
+  const dispatch = asRecord(result.dispatch)
+  const projection = asRecord(result.projection)
+  const worker = asRecord(result.worker)
+  const resource = asRecord(result.terminalResource)
+  const { history } = member
+  const { terminal, endpoint } = history ?? member
+  if (!matchesProjection(member, projection) || dispatch.id !== member.dispatch || dispatch.runId !== member.run ||
+      dispatch.taskId !== member.task || (dispatch.task_id != null && dispatch.task_id !== member.task) ||
+      worker.dispatchId !== member.dispatch || worker.worktreeId !== member.workspace ||
+      (endpoint && resource.endpointIncarnation !== endpoint) || (terminal && worker.agentTerminalHandle !== terminal) ||
+      (asRecord(projection.resource).state === 'transferred') !== Boolean(member.transferred)) return null
+  if (history) {
+    const prior = resource.priorOwnerDispatchIds
+    if (resource.ownerDispatchId !== history.owner || resource.terminalHandle !== terminal || resource.worktreeId !== member.workspace ||
+        !Array.isArray(prior) || prior.length !== history.prior.length || prior.some((id, i) => id !== history.prior[i]) ||
+        dispatch.assigneeHandle !== terminal || dispatch.processIncarnation !== endpoint) return null
+  } else if ((resource.worktreeId != null && resource.worktreeId !== member.workspace) ||
+      (resource.ownerDispatchId != null && resource.ownerDispatchId !== member.dispatch)) return null
+  const settings = launchEvidence(worker.startOptions)
+  if (!member.transferred) return { settings }
+  const startedAt = timestamp(dispatch.dispatchedAt)
+  const completedAt = timestamp(dispatch.completedAt)
+  if (!history || result.handedOnTo !== history.next || worker.stage !== 'settled' ||
+      (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
+      startedAt === null || completedAt === null || completedAt < startedAt) return null
+  return { settings, startedAt, completedAt }
 }
 
 export function configuredReviewer(text: string) {

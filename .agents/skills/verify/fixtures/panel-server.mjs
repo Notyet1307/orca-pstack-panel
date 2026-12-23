@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
-import { terminalTransfer } from '../../../../src/fixtures/terminal-transfer.ts'
+import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
 import { readOrchestration, readWorkerEvidence } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
@@ -112,11 +112,10 @@ async function modelFixtures() {
       workerSettings
     }
   })
-  const handoff = terminalTransfer(history, live, 'demo::/fixture/handed-off-worktree', at - 600)
-  rows.push({ row: handoff.initial, detail: handoff.detail, task: handoff.task, message: handoff.message },
-    { row: handoff.successor, task: handoff.followup })
+  const handoff = transferHistory([history, history], live, 'demo::/fixture/handed-off-worktree', at - 1600)
+  rows.push(...handoff.previous, { row: handoff.successor, task: handoff.followup })
   const cli = async (query) => {
-    if (query.kind === 'runs') return { runs: [{ id: live, created_at: at }, { id: history, created_at: at - 1000 }] }
+    if (query.kind === 'runs') return { runs: [{ id: live, created_at: at }, { id: history, created_at: at - 2000 }] }
     if (query.kind === 'workers') return { scope: { source: 'all' }, workers: rows.map(({ row }) => row) }
     if (query.kind === 'worker') {
       const found = rows.find(({ row }) => row.dispatchId === query.dispatch)
@@ -124,7 +123,7 @@ async function modelFixtures() {
       return { ...found.detail, projection: found.row.projection }
     }
     if (query.kind === 'run') return { run: { id: query.id,
-      objective: query.id === live ? '模型分工' : '历史模型分工', created_at: query.id === live ? at : at - 1000 } }
+      objective: query.id === live ? '模型分工' : '历史模型分工', created_at: query.id === live ? at : at - 2000 } }
     if (query.kind === 'gates') return { runId: query.id, gates: [] }
     if (query.kind === 'tasks') return { runId: query.id, tasks: rows.filter(({ row }) => row.runId === query.id).map(({ task }) => task) }
     return { messages: rows.filter(({ row, workerSettings, message }) => row.runId === query.id && (workerSettings || message))
@@ -145,7 +144,7 @@ async function modelFixtures() {
       verified_at: at - 500, reason: '隔离复核完成' }
   ].map((row) => JSON.stringify(row)).join('\n') })
   const views = await Promise.all(source.runs.map(async (run) => {
-    const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, run, signal, source.members)])
+    const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, run, signal)])
     return [key(run.id), swarmView(source, run.id, trees, metrics, new Map([[run.id, inbox]]),
       key, true, undefined, undefined, evidence)]
   }))

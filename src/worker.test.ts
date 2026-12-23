@@ -18,6 +18,7 @@ import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 import { runHistory } from './fixtures/run-history.ts'
+import { transferHistory } from './fixtures/terminal-transfer.ts'
 import type { HistoryFault } from './fixtures/run-history.ts'
 
 const local = 'local'
@@ -848,6 +849,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
         if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === ids[1]
           ? [{ id: 'task_explicit', worktreeId: trees[3].id, title: '实现分配' }] : [] }
         if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        if (query.kind === 'worker') throw new Error('worker-show unavailable')
         queriedInboxes.push(query.id)
         return { messages: [] }
       } }) },
@@ -1623,6 +1625,44 @@ test('completed dispatch members retain context and reported settings through wo
   assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
 }))
 
+test('only the current holder can jump to a reused terminal, even beyond eight worker details and in All Runs', () =>
+  startupFixture(async (f) => {
+    const chain = transferHistory([f.runId, f.runId], f.runId, cliWorktree(f.child).id, f.at)
+    const { successor, followup, previous } = chain
+    const owner = f.assignment(successor.dispatchId, followup.title, { endpoint: successor.resource.endpointIncarnation })
+    Object.assign(owner.row, successor)
+    Object.assign(owner.task, followup)
+    owner.agent.terminalId = successor.agentTerminalHandle
+    f.state.agents = [owner.agent]
+    const newer = Array.from({ length: 7 }, (_, i) => f.assignment(`ctx_other_${i}`, '其他派工'))
+    f.state.assignments = [owner, ...newer, ...previous.map(({ row, task }) => {
+      const old = f.assignment(row.dispatchId, task.title)
+      Object.assign(old.row, row)
+      Object.assign(old.task, task)
+      return old
+    })]
+    f.state.extraMail = previous.map(({ message }) => ({ ...message, sequence: 100 + message.sequence }))
+    const selected = await f.refresh()
+    assert.equal(f.state.detailReads.length, 8)
+    assert.ok(previous.every(({ row }) => !f.state.detailReads.includes(row.dispatchId)))
+    for (const view of [selected, await f.selectRun(null)]) {
+      const reports = view.board.filter((p) => p.type === 'worker_done')
+      assert.equal(reports.length, 2)
+      for (const rows of [view.members, view.roster, normalizedRoster(view)]) {
+        const current = rows.filter(({ jump }) => jump === 'terminal')
+        assert.deepEqual(current.map(({ model }) => model), ['gpt-6.3-astra'])
+        for (const { message } of previous) {
+          const post = reports.find((p) => p.body === message.body)!
+          const original = rows.find((m) => m.key === post.member)!
+          assert.equal(original.modelEvidence?.runtime?.effort, message.payload.workerSettings.runtime.effort)
+          assert.equal(original.jump, 'workspace')
+          assert.equal(original.state, 'done')
+        }
+      }
+    }
+    assert.equal(f.state.detailReads.length, 8)
+  }))
+
 test('selected runs use whole Orca model records and isolate retries and terminal replacement', () => startupFixture(async (f) => {
   const endpoint = 'structured:deadbeef-0000-0000-0000-000000000001'
   const current = f.assignment('ctx_runtime', '实现运行事实', {
@@ -1683,7 +1723,8 @@ test('selected runs use whole Orca model records and isolate retries and termina
   assert.equal(failed?.modelEvidence?.requested?.effort, 'high')
   assert.doesNotMatch(JSON.stringify(snapshot), /wrong-attempt|迟到的旧请求|ctx_runtime|deadbeef|\/private\/key/)
   assert.deepEqual(f.state.detailReads.sort(), [current.row.dispatchId, old.row.dispatchId, reviewer.row.dispatchId].sort())
-  await f.selectRun(null)
+  snapshot = await f.selectRun(null)
+  expectRuntime()
   snapshot = await f.selectRun(selected)
   expectRuntime()
   assert.equal(f.state.detailReads.length, 3)
