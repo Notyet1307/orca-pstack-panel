@@ -18,7 +18,6 @@ export type DrawerFocusTarget = {
 export type RoutesReturnState = {
   mode: 'default' | 'evidence'
   pinned: boolean
-  sliceKey: string | null
   drawerWasOpen: boolean
 }
 
@@ -64,7 +63,6 @@ export type SwarmViewContext = {
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
   renderInspector(): void
-  selectProgressSlice(sliceKey: string): void
   inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null): void
   openInspectorDefault(triggerEl?: HTMLElement | null): void
   closeInspectorDrawer(restoreFocus?: boolean): void

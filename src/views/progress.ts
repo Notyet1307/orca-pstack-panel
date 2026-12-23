@@ -50,6 +50,9 @@ import {
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
 import {
   buildDeliveryEntries,
+  deliveryStage,
+  filterDeliveryEntries,
+  progressScope,
   renderFocusDeliveryCard,
   resolveDeliverySelection
 } from './task-detail.ts'
@@ -125,6 +128,8 @@ export type ProgressLedger = {
 export type ProgressMount = {
   root: HTMLElement
   listHost: HTMLElement
+  entries: readonly DeliveryEntry[]
+  active: DeliveryEntry | undefined
 }
 
 function chainKindPriority(kind: CausalChainKind): number {
@@ -494,7 +499,8 @@ function resolveSliceLatestGroup(
   roster: readonly RosterMember[],
   slices: readonly Slice[]
 ): DispatchGroup | null {
-  const matching = groups.filter((group) => group.ownedSlice?.key === slice.key)
+  const matching = groups.filter(({ sliceKey, latest }) => sliceKey === slice.key &&
+    (!latest.detail || latest.detail.sliceKey === slice.key))
   if (!matching.length) return null
   const rankOf = (group: DispatchGroup): number => {
     const eff = resolveEffectiveTaskState(group.latest, tasks, roster, slices)
@@ -1094,7 +1100,6 @@ function renderProgressSummaryBar(
       if (ctx.progressFilter === stat.key) return
       ctx.progressFilter = stat.key
       onRerender()
-      ctx.renderInspector()
     })
     filterGroup.append(btn)
   }
@@ -1155,20 +1160,7 @@ function renderDeliveryQueueRow(
     : entry.lane === 'active'
       ? 'progress-row-active'
       : 'progress-row-passed'
-  const rawStagePalette: BadgePalette = slice
-    ? (slice.ci?.merged ? 'pass' : resolveSliceStagePalette(slice, ctx.snapshot))
-    : entry.tone === 'danger'
-      ? 'danger'
-      : entry.tone === 'warn'
-        ? 'warn'
-        : entry.tone === 'active'
-          ? 'active'
-          : entry.lane === 'passed'
-            ? 'submitted'
-            : 'neutral'
-  const stagePalette: BadgePalette = entry.lane === 'pending' && (rawStagePalette === 'neutral' || rawStagePalette === 'active')
-    ? (entry.tone === 'danger' ? 'danger' : 'warn')
-    : rawStagePalette
+  const { palette: stagePalette, label: stageLabel } = deliveryStage(ctx.snapshot, entry)
   const glyphPalette: BadgePalette = progress?.verifiedPass && (entry.lane === 'passed' || entry.lane === 'archived')
     ? 'pass'
     : progress?.reportedOnly
@@ -1210,11 +1202,7 @@ function renderDeliveryQueueRow(
 
   const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.lane === 'pending'
     ? {
-        label: entry.task?.detail?.gateQuestion
-          ? '待决定'
-          : slice
-            ? (isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : formatSliceStageSummary(slice, ctx.snapshot))
-            : (entry.intervention?.label ?? '待处理'),
+        label: slice && isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : stageLabel,
         palette: stagePalette,
         tone: entry.tone
       }
@@ -1352,14 +1340,32 @@ function focusQueueItem(host: HTMLElement, entryId: string) {
   }
 }
 
-function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
+export function targetWorktree(ctx: SwarmViewContext, key: string) {
+  if (ctx.ui.tab !== 'progress') {
+    ctx.inspectorSliceKey = key
+    return
+  }
+  const entries = ctx.progressMount?.entries ?? buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all
+  const entry = entries.find((item) => item.slice?.key === key)
+  if (!entry) return
+  if (ctx.progressFilter !== entry.lane) ctx.progressFilter = 'all'
+  if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
+  ctx.taskSelection = { scope: progressScope(ctx.snapshot, ctx.progressFilter), choice: 'manual', target: entry.id }
+}
+
+function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
+  const host = mount.listHost
   host.replaceChildren()
   const ledger = buildProgressLedger(ctx.snapshot)
   const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
-  const filteredDelivery = ctx.progressFilter === 'all'
-    ? allDelivery
-    : buildDeliveryEntries(ctx.snapshot, ledger, ctx.progressFilter)
-  const rerender = () => renderProgressList(ctx, host)
+  const filteredDelivery = filterDeliveryEntries(allDelivery, ctx.progressFilter)
+  const rerender = () => ctx.renderActiveTab()
+  const scope = progressScope(ctx.snapshot, ctx.progressFilter)
+  const selectable = ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
+  const { selection, selected, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
+  ctx.taskSelection = selection
+  mount.entries = allDelivery.all
+  mount.active = selected ?? collapsedTarget
 
   if (allDelivery.all.length === 0) {
     const extBtn = renderExternalAlertButton(ctx, rerender)
@@ -1383,24 +1389,6 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     return
   }
 
-  const scope = JSON.stringify([ctx.snapshot.stream, ctx.snapshot.project, ctx.snapshot.selectedRun, ctx.progressFilter])
-  const selectableEntries = ctx.progressFilter === 'all' && ctx.archivedProgressExpanded
-    ? [...filteredDelivery.primary, ...filteredDelivery.archived]
-    : filteredDelivery.primary
-  const { selection, selected, collapsedTarget } = resolveDeliverySelection(
-    ctx.taskSelection,
-    scope,
-    selectableEntries,
-    ctx.inspectorSliceKey
-  )
-  ctx.taskSelection = selection
-
-  // Keep inspectorSliceKey aligned with the active progress entry when routes is not open
-  const nextSliceKey = selected?.slice?.key ?? collapsedTarget?.slice?.key ?? null
-  if (ctx.inspectorMode !== 'routes' && nextSliceKey !== ctx.inspectorSliceKey) {
-    ctx.inspectorSliceKey = nextSliceKey
-  }
-
   const isSingleOverall = allDelivery.all.length === 1 && ctx.progressFilter === 'all'
   host.append(
     isSingleOverall
@@ -1420,7 +1408,6 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     resetBtn.addEventListener('click', () => {
       ctx.progressFilter = 'all'
       rerender()
-      ctx.renderInspector()
     })
     emptyBox.append(resetBtn)
     host.append(emptyBox)
@@ -1433,13 +1420,11 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
 
   const selectEntry = (entry: DeliveryEntry) => {
     ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
-    ctx.inspectorSliceKey = entry.slice?.key ?? null
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
       ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = !entry.slice
+      ctx.inspectorPinned = false
     }
     rerender()
-    ctx.renderInspector()
     focusQueueItem(host, entry.id)
   }
 
@@ -1476,7 +1461,7 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     host.append(queueWrap)
   }
 
-  const focusEntry = isParallel ? selected : filteredDelivery.primary[0]
+  const focusEntry = isParallel ? selected : mount.active
   if (focusEntry) {
     const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
     focusSection.dataset.tier = focusEntry.lane
@@ -1508,7 +1493,6 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
     expandBtn.addEventListener('click', () => {
       ctx.taskSelection = { scope, choice: 'manual', target: collapsedTarget.id }
       rerender()
-      ctx.renderInspector()
     })
     bar.append(expandBtn)
     host.append(bar)
@@ -1547,20 +1531,13 @@ function renderProgressList(ctx: SwarmViewContext, host: HTMLElement) {
   }
 }
 
-export function createProgressMount(ctx: SwarmViewContext): ProgressMount {
-  const root = element('div', undefined, 'progress-view')
-  const listHost = element('div', undefined, 'progress-ledger')
-  root.append(listHost)
-  renderProgressList(ctx, listHost)
-  return { root, listHost }
-}
-
 export function renderProgress(ctx: SwarmViewContext) {
-  if (ctx.progressMount && ctx.contentEl.contains(ctx.progressMount.root)) {
-    renderProgressList(ctx, ctx.progressMount.listHost)
-    return
+  if (!ctx.progressMount || !ctx.contentEl.contains(ctx.progressMount.root)) {
+    const root = element('div', undefined, 'progress-view')
+    const listHost = element('div', undefined, 'progress-ledger')
+    root.append(listHost)
+    ctx.progressMount = { root, listHost, entries: [], active: undefined }
+    ctx.contentEl.replaceChildren(root)
   }
-  ctx.contentEl.replaceChildren()
-  ctx.progressMount = createProgressMount(ctx)
-  ctx.contentEl.append(ctx.progressMount.root)
+  renderProgressList(ctx, ctx.progressMount)
 }

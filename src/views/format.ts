@@ -63,29 +63,6 @@ export function resolveFocusedSlice(snapshot: Snapshot, inspectorSliceKey: strin
   return preferNonMainSlice(slices)
 }
 
-export function resolveEffectiveInspectorMode(ctx: {
-  snapshot: Snapshot
-  ui: { tab: 'progress' | 'board' | 'members' }
-  inspectorMode: 'default' | 'evidence' | 'routes'
-  inspectorPinned: boolean
-  inspectorSliceKey: string | null
-  inspectorDrawerOpen: boolean
-  isDrawerViewport(): boolean
-}): 'default' | 'evidence' | 'routes' {
-  if (ctx.isDrawerViewport()) {
-    if (!ctx.inspectorDrawerOpen) return 'default'
-    if (ctx.inspectorMode === 'routes') return 'routes'
-    return ctx.inspectorMode === 'evidence' ? 'evidence' : 'default'
-  }
-  if (ctx.inspectorMode === 'routes') return 'routes'
-  if (ctx.inspectorMode === 'evidence') return 'evidence'
-  if (ctx.ui.tab === 'progress' && !ctx.inspectorPinned) {
-    const focused = resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
-    if (focused && !isReadOnlyMainSlice(focused)) return 'evidence'
-  }
-  return 'default'
-}
-
 export function statusGlyphForTone(tone: SemanticTone | 'blocked' | 'idle'): string {
   if (tone === 'pass') return '✓'
   if (tone === 'danger' || tone === 'blocked' || tone === 'warn') return '!'
@@ -1579,6 +1556,7 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   if (hasBlockingDeliveryGap(slice)) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
+  if (slice.ci?.merged) return { label: 'PR 已合并', tone: 'pass', done: total, total }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: slice.ci?.status === 'closed' ? 'PR 已关闭或合并' : CI_WAITING_LABEL, tone: 'idle', done: 4, total }
   if (slice.stage === 3) {
@@ -1675,7 +1653,7 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
-    } else if (gate2Alerts.has(slice.key)) {
+    } else if (gate2Alerts.has(slice.key) && !slice.ci?.merged) {
       out.push({ priority: 7, kind: 'gate2', slice })
     } else if (hasBlockingDeliveryGap(slice)) {
       out.push({ priority: 8, kind: 'delivery-gap', slice })
@@ -2751,13 +2729,12 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
 
     const sliceKey = raw.sliceKey
     const latestMembers = currentTaskMemberKeys(latest)
-    const workspace = sliceKey ? ownedSliceByKey.get(sliceKey) ?? null : null
-    const ownedSlice = latest.detail && latest.detail.sliceKey !== sliceKey ? null : workspace
+    const ownedSlice = sliceKey ? ownedSliceByKey.get(sliceKey) ?? null : null
     const sliceLabel = sliceKey
       ? ownedSlice?.label ?? allSliceByKey.get(sliceKey)?.label ??
         latestMembers.map((id) => rosterByKey.get(id)).find((m) => m && m.role !== 'main')?.label ?? null
       : null
-    const governed = Boolean(workspace && !workspace.explore && (workspace.tier !== null || workspace.verify !== 'unknown'))
+    const governed = Boolean(ownedSlice && !ownedSlice.explore && (ownedSlice.tier !== null || ownedSlice.verify !== 'unknown'))
     const worktreeRemoved = Boolean(sliceKey !== null && snapshot.slices.every((s) => s.key !== sliceKey))
 
     const latestRaw = taskStateBadge(latest)
@@ -2862,6 +2839,7 @@ const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
 const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
+  if (slice.ci?.merged) return 'PR 已合并，保留本次验证与终审记录供回溯。'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
@@ -3076,6 +3054,7 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 }
 
 export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): string {
+  if (slice.ci?.merged) return 'PR 已合并'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice).tone !== 'blocked') return mail.label
   if (slice.explore) return EXPLORE_LABEL

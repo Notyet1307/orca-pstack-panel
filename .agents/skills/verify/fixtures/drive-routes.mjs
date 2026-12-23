@@ -421,6 +421,85 @@ for (const theme of ['dark', 'light']) {
   }
 }
 
+// Assignment history is still visible on the worktree, never on a new, unconfirmed dispatch.
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+const wide = await viewport(1440, 900)
+await has(focusCard, '运行回报')
+await page.evaluate(() => {
+  Object.assign(snapshot.tasks[0].detail, { attemptMember: null, sliceKey: null, canPreviewReview: false, recentPosts: [] })
+  window.pushStatusOnlySnapshot()
+})
+await page.click('.delivery-queue-row[data-task-id="t-lc"] .delivery-queue-main')
+const retry = await page.evaluate(() => ({
+  text: document.querySelector('.focus-task-card')?.innerText,
+  inspector: document.querySelector('#inspector')?.innerText
+}))
+ensure(retry.text?.includes('归属未确认') && !/运行回报|gpt-6.2-sol|doctor/.test(retry.text) &&
+  !/gpt-6.2-sol|本地验证|独立终审/.test(retry.inspector), `previous attempt leaked: ${JSON.stringify(retry)}`)
+await capture('retry-no-evidence-1440-light', 1440, 900, wide)
+await page.selectOption('.inspector-slice-select', 'slice-lc')
+await has(focusCard, '运行回报')
+ensure(await page.evaluate(() => !document.querySelector('.focus-task-card')?.dataset.taskId &&
+  document.querySelector('.inspector-evidence-card')?.textContent.includes('doctor')), 'original worktree remains accessible separately')
+log.journeys.push({ name: 'retry-without-owner', ...retry })
+
+// Archive selection and the empty evidence state must agree without a second snapshot.
+await navigate(URL + 'canvas?scenario=layered&theme=light')
+const layeredScale = await viewport(1440, 900)
+await has(focusCard, '预发镜像')
+const evidenceStates = []
+async function checkPair(step, key, title) {
+  const pair = await page.evaluate(() => ({
+    left: document.querySelector('.focus-task-card')?.dataset.sliceKey ?? '',
+    title: document.querySelector('.focus-title')?.textContent,
+    selected: document.querySelector('.inspector-slice-select')?.value,
+    right: document.querySelector('.inspector-slice-title')?.textContent ?? '',
+    noTree: document.querySelector('#inspector')?.innerText.includes('暂无可归属'),
+    hasDetails: Boolean(document.querySelector('#inspector .inspector-dl, #inspector .inspector-actions, #inspector .unlock-offer'))
+  }))
+  evidenceStates.push({ step, ...pair })
+  ensure(pair.title && pair.left === key && pair.selected === key && pair.right === title &&
+    (key ? pair.hasDetails : pair.title.includes('预发镜像') && pair.noTree && !pair.hasDetails), `${step}: ${JSON.stringify(pair)}`)
+}
+await checkPair('initial', '', '')
+await page.selectOption('.inspector-slice-select', 'slice-arch')
+await checkPair('archive', 'slice-arch', 'issue-34-old')
+await page.click('[data-action="toggle-archived-progress"]')
+await checkPair('collapse', '', '')
+await capture('archive-collapsed-1440-light', 1440, 900, layeredScale)
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+await checkPair('refresh', '', '')
+await page.click('[data-progress-filter="active"]')
+await page.selectOption('.inspector-slice-select', 'slice-review')
+await checkPair('review', 'slice-review', 'issue-35-rev')
+const reviewRows = await page.evaluate(() => [...document.querySelectorAll('.assignment-row')].map((row) => row.innerText))
+ensure(reviewRows.length === 2 && /执行\s+归属未确认/.test(reviewRows[0]) && /终审[\s\S]*gpt-6.3-astra/.test(reviewRows[1]),
+  `reviewer shown as executor: ${JSON.stringify(reviewRows)}`)
+await page.click('[data-progress-filter="pending"]')
+await checkPair('filter', '', '')
+await page.click('#routes')
+await has(routesPanel, '按当前规则预计')
+await page.keyboard.press('Escape')
+await checkPair('route return', '', '')
+await page.click('#tab-members')
+await page.click('.worktree-card[data-slice-key="slice-review"] [data-action="worktree-inspect-evidence"]')
+await has('.inspector-evidence-card', 'issue-35-rev')
+await page.click('#tab-progress')
+await checkPair('tab return', '', '')
+log.journeys.push({ name: 'evidence-targets', evidenceStates, reviewRows })
+
+// Ended and pending decisions use the same guidance on both sides.
+await navigate(URL + 'canvas?scenario=single-ended&theme=light')
+await has(focusCard, 'PR 已合并')
+const merged = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
+ensure(merged.includes('PR 已合并') && !/待合并|Gate 2|已关闭或合并/.test(merged), `merged guidance: ${merged}`)
+await capture('merged-1440-light', 1440, 900, wide)
+await navigate(URL + 'canvas?scenario=task-details&theme=dark')
+await has(focusCard, '是否保留旧版回调字段？')
+const decision = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
+ensure(decision.includes('待决定') && decision.includes('原会话') && !decision.includes('继续当前阶段推进'), `decision guidance: ${decision}`)
+log.journeys.push({ name: 'guidance', merged, decision })
+
 // 6. Unlock dialog coexistence: opening unlock dialog disables #routes and Esc closes unlock dialog first
 await navigate(URL + '?scenario=early-circuit&theme=dark')
 await viewport(340, 860)

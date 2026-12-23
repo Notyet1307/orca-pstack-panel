@@ -5434,6 +5434,12 @@ dialog dd {
   font-size: var(--fs-sub);
 }
 
+@container canvas-shell (min-width: 960px) {
+  .canvas-workbench:has(.inspector-unbound) .focus-converged {
+    display: none;
+  }
+}
+
 @container canvas-shell (max-width: 1179px) {
   .canvas-workbench {
     grid-template-columns: minmax(0, 1fr) 320px;

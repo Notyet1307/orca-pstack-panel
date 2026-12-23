@@ -1103,17 +1103,11 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     isDrawerViewport: () => false,
     setStatus() {},
     dispatch() {},
-    renderActiveTab() {},
-    renderInspector() {},
-    selectProgressSlice(sliceKey: string) {
-      this.inspectorSliceKey = sliceKey
-      if (!this.isDrawerViewport()) {
-        this.inspectorMode = 'default'
-        this.inspectorPinned = false
-      }
-      this.renderInspector()
+    renderActiveTab() {
       if (this.ui.tab === 'progress') renderProgress(this)
+      this.renderInspector()
     },
+    renderInspector() {},
     inspectSliceEvidence() {},
     openInspectorDefault() {},
     closeInspectorDrawer() {},
@@ -5814,7 +5808,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
 
     const activeMain = redlineNodes(activeRow).find((n) => n.dataset.action === 'select-progress-slice')!
     activeMain.click()
-    assert.equal(ctx.inspectorSliceKey, 's-active')
+    assert.equal(ctx.progressMount?.active?.slice?.key, 's-active')
     assert.match(inspector.textContent, /wt-rescue/)
     assert.match(inspector.textContent, /PR #41/)
     assert.ok(
@@ -6013,6 +6007,10 @@ test('Delivery Progress C: single-item focus card renders stage rail, named chec
   assert.match(retiredFocus.textContent, /已合并 · PR 已合并入目标分支/)
   assert.match(retiredFocus.textContent, /当时分工/)
   assert.doesNotMatch(retiredFocus.textContent, /定位终端/)
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(retiredCtx, inspector as unknown as HTMLElement, null, null)
+  assert.match(inspector.textContent, /PR 已合并/)
+  assert.doesNotMatch(inspector.textContent, /Gate 2|待合并|关闭或合并/)
 }))
 
 test('Delivery Progress C: persistent routes controller preserves select node across same-scope refresh, rejects stale replies, and toggles narrow drawer dialog ARIA', async () => withStubDocumentAsync(async () => {
@@ -6170,6 +6168,27 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
   assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
 }))
 
+test('Closing the selected archive immediately returns both panes to the visible unbound task', () => withStubDocument(() => {
+  const archived = mkSlice({ key: 'old', label: '历史树', stage: null })
+  const task = redlineTask('queued', 'pending', { members: [], detail: {
+    sliceKey: null, attemptMember: null, goal: '排队中', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: []
+  } })
+  const inspector = new StubDomNode('aside')
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [archived], roster: [], tasks: [task] }), {
+    renderInspector() { renderCanvasInspector(this, inspector as unknown as HTMLElement, null, null) }
+  })
+  ctx.renderActiveTab()
+  const click = (action: string) => redlineNodes(ctx.contentEl).find((n) => n.dataset.action === action)!.click()
+  click('toggle-archived-progress')
+  const row = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 'old')!
+  redlineNodes(row).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+  assert.match(inspector.textContent, /历史树/)
+  click('toggle-archived-progress')
+  assert.match(ctx.contentEl.textContent ?? '', /排队中/)
+  assert.doesNotMatch(inspector.textContent, /当前提交|申请解除熔断|本地验证|独立终审/)
+  assert.match(inspector.textContent, /暂无可归属/)
+}))
+
 test('Delivery assignments use the current attempt, not the task history or a different role', () => withStubDocument(() => {
   const old = { ...redlineMember(redlineSlice, 'old', 'done'), model: 'previous-model',
     modelEvidence: { runtime: { engine: 'codex', model: 'previous-model', effort: 'high', reported: true } } }
@@ -6270,17 +6289,17 @@ test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=
     progressFilter: 'active',
     inspectorSliceKey: 's-b',
     isDrawerViewport: () => false,
-    renderActiveTab: () => renderProgress(ctx),
     renderInspector: () => renderCanvasInspector(ctx, inspHost as unknown as HTMLElement, null, null)
   })
   ctx.renderActiveTab()
-  ctx.renderInspector()
   const select = redlineNodes(inspHost).find((n) => redlineHasClass(n, 'inspector-slice-select'))!
   assert.ok(select, 'wide evidence inspector renders slice switcher')
   ;(select as unknown as { value: string }).value = 's-a'
   select.dispatch('change')
   assert.equal(ctx.progressFilter, 'all', 'selecting out-of-filter slice clears restrictive progress filter')
-  assert.equal(ctx.inspectorSliceKey, 's-a', 'inspector slice updates without bouncing back')
+  assert.equal(ctx.progressMount?.active?.slice?.key, 's-a', 'inspector slice updates without bouncing back')
   const focusedCard = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
   assert.equal(focusedCard.dataset.sliceKey, 's-a', 'left focus card switches in lockstep with right slice switcher')
+  assert.match(inspHost.textContent, /待决定/)
+  assert.match(inspHost.textContent, /原会话/)
 }))

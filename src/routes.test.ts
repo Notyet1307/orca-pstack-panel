@@ -9,7 +9,7 @@ import { parseMetrics } from './evidence.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import type { Slice } from './protocol.ts'
 import { buildProgressLedger } from './views/progress.ts'
-import { resolveTaskSelection, taskOptions } from './views/task-detail.ts'
+import { buildDeliveryEntries, resolveDeliverySelection } from './views/task-detail.ts'
 import type { TaskSelection } from './views/task-detail.ts'
 
 test('route projection drops arbitrary diagnostics and rejects a malformed or future envelope', () => {
@@ -132,27 +132,32 @@ test('a queued task without worktree evidence remains in the active filter', () 
     id: 'queued', title: '等派工', summary: '', state: 'pending', members: [], dependsOn: [], at: null, completedAt: null,
     detail: { sliceKey: null, attemptMember: null, goal: '核对路由', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
   })
-  const options = taskOptions(snapshot, buildProgressLedger(snapshot), 'active')
-  assert.equal(options[0]?.priority, 1)
+  const { primary } = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'active')
+  assert.equal(primary[0]?.task?.id, 'queued')
+  assert.equal(primary[0]?.slice, null)
 })
 
 test('all task selection modes respect scope changes and disappearing tasks', () => {
-  const task = (id: string) => ({ id, title: id, summary: '', state: 'running',
-    members: [], dependsOn: [], at: null, completedAt: null })
-  const pending = { task: task('pending'), priority: 0 }
-  const active = { task: task('active'), priority: 1 }
-  const archived = { task: task('archived'), priority: 2 }
+  const snapshot = emptySnapshot()
+  snapshot.tasks = ['blocked', 'running', 'cancelled'].map((state) => ({
+    id: state, title: state, summary: '', state, members: [], dependsOn: [], at: null, completedAt: null,
+    detail: { sliceKey: null, attemptMember: null, goal: state, report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  }))
+  const { all } = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  assert.deepEqual(all.map((entry) => entry.lane), ['pending', 'active', 'archived'])
+  const [pending, active, archived] = all
   const auto: TaskSelection = { scope: 'project/run/filter', choice: 'auto' }
   for (const options of [[], [archived], [active], [pending, active, archived], [pending, archived]]) {
     for (const scope of [auto.scope, 'new-project/other-run/other-filter']) {
-      const fallback = options.find(({ priority }) => priority < 2)
-      assert.equal(resolveTaskSelection(auto, scope, options).selected, fallback)
-      for (const target of [active.task.id, archived.task.id]) {
+      const fallback = options[0]
+      assert.equal(resolveDeliverySelection(auto, scope, options).selected, fallback)
+      for (const target of [active.id, archived.id]) {
         for (const choice of ['manual', 'closed'] as const) {
           const previous = { ...auto, choice, target }
-          const match = options.find(({ task }) => task.id === target)
+          const match = options.find(({ id }) => id === target)
           const valid = scope === auto.scope && match !== undefined
-          const current = resolveTaskSelection(previous, scope, options)
+          const current = resolveDeliverySelection(previous, scope, options)
+          assert.equal(current.collapsedTarget, valid && choice === 'closed' ? match : undefined)
           assert.equal(current.selection.choice, valid ? choice : 'auto')
           assert.equal(current.selected, valid ? (choice === 'closed' ? undefined : match) : fallback)
         }

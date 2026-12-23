@@ -1703,7 +1703,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   const scale1440 = await setViewport(1440, 1040)
   await page.waitForSelector('.progress-summary-bar')
   await page.waitForSelector('.progress-row-active')
-  await page.waitForSelector('.inspector-evidence-card')
+  await page.waitForSelector('.inspector-unbound')
 
   const layeredWide = await page.evaluate(() => {
     const filterPills = [...document.querySelectorAll('.progress-filter-pill')].map((el) => ({
@@ -1729,6 +1729,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       activeJumpCount: document.querySelectorAll('.progress-tier-active [data-action="progress-row-jump"]').length,
       activeHasProofBar: Boolean(document.querySelector('.progress-tier-active .progress-proof-bar')),
       focusCount: document.querySelectorAll('.focus-task-card').length,
+      unbound: focusCard?.dataset.postId === 'p-layered-esc' && !document.querySelector('.inspector-evidence-card, .inspector-slice-title, #inspector .unlock-offer'),
       focusText: focusCard?.textContent ?? ''
     }
   })
@@ -1743,7 +1744,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       layeredWide.externalBtn === '! 外部提醒 1' &&
       layeredWide.tierCountBubbles === 0 &&
       layeredWide.pendingCount === 3 && layeredWide.activeCount === 3 && layeredWide.passedCount === 1 &&
-      layeredWide.focusCount === 1 &&
+      layeredWide.focusCount === 1 && layeredWide.unbound &&
       layeredWide.passedText.includes('PR #34') &&
       layeredWide.archivedToggle.includes('已归档 / 历史') && layeredWide.archivedToggle.includes('1') &&
       layeredWide.activeJumpCount === 2 &&

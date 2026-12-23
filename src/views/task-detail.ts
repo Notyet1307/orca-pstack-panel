@@ -31,10 +31,10 @@ import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 import type { ProgressItem, ProgressLedger, ProgressTier, UnmappedProgressItem } from './progress.ts'
 
+export const NO_WORKTREE_EVIDENCE = '暂无可归属到本次派工的工作树与检查记录。'
+
 export type TaskSelection = { scope: string; choice: 'auto' } |
   { scope: string; choice: 'manual' | 'closed'; target: string }
-
-type TaskOption = { task: SwarmTask; progress?: ProgressItem; intervention?: OpenIntervention; priority: number }
 
 export type DeliveryEntry = {
   id: string
@@ -80,33 +80,8 @@ export type CheckSummaryItem = {
   tone: 'pass' | 'fail' | 'running' | 'warn' | 'muted'
 }
 
-export function resolveTaskSelection(previous: TaskSelection, scope: string, options: readonly TaskOption[]) {
-  if (previous.scope === scope && previous.choice !== 'auto') {
-    const match = options.find((item) => item.task.id === previous.target)
-    if (match) return { selection: previous, selected: previous.choice === 'closed' ? undefined : match }
-  }
-  return { selection: { scope, choice: 'auto' } as const, selected: options.find(({ priority }) => priority < 2) }
-}
-
-export function taskOptions(snapshot: Snapshot, ledger: ProgressLedger, filter: ProgressFilter): TaskOption[] {
-  const rows = [...ledger.pending, ...ledger.active, ...ledger.passed, ...ledger.archived]
-  const progress = new Map(rows.flatMap((row) => row.slice ? [[row.slice.key, row] as const] : []))
-  const interventions = openInterventions(snapshot)
-  const roster = normalizedRoster(snapshot)
-  const archived = snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
-  return snapshot.tasks.flatMap((task): TaskOption[] => {
-    if (!task.detail) return []
-    const item = task.detail.sliceKey ? progress.get(task.detail.sliceKey) : undefined
-    const intervention = interventions.find((entry) => entry.task ? entry.task.id === task.id :
-      item !== undefined && entry.slice?.key === item.slice.key)
-    const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
-    const ongoing = state === 'active' || state === 'waiting' || state === 'pending'
-    const lane = archived ? 'archived' : intervention || task.detail.gateQuestion || state === 'blocked'
-      ? 'pending' : item?.tier ?? (state === 'reported' ? 'passed' : ongoing ? 'active' : 'archived')
-    if (filter !== 'all' && filter !== lane) return []
-    return [{ task, progress: item, intervention, priority: lane === 'pending' ? 0 : lane === 'active' ? 1 : 2 }]
-  }).sort((a, b) => a.priority - b.priority || Number(Boolean(b.progress)) - Number(Boolean(a.progress)) ||
-    (b.progress?.latestAt ?? b.task.at ?? -1) - (a.progress?.latestAt ?? a.task.at ?? -1))
+export function progressScope(snapshot: Snapshot, filter: ProgressFilter) {
+  return JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun, filter])
 }
 
 function lanePriority(lane: ProgressTier): number {
@@ -139,11 +114,15 @@ function bestTaskForProgressItem(
   )[0] ?? null
 }
 
-export function buildDeliveryEntries(
-  snapshot: Snapshot,
-  ledger: ProgressLedger,
-  filter: ProgressFilter
-): { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[]; totalLiveCount: number } {
+type DeliveryEntries = { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[] }
+
+export function filterDeliveryEntries(entries: DeliveryEntries, filter: ProgressFilter): DeliveryEntries {
+  if (filter === 'all') return entries
+  const primary = entries.all.filter((entry) => entry.lane === filter)
+  return { primary, archived: [], all: primary }
+}
+
+export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger, filter: ProgressFilter): DeliveryEntries {
   const roster = normalizedRoster(snapshot)
   const interventions = openInterventions(snapshot)
   const isRetiredRun = snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
@@ -261,24 +240,17 @@ export function buildDeliveryEntries(
   const liveEntries = raw.filter((entry) => entry.lane !== 'archived')
   const archivedEntries = raw.filter((entry) => entry.lane === 'archived')
 
-  if (filter !== 'all') {
-    const filtered = raw.filter((entry) => entry.lane === filter)
-    return { primary: filtered, archived: [], all: filtered, totalLiveCount: liveEntries.length }
-  }
-
-  // If the entire run only has archived/retired entries, promote them into primary view so
-  // ended/retired runs immediately display their final outcome and historical assignment.
-  if (liveEntries.length === 0 && archivedEntries.length > 0) {
-    return { primary: archivedEntries, archived: [], all: archivedEntries, totalLiveCount: 0 }
-  }
-  return { primary: liveEntries, archived: archivedEntries, all: raw, totalLiveCount: liveEntries.length }
+  return filterDeliveryEntries({
+    primary: liveEntries.length ? liveEntries : archivedEntries,
+    archived: liveEntries.length ? archivedEntries : [],
+    all: raw
+  }, filter)
 }
 
 export function resolveDeliverySelection(
   previous: TaskSelection,
   scope: string,
-  entries: readonly DeliveryEntry[],
-  preferredSliceKey?: string | null
+  entries: readonly DeliveryEntry[]
 ): { selection: TaskSelection; selected: DeliveryEntry | undefined; collapsedTarget: DeliveryEntry | undefined } {
   if (previous.scope === scope && previous.choice !== 'auto') {
     const match = entries.find((item) => item.id === previous.target)
@@ -288,14 +260,7 @@ export function resolveDeliverySelection(
         : { selection: previous, selected: match, collapsedTarget: undefined }
     }
   }
-  if (preferredSliceKey) {
-    const bySlice = entries.find((item) => item.slice?.key === preferredSliceKey)
-    if (bySlice && previous.scope === scope && previous.choice === 'auto') {
-      return { selection: { scope, choice: 'auto' }, selected: bySlice, collapsedTarget: undefined }
-    }
-  }
-  const fallback = entries.find((item) => item.priority < 2) ?? entries[0]
-  return { selection: { scope, choice: 'auto' }, selected: fallback, collapsedTarget: undefined }
+  return { selection: { scope, choice: 'auto' }, selected: entries[0], collapsedTarget: undefined }
 }
 
 export function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryEntry): DeliveryGuidance {
@@ -349,7 +314,7 @@ export function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryEntry
     if (slice.ci?.merged) {
       return {
         owner: '已完成',
-        action: 'PR 已合并，保留本次验证与终审记录供回溯。',
+        action: nextStepSuggestion(slice, snapshot),
         isWaitingOnHuman: false,
         decisionHeadline: null,
         decisionKind: null
@@ -873,6 +838,22 @@ export type FocusCardCallbacks = {
   onRerender: () => void
 }
 
+export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label: string; palette: BadgePalette } {
+  const { slice, task } = entry
+  if (task?.detail?.gateQuestion) return { label: '待决定', palette: 'warn' }
+  if (slice?.ci?.merged) return { label: 'PR 已合并', palette: 'pass' }
+  if (slice && entry.ended && !isSliceCircuitOpen(slice)) {
+    return isSliceVerifiedPass(slice) ? { label: '已通过', palette: 'pass' } : { label: '已结束', palette: 'neutral' }
+  }
+  const label = slice ? formatSliceStageSummary(slice, snapshot) : entry.intervention?.label ??
+    (task ? resolveEffectiveTaskState(task, snapshot.tasks, normalizedRoster(snapshot), snapshot.slices).label : '已结束')
+  const raw: BadgePalette = slice ? resolveSliceStagePalette(slice, snapshot)
+    : entry.lane === 'passed' ? 'submitted' : entry.tone
+  const palette: BadgePalette = entry.lane === 'pending' && (raw === 'neutral' || raw === 'active')
+    ? (entry.tone === 'danger' ? 'danger' : 'warn') : raw
+  return { label: label === '实现 / 修复' ? '实现中' : label, palette }
+}
+
 export function renderFocusDeliveryCard(
   ctx: SwarmViewContext,
   entry: DeliveryEntry,
@@ -900,24 +881,7 @@ export function renderFocusDeliveryCard(
 
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const rawStagePalette: BadgePalette = slice
-    ? (slice.ci?.merged
-      ? 'pass'
-      : entry.ended && !isSliceCircuitOpen(slice)
-        ? (isSliceVerifiedPass(slice) ? 'pass' : 'neutral')
-        : resolveSliceStagePalette(slice, ctx.snapshot))
-    : entry.tone === 'danger'
-      ? 'danger'
-      : entry.tone === 'warn'
-        ? 'warn'
-        : entry.tone === 'active'
-          ? 'active'
-          : entry.lane === 'passed'
-            ? 'submitted'
-            : 'neutral'
-  const stagePalette: BadgePalette = entry.lane === 'pending' && (rawStagePalette === 'neutral' || rawStagePalette === 'active')
-    ? (entry.tone === 'danger' ? 'danger' : 'warn')
-    : rawStagePalette
+  const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
   const stageTone = paletteToSemanticTone(stagePalette)
   const glyphPalette: BadgePalette = progress?.verifiedPass && (entry.lane === 'passed' || entry.lane === 'archived')
     ? 'pass'
@@ -938,16 +902,6 @@ export function renderFocusDeliveryCard(
   if (prLabel) {
     titleRow.append(element('span', prLabel, 'pr-tag mono'))
   }
-  const rawStageLabel = slice ? formatSliceStageSummary(slice, ctx.snapshot) : null
-  const badgeLabel = detail?.gateQuestion
-    ? '待决定'
-    : slice
-      ? (slice.ci?.merged
-        ? 'PR 已合并'
-        : entry.ended && !isSliceCircuitOpen(slice)
-          ? (isSliceVerifiedPass(slice) ? '已通过' : '已结束')
-          : rawStageLabel === '实现 / 修复' ? '实现中' : rawStageLabel!)
-      : intervention?.label ?? (task ? resolveEffectiveTaskState(task, ctx.snapshot.tasks, normalizedRoster(ctx.snapshot), ctx.snapshot.slices).label : '已结束')
   titleRow.append(renderStatusBadge({ label: badgeLabel, palette: stagePalette, tone: stageTone }))
 
   const headRight = element('div', undefined, 'progress-head-right')
@@ -1109,7 +1063,7 @@ export function renderFocusDeliveryCard(
     }
   } else {
     const noTreeNote = element('div', undefined, 'focus-section focus-converged')
-    noTreeNote.append(element('p', '暂无可归属到本次派工的工作树与检查记录。', 'focus-meta-line muted'))
+    noTreeNote.append(element('p', NO_WORKTREE_EVIDENCE, 'focus-meta-line muted'))
     card.append(noTreeNote)
   }
 
@@ -1316,7 +1270,7 @@ export function renderFocusDeliveryCard(
     }))
   }
 
-  card.append(footer)
+  if (footer.childNodes.length) card.append(footer)
 
   if (progress && ctx.expandedProgressChains.has(progress.slice.key) && progress.chain.length > 0) {
     const chainWrap = element('div', undefined, 'focus-section focus-chain-wrap')

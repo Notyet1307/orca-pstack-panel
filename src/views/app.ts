@@ -19,9 +19,9 @@ import {
 } from './format.ts'
 import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import { renderMembers } from './members.ts'
-import { buildProgressLedger, renderProgress } from './progress.ts'
+import { buildProgressLedger, renderProgress, targetWorktree } from './progress.ts'
 import { createRoutesController } from './routes.ts'
-import { buildDeliveryEntries, resolveDeliverySelection } from './task-detail.ts'
+import { buildDeliveryEntries, progressScope, resolveDeliverySelection } from './task-detail.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
@@ -175,7 +175,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.routesReturnState = {
         mode: 'default',
         pinned: false,
-        sliceKey: ctx.inspectorSliceKey,
         drawerWasOpen: false
       }
       if (isDrawerBreakpoint()) ctx.inspectorDrawerOpen = false
@@ -267,7 +266,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.routesReturnState = {
         mode: ctx.inspectorMode,
         pinned: ctx.inspectorPinned,
-        sliceKey: ctx.inspectorSliceKey,
         drawerWasOpen: ctx.inspectorDrawerOpen
       }
       ctx.routesReturnFocus = captureFocusTarget(triggerEl)
@@ -275,9 +273,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.routesTaskId = taskId ?? null
     ctx.inspectorMode = 'routes'
     if (isDrawerBreakpoint()) ctx.inspectorDrawerOpen = true
-    const focusedSlice = ctx.inspectorSliceKey
-      ? ctx.snapshot.slices.find((s) => s.key === ctx.inspectorSliceKey)
-      : ctx.snapshot.slices.find((s) => !s.main)
+    const focusedSlice = ctx.progressMount ? ctx.progressMount.active?.slice :
+      ctx.snapshot.slices.find((s) => ctx.inspectorSliceKey ? s.key === ctx.inspectorSliceKey : !s.main)
     routes.open(taskId, focusedSlice?.tier ?? null)
     renderInspector()
     routes.focusInitial()
@@ -297,16 +294,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.routesReturnFocus = null
     ctx.inspectorMode = prev?.mode ?? 'default'
     ctx.inspectorPinned = prev?.pinned ?? false
-    const isWideProgress = !isDrawerBreakpoint() && ctx.ui.tab === 'progress'
-    if (isWideProgress) {
-      ctx.inspectorDrawerOpen = false
-      renderProgress(ctx)
-      renderInspector()
-    } else {
-      if (prev && prev.sliceKey !== undefined) ctx.inspectorSliceKey = prev.sliceKey
-      ctx.inspectorDrawerOpen = isDrawerBreakpoint() ? Boolean(prev?.drawerWasOpen) : false
-      renderInspector()
-    }
+    ctx.inspectorDrawerOpen = isDrawerBreakpoint() && Boolean(prev?.drawerWasOpen)
+    renderInspector()
     if (restoreFocus) {
       const target = resolveDrawerReturnFocus(savedFocus) ?? (!routesBtn.hidden && !routesBtn.disabled ? routesBtn : null)
       target?.focus()
@@ -327,22 +316,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.inspectorDrawerOpen = true
     }
     renderInspector()
-    if (!openDrawer && ctx.ui.tab === 'progress') renderProgress(ctx)
     if (openDrawer && inspectorEl) {
       const target = inspectorEl.querySelector<HTMLElement>('.drawer-close-btn, .inspector-task-row')
       target?.focus()
     }
-  }
-
-  function selectProgressSlice(sliceKey: string) {
-    ctx.inspectorSliceKey = sliceKey
-    const openDrawer = isDrawerBreakpoint()
-    if (!openDrawer && ctx.inspectorMode !== 'routes') {
-      ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = false
-    }
-    renderInspector()
-    if (ctx.ui.tab === 'progress') renderProgress(ctx)
   }
 
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
@@ -350,7 +327,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.routesTaskId = null
     ctx.routesReturnState = null
     ctx.routesReturnFocus = null
-    if (sliceKey) ctx.inspectorSliceKey = sliceKey
+    if (sliceKey) targetWorktree(ctx, sliceKey)
     ctx.inspectorMode = 'evidence'
     ctx.inspectorPinned = true
     const openDrawer = isDrawerBreakpoint()
@@ -358,8 +335,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       captureDrawerFocus(triggerEl)
       ctx.inspectorDrawerOpen = true
     }
-    renderInspector()
-    if (!openDrawer && ctx.ui.tab === 'progress') renderProgress(ctx)
+    if (ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key) renderActiveTab()
+    else renderInspector()
     if (openDrawer && inspectorEl) {
       const target = inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
       target?.focus()
@@ -562,11 +539,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
     ctx.snapshot = next
     if (ctx.taskSelection.choice !== 'auto' && (ctx.ui.tab !== 'progress' || next.availability !== 'ready')) {
-      const scope = JSON.stringify([next.stream, next.project, next.selectedRun, ctx.progressFilter])
+      const scope = progressScope(next, ctx.progressFilter)
       const entries = next.availability === 'ready'
         ? buildDeliveryEntries(next, buildProgressLedger(next), ctx.progressFilter).all
         : []
-      ctx.taskSelection = resolveDeliverySelection(ctx.taskSelection, scope, entries, ctx.inspectorSliceKey).selection
+      ctx.taskSelection = resolveDeliverySelection(ctx.taskSelection, scope, entries).selection
     }
     renderHeader()
     renderActiveTab()
@@ -618,7 +595,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       else if (intent.detail === false) {
         ctx.inspectorMode = 'default'
         ctx.inspectorPinned = !isDrawerBreakpoint() && ctx.ui.tab === 'progress'
-        ctx.inspectorSliceKey = slice?.key ?? null
+        if (slice) targetWorktree(ctx, slice.key)
+        else ctx.inspectorSliceKey = null
         ctx.closeInspectorDrawer(false)
       }
       renderActiveTab()
@@ -687,7 +665,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     dispatch,
     renderActiveTab,
     renderInspector,
-    selectProgressSlice,
     inspectSliceEvidence,
     openInspectorDefault,
     closeInspectorDrawer,
@@ -744,10 +721,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       if (backdropEl) backdropEl.hidden = true
       ctx.drawerReturnFocus = null
     }
-    if (ctx.snapshot.availability === 'ready') {
-      renderInspector()
-      if (ctx.ui.tab === 'progress') renderProgress(ctx)
-    }
+    if (ctx.snapshot.availability === 'ready') renderInspector()
   }
   if (shellEl && typeof ResizeObserver !== 'undefined') {
     const resizeObserver = new ResizeObserver(syncDrawerBreakpoint)
