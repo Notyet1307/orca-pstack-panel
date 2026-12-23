@@ -1,12 +1,12 @@
 import { element } from '../frame.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
   buildDispatchGroups,
   buildPendingCandidates,
+  circuitBadgeText,
   clipPathLine,
   currentTaskMemberKeys,
   describeBoardReviewPost,
@@ -23,40 +23,41 @@ import {
   formatSliceStageSummary,
   hasBlockingDeliveryGap,
   iconSvg,
+  isCiBoundToHead,
+  isDirtyWorktreeInProgress,
   isReadOnlyMainSlice,
   isRunningVerification,
-  circuitBadgeText,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
+  isSuccessfulWorkReport,
   newestBoard,
   nextStepSuggestion,
   openInterventions,
   paletteToSemanticTone,
+  postConflictsWithTaskAttempt,
   postReference,
   renderStatusBadge,
   resolveEffectiveTaskState,
-  resolveReviewBadgePalette,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
-  reviewBadgeTone,
-  selectPrimaryProofSlot,
   statusGlyphForPalette,
-  StatusBadgeKind,
   statusGlyphForTone,
-  verifyBadgeLabel,
-  verifyBadgeTone,
+  verificationCheckViews,
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
 import {
+  analyzeDeliveryRelationships,
+  animateTwigboxToggle,
   buildDeliveryEntries,
   deliveryStage,
   filterDeliveryEntries,
   progressScope,
   renderFocusDeliveryCard,
-  resolveDeliverySelection
+  resolveDeliverySelection,
+  treeIcon
 } from './task-detail.ts'
-import type { DeliveryEntry } from './task-detail.ts'
+import type { DeliveryEntry, DeliveryParallelGroup, DeliveryRelationTag } from './task-detail.ts'
 
 export type ProgressTier = 'pending' | 'active' | 'passed' | 'archived'
 
@@ -82,6 +83,8 @@ export type CausalChainItem = {
   head: string | null
   post: BoardPost | null
   commitCount: number
+  round?: number | null
+  reviewStarted?: boolean
 }
 
 export type ProgressItem = {
@@ -125,11 +128,25 @@ export type ProgressLedger = {
   totalCount: number
 }
 
+type StageMotionSnapshot = {
+  sig: string
+  open: boolean
+  height: number
+  twigs: Map<string, string>
+}
+
+type ProgressMotionState = {
+  entryId: string | null
+  calloutSig: string
+  stages: Map<string, StageMotionSnapshot>
+}
+
 export type ProgressMount = {
   root: HTMLElement
   listHost: HTMLElement
   entries: readonly DeliveryEntry[]
   active: DeliveryEntry | undefined
+  motion: ProgressMotionState
 }
 
 function chainKindPriority(kind: CausalChainKind): number {
@@ -197,6 +214,25 @@ function boundBlockingExcerpt(
   return clipPathLine(slice.blockingFindings[0], 120)
 }
 
+function inboxBelongsToSlice(
+  snapshot: Snapshot,
+  slice: Slice,
+  post: BoardPost,
+  tasks: readonly SwarmTask[],
+  memberKeys: ReadonlySet<string>,
+  reviewDispatches?: ReadonlySet<string>
+) {
+  if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
+  if (post.dispatchId !== null && reviewDispatches?.has(post.dispatchId)) return true
+  if (post.taskId !== null) {
+    const task = tasks.find((candidate) => candidate.id === post.taskId)
+    if (task) return !postConflictsWithTaskAttempt(snapshot, post, task)
+    if (snapshot.tasks.some((candidate) => candidate.id === post.taskId)) return false
+  }
+  return post.sliceKey === slice.key || (post.member !== null && memberKeys.has(post.member)) ||
+    (post.recipient !== null && memberKeys.has(post.recipient))
+}
+
 function tasksForSlice(snapshot: Snapshot, slice: Slice, memberKeys: ReadonlySet<string>) {
   return snapshot.tasks.filter((task) => task.detail
     ? task.detail.sliceKey === slice.key
@@ -217,7 +253,6 @@ export function buildCausalChain(
     sliceMembers.filter((m) => slice.main || m.role !== 'main').map((m) => m.key)
   )
   const sliceTasks = tasksForSlice(snapshot, slice, nonMainMemberKeys)
-  const sliceTaskIds = new Set(sliceTasks.map((t) => t.id))
   const raw: CausalChainItem[] = []
 
   for (const task of sliceTasks) {
@@ -225,7 +260,7 @@ export function buildCausalChain(
     raw.push({
       id: `task:${task.id}`,
       kind: 'task',
-      at: task.completedAt ?? task.at,
+      at: task.at,
       tone: badge.tone,
       title: `派工 · ${clipPathLine(task.title, 72)}`,
       meta: badge.label,
@@ -238,7 +273,11 @@ export function buildCausalChain(
   }
 
   const posts = newestBoard(snapshot)
+  const sliceReviewDispatches = new Set(
+    posts.flatMap((p) => p.kind === 'review' && p.sliceKey === slice.key && p.dispatchId ? [p.dispatchId] : [])
+  )
   const coveredReviews = new Set<string>()
+  const reviewEventKey = (round: number, head: string | null, kind: string) => JSON.stringify([round, head, kind])
   const latestReviewPostId = posts.find((p) => p.kind === 'review' && p.sliceKey === slice.key)?.id ?? null
 
   for (const post of posts) {
@@ -246,8 +285,10 @@ export function buildCausalChain(
       if (post.sliceKey !== slice.key) continue
       const desc = describeBoardReviewPost(snapshot, post)!
       if (post.kind === 'review' && post.round !== null) {
-        coveredReviews.add(`${post.round}:${desc.code}`)
-        coveredReviews.add(`${post.round}`)
+        const kind = desc.code === 'STARTED' ? 'review-start'
+          : post.outcome?.toUpperCase() === 'PASS' ? 'review-pass'
+            : desc.countsForBreaker || post.outcome?.toUpperCase() === 'FAIL' ? 'review-fail' : null
+        if (kind) coveredReviews.add(reviewEventKey(post.round, post.head, kind))
       }
       const isFail = desc.countsForBreaker || post.outcome?.toUpperCase() === 'FAIL'
       const blockingExcerpt = isFail
@@ -265,20 +306,18 @@ export function buildCausalChain(
         tone: desc.tone,
         title: tag,
         meta: post.head,
+        reviewStarted: desc.code === 'STARTED',
         detail: clipPathLine(desc.detail, 110),
         blockingExcerpt,
         head: post.head,
+        round: post.round,
         post,
         commitCount: 0
       })
       continue
     }
 
-    const belongsToSlice = post.sliceKey === slice.key ||
-      (post.taskId !== null && sliceTaskIds.has(post.taskId)) ||
-      (post.member !== null && nonMainMemberKeys.has(post.member)) ||
-      (post.recipient !== null && nonMainMemberKeys.has(post.recipient))
-    if (!belongsToSlice) continue
+    if (!inboxBelongsToSlice(snapshot, slice, post, sliceTasks, nonMainMemberKeys, sliceReviewDispatches)) continue
 
     const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, [...roster])
     const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, [...roster])
@@ -310,6 +349,9 @@ export function buildCausalChain(
   }
 
   const sliceEvents = snapshot.timeline.filter((ev) => ev.slice === slice.key)
+  const currentVerifyEvent = sliceEvents.reduce<Snapshot['timeline'][number] | null>((latest, event) =>
+    event.head !== null && event.head === slice.head && event.at !== null &&
+    (event.kind === 'verify-pass' || event.kind === 'verify-fail') && event.at > (latest?.at ?? -1) ? event : latest, null)
   sliceEvents.forEach((ev, idx) => {
     if (ev.kind === 'commit') {
       raw.push({
@@ -328,25 +370,23 @@ export function buildCausalChain(
       return
     }
     if (ev.kind === 'verify-pass' || ev.kind === 'verify-fail') {
-      const matchesHead = (head: string | null) => !ev.head || !head || head === ev.head ||
-        (ev.head === slice.head && head === slice.verifyReusedFrom)
       const status = ev.kind === 'verify-fail' ? 'FAIL' : 'PASS'
-      const checks = slice.verifyChecks.filter((check) => check.status === status && matchesHead(check.head))
-      const summary = slice.verifySummary
-      const matchingSummary = summary && matchesHead(summary.head) && summary.exitCode !== null &&
-        (summary.exitCode === 0) === (status === 'PASS')
-      const summaries = checks.length ? checks : matchingSummary ? [summary] : []
-      const summaryParts = summaries.map(({ name, exitCode, durationMs }) => [
-        name, exitCode !== null ? `退出码 ${exitCode}` : null, durationMs !== null ? `${durationMs}ms` : null
-      ].filter(Boolean).join(' · ')).filter(Boolean).join(' / ')
-      const detail = summaryParts || (status === 'FAIL' && ev.head === slice.head ? slice.deliveryGaps[0] : null)
-      const isCurrentPass = ev.kind === 'verify-pass' && bothPass && (!ev.head || ev.head === slice.head)
+      const current = ev === currentVerifyEvent &&
+        slice.verify === (status === 'PASS' ? 'pass' : 'fail')
+      const previous = Boolean(slice.head && ev.head && ev.head !== slice.head)
+      const rows = current ? verificationCheckViews(slice, snapshot).filter((row) => row.status === status &&
+        (row.applicability === 'current' || row.applicability === 'reused')) : []
+      const summaryParts = rows.flatMap(({ check }) => check ? [[
+        check.name, check.exitCode !== null ? `退出码 ${check.exitCode}` : null,
+        check.durationMs !== null ? `${check.durationMs}ms` : null
+      ].filter(Boolean).join(' · ')] : []).filter(Boolean).join(' / ')
+      const detail = summaryParts || (current && status === 'FAIL' ? slice.deliveryGaps[0] : null)
       raw.push({
         id: `ev:${ev.kind}:${ev.head ?? idx}:${ev.at ?? idx}`,
         kind: 'verify',
         at: ev.at,
-        tone: ev.kind === 'verify-fail' ? 'danger' : isCurrentPass ? 'pass' : 'neutral',
-        title: EVENT_LABELS[ev.kind],
+        tone: current && status === 'FAIL' ? 'danger' : current && bothPass ? 'pass' : 'neutral',
+        title: current ? EVENT_LABELS[ev.kind] : previous ? `历史 · ${EVENT_LABELS[ev.kind]}` : '历史验证记录',
         meta: ev.head,
         detail: detail ? clipPathLine(detail, 110) : null,
         blockingExcerpt: null,
@@ -357,7 +397,7 @@ export function buildCausalChain(
       return
     }
     if (ev.kind === 'review-start' || ev.kind === 'review-pass' || ev.kind === 'review-fail') {
-      if (ev.round !== null && coveredReviews.has(`${ev.round}`)) return
+      if (ev.round !== null && coveredReviews.has(reviewEventKey(ev.round, ev.head, ev.kind))) return
       const isFail = ev.kind === 'review-fail'
       const isCurrentPass = ev.kind === 'review-pass' && bothPass && (!ev.head || ev.head === slice.head)
       const isLatestFail = isFail && !latestReviewPostId &&
@@ -368,10 +408,12 @@ export function buildCausalChain(
         at: ev.at,
         tone: isFail ? 'danger' : isCurrentPass ? 'pass' : ev.kind === 'review-start' ? 'active' : 'neutral',
         title: ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
+        reviewStarted: ev.kind === 'review-start',
         meta: ev.head,
         detail: null,
         blockingExcerpt: isFail ? boundBlockingExcerpt(slice, ev.round, ev.head, isLatestFail) : null,
         head: ev.head,
+        round: ev.round,
         post: null,
         commitCount: 0
       })
@@ -394,7 +436,8 @@ export function buildCausalChain(
     }
   })
 
-  if (slice.lastRound && (slice.lastRound.round === null || !coveredReviews.has(`${slice.lastRound.round}`))) {
+  if (slice.lastRound && !raw.some((item) => item.kind === 'review' &&
+    item.at === slice.lastRound?.at && item.head === slice.lastRound?.head && item.round === slice.lastRound?.round)) {
     const desc = describeReviewState({
       status: slice.lastRound.status,
       verdict: slice.lastRound.verdict,
@@ -416,9 +459,11 @@ export function buildCausalChain(
       tone: roundTone,
       title: slice.lastRound.round !== null ? `终审 R${slice.lastRound.round} · ${desc.label}` : desc.label,
       meta: slice.lastRound.head,
+      reviewStarted: desc.code === 'STARTED',
       detail: clipPathLine(desc.detail, 110),
       blockingExcerpt: isFail ? boundBlockingExcerpt(slice, slice.lastRound.round, slice.lastRound.head, true) : null,
       head: slice.lastRound.head,
+      round: slice.lastRound.round,
       post: null,
       commitCount: 0
     })
@@ -460,7 +505,8 @@ export function formatProgressTime(latestAt: number | null, waitingSince: number
   return waitingSince === null ? `最近进展 ${duration}前` : `已等待 ${duration}`
 }
 
-function stageWaitingSince(slice: Slice, events: Snapshot['timeline']): number | null {
+function stageWaitingSince(slice: Slice, events: Snapshot['timeline'], snapshot?: Snapshot): number | null {
+  if (isDirtyWorktreeInProgress(slice, snapshot)) return null
   if (slice.crossReview === 'pending' && resolveSliceReviewJudgment(slice).kind === 'in-progress') {
     const round = slice.lastRound
     if (round?.status === 'STARTED' && round.head === slice.head && round.at !== null) return round.at
@@ -473,7 +519,7 @@ function stageWaitingSince(slice: Slice, events: Snapshot['timeline']): number |
       check.status === 'RUNNING' && check.head === slice.head && check.startedAt != null ? [check.startedAt] : [])
     if (starts.length) return Math.min(...starts)
   }
-  if (slice.ci?.status === 'waiting' && slice.ci.armedAt !== null) {
+  if (slice.ci?.status === 'waiting' && slice.ci.armedAt !== null && isCiBoundToHead(slice, snapshot)) {
     const commits = events.filter((event) => event.kind === 'commit').flatMap(({ at }) => at === null ? [] : [at])
     if (commits.length && slice.ci.armedAt >= Math.max(...commits)) return slice.ci.armedAt
   }
@@ -586,23 +632,14 @@ function formatActiveStageWithMeta(
   return meta.length ? `${stage} (${meta.join(' · ')})` : stage
 }
 
-function formatActiveMicroEvent(item: ProgressItem): string | null {
+function formatActiveMicroEvent(item: ProgressItem, snapshot: Snapshot): string | null {
   const { slice } = item
-  const runningChecks = slice.verifyChecks
-    .filter((check) => check.status === 'RUNNING' && (!slice.head || !check.head || check.head === slice.head))
-    .map((check) => check.name?.trim() || '验证')
-  if (runningChecks.length) {
-    return `运行中 ${[...new Set(runningChecks)].slice(0, 2).join('/')}`
-  }
+  const checks = verificationCheckViews(slice, snapshot)
+  const runningChecks = checks.filter((check) => check.tone === 'running').map(({ name }) => name)
+  if (runningChecks.length) return `运行中 ${[...new Set(runningChecks)].slice(0, 2).join('/')}`
 
-  const passedChecks = slice.verifyChecks
-    .filter((check) =>
-      check.status === 'PASS' &&
-      (!slice.head || !check.head || check.head === slice.head || check.head === slice.verifyReusedFrom)
-    )
-    .map((check) => check.name?.trim())
-    .filter((name): name is string => Boolean(name))
-  if (passedChecks.length) {
+  const passedChecks = checks.filter((check) => check.applicability === 'current' && check.tone === 'pass').map(({ name }) => name)
+  if (passedChecks.length && slice.verifyChecks.length) {
     return `已通过 ${[...new Set(passedChecks)].slice(0, 2).join('/')}`
   }
 
@@ -669,9 +706,10 @@ function appendBlockingCount(summary: string, slice: Pick<Slice, 'blockingFindin
 function buildProgressSummary(
   slice: Slice,
   chain: readonly CausalChainItem[],
-  tasks: readonly SwarmTask[]
+  tasks: readonly SwarmTask[],
+  snapshot?: Snapshot
 ): string {
-  if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice)
+  if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice, snapshot)
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
@@ -687,20 +725,20 @@ function buildProgressSummary(
     const failedCheck = chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head)
     if (failedCheck?.detail) return clipPathLine(failedCheck.detail, 240)
     if (slice.deliveryGaps[0]) return clipPathLine(slice.deliveryGaps[0], 240)
-    return clipPathLine(nextStepSuggestion(slice), 240)
+    return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
   }
   if (hasBlockingDeliveryGap(slice) && slice.deliveryGaps[0]) {
     return clipPathLine(`交付缺口：${slice.deliveryGaps[0]}`, 240)
   }
   if ((slice.tier === 'L3' && slice.stage === 0) || slice.stage === 5) {
-    return clipPathLine(nextStepSuggestion(slice), 240)
+    return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
   }
   const latestWithDetail = chain.find((item) => item.kind !== 'commit' && (item.detail || item.blockingExcerpt))
   if (latestWithDetail) {
     return clipPathLine(latestWithDetail.blockingExcerpt || latestWithDetail.detail || latestWithDetail.title, 240)
   }
   if (tasks[0]?.summary) return clipPathLine(tasks[0].summary, 240)
-  return clipPathLine(nextStepSuggestion(slice), 240)
+  return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
 }
 
 export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
@@ -738,19 +776,14 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
     const allMembersRetired = members.length > 0 && members.every((m) => m.retired)
-    const sliceTaskIds = new Set(tasks.map((t) => t.id))
     const hasWorkerDonePost = snapshot.board.some((p) =>
-      p.kind === 'inbox' &&
-      p.type.toLowerCase() === 'worker_done' &&
-      (p.sliceKey === slice.key ||
-        (p.taskId !== null && sliceTaskIds.has(p.taskId)) ||
-        (p.member !== null && nonMainKeys.has(p.member)))
+      isSuccessfulWorkReport(p) && inboxBelongsToSlice(snapshot, slice, p, tasks, nonMainKeys)
     )
     const hasReportedEvidence = hasReportedTask || hasWorkerDonePost
     const chain = buildCausalChain(snapshot, slice, roster)
     const sliceEvents = snapshot.timeline.filter((ev) => ev.slice === slice.key)
     const hasPr = Boolean(formatSlicePr(slice)) || sliceEvents.some((ev) => ev.kind === 'pr')
-    const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')
+    const hasCiReady = slice.head !== null && sliceEvents.some((ev) => ev.kind === 'ci-ready' && ev.head === slice.head)
 
     const blocked = taskKinds.includes('blocked') || members.some((member) => !member.retired && member.state === 'blocked')
     const needsIntervention = Boolean(candidate || intervention || blocked)
@@ -759,15 +792,17 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       hasActiveMember || hasActiveTask
 
     let tier: ProgressTier
-    if (needsIntervention) {
-      tier = 'pending'
-    } else if (isRetiredRun) {
+    if (isRetiredRun) {
       tier = 'archived'
+    } else if (slice.ci?.merged) {
+      tier = 'passed'
+    } else if (needsIntervention) {
+      tier = 'pending'
     } else if (ongoing) {
       tier = 'active'
     } else if (verifiedPass) {
       tier = 'passed'
-    } else if (allTasksReported) {
+    } else if (hasReportedEvidence && allTasksReported) {
       tier = 'passed'
     } else if (allMembersRetired && !hasActiveTask) {
       tier = 'archived'
@@ -777,7 +812,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       tier = 'archived'
     }
 
-    const reportedOnly = tier === 'passed' && !verifiedPass
+    const reportedOnly = tier === 'passed' && hasReportedEvidence && !verifiedPass
     const itemTone: SemanticTone = tier === 'pending' ?
       blocked || intervention?.tone === 'danger' || (candidate?.priority ?? Infinity) <= 3 ? 'danger' : 'warn'
       : tier === 'active' ? paletteToSemanticTone(resolveSliceStagePalette(slice, snapshot)) : verifiedPass ? 'pass' : 'neutral'
@@ -786,13 +821,13 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
       members.find((m) => !m.retired && m.jump === 'workspace') ??
       null
     const latestAt = Math.max(chain.find((c) => c.at !== null)?.at ?? -1, slice.lastRound?.at ?? -1, slice.ci?.at ?? -1,
-      intervention?.post.at ?? -1)
+      intervention?.post.at ?? -1, ...tasks.map((task) => task.completedAt ?? -1))
     const waitingSince = intervention?.tone === 'warn' ? intervention.post.at
-      : tier === 'active' ? stageWaitingSince(slice, sliceEvents) : null
+      : tier === 'active' ? stageWaitingSince(slice, sliceEvents, snapshot) : null
 
     const rawSummary = intervention?.detail
       ? clipPathLine(intervention.detail, 220)
-      : buildProgressSummary(slice, chain, tasks)
+      : buildProgressSummary(slice, chain, tasks, snapshot)
     const item: ProgressItem = {
       slice,
       tier,
@@ -833,96 +868,6 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     readOnlyMain,
     totalCount: pending.length + active.length + passed.length + archived.length
   }
-}
-
-function renderProofBar(item: ProgressItem): HTMLElement {
-  const { slice, verifiedPass } = item
-  const judgment = resolveSliceReviewJudgment(slice)
-  const bar = element('div', undefined, 'progress-proof-bar mono')
-
-  const vTone = verifyBadgeTone(slice)
-  const checks = slice.verifyChecks.length
-    ? slice.verifyChecks.map(({ name, status }) => `${name ?? '验证'} ${status}`).join(' · ')
-    : slice.verifySummary?.name
-  const verifyLabel = verifyBadgeLabel(slice)
-  const verifyParts = [verifyLabel === '未验证' ? verifyLabel : `验证 ${verifyLabel}`, checks,
-    slice.verifyReusedFrom ? `同树复用 ${slice.verifyReusedFrom}` : null].filter(Boolean).join(' · ')
-  const roundTag = judgment.round !== null ? `R${judgment.round} ` : ''
-  const reviewLabel = judgment.badgeLabel === '未终审' ? judgment.badgeLabel : `终审 ${roundTag}${judgment.badgeLabel}`
-  const reviewTone = reviewBadgeTone(slice)
-  const reviewPalette = resolveReviewBadgePalette(slice)
-  const isCircuit = isSliceCircuitOpen(slice)
-
-  type ProofSlot = { id: string; text: string; palette: BadgePalette; tone: SemanticTone }
-  const slots: ProofSlot[] = [
-    verifiedPass
-      ? { id: 'head', text: `✓ 已验审:${slice.head ?? 'HEAD'}`, palette: 'pass', tone: 'pass' }
-      : { id: 'head', text: `HEAD ${slice.head ?? '未知'}`, palette: 'neutral', tone: 'neutral' },
-    { id: 'verify', text: verifyParts, palette: vTone, tone: vTone },
-    { id: 'review', text: `${reviewLabel}${slice.reviewReusedFrom ? ` · 同树复用 ${slice.reviewReusedFrom}` : ''}`, palette: reviewPalette, tone: reviewTone }
-  ]
-
-  if (!slice.explore && slice.deliveryGaps.length && (slice.verify === 'fail' || hasBlockingDeliveryGap(slice))) {
-    slots.push({ id: 'gaps', text: `交付缺口 ${slice.deliveryGaps.slice(0, 3).map((gap) => clipPathLine(gap, 80)).join(' · ')}`,
-      palette: 'warn', tone: 'warn' })
-  }
-
-  if (isCircuit) {
-    slots.push({
-      id: 'breaker',
-      text: circuitBadgeText(slice),
-      palette: 'circuit',
-      tone: 'danger'
-    })
-  } else if (slice.failures !== null && slice.failures > 0) {
-    slots.push({
-      id: 'breaker',
-      text: `失败 ${slice.failures}/${CIRCUIT_LIMIT}`,
-      palette: 'warn',
-      tone: 'warn'
-    })
-  }
-
-  const prLabel = formatSlicePr(slice)
-  if (prLabel) {
-    slots.push({ id: 'pr', text: prLabel, palette: 'neutral', tone: 'neutral' })
-  }
-
-  if (slice.mergeRestriction) {
-    slots.push({ id: 'delivery', text: 'CI 通过 · 合并受限', palette: 'warn', tone: 'warn' })
-  } else if (slice.ci?.status === 'unconfirmed') {
-    slots.push({ id: 'delivery', text: 'CI 曾就绪，待核实', palette: 'warn', tone: 'warn' })
-  } else if (slice.ci?.status === 'waiting') {
-    slots.push({ id: 'delivery', text: '等待 CI', palette: 'neutral', tone: 'neutral' })
-  } else if (slice.ci?.status === 'ready' || (!slice.ci && item.hasCiReady)) {
-    const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
-    slots.push({
-      id: 'delivery',
-      text: verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审',
-      palette: ciPalette,
-      tone: verifiedPass ? 'pass' : 'warn'
-    })
-  } else if (!prLabel && item.hasPr) {
-    slots.push({ id: 'delivery', text: 'PR 已关联', palette: 'neutral', tone: 'neutral' })
-  }
-
-  const primaryId = selectPrimaryProofSlot(slots)
-  slots.forEach((slot, idx) => {
-    if (idx > 0) {
-      const sep = element('span', '·', 'proof-sep')
-      sep.setAttribute('aria-hidden', 'true')
-      bar.append(sep)
-    }
-    const label = slot.id === primaryId
-      ? renderStatusBadge({
-        kind: StatusBadgeKind.proof, label: slot.text, palette: slot.palette, tone: slot.tone
-      })
-      : element('span', slot.text, 'proof-meta')
-    if (slot.id === 'gaps') label.title = slice.deliveryGaps.join('\n')
-    bar.append(label)
-  })
-
-  return bar
 }
 
 function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLElement {
@@ -1041,13 +986,16 @@ function renderSingleContextBar(
   onRerender: () => void
 ): HTMLElement {
   const bar = element('div', undefined, 'progress-summary-bar is-single')
+  bar.dataset.attention = entry.attention
   const summaryText = entry.ended
     ? '历史运行 · 已结束'
-    : entry.lane === 'pending'
+    : entry.attention === 'human'
       ? '等你决定 · 1 项'
-      : entry.lane === 'passed'
-        ? '本次运行 · 已交卷 1'
-        : '本次运行 · 进行中 1'
+      : entry.attention === 'exception'
+        ? '有异常 · 1 项'
+        : entry.lane === 'passed'
+          ? '本次运行 · 已交卷 1'
+          : '本次运行 · 进行中 1'
   bar.append(element('span', summaryText, 'progress-single-context muted'))
   const indicators = element('div', undefined, 'progress-baseline-indicators')
   indicators.append(renderMainIndicator(ctx))
@@ -1151,6 +1099,7 @@ function renderDeliveryQueueRow(
   entry: DeliveryEntry,
   latestGroup: DispatchGroup | null,
   roster: readonly RosterMember[],
+  relation: DeliveryRelationTag,
   isSelected: boolean,
   onSelect: () => void
 ): HTMLElement {
@@ -1181,6 +1130,8 @@ function renderDeliveryQueueRow(
   row.dataset.focusEntryId = entry.id
   row.dataset.progressTier = entry.lane
   row.dataset.tone = entry.tone
+  row.dataset.attention = entry.attention
+  if (relation) row.dataset.relationKind = relation.kind
 
   const mainBtn = element('button', undefined, 'delivery-queue-main')
   mainBtn.type = 'button'
@@ -1223,6 +1174,14 @@ function renderDeliveryQueueRow(
 
   const metaParts: string[] = []
   if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
+  if (relation?.kind === 'sequential') {
+    metaParts.push(`${relation.parentDone ? '接续' : '依赖'} ${clipPathLine(relation.parentTitle, 28)}`)
+  } else if (relation?.kind === 'succession') {
+    const alreadyInStage = !entry.task?.detail && entry.lane === 'active'
+    if (!alreadyInStage) {
+      metaParts.push(`第 ${relation.attemptNumber} 次尝试${relation.priorReason ? ` · 接替${relation.priorReason}` : ''}`)
+    }
+  }
   if (entry.lane === 'pending') {
     const pr = slice ? formatSlicePr(slice) : null
     if (pr) metaParts.push(pr)
@@ -1232,21 +1191,25 @@ function renderDeliveryQueueRow(
       (slice ? formatPendingAuditHint(slice) : null)
     if (hint) metaParts.push(hint)
   } else if (entry.lane === 'active' && progress && slice) {
-    const stageText = formatActiveStageWithMeta(progress, latestGroup, ctx.snapshot)
+    const role = entry.guidance.owner === '终审成员' ? entry.participants.reviewer
+      : entry.guidance.owner === 'PR 监听' ? entry.participants.watchPr : entry.participants.implementer
+    const engine = role && formatEngineModel(role)
+    const stageText = entry.task?.detail ? engine ? `${stageLabel} (${engine})` : stageLabel
+      : formatActiveStageWithMeta(progress, latestGroup, ctx.snapshot)
     const prLabel = formatSlicePr(slice)
-    const microEvent = formatActiveMicroEvent(progress)
+    const microEvent = formatActiveMicroEvent(progress, ctx.snapshot)
     const taskTitle = resolveActiveTaskTitle(progress, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-    if (taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
+    if (!entry.task?.detail && taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
     if (stageText) metaParts.push(stageText)
     if (prLabel) metaParts.push(prLabel)
     if (microEvent) metaParts.push(microEvent)
   } else if (slice && progress) {
     if (entry.lane === 'passed') {
       if (slice.head) metaParts.push(slice.head)
-      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice))
+      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice, ctx.snapshot))
     } else {
       const statusText = slice.explore
-        ? formatSliceStageSummary(slice)
+        ? formatSliceStageSummary(slice, ctx.snapshot)
         : `已归档${slice.head ? ` ${slice.head}` : ''}`
       if (statusText) metaParts.push(statusText)
     }
@@ -1264,8 +1227,8 @@ function renderDeliveryQueueRow(
   mainBtn.addEventListener('click', onSelect)
 
   const right = element('div', undefined, 'progress-row-right')
-  if (progress?.activeJumpMember?.jump && !entry.ended) {
-    const jumpMember = progress.activeJumpMember
+  if (entry.jumpMember?.jump) {
+    const jumpMember = entry.jumpMember
     const revision = ctx.snapshot.revision
     const jumpBtn = element('button', undefined, 'progress-row-jump-btn')
     jumpBtn.type = 'button'
@@ -1353,8 +1316,92 @@ export function targetWorktree(ctx: SwarmViewContext, key: string) {
   ctx.taskSelection = { scope: progressScope(ctx.snapshot, ctx.progressFilter), choice: 'manual', target: entry.id }
 }
 
+function captureMotionState(host: HTMLElement): ProgressMotionState {
+  const empty: ProgressMotionState = { entryId: null, calloutSig: '', stages: new Map() }
+  if (typeof host.querySelector !== 'function') return empty
+  const card = host.querySelector<HTMLElement>('.focus-task-card')
+  if (!card) return empty
+  const entryId = card.dataset.focusEntryId ?? null
+  const calloutSig = card.querySelector<HTMLElement>('.focus-callout')?.dataset.calloutSig ?? ''
+  const stages = new Map<string, StageMotionSnapshot>()
+  for (const rail of Array.from(card.querySelectorAll<HTMLElement>('.tree-rail[data-stage-id]'))) {
+    const id = rail.dataset.stageId
+    if (!id) continue
+    const twigbox = rail.querySelector<HTMLElement>('.tree-twigbox')
+    const open = rail.dataset.stageOpen === 'true'
+    const twigs = new Map<string, string>()
+    for (const twig of Array.from(rail.querySelectorAll<HTMLElement>('.tree-twig[data-twig-id]'))) {
+      if (twig.dataset.twigId) twigs.set(twig.dataset.twigId, twig.dataset.twigSig ?? '')
+    }
+    stages.set(id, {
+      sig: rail.dataset.stageSig ?? '',
+      open,
+      height: open && twigbox && !twigbox.hidden ? (twigbox.offsetHeight || twigbox.scrollHeight || 0) : 0,
+      twigs
+    })
+  }
+  return { entryId, calloutSig, stages }
+}
+
+function applyDeliveryTransitions(host: HTMLElement, prev: ProgressMotionState, next: ProgressMotionState) {
+  if (!prev.entryId || prev.entryId !== next.entryId) return
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return
+  }
+  if (typeof host.querySelector !== 'function') return
+  const card = host.querySelector<HTMLElement>('.focus-task-card')
+  if (!card) return
+
+  if (prev.calloutSig && next.calloutSig && prev.calloutSig !== next.calloutSig) {
+    const callout = card.querySelector<HTMLElement>('.focus-callout')
+    callout?.animate?.(
+      [{ opacity: 0.58, transform: 'translateY(-2px)' }, { opacity: 1, transform: 'none' }],
+      { duration: 180, easing: 'ease-out' }
+    )
+  }
+
+  for (const rail of Array.from(card.querySelectorAll<HTMLElement>('.tree-rail[data-stage-id]'))) {
+    const id = rail.dataset.stageId
+    if (!id) continue
+    const before = prev.stages.get(id)
+    const after = next.stages.get(id)
+    if (!after) continue
+    const bar = rail.querySelector<HTMLElement>('.tree-rail-bar')
+    const twigbox = rail.querySelector<HTMLElement>('.tree-twigbox')
+
+    if (!before || before.sig !== after.sig) {
+      bar?.animate?.(
+        [{ opacity: 0.48, transform: 'translateY(-2px)' }, { opacity: 1, transform: 'none' }],
+        { duration: 210, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+      )
+    }
+
+    if (twigbox) {
+      if (before && before.open !== after.open) {
+        animateTwigboxToggle(twigbox, after.open, before.height)
+      } else if (!before && after.open) {
+        animateTwigboxToggle(twigbox, true, 0)
+      } else if (before && before.open && after.open) {
+        for (const twig of Array.from(rail.querySelectorAll<HTMLElement>('.tree-twig[data-twig-id]'))) {
+          const tid = twig.dataset.twigId
+          if (!tid) continue
+          const prevTwigSig = before.twigs.get(tid)
+          if (prevTwigSig !== twig.dataset.twigSig) {
+            twig.animate?.(
+              [{ opacity: 0.42, transform: 'translateY(-2px)' }, { opacity: 1, transform: 'none' }],
+              { duration: 180, easing: 'ease-out' }
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
 function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const host = mount.listHost
+  host.classList.remove('has-multi-layout')
   host.replaceChildren()
   const ledger = buildProgressLedger(ctx.snapshot)
   const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
@@ -1416,87 +1463,27 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
   const dispatchGroups = buildDispatchGroups(ctx.snapshot)
   const roster = normalizedRoster(ctx.snapshot)
-  const isParallel = filteredDelivery.primary.length > 1 || (ctx.archivedProgressExpanded && filteredDelivery.archived.length > 0)
+  const relationships = analyzeDeliveryRelationships(ctx.snapshot, allDelivery.all, dispatchGroups)
+  const isMultiItem = filteredDelivery.primary.length > 1 || (ctx.archivedProgressExpanded && filteredDelivery.archived.length > 0)
+  const hasArchivedBlock = ctx.progressFilter === 'all' && filteredDelivery.archived.length > 0
+  if (isMultiItem) host.classList.add('has-multi-layout')
 
-  const selectEntry = (entry: DeliveryEntry) => {
-    ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
+  const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
+    if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
+    const currentScope = progressScope(ctx.snapshot, ctx.progressFilter)
+    ctx.taskSelection = { scope: currentScope, choice: 'manual', target: entry.id }
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
       ctx.inspectorMode = 'default'
       ctx.inspectorPinned = false
     }
     rerender()
-    focusQueueItem(host, entry.id)
+    if (focusRow) focusQueueItem(host, entry.id)
   }
 
-  if (isParallel) {
-    const queueWrap = element('div', undefined, 'delivery-queue')
-    queueWrap.setAttribute('aria-label', '并行任务列表')
-    const pendingItems = filteredDelivery.primary.filter((e) => e.lane === 'pending')
-    const activeItems = filteredDelivery.primary.filter((e) => e.lane === 'active')
-    const passedItems = filteredDelivery.primary.filter((e) => e.lane === 'passed')
-    const archivedPrimaryItems = filteredDelivery.primary.filter((e) => e.lane === 'archived')
+  const queueCol = isMultiItem ? element('div', undefined, 'progress-queue-column') : host
+  const detailCol = isMultiItem ? element('div', undefined, 'progress-detail-column') : host
 
-    const appendTier = (tier: ProgressTier, title: string, items: readonly DeliveryEntry[]) => {
-      if (!items.length) return
-      const section = element('section', undefined, `progress-tier progress-tier-${tier}`)
-      section.dataset.tier = tier
-      const head = element('div', undefined, 'progress-tier-head')
-      head.append(element('h2', title, 'progress-tier-title'))
-      const stack = element('div', undefined, 'progress-card-stack delivery-queue-stack')
-      for (const entry of items) {
-        const latestGroup = entry.slice
-          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-          : null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
-      }
-      section.append(head, stack)
-      queueWrap.append(section)
-    }
-
-    appendTier('pending', '待处理', pendingItems)
-    appendTier('active', '进行中', activeItems)
-    appendTier('passed', '已通过 / 已交卷', passedItems)
-    appendTier('archived', '已归档 / 历史', archivedPrimaryItems)
-    host.append(queueWrap)
-  }
-
-  if (focusEntry) {
-    const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
-    focusSection.dataset.tier = focusEntry.lane
-    focusSection.append(renderFocusDeliveryCard(ctx, focusEntry, {
-      isMultiItem: isParallel,
-      isSelected: false,
-      formatTime: formatProgressTime,
-      renderProofBar,
-      renderCausalChain,
-      interventionActionLabel,
-      openIntervention: openInterventionInBoard,
-      onCollapse: isParallel
-        ? () => {
-            ctx.taskSelection = { scope, choice: 'closed', target: focusEntry.id }
-            rerender()
-            focusQueueItem(host, focusEntry.id)
-          }
-        : undefined,
-      onRerender: rerender
-    }))
-    host.append(focusSection)
-  } else if (collapsedTarget) {
-    const bar = element('div', undefined, 'surface-card focus-collapsed-bar')
-    bar.dataset.focusEntryId = collapsedTarget.id
-    bar.append(element('span', `已收起任务详情 · ${collapsedTarget.title}`, 'focus-collapsed-text muted'))
-    const expandBtn = element('button', '展开详情', 'link-btn')
-    expandBtn.type = 'button'
-    expandBtn.dataset.action = 'expand-task-detail'
-    expandBtn.addEventListener('click', () => {
-      ctx.taskSelection = { scope, choice: 'manual', target: collapsedTarget.id }
-      rerender()
-    })
-    bar.append(expandBtn)
-    host.append(bar)
-  }
-
-  if (ctx.progressFilter === 'all' && filteredDelivery.archived.length > 0) {
+  const buildArchivedSection = () => {
     const section = element('section', undefined, 'progress-tier progress-tier-archived')
     section.dataset.tier = 'archived'
     const toggle = element('button', undefined, 'retired-toggle progress-archived-toggle')
@@ -1520,11 +1507,206 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         const latestGroup = entry.slice
           ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
           : null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, mount.active === entry, () => selectEntry(entry)))
+        const rel = relationships.byEntryId.get(entry.id) ?? null
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, rel, mount.active === entry, () => selectEntry(entry)))
       }
       section.append(stack)
     }
-    host.append(section)
+    return section
+  }
+
+  const humanPending = allDelivery.all.filter((e) => e.attention === 'human')
+  const exceptionPending = allDelivery.all.filter((e) => e.attention === 'exception')
+  if (isMultiItem && ctx.progressFilter !== 'all' && ctx.progressFilter !== 'pending' && humanPending.length > 0) {
+    const jumpPending = element('button', `有 ${humanPending.length} 项等你决定 ›`, 'link-btn queue-pending-alert')
+    jumpPending.type = 'button'
+    jumpPending.dataset.action = 'jump-pending-filter'
+    jumpPending.addEventListener('click', () => {
+      ctx.progressFilter = 'pending'
+      selectEntry(humanPending[0]!, false)
+    })
+    queueCol.append(jumpPending)
+  }
+
+  if (isMultiItem) {
+    const queueWrap = element('div', undefined, `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`)
+    queueWrap.setAttribute('aria-label', '任务列表')
+
+    const activeIdx = mount.active ? selectable.findIndex((e) => e.id === mount.active?.id) : 0
+    const compactBar = element('div', undefined, 'delivery-queue-compact-bar')
+    const compactInfo = element('div', undefined, 'delivery-queue-compact-info')
+    const compactTitle = element(
+      'span',
+      ctx.queueCollapsed
+        ? `${mount.active?.title ?? '任务列表'}（${Math.max(1, activeIdx + 1)}/${selectable.length}）`
+        : `任务队列 · ${selectable.length} 项`,
+      'delivery-queue-compact-title'
+    )
+    compactInfo.append(compactTitle)
+    const urgentTarget = humanPending[0] ?? exceptionPending[0] ?? null
+    if (ctx.queueCollapsed && urgentTarget) {
+      const urgentLabel = humanPending.length > 0 ? `等你决定 ${humanPending.length}` : `有异常 ${exceptionPending.length}`
+      const urgentBtn = element('button', urgentLabel, `queue-urgent-pill is-${humanPending.length > 0 ? 'human' : 'exception'}`)
+      urgentBtn.type = 'button'
+      urgentBtn.dataset.action = 'queue-jump-urgent'
+      urgentBtn.addEventListener('click', () => {
+        if (ctx.progressFilter !== 'all' && ctx.progressFilter !== urgentTarget.lane) ctx.progressFilter = 'all'
+        selectEntry(urgentTarget, false)
+      })
+      compactInfo.append(urgentBtn)
+    }
+
+    const compactControls = element('div', undefined, 'delivery-queue-compact-controls')
+    if (ctx.queueCollapsed && selectable.length > 1) {
+      const prevBtn = element('button', '‹', 'queue-nav-btn')
+      prevBtn.type = 'button'
+      prevBtn.dataset.action = 'queue-prev'
+      prevBtn.setAttribute('aria-label', '上一项任务')
+      prevBtn.title = '上一项任务'
+      prevBtn.addEventListener('click', () => {
+        const nextIdx = (activeIdx - 1 + selectable.length) % selectable.length
+        selectEntry(selectable[nextIdx]!, false)
+      })
+      const nextBtn = element('button', '›', 'queue-nav-btn')
+      nextBtn.type = 'button'
+      nextBtn.dataset.action = 'queue-next'
+      nextBtn.setAttribute('aria-label', '下一项任务')
+      nextBtn.title = '下一项任务'
+      nextBtn.addEventListener('click', () => {
+        const nextIdx = (activeIdx + 1) % selectable.length
+        selectEntry(selectable[nextIdx]!, false)
+      })
+      compactControls.append(prevBtn, nextBtn)
+    }
+    const collapseQueueBtn = element('button', ctx.queueCollapsed ? '展开队列' : '收起队列', 'link-btn queue-collapse-toggle')
+    collapseQueueBtn.type = 'button'
+    collapseQueueBtn.dataset.action = 'toggle-queue-collapse'
+    collapseQueueBtn.setAttribute('aria-expanded', String(!ctx.queueCollapsed))
+    collapseQueueBtn.addEventListener('click', () => {
+      ctx.queueCollapsed = !ctx.queueCollapsed
+      rerender()
+    })
+    compactControls.append(collapseQueueBtn)
+    compactBar.append(compactInfo, compactControls)
+    queueWrap.append(compactBar)
+
+    const queueBody = element('div', undefined, 'delivery-queue-body')
+    queueBody.hidden = ctx.queueCollapsed
+    const pendingItems = filteredDelivery.primary.filter((e) => e.lane === 'pending')
+    const activeItems = filteredDelivery.primary.filter((e) => e.lane === 'active')
+    const passedItems = filteredDelivery.primary.filter((e) => e.lane === 'passed')
+    const archivedPrimaryItems = filteredDelivery.primary.filter((e) => e.lane === 'archived')
+
+    const forkById = new Map<string, DeliveryParallelGroup>(relationships.parallelGroups.map((g) => [g.id, g]))
+
+    const renderTierItems = (stack: HTMLElement, items: readonly DeliveryEntry[]) => {
+      const renderedForks = new Set<string>()
+      for (const entry of items) {
+        const rel = relationships.byEntryId.get(entry.id) ?? null
+        if (rel?.kind === 'parallel') {
+          const group = forkById.get(rel.groupId)
+          const siblingsInTier = group ? items.filter((item) => group.entryIds.includes(item.id)) : []
+          if (group && siblingsInTier.length >= 2) {
+            if (renderedForks.has(group.id)) continue
+            renderedForks.add(group.id)
+            const forkWrap = element('div', undefined, 'queue-fork-group')
+            forkWrap.dataset.forkGroupId = group.id
+            const forkHead = element('div', undefined, 'queue-fork-head muted')
+            forkHead.append(
+              treeIcon('branch', 13, 'queue-fork-icon'),
+              element('span', `${group.parentTitle} · ${siblingsInTier.length} 项并行`, 'queue-fork-label')
+            )
+            const forkList = element('div', undefined, 'queue-fork-branches')
+            for (const sib of siblingsInTier) {
+              const branch = element('div', undefined, 'queue-fork-branch')
+              const latestGroup = sib.slice
+                ? resolveSliceLatestGroup(sib.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+                : null
+              branch.append(renderDeliveryQueueRow(ctx, sib, latestGroup, roster, rel, mount.active === sib, () => selectEntry(sib)))
+              forkList.append(branch)
+            }
+            forkWrap.append(forkHead, forkList)
+            stack.append(forkWrap)
+            continue
+          }
+        }
+        const latestGroup = entry.slice
+          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+          : null
+        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, rel, mount.active === entry, () => selectEntry(entry)))
+      }
+    }
+
+    const appendTier = (tier: ProgressTier, title: string, items: readonly DeliveryEntry[]) => {
+      if (!items.length) return
+      const section = element('section', undefined, `progress-tier progress-tier-${tier}`)
+      section.dataset.tier = tier
+      const head = element('div', undefined, 'progress-tier-head')
+      head.append(element('h2', title, 'progress-tier-title'))
+      const stack = element('div', undefined, 'progress-card-stack delivery-queue-stack')
+      renderTierItems(stack, items)
+      section.append(head, stack)
+      queueBody.append(section)
+    }
+
+    appendTier('pending', '待处理', pendingItems)
+    appendTier('active', '进行中', activeItems)
+    appendTier('passed', '已通过 / 已交卷', passedItems)
+    appendTier('archived', '已归档 / 历史', archivedPrimaryItems)
+    if (hasArchivedBlock) queueBody.append(buildArchivedSection())
+    queueWrap.append(queueBody)
+    queueCol.append(queueWrap)
+  }
+
+  if (focusEntry) {
+    const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
+    focusSection.dataset.tier = focusEntry.lane
+    focusSection.append(renderFocusDeliveryCard(ctx, focusEntry, {
+      isMultiItem,
+      isSelected: false,
+      formatTime: formatProgressTime,
+      renderCausalChain,
+      interventionActionLabel,
+      openIntervention: openInterventionInBoard,
+      onCollapse: isMultiItem
+        ? () => {
+            ctx.taskSelection = { scope, choice: 'closed', target: focusEntry.id }
+            rerender()
+            focusQueueItem(host, focusEntry.id)
+          }
+        : undefined,
+      onRerender: rerender,
+      onStageToggle: (stageId, open, twigbox) => {
+        animateTwigboxToggle(twigbox, open)
+        const tracked = mount.motion.stages.get(stageId)
+        if (tracked) {
+          tracked.open = open
+          tracked.height = open ? (twigbox.scrollHeight || twigbox.offsetHeight || 0) : 0
+        }
+      }
+    }))
+    detailCol.append(focusSection)
+  } else if (collapsedTarget) {
+    const bar = element('div', undefined, 'surface-card focus-collapsed-bar')
+    bar.dataset.focusEntryId = collapsedTarget.id
+    bar.append(element('span', `已收起任务详情 · ${collapsedTarget.title}`, 'focus-collapsed-text muted'))
+    const expandBtn = element('button', '展开详情', 'link-btn')
+    expandBtn.type = 'button'
+    expandBtn.dataset.action = 'expand-task-detail'
+    expandBtn.addEventListener('click', () => {
+      ctx.taskSelection = { scope, choice: 'manual', target: collapsedTarget.id }
+      rerender()
+    })
+    bar.append(expandBtn)
+    detailCol.append(bar)
+  }
+
+  if (hasArchivedBlock && !isMultiItem) {
+    host.append(buildArchivedSection())
+  }
+
+  if (isMultiItem) {
+    host.append(queueCol, detailCol)
   }
 }
 
@@ -1533,8 +1715,33 @@ export function renderProgress(ctx: SwarmViewContext) {
     const root = element('div', undefined, 'progress-view')
     const listHost = element('div', undefined, 'progress-ledger')
     root.append(listHost)
-    ctx.progressMount = { root, listHost, entries: [], active: undefined }
+    ctx.progressMount = {
+      root, listHost, entries: [], active: undefined,
+      motion: { entryId: null, calloutSig: '', stages: new Map() }
+    }
     ctx.contentEl.replaceChildren(root)
   }
+  const { listHost } = ctx.progressMount
+  const prevMotion = captureMotionState(listHost)
+  const focused = document.activeElement && listHost.contains(document.activeElement) ? document.activeElement as HTMLElement : null
+  const entryId = focused?.closest?.<HTMLElement>('[data-focus-entry-id]')?.dataset.focusEntryId
+  const { action, progressFilter, postId, stageId } = focused?.dataset ?? {}
+  const scope = ctx.taskSelection.scope
+  const scrollHost = listHost.closest?.('.canvas-inner') ?? document.scrollingElement
+  const scrollTop = scrollHost?.scrollTop
   renderProgressList(ctx, ctx.progressMount)
+  const nextMotion = captureMotionState(listHost)
+  applyDeliveryTransitions(listHost, prevMotion, nextMotion)
+  ctx.progressMount.motion = nextMotion
+  if (scope !== ctx.taskSelection.scope) return
+  if (scrollHost && scrollTop !== undefined && scrollHost.scrollTop !== scrollTop) scrollHost.scrollTop = scrollTop
+  if (focused && (action || progressFilter)) {
+    const replacement = Array.from(listHost.querySelectorAll<HTMLButtonElement>('button')).find((control) =>
+      control.dataset.action === action &&
+      control.dataset.progressFilter === progressFilter &&
+      control.dataset.postId === postId &&
+      control.dataset.stageId === stageId &&
+      control.closest?.<HTMLElement>('[data-focus-entry-id]')?.dataset.focusEntryId === entryId)
+    replacement?.focus({ preventScroll: true })
+  }
 }

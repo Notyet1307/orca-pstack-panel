@@ -507,7 +507,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
+      ctx.queueCollapsed = false
       ctx.externalAlertsExpanded = false
+      ctx.stageToggleOverrides.clear()
       ctx.progressFilter = 'all'
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
@@ -530,7 +532,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
+      ctx.queueCollapsed = false
       ctx.externalAlertsExpanded = false
+      ctx.stageToggleOverrides.clear()
       ctx.progressFilter = 'all'
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
@@ -645,8 +649,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     retiredExpanded: false,
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
+    queueCollapsed: false,
     progressFilter: 'all',
     taskSelection: { scope: '', choice: 'auto' },
+    stageToggleOverrides: new Map<string, boolean>(),
     boardFiltersOpen: false,
     boardHandoffMode: 'key',
     boardQuery: '',

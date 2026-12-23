@@ -17,9 +17,18 @@ async function checkGapFixtures() {
   try {
     const audit = join(root, '.audit')
     await mkdir(audit)
-    const head = '90a43bc1'.repeat(5)
+    const defaultHead = '90a43bc1'.repeat(5)
     const stale = { name: 'drive', stale_head: '11335577'.repeat(5), exit_code: 0 }
+    const partial = (head) => ({
+      product_head: head.repeat(5), missing_checks: ['lint'],
+      checks: [
+        { name:'doctor', status:'PASS', exit_code:0, duration_ms:42 },
+        { name:'drive', status:'RUNNING', exit_code:null, started_at:new Date().toISOString() }
+      ]
+    })
     const cases = [
+      ['check-lifecycle', partial('612da303'), []],
+      ['check-lifecycle-reverify', partial('ca46e219'), []],
       ['check-missing', { missing_checks: ['drive'] }, ["MISSING_CHECKS=['drive']"]],
       ['check-stale', { stale_checks: [stale] }, [
         `STALE_CHECKS=[{'name': 'drive', 'stale_head': '${stale.stale_head}', 'exit_code': 0}]`,
@@ -31,17 +40,23 @@ async function checkGapFixtures() {
     ]
     const fixtures = {}
     for (const [name, fields, delivery_gaps] of cases) {
+      const head = fields.product_head ?? defaultHead
       await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
         generator: 'orca-kit verify', product_head: head, verified_at: new Date().toISOString(), status: 'FAIL',
         checks: [{ name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }], ...fields
       }))
-      const { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline } = await readEvidence(
-        root, 'slice-a', head, parseMetrics({ text: '', partial: false }), {
-          mainHead: head, signal: new AbortController().signal,
-          readApplicability: async () => ({ schema_version: 1, product_head: head, verify: 'exact_head', delivery_gaps })
-        }
-      )
-      fixtures[name] = { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline }
+      const readChecks = async (dirty) => {
+        const { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline } = await readEvidence(
+          root, 'slice-a', head, parseMetrics({ text: '', partial: false }), {
+            mainHead: head, signal: new AbortController().signal,
+            readApplicability: async () => ({ schema_version: 1, product_head: head, worktree_dirty: dirty,
+              verify: dirty ? 'diagnostic_dirty' : 'exact_head', cross_review: dirty ? 'diagnostic_dirty' : 'unknown', delivery_gaps })
+          }
+        )
+        return { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline }
+      }
+      fixtures[name] = await readChecks(false)
+      if (name === 'check-lifecycle') fixtures['check-editing'] = await readChecks(true)
     }
     return fixtures
   } finally {
@@ -167,6 +182,10 @@ const [panel, canvas, checkGaps, coverageFixtures, modelViews] = await Promise.a
 ])
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
+const __clockParam = Number(new URL(location).searchParams.get('clock'))
+let __fixedClock = Number.isFinite(__clockParam) && __clockParam > 0 ? __clockParam : null
+const __nativeDateNow = Date.now.bind(Date)
+Date.now = () => (__fixedClock !== null ? __fixedClock : __nativeDateNow())
 const themeParam = new URL(location).searchParams.get('theme')
 const isLight = themeParam === 'light' || themeParam === 'light-warm'
 document.documentElement.classList.add(isLight ? 'light' : 'dark')
@@ -276,6 +295,7 @@ const snapshot = {
 const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
+const checkEvidence = ${JSON.stringify(checkGaps)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
 const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
   {cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}))}
@@ -302,17 +322,14 @@ function emptyRuns() {
 switch (scenario) {
   case 'single-lifecycle': {
     noAlert()
-    const nowTs = Date.now()
+    const nowTs = Date.now() - 15 * 60_000
+    const { timeline: initialTimeline, ...initialVerification } = structuredClone(checkEvidence['check-lifecycle'])
     const lcSlice = {
       ...failed, ...ordinary, key:'slice-lc', label:'revert-44-history', head:'612da303', pr:null, tier:'L3', stage:2,
-      runScope:'current', verify:'pending', crossReview:'unknown',
-      verifyChecks:[
-        { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'612da303' },
-        { name:'drive', status:'RUNNING', exitCode:null, durationMs:null, head:'612da303', startedAt:nowTs - 2 * 60_000 }
-      ],
-      deliveryGaps:['缺失检查 · lint'],
+      ...initialVerification, runScope:'current', crossReview:'unknown', receiptHead:null,
       diffScope:{ added:48, files:4 }
     }
+    lcSlice.verifyChecks.find((check) => check.status === 'RUNNING').startedAt = nowTs - 2 * 60_000
     snapshot.at = nowTs
     snapshot.goal = '交付单任务生命周期与模型路由体验'
     snapshot.slices = [{ ...mainSlice }, lcSlice]
@@ -340,37 +357,115 @@ switch (scenario) {
     ]
     snapshot.threads = [{ id:'th-lc', subject:'恢复到手动翻批前的版本', posts:['p-lc-1'] }]
     snapshot.timeline = [
+      ...initialTimeline,
       { slice:'slice-lc', at:nowTs - 8 * 60_000, kind:'commit', head:'612da303', round:null },
       { slice:'slice-lc', at:nowTs - 4 * 60_000, kind:'verify-pass', head:'612da303', round:null }
     ]
     snapshot.decisions = [
       { slice:'slice-lc', at:nowTs - 6 * 60_000, phase:'implementation', decision:'保留原提交历史', why:'避免强推改写共享历史', result:'已提交' }
     ]
-    window.advanceToReview = () => {
-      const nextTs = Date.now()
-      Object.assign(lcSlice, {
-        stage:3, verify:'pass', crossReview:'pending', verifyHead:'612da303',
-        verifyChecks:[
-          { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'612da303' },
-          { name:'drive', status:'PASS', exitCode:0, durationMs:68, head:'612da303' }
-        ],
-        deliveryGaps:[],
-        lastRound:{ round:1, head:'612da303', status:'STARTED', verdict:'PENDING', reasonCode:null, at:nextTs - 60_000 }
-      })
+    const first = lcSlice.head
+    const updated = 'ca46e219'
+    const task = snapshot.tasks[0]
+    const reason = '快速切换批次会短暂保留上一批次的标题。'
+    const checksFor = (head) => ['doctor', 'drive', 'lint'].map((name, index) =>
+      ({ name, status:'PASS', exitCode:0, durationMs:42 + index * 26, head }))
+    const verifyComplete = (at) => {
+      Object.assign(lcSlice, { verify:'pass', verifyHead:lcSlice.head, verifyChecks:checksFor(lcSlice.head), deliveryGaps:[] })
+      snapshot.timeline.push({ slice:lcSlice.key, at, kind:'verify-pass', head:lcSlice.head, round:null })
+    }
+    const reviewRound = (round, status, verdict, at) => {
+      const head = lcSlice.head
+      Object.assign(lcSlice, { review:round, lastRound:{ round, head, status, verdict, reasonCode:null, at } })
+      const kind = status === 'STARTED' ? 'review-start' : verdict === 'FAIL' ? 'review-fail' : 'review-pass'
+      snapshot.timeline.push({ slice:lcSlice.key, at, kind, head, round })
+      snapshot.board.push({ ...postDefaults, id:'review-' + round + '-' + status, sequence:null, kind:'review',
+        sliceKey:lcSlice.key, type:status, subject:'独立终审', body:'antigravity · gemini-4-neon',
+        at, round, head, from:'@reviewer', to:'@project', member:'m-lc-rev-' + round,
+        recipient:null, taskId:null, dispatchId:'d-lc-rev-' + round, outcome:verdict })
+    }
+    const startReview = (round, at) => {
+      verifyComplete(at - 1_000)
+      Object.assign(lcSlice, { stage:3, crossReview:'pending', blockingFindings:[] })
       snapshot.roster.push({
-        key:'m-lc-rev', slice:'slice-lc', label:'revert-44-history', role:'reviewer', engine:'antigravity', model:'gemini-4-neon',
+        key:'m-lc-rev-' + round, slice:lcSlice.key, label:lcSlice.label, role:'reviewer', engine:'antigravity', model:'gemini-4-neon',
         modelEvidence:{
           requested:{ engine:'antigravity', model:'gemini-4-neon-xhigh', effort:null },
           configured:{ engine:'antigravity', model:'gemini-4-neon', effort:'xhigh' }
         },
-        state:'working', since:nextTs - 60_000, retired:false, jump:'terminal'
+        state:'working', since:at, retired:false, jump:'terminal'
       })
-      snapshot.tasks[0].detail.canPreviewReview = false
-      snapshot.timeline.push({ slice:'slice-lc', at:nextTs - 60_000, kind:'review-start', head:'612da303', round:1 })
+      task.detail.canPreviewReview = false
+      reviewRound(round, 'STARTED', 'PENDING', at)
+    }
+    const scenes = {
+      'review-1': (at) => startReview(1, at),
+      returned: (at) => {
+        Object.assign(lcSlice, { crossReview:'fail', failures:1, blockingFindings:[reason] })
+        reviewRound(1, 'REJECTED', 'FAIL', at)
+        Object.assign(snapshot.roster[1], { state:'done', retired:true, jump:null })
+        snapshot.board.push({ ...postDefaults, id:'r1-reason', sequence:2, at, type:'message',
+          subject:'R1 请调整批次标题', body:reason, from:'@reviewer', to:'@main', member:'m-lc-rev-1', recipient:'m-main',
+          taskId:null, dispatchId:'d-lc-rev-1', sliceKey:lcSlice.key, head:first, outcome:null })
+      },
+      rework: (at) => {
+        snapshot.board.push({ ...postDefaults, id:'p-rework', sequence:3, at, type:'message',
+          subject:'接手返工', body:'已接手本轮返工。先确认批次标题的清空时机。', from:'@implementer', to:'@main',
+          member:'m-lc-impl', recipient:'m-main', taskId:task.id, dispatchId:'d-lc', sliceKey:lcSlice.key, head:first, outcome:null })
+        task.detail.recentPosts.unshift('p-rework')
+      },
+      submitted: (at) => {
+        Object.assign(lcSlice, { head:updated, stage:2, verify:'stale', crossReview:'stale', review:null,
+          report:null, blockingFindings:[] })
+        snapshot.timeline.push({ slice:lcSlice.key, at, kind:'commit', head:updated, round:null })
+      },
+      reverify: (at) => {
+        const { verify, verifyHead, verifyChecks, verifySummary, deliveryGaps } = structuredClone(checkEvidence['check-lifecycle-reverify'])
+        verifyChecks.find((check) => check.status === 'RUNNING').startedAt = at
+        Object.assign(lcSlice, { verify, verifyHead, verifyChecks, verifySummary, deliveryGaps })
+      },
+      'review-2': (at) => startReview(2, at),
+      ci: (at) => {
+        Object.assign(lcSlice, { stage:4, crossReview:'pass', receiptHead:updated, failures:0, pr:74,
+          ci:{ status:'waiting', at, armedAt:at } })
+        reviewRound(2, 'VERIFIED', 'PASS', at - 1_000)
+        lcSlice.lastRound.attribution = { priorBlockingResolved:1, newFindingsCount:0, premiseSuspect:null }
+        snapshot.board.at(-1).attribution = lcSlice.lastRound.attribution
+        Object.assign(snapshot.roster[2], { state:'done', retired:true, jump:null })
+        snapshot.timeline.push({ slice:lcSlice.key, at, kind:'pr', head:updated, round:null })
+      },
+      gate: (at) => {
+        Object.assign(lcSlice, { stage:5, ci:{ ...lcSlice.ci, status:'ready', at },
+          implicitDecisions:['先清空过期标题，再显示新批次。'], notCovered:['未实测屏幕阅读器切换公告。'] })
+        snapshot.alerts = [{ slice:lcSlice.key, kind:'gate2' }]
+        snapshot.timeline.push({ slice:lcSlice.key, at, kind:'ci-ready', head:updated, round:null })
+      },
+      merged: (at) => {
+        lcSlice.ci = { ...lcSlice.ci, status:'closed', at, merged:true }
+        task.state = 'completed'
+        task.completedAt = at
+        noAlert()
+      }
+    }
+    const sceneNames = Object.keys(scenes)
+    let sceneIndex = 0
+    window.advanceDelivery = (scene) => {
+      if (scene !== sceneNames[sceneIndex]) throw new Error('Expected ' + sceneNames[sceneIndex])
+      const at = nowTs + (sceneIndex + 1) * 60_000
+      scenes[scene](at)
+      sceneIndex += 1
       snapshot.revision += 1
-      snapshot.at = nextTs
+      snapshot.at = at
       listeners.get('swarm.snapshot')(structuredClone(snapshot))
     }
+    window.editDuringVerification = () => {
+      const { timeline, ...edited } = structuredClone(checkEvidence['check-editing'])
+      edited.verifyChecks.find((check) => check.status === 'RUNNING').startedAt = nowTs - 2 * 60_000
+      Object.assign(lcSlice, edited)
+      snapshot.revision += 1
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
+    window.advanceToReview = () => window.advanceDelivery('review-1')
     break
   }
   case 'single-ended': {
@@ -409,6 +504,10 @@ switch (scenario) {
         key:'m-end-rev', slice:'slice-end', label:'time-display', role:'reviewer', engine:'pi', model:'baizhi-responses/gpt-6.3-astra',
         modelEvidence:{ runtime:{ engine:'pi', model:'baizhi-responses/gpt-6.3-astra', effort:'high', reported:true } },
         state:'done', since:nowTs - 35 * 60_000, retired:true, jump:null
+      },
+      {
+        key:'m-end-watch', slice:'slice-end', label:'time-display', role:'watch-pr', engine:'codex', model:'gpt-6.2-sol',
+        state:'done', since:nowTs - 33 * 60_000, retired:true, jump:null
       }
     ]
     snapshot.tasks = [structuredClone(endTask)]
@@ -430,6 +529,17 @@ switch (scenario) {
         Object.assign(endSlice, { verify:'unknown', crossReview:'unknown', verifyHead:null, receiptHead:null, lastRound:null, ci:undefined })
         snapshot.tasks = [structuredClone(endTask)]
         snapshot.board = [structuredClone(endPost)]
+      } else if (mode === 'incomplete-report') {
+        const report = '仅执行了只读核对。当前工作树与派工目标不符，任务留待正确的工作区继续。'
+        snapshot.slices = [{ ...mainSlice }]
+        snapshot.tasks = [{ ...endTask, title:'核对模型路由来源', state:'failed', summary:report,
+          detail:{ ...endTask.detail, goal:'Kickoff Bar (Orca Delivery Contract)', sliceKey:null, report,
+            recentPosts:['p-end-done', 'p-end-repeat'] } }]
+        snapshot.board = [
+          { ...endPost, subject:'工作区归属不符', body:report, outcome:'failed' },
+          { ...endPost, id:'p-end-repeat', at:endPost.at - 1_000, subject:'重复回报', body:report, outcome:'failed' }
+        ]
+        snapshot.timeline = []
       } else {
         Object.assign(endSlice, { verify:'unknown', crossReview:'unknown', verifyHead:null, receiptHead:null, lastRound:null, ci:undefined })
         snapshot.tasks = []
@@ -582,7 +692,7 @@ switch (scenario) {
   case 'check-missing':
   case 'check-stale':
   case 'check-pr-gap': {
-    const { timeline, ...verification } = ${JSON.stringify(checkGaps)}[scenario]
+    const { timeline, ...verification } = checkEvidence[scenario]
     snapshot.slices = [{ ...passed, ...ordinary, stage:2, ...verification }]
     snapshot.timeline = timeline
     noAlert()
@@ -794,6 +904,161 @@ switch (scenario) {
     snapshot.decisions = []
     break
   }
+  case 'parallel-branches': {
+    noAlert()
+    const nowTs = Date.now()
+    const baseSlice = {
+      ...passed, key:'slice-base', label:'issue-40-base', head:'10aa20bb', pr:40, tier:'L2', stage:5, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'10aa20bb', receiptHead:'10aa20bb',
+      ci:{ status:'closed', at:nowTs - 40 * 60_000, armedAt:null, merged:true }
+    }
+    const parASlice = {
+      ...failed, ...ordinary, key:'slice-par-a', label:'issue-41-tree', head:'21cc32dd', pr:null, tier:'L2', stage:2, runScope:'current',
+      verify:'pending', verifyHead:'21cc32dd',
+      verifyChecks:[
+        { name:'doctor', status:'PASS', exitCode:0, durationMs:38, head:'21cc32dd' },
+        { name:'drive', status:'RUNNING', exitCode:null, durationMs:null, head:'21cc32dd', startedAt:nowTs - 3 * 60_000 }
+      ]
+    }
+    const parBSlice = {
+      ...failed, ...ordinary, key:'slice-par-b', label:'issue-42-motion', head:'32ee43ff', pr:null, tier:'L2', stage:3, runScope:'current',
+      verify:'pass', verifyHead:'32ee43ff', crossReview:'pending',
+      verifyChecks:[{ name:'doctor', status:'PASS', exitCode:0, durationMs:40, head:'32ee43ff' }],
+      lastRound:{ round:1, head:'32ee43ff', status:'STARTED', verdict:'PENDING', reasonCode:null, at:nowTs - 5 * 60_000 }
+    }
+    const seqSlice = {
+      ...failed, ...ordinary, key:'slice-seq', label:'issue-43-docs', head:'43aa54bb', pr:null, tier:'L1', stage:1, runScope:'current'
+    }
+    const succSlice = {
+      ...failed, ...ordinary, key:'slice-succ', label:'issue-44-retry', head:'54cc65dd', pr:null, tier:'L2', stage:1, runScope:'current'
+    }
+    const unclear1Slice = {
+      ...failed, ...ordinary, key:'slice-unc-1', label:'issue-45-audit', head:'65ee76ff', pr:null, tier:'L2', stage:1, runScope:'current'
+    }
+    const unclear2Slice = {
+      ...failed, ...ordinary, key:'slice-unc-2', label:'issue-46-css', head:'76aa87bb', pr:null, tier:'L2', stage:1, runScope:'current'
+    }
+    const gateSlice = {
+      ...passed, key:'slice-gate', label:'issue-47-gate', head:'87cc98dd', pr:47, tier:'L3', stage:5, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'87cc98dd', receiptHead:'87cc98dd',
+      lastRound:{ round:1, head:'87cc98dd', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 7 * 60_000 },
+      ci:{ status:'ready', at:nowTs - 6 * 60_000, armedAt:null },
+      implicitDecisions:['窄侧栏支持收起队列保留待办跳点。'],
+      notCovered:['未在极小窗口组合下测试系统放大字体。']
+    }
+    const archSlice = {
+      ...failed, ...ordinary, key:'slice-par-arch', label:'issue-39-old', head:'98ee09ff', pr:null, tier:null, stage:null, runScope:'current'
+    }
+    snapshot.at = nowTs
+    snapshot.goal = '多任务并行分支、顺序依赖、接替与关系不明反例验收'
+    snapshot.slices = [{ ...mainSlice }, baseSlice, parASlice, parBSlice, seqSlice, succSlice, unclear1Slice, unclear2Slice, gateSlice, archSlice]
+    snapshot.alerts = [{ slice:'slice-gate', kind:'gate2' }]
+    snapshot.roster = [
+      { key:'m-base', slice:'slice-base', label:'issue-40-base', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 50 * 60_000, retired:true, jump:null },
+      { key:'m-par-a', slice:'slice-par-a', label:'issue-41-tree', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 12 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-par-b', slice:'slice-par-b', label:'issue-42-motion', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 12 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-par-b-rev', slice:'slice-par-b', label:'issue-42-motion', role:'reviewer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 5 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-seq', slice:'slice-seq', label:'issue-43-docs', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'waiting', since:nowTs - 4 * 60_000, retired:false, jump:null },
+      { key:'m-succ-1', slice:'slice-succ', label:'issue-44-retry', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 28 * 60_000, retired:true, jump:null },
+      { key:'m-succ-2', slice:'slice-succ', label:'issue-44-retry', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 9 * 60_000, retired:false, jump:'terminal' },
+      { key:'m-unc-1', slice:'slice-unc-1', label:'issue-45-audit', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'working', since:nowTs - 14 * 60_000, retired:false, jump:null },
+      { key:'m-unc-2', slice:'slice-unc-2', label:'issue-46-css', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:nowTs - 13 * 60_000, retired:false, jump:null },
+      { key:'m-gate', slice:'slice-gate', label:'issue-47-gate', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'done', since:nowTs - 30 * 60_000, retired:true, jump:null }
+    ]
+    snapshot.tasks = [
+      { id:'t-base', title:'共享底座数据层', summary:'已合入主干', state:'completed', members:['m-base'], dependsOn:[], at:nowTs - 50 * 60_000, completedAt:nowTs - 40 * 60_000,
+        detail:{ sliceKey:'slice-base', attemptMember:'m-base', goal:'共享底座数据层', report:'已合入主干。', gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-par-a', title:'纵向执行树样式与交互', summary:'验证运行中', state:'running', members:['m-par-a'], dependsOn:['t-base'], at:nowTs - 12 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-par-a', attemptMember:'m-par-a', goal:'实现纵向执行树与检查回看', report:null, gateQuestion:null, canPreviewReview:true, recentPosts:['p-par-a-1'] } },
+      { id:'t-par-b', title:'局部过渡动画与减弱动效', summary:'独立终审中', state:'running', members:['m-par-b'], dependsOn:['t-base'], at:nowTs - 12 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-par-b', attemptMember:'m-par-b', goal:'实现仅状态变化触发的局部过渡', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:['p-par-b-1'] } },
+      { id:'t-seq', title:'更新验证路线与文档', summary:'依赖执行树完成后补充文档', state:'running', members:['m-seq'], dependsOn:['t-par-a'], at:nowTs - 4 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-seq', attemptMember:'m-seq', goal:'在执行树稳定后补齐验证路线', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-succ-1', title:'初版窄栏折叠尝试', summary:'首次尝试失败退出', state:'failed', members:['m-succ-1'], dependsOn:[], at:nowTs - 28 * 60_000, completedAt:nowTs - 20 * 60_000,
+        detail:{ sliceKey:'slice-succ', attemptMember:'m-succ-1', goal:'初版窄栏折叠', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-succ-2', title:'补齐窄栏折叠交互', summary:'第 2 次执行中', state:'running', members:['m-succ-2'], dependsOn:[], at:nowTs - 9 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-succ', attemptMember:'m-succ-2', goal:'补齐窄栏折叠交互', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-unc-1', title:'无依赖独立巡检 A', summary:'无共同上游关系', state:'running', members:['m-unc-1'], dependsOn:[], at:nowTs - 14 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-unc-1', attemptMember:'m-unc-1', goal:'独立巡检任务 A', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-unc-2', title:'无依赖独立样式 B', summary:'无共同上游关系', state:'running', members:['m-unc-2'], dependsOn:[], at:nowTs - 13 * 60_000, completedAt:null,
+        detail:{ sliceKey:'slice-unc-2', attemptMember:'m-unc-2', goal:'独立样式任务 B', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-partial', title:'待补齐工作树归属任务', summary:'尚无工作树与执行记录', state:'running', members:[], dependsOn:['t-base'], at:nowTs - 10 * 60_000, completedAt:null,
+        detail:{ sliceKey:null, attemptMember:null, goal:'等待绑定隔离工作树', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
+      { id:'t-gate', title:'确认 Gate 2 放行范围', summary:'证据齐备待放行', state:'completed', members:['m-gate'], dependsOn:[], at:nowTs - 30 * 60_000, completedAt:nowTs - 6 * 60_000,
+        detail:{ sliceKey:'slice-gate', attemptMember:'m-gate', goal:'确认 Gate 2 放行', report:'已完成验审并等待放行。', gateQuestion:null, canPreviewReview:false, recentPosts:[] } }
+    ]
+    snapshot.board = [
+      { ...postDefaults, id:'p-par-a-1', sequence:1, at:nowTs - 11 * 60_000, type:'dispatch', subject:'派发分支 A', body:'启动纵向执行树实现。',
+        from:'@main', to:'@implementer', member:'m-main', recipient:'m-par-a', taskId:'t-par-a', dispatchId:'d-par-a', sliceKey:'slice-par-a', outcome:null },
+      { ...postDefaults, id:'p-par-b-1', sequence:2, at:nowTs - 11 * 60_000, type:'dispatch', subject:'派发分支 B', body:'启动局部过渡动画实现。',
+        from:'@main', to:'@implementer', member:'m-main', recipient:'m-par-b', taskId:'t-par-b', dispatchId:'d-par-b', sliceKey:'slice-par-b', outcome:null },
+      { ...postDefaults, id:'p-par-b-rev', sequence:null, kind:'review', at:nowTs - 5 * 60_000, type:'STARTED', round:1, head:'32ee43ff',
+        subject:'独立终审', body:'antigravity · gemini-4-neon', from:'@reviewer', to:'@project', member:'m-par-b-rev', recipient:null, taskId:null, dispatchId:'d-par-b-rev', sliceKey:'slice-par-b', outcome:'PENDING' }
+    ]
+    snapshot.threads = [{ id:'th-par', subject:'并行交付线程', posts:['p-par-a-1', 'p-par-b-1'] }]
+    snapshot.timeline = [
+      { slice:'slice-par-a', at:nowTs - 7 * 60_000, kind:'commit', head:'21cc32dd', round:null },
+      { slice:'slice-par-b', at:nowTs - 8 * 60_000, kind:'commit', head:'32ee43ff', round:null },
+      { slice:'slice-par-b', at:nowTs - 6 * 60_000, kind:'verify-pass', head:'32ee43ff', round:null },
+      { slice:'slice-par-b', at:nowTs - 5 * 60_000, kind:'review-start', head:'32ee43ff', round:1 },
+      { slice:'slice-gate', at:nowTs - 6 * 60_000, kind:'ci-ready', head:'87cc98dd', round:null }
+    ]
+    snapshot.decisions = []
+    break
+  }
+  case 'dirty-redispatch': {
+    noAlert()
+    const nowTs = Date.now()
+    const head = 'c792d4f6'
+    const dirtySlice = {
+      ...failed, ...ordinary,
+      key:'slice-dirty', label:'panel-progress-r2', head, pr:51, tier:'L2', stage:4, runScope:'current',
+      implementation:2, review:1, failures:0,
+      verify:'invalid', verifyHead:head,
+      verifyChecks:[
+        { name:'doctor', status:'PASS', exitCode:0, durationMs:41, head },
+        { name:'drive', status:'PASS', exitCode:0, durationMs:892, head }
+      ],
+      crossReview:'unknown', reviewRestartRequired:true, receiptHead:null,
+      lastRound:{ round:1, head, status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 42 * 60_000 },
+      ci:{ status:'waiting', at:nowTs - 40 * 60_000, armedAt:nowTs - 40 * 60_000 },
+      deliveryGaps:['工作树有未提交的产品改动，验审回执待重新核验']
+    }
+    snapshot.at = nowTs
+    snapshot.goal = '交付进展第二阶段：实际界面、交互与完整验收'
+    snapshot.slices = [{ ...mainSlice }, dirtySlice]
+    snapshot.roster = [
+      {
+        key:'m-dirty-impl', slice:'slice-dirty', label:'panel-progress-r2', role:'implementer',
+        engine:'antigravity', model:'gemini-4-neon',
+        modelEvidence:{ configured:{ engine:'antigravity', model:'gemini-4-neon', effort:'xhigh' } },
+        state:'working', since:nowTs - 18 * 60_000, retired:false, jump:'terminal'
+      }
+    ]
+    snapshot.tasks = [{
+      id:'t-dirty', title:'交付进展改版 · 第二阶段', summary:'正在同一隔离工作树继续实现界面与交互。',
+      state:'running', members:['m-dirty-impl'], dependsOn:[], at:nowTs - 18 * 60_000, completedAt:null,
+      detail:{
+        sliceKey:'slice-dirty', attemptMember:'m-dirty-impl',
+        goal:'Kickoff Bar (Orca Delivery Contract)',
+        report:null, gateQuestion:null, canPreviewReview:false, recentPosts:['p-dirty-1']
+      }
+    }]
+    snapshot.board = [
+      { ...postDefaults, id:'p-dirty-1', sequence:1, at:nowTs - 18 * 60_000, type:'dispatch', subject:'第二阶段继续开发',
+        body:'在同一隔离工作树继续第二阶段界面实现，完成后提交并重新验证终审。',
+        from:'@main', to:'@implementer', member:'m-main', recipient:'m-dirty-impl', taskId:'t-dirty', dispatchId:'d-dirty', sliceKey:'slice-dirty', outcome:null }
+    ]
+    snapshot.threads = [{ id:'th-dirty', subject:'第二阶段继续开发', posts:['p-dirty-1'] }]
+    snapshot.timeline = [
+      { slice:'slice-dirty', at:nowTs - 45 * 60_000, kind:'commit', head, round:null },
+      { slice:'slice-dirty', at:nowTs - 44 * 60_000, kind:'verify-pass', head, round:null },
+      { slice:'slice-dirty', at:nowTs - 42 * 60_000, kind:'review-pass', head, round:1 },
+      { slice:'slice-dirty', at:nowTs - 40 * 60_000, kind:'pr', head, round:null }
+    ]
+    snapshot.decisions = []
+    break
+  }
 }
 const fullPost = '完整中文交接\n- 已核对审查结果。\n- ' + '确认记录已脱敏。'.repeat(100) +
   '\n<script>window.__xss=2</script>\n- 保留最后一项。'
@@ -807,6 +1072,14 @@ window.pushStatusOnlySnapshot = () => {
   }
   const next = structuredClone(snapshot)
   listeners.get('swarm.snapshot')?.(next)
+}
+window.replaySnapshot = (nextSnap, fixedNow = null) => {
+  if (fixedNow !== null && Number.isFinite(fixedNow)) __fixedClock = fixedNow
+  const next = structuredClone(nextSnap)
+  next.revision = Math.max((snapshot.revision ?? 0) + 1, (next.revision ?? 0) + 1)
+  Object.keys(snapshot).forEach((key) => { delete snapshot[key] })
+  Object.assign(snapshot, next)
+  listeners.get('swarm.snapshot')?.(structuredClone(snapshot))
 }
 window.seedBulkPosts = (extraCount = 12) => {
   snapshot.revision += 1
@@ -928,7 +1201,7 @@ window.orca = { plugin: {
       listeners.get('swarm.snapshot')(result)
       return result
     }
-    if (name === 'swarm.focus' && data.revision === snapshot.revision && ['member', 'm-main', 'm-impl', 'm-rev-live'].includes(data.key)) {
+    if (name === 'swarm.focus' && data.revision === snapshot.revision && ['member', 'm-main', 'm-impl', 'm-rev-live', 'm-par-a', 'm-par-b', 'm-par-b-rev', 'm-succ-2', 'm-dirty-impl'].includes(data.key)) {
       window.proof.focused += 1
       return { result:'terminal' }
     }

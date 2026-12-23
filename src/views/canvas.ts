@@ -43,7 +43,7 @@ import type { DispatchGroup, StatusBadgeOptions } from './format.ts'
 import { buildProgressLedger, targetWorktree } from './progress.ts'
 import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
-import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE, resolveDeliveryNextStep } from './task-detail.ts'
+import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -128,7 +128,7 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
     parts.push('执行：已交卷')
   }
   if (group.ownedSlice?.explore && group.badge !== group.authoritativeBadge) {
-    parts.push(formatSliceStageSummary(group.ownedSlice))
+    parts.push(formatSliceStageSummary(group.ownedSlice, ctx.snapshot))
   }
   return parts.join(' · ')
 }
@@ -147,7 +147,7 @@ function inspectorFocus(ctx: SwarmViewContext) {
     empty: null,
     stagePalette: stage?.palette ?? resolveSliceStagePalette(slice, ctx.snapshot),
     stageSummary: stage?.label ?? formatSliceStageSummary(slice, ctx.snapshot),
-    nextStep: entry ? resolveDeliveryNextStep(ctx.snapshot, entry).action : nextStepSuggestion(slice, ctx.snapshot)
+    nextStep: entry?.guidance.action ?? nextStepSuggestion(slice, ctx.snapshot)
   }
 }
 
@@ -295,8 +295,8 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
 
     if (!readOnly) {
       renderDetailRow(dl, '本地验证', (dd) => {
-        const vTone = verifyBadgeTone(slice)
-        const pill = renderStatusBadge({ label: verifyBadgeLabel(slice), palette: vTone, tone: vTone })
+        const vTone = verifyBadgeTone(slice, ctx.snapshot)
+        const pill = renderStatusBadge({ label: verifyBadgeLabel(slice, ctx.snapshot), palette: vTone, tone: vTone })
         dd.append(pill)
         if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
           dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
@@ -304,8 +304,8 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
       })
 
       renderDetailRow(dl, '独立终审', (dd) => {
-        const rTone = reviewBadgeTone(slice)
-        const rPalette = resolveReviewBadgePalette(slice)
+        const rTone = reviewBadgeTone(slice, ctx.snapshot)
+        const rPalette = resolveReviewBadgePalette(slice, ctx.snapshot)
         const pill = renderStatusBadge({ label: judgment.badgeLabel, palette: rPalette, tone: rTone })
         dd.append(pill)
         if (judgment.kind === 'stale' && slice.receiptHead) {
@@ -573,9 +573,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const slices = pickerSlices(ctx)
   const judgment = resolveSliceReviewJudgment(slice)
   const readOnly = isReadOnlyMainSlice(slice)
-  const vTone = readOnly ? null : verifyBadgeTone(slice)
-  const rTone = readOnly ? null : reviewBadgeTone(slice)
-  const rPalette = readOnly ? null : resolveReviewBadgePalette(slice)
+  const vTone = readOnly ? null : verifyBadgeTone(slice, ctx.snapshot)
+  const rTone = readOnly ? null : reviewBadgeTone(slice, ctx.snapshot)
+  const rPalette = readOnly ? null : resolveReviewBadgePalette(slice, ctx.snapshot)
   const sliceInCircuit = isSliceCircuitOpen(slice)
   const roundItems = history.slice(0, 6).map((item) => {
     const isCircuitRound = sliceInCircuit &&
@@ -685,16 +685,13 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const dl = element('dl', undefined, 'inspector-dl')
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
-    if (prLabel) {
-      dd.append(document.createTextNode(' · '), element('span', prLabel, 'mono'))
-    }
   })
 
   if (!readOnly && vTone && rTone && rPalette) {
     renderDetailRow(dl, '本地验证', (dd) => {
-      const pill = renderStatusBadge({ label: verifyBadgeLabel(slice), palette: vTone, tone: vTone })
+      const pill = renderStatusBadge({ label: verifyBadgeLabel(slice, ctx.snapshot), palette: vTone, tone: vTone })
       dd.append(pill)
-      renderVerifySummary(dd, slice)
+      renderVerifySummary(dd, slice, ctx.snapshot)
     })
 
     renderDetailRow(dl, '独立终审', (dd) => {

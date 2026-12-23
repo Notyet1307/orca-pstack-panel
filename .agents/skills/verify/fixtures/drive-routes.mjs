@@ -57,11 +57,15 @@ for (const theme of ['light', 'dark']) {
   const verifyCheck = await page.evaluate(() => {
     const card = document.querySelector('.focus-task-card')
     const text = card?.textContent ?? ''
+    const verifyRail = card?.querySelector('.tree-rail[data-stage-phase="verification"]')
     return {
       noQueue: !document.querySelector('.delivery-queue'),
       noSelect: !document.querySelector('#content select'),
-      hasStageRail: Boolean(document.querySelector('.stage-rail')),
+      hasDeliveryTree: Boolean(card?.querySelector('.delivery-tree')) && !card?.querySelector('.stage-rail, .progress-proof-bar, .focus-checks'),
+      verifyExpanded: verifyRail?.dataset.stageOpen === 'true' && verifyRail?.classList.contains('is-run') === true,
+      noPrematureFuture: !card?.querySelector('.tree-rail[data-stage-phase="review"], .tree-rail[data-stage-phase="ci"], .tree-rail[data-stage-phase="release"]'),
       hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 缺结果'),
+      noAggregatePass: !card?.querySelector('.focus-events')?.textContent.includes('验证通过'),
       hasProvenance: text.includes('运行回报') && text.includes('启动配置有差异'),
       hasPreviewBtn: Boolean(document.querySelector('[data-action="focus-preview-review"]')),
       hasRoutesText: document.querySelector('#routes')?.textContent?.includes('模型路由') ?? false,
@@ -70,29 +74,113 @@ for (const theme of ['light', 'dark']) {
     }
   })
   ensure(
-    verifyCheck.noQueue && verifyCheck.noSelect && verifyCheck.hasStageRail &&
-      verifyCheck.hasChecks && verifyCheck.hasProvenance && verifyCheck.hasPreviewBtn &&
+    verifyCheck.noQueue && verifyCheck.noSelect && verifyCheck.hasDeliveryTree &&
+      verifyCheck.verifyExpanded && verifyCheck.noPrematureFuture &&
+      verifyCheck.hasChecks && verifyCheck.noAggregatePass && verifyCheck.hasProvenance && verifyCheck.hasPreviewBtn &&
       verifyCheck.hasRoutesText && verifyCheck.noPercent && verifyCheck.height > 420,
     `340x1380 single verifying check failed (${theme}): ${JSON.stringify(verifyCheck)}`
   )
   await assertNoOverflow(`single-verify-340x1380-${theme}`)
   await capture(`after-single-verify-340x1380-${theme}`, 340, 1380, s340)
 
+  if (theme === 'light') {
+    // Plain refresh with identical delivery state must preserve manual tree toggle and trigger zero non-infinite WAAPI animations
+    await page.click('.tree-rail[data-stage-phase="verification"] .tree-rail-bar')
+    await page.evaluate(() => Promise.all(document.getAnimations()
+      .filter((a) => a.effect?.getTiming().iterations < Infinity)
+      .map((a) => a.finished.catch(() => {}))))
+    const refreshCheck = await page.evaluate(() => {
+      const bar = document.querySelector('.tree-rail[data-stage-phase="verification"] .tree-rail-bar')
+      const stageId = bar?.dataset.stageId
+      bar?.focus()
+      window.pushStatusOnlySnapshot()
+      const finiteAnims = document.getAnimations()
+        .filter((a) => a.effect?.getTiming().iterations < Infinity && a.playState === 'running').length
+      const afterRail = document.querySelector('.tree-rail[data-stage-phase="verification"]')
+      return {
+        stillCollapsed: afterRail?.dataset.stageOpen === 'false',
+        focusPreserved: document.activeElement?.dataset.stageId === stageId,
+        finiteAnims
+      }
+    })
+    ensure(refreshCheck.stillCollapsed && refreshCheck.focusPreserved && refreshCheck.finiteAnims === 0,
+      `plain refresh stability / zero-replay check failed: ${JSON.stringify(refreshCheck)}`)
+    // Re-open verification rail before advancing
+    await page.click('.tree-rail[data-stage-phase="verification"] .tree-rail-bar')
+
+    // Reduced-motion media query disables continuous spinner animation on .tree-mark.is-run
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    const reducedAnim = await page.evaluate(() => {
+      const mark = document.querySelector('.tree-rail[data-stage-phase="verification"] .tree-mark.is-run')
+      return mark ? getComputedStyle(mark).animationName : 'missing'
+    })
+    await page.cdp('Emulation.setEmulatedMedia', { features: [] })
+    ensure(reducedAnim === 'none', `prefers-reduced-motion must stop .tree-mark.is-run spin, got ${reducedAnim}`)
+  }
+
   // Transition live from verifying -> review R1
+  await page.focus('[data-action="focus-open-routes"]')
   await page.evaluate(() => window.advanceToReview())
   await has(focusCard, '终审中')
   const reviewCheck = await page.evaluate(() => {
     const text = document.querySelector('.focus-task-card')?.textContent ?? ''
     return {
+      focusPreserved: document.activeElement?.dataset.action === 'focus-open-routes',
       bothChecksPass: text.includes('doctor 已通过') && text.includes('drive 已通过'),
       hasReviewerConfigured: text.includes('antigravity') && text.includes('已配置') && text.includes('gemini-4-neon') && text.includes('xhigh'),
       hasAuthorActual: text.includes('codex') && text.includes('运行回报')
     }
   })
-  ensure(reviewCheck.bothChecksPass && reviewCheck.hasReviewerConfigured && reviewCheck.hasAuthorActual,
+  ensure(reviewCheck.focusPreserved && reviewCheck.bothChecksPass && reviewCheck.hasReviewerConfigured && reviewCheck.hasAuthorActual,
     `340x1380 verifying->review transition failed (${theme}): ${JSON.stringify(reviewCheck)}`)
   await assertNoOverflow(`single-review-340x1380-${theme}`)
   await capture(`after-single-review-340x1380-${theme}`, 340, 1380, s340)
+  if (theme === 'light') {
+    const transitions = [
+      ['returned', 'R1 退回', 'exception', ['接手未确认', '快速切换批次', '终审 R1 · 终审未通过'], ['返工中', '历史验证记录']],
+      ['rework', '返工中', 'exception', ['已接手返工'], ['接手未确认', '工作树执行者 · 工作树执行者', '历史验证记录']],
+      ['submitted', 'ca46e219', 'normal', ['上次提交', 'R1 曾退回', '快速切换批次', 'doctor 旧 HEAD 612da303', '待重验'], ['doctor 已通过', '已接手返工，提交后']],
+      ['reverify', 'drive 运行中', 'normal', ['上次提交', 'doctor 已通过', 'lint 缺结果'], ['同树复用']],
+      ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', 'R2 复审 进行中', 'doctor 已通过'], ['已验审:']],
+      ['ci', '等待 CI', 'normal', ['PR #74', '已验审:ca46e219', '解决 1 项'], ['待确认事项']],
+      ['gate', '是否放行并合并 PR #74？', 'human', ['主要取舍', '未查证', '原会话'], ['PR 已合并']],
+      ['merged', 'PR 已合并', 'normal', ['当时分工', '上次提交'], ['待确认事项']]
+    ]
+    for (const [scene, visible, attention, includes, excludes] of transitions) {
+      await page.evaluate((next) => window.advanceDelivery(next), scene)
+      await has(focusCard, visible)
+      const state = await page.evaluate(() => {
+        const card = document.querySelector('.focus-task-card')
+        const glyph = card?.querySelector('.focus-hero .status-glyph')?.textContent?.trim() ?? ''
+        return {
+          taskId: card?.dataset.taskId, attention: card?.dataset.attention,
+          summaryAttention: document.querySelector('.progress-summary-bar')?.dataset.attention,
+          glyph,
+          hero: card?.querySelector('.focus-hero')?.innerText ?? '',
+          recent: card?.querySelector('.focus-events')?.innerText ?? '',
+          text: card?.textContent ?? ''
+        }
+      })
+      const noFalseBang = attention !== 'normal' || state.glyph !== '!'
+      ensure(state.taskId === 't-lc' && state.attention === attention && state.summaryAttention === attention &&
+        noFalseBang &&
+        includes.every((text) => state.text.includes(text)) && excludes.every((text) => !state.text.includes(text)),
+        `continuous delivery ${scene}: ${JSON.stringify(state)}`)
+      if (scene === 'rework') {
+        ensure(state.hero.match(/接手/g)?.length === 1 && /\d\d:\d\d · codex 已接手返工/.test(state.hero) &&
+          !state.recent.includes('接手'), `rework citation: ${state.hero} / ${state.recent}`)
+        await page.click('[data-action="focus-open-rework-post"]')
+        await has('dialog.post-detail-dialog[open]', '已接手本轮返工。先确认批次标题的清空时机。')
+        await page.click('dialog.post-detail-dialog[open] button')
+      }
+      if (scene === 'review-2') {
+        ensure(state.hero.includes('antigravity') && state.hero.match(/报告/g)?.length === 1 &&
+          state.hero.includes('暂不需要你答复') && state.recent.includes('发起 R2 复审'),
+          `review summary: ${state.hero} / ${state.recent}`)
+      }
+      log.journeys.push({ name: `delivery-${scene}`, ...state })
+    }
+  }
   log.journeys.push({ name: `single-lifecycle-${theme}`, verifyCheck, reviewCheck })
 }
 
@@ -120,26 +208,48 @@ const sEnded = await viewport(340, 1380)
 await has(focusCard, 'PR 已合并')
 const endedOutcomes = []
 for (const [mode, expected] of [
-  ['merged', '已合并 · PR 已合并入目标分支'],
-  ['passed', '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'],
-  ['reported', '任务回报 · 执行者已交卷'],
-  ['archived', '已结束 · 工作树已回收']
+  ['merged', 'PR #47 已合并入目标分支'],
+  ['passed', '本地验证、跨家族终审与 CI 均通过，尚无合并记录'],
+  ['reported', '执行者已交卷，尚无适用的验审或合并记录'],
+  ['archived', '已归档，未见交付完成记录']
 ]) {
   await page.evaluate((m) => window.showEndedOutcome(m), mode)
   await has(focusCard, expected)
   const check = await page.evaluate((mode) => {
     const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+    const hasHeroOriginal = Boolean(document.querySelector('.focus-task-card [data-action="focus-open-report-post"]'))
+    const reportCitation = document.querySelector('.focus-task-card .focus-callout-inline')?.textContent ?? ''
     return {
       mode,
       hasHistoricalRole: text.includes('当时分工'),
+      hasMergedRoles: mode !== 'merged' || (
+        text.includes('baizhi-responses/gpt-6.3-astra') && text.includes('PR 监听')),
       noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|打开工作区/.test(b.textContent ?? '')),
-      noFalseMerged: mode === 'merged' || !text.includes('已合并')
+      noFalseMerged: mode === 'merged' || !text.includes('已合并'),
+      noDuplicateTitle: mode === 'archived' || text.split('简化交接记录的时间显示').length <= 2,
+      hasHeroOriginal: mode === 'archived' || hasHeroOriginal,
+      truthfulCitation: mode === 'archived' || (reportCitation.includes('执行回报') && !reportCitation.includes('合并记录'))
     }
   }, mode)
-  ensure(check.hasHistoricalRole && check.noLiveJump && check.noFalseMerged, `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
+  ensure(check.hasHistoricalRole && check.hasMergedRoles && check.noLiveJump && check.noFalseMerged && check.noDuplicateTitle && check.hasHeroOriginal && check.truthfulCitation,
+    `ended outcome ${mode} failed: ${JSON.stringify(check)}`)
   endedOutcomes.push(check)
   if (mode === 'merged') await capture('after-single-ended-340x1380-light', 340, 1380, sEnded)
 }
+await page.evaluate(() => window.showEndedOutcome('incomplete-report'))
+await has(focusCard, '工作区归属不符')
+const incomplete = await page.evaluate(() => {
+  const card = document.querySelector('.focus-task-card')
+  return {
+    text: card?.textContent ?? '',
+    original: Boolean(card?.querySelector('[data-action="focus-open-report-post"], .focus-events [data-action="focus-event-open"]')),
+    time: card?.querySelector('.focus-report-time, .focus-event-time')?.textContent ?? ''
+  }
+})
+ensure(incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '' && incomplete.time !== '--:--' &&
+  !incomplete.text.includes('Kickoff Bar') && !incomplete.text.includes('已交卷') &&
+  incomplete.text.includes('未见交付完成记录') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
+log.journeys.push({ name: 'incomplete-history', ...incomplete })
 log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
 
 // Idle & Partial degraded feedback
@@ -164,6 +274,8 @@ for (const [label, path, w, h] of [
   await navigate(URL + path)
   const sc = await viewport(w, h)
   await has(focusCard, 'custom-provider-gateway/gemini-4-neon-experimental-20261223-xhigh')
+  // Drill down into collapsed passed verification stage to verify all 6 checks wrap cleanly
+  await page.click('.tree-rail[data-stage-phase="verification"] .tree-rail-bar')
   const longCheck = await page.evaluate(() => {
     const modelEl = document.querySelector('.assignment-model')
     const cs = modelEl ? getComputedStyle(modelEl) : null
@@ -171,9 +283,11 @@ for (const [label, path, w, h] of [
     const inspScrollable = insp && getComputedStyle(insp).display !== 'none'
       ? insp.scrollHeight >= insp.clientHeight
       : true
+    const verifyRail = document.querySelector('.tree-rail[data-stage-phase="verification"]')
+    const twigbox = verifyRail?.querySelector('.tree-twigbox')
     return {
       fullModelReadable: Boolean(modelEl && modelEl.textContent?.includes('custom-provider-gateway/gemini-4-neon-experimental-20261223-xhigh') && cs?.textOverflow !== 'ellipsis'),
-      checksVisible: (document.querySelector('.focus-checks')?.textContent ?? '').includes('overflow-matrix 已通过'),
+      checksVisible: Boolean(twigbox && !twigbox.hidden && (twigbox.textContent ?? '').includes('overflow-matrix 已通过')),
       inspScrollable
     }
   })
@@ -421,10 +535,12 @@ for (const theme of ['dark', 'light']) {
     await page.click('[data-progress-filter="all"]')
     await has(focusCard, 'Doctor 检查失败')
     const ciBlockCheck = await page.evaluate(() => {
-      const text = document.querySelector('.focus-task-card')?.textContent ?? ''
+      const card = document.querySelector('.focus-task-card')
+      const text = card?.textContent ?? ''
+      const ciRail = card?.querySelector('.tree-rail[data-stage-phase="ci"]')
       return {
         hasReason: text.includes('CI 阻塞原因') && text.includes('Doctor 检查失败'),
-        hasStage: text.includes('PR/CI'),
+        hasStage: Boolean(ciRail) && (ciRail?.textContent ?? '').includes('PR #42') && (ciRail?.textContent ?? '').includes('CI 受阻'),
         hasOwner: text.includes('下一步 · '),
         hasSourceLink: Boolean(document.querySelector('[data-action="focus-open-post-detail"]'))
       }
@@ -606,7 +722,149 @@ ensure(await page.evaluate(() => !document.querySelector('.canvas-inner [inert]'
   !document.querySelector('#inspector').hasAttribute('aria-modal') && window.proof.submitted === 0 &&
   document.activeElement.dataset.action === 'progress-inspect-evidence'), 'second Escape restores evidence trigger without submitting')
 
-// 7. Empty project hides and disables #routes
+// 7. Parallel branches, narrow collapsible queue, 3-column wide layout, and dirty-worktree re-dispatch counterexample
+await navigate(URL + '?scenario=parallel-branches&theme=light')
+const sParNarrow = await viewport(340, 1380)
+await has(focusCard, '确认 Gate 2 放行范围')
+const forkAudit = await page.evaluate(() => {
+  const forks = [...document.querySelectorAll('.queue-fork-group')]
+  const forkTaskIds = forks.flatMap((g) => [...g.querySelectorAll('.delivery-queue-row')].map((r) => r.dataset.taskId))
+  const seqMeta = document.querySelector('.delivery-queue-row[data-task-id="t-seq"]')?.textContent ?? ''
+  const succRow = document.querySelector('.delivery-queue-row[data-task-id="t-succ-2"]')
+  const succRel = succRow?.dataset.relationKind ?? ''
+  const succText = succRow?.textContent ?? ''
+  const unc1Rel = document.querySelector('.delivery-queue-row[data-task-id="t-unc-1"]')?.dataset.relationKind ?? ''
+  const unc2Rel = document.querySelector('.delivery-queue-row[data-task-id="t-unc-2"]')?.dataset.relationKind ?? ''
+  const partialRel = document.querySelector('.delivery-queue-row[data-task-id="t-partial"]')?.dataset.relationKind ?? ''
+  return { forkCount: forks.length, forkTaskIds, seqMeta, succRel, succText, unc1Rel, unc2Rel, partialRel }
+})
+ensure(
+  forkAudit.forkCount === 1 &&
+    JSON.stringify(forkAudit.forkTaskIds.sort()) === JSON.stringify(['t-par-a', 't-par-b']) &&
+    forkAudit.seqMeta.includes('依赖 纵向执行树样式与交互') &&
+    forkAudit.succRel === 'succession' && forkAudit.succText.includes('第 2 次尝试') &&
+    forkAudit.unc1Rel === '' && forkAudit.unc2Rel === '' &&
+    forkAudit.partialRel === 'sequential',
+  `parallel-branches relation grouping failed: ${JSON.stringify(forkAudit)}`
+)
+// Collapse queue in narrow 340px sidebar, switch via quick pager, verify urgent reminder and refresh survival
+await page.click('[data-action="toggle-queue-collapse"]')
+const collapsedAudit = await page.evaluate(() => ({
+  collapsed: document.querySelector('.delivery-queue')?.classList.contains('is-collapsed') === true,
+  bodyHidden: document.querySelector('.delivery-queue-body')?.hidden === true,
+  urgentText: document.querySelector('[data-action="queue-jump-urgent"]')?.textContent?.trim() ?? '',
+  hasPager: Boolean(document.querySelector('[data-action="queue-next"]'))
+}))
+ensure(collapsedAudit.collapsed && collapsedAudit.bodyHidden && collapsedAudit.urgentText === '等你决定 1' && collapsedAudit.hasPager,
+  `narrow collapsed queue failed: ${JSON.stringify(collapsedAudit)}`)
+await page.click('[data-action="queue-next"]')
+await page.evaluate(() => window.pushStatusOnlySnapshot())
+const afterCollapsedNext = await page.evaluate(() => ({
+  stillCollapsed: document.querySelector('.delivery-queue-body')?.hidden === true,
+  activeTaskId: document.querySelector('.focus-task-card')?.dataset.taskId ?? ''
+}))
+ensure(afterCollapsedNext.stillCollapsed && afterCollapsedNext.activeTaskId !== 't-gate',
+  `collapsed queue pager / refresh survival failed: ${JSON.stringify(afterCollapsedNext)}`)
+await page.click('[data-action="queue-jump-urgent"]')
+await has(focusCard, '确认 Gate 2 放行范围')
+// Cross-filter urgent jump from active filter while collapsed must switch filter cleanly and select Gate 2
+await page.click('.progress-filter-pill[data-progress-filter="active"]')
+await page.waitForFunction(() => document.querySelector('.focus-task-card')?.dataset.taskId !== 't-gate')
+await page.click('[data-action="queue-jump-urgent"]')
+await has(focusCard, '确认 Gate 2 放行范围')
+ensure(await page.evaluate(() =>
+  document.querySelector('.progress-filter-pill[data-progress-filter="all"]')?.getAttribute('aria-pressed') === 'true' &&
+  document.querySelector('.focus-task-card')?.dataset.taskId === 't-gate'
+), 'cross-filter urgent jump from collapsed active queue must select Gate 2')
+await assertNoOverflow('parallel-collapsed-340-light')
+await capture('after-parallel-collapsed-340-light', 340, 1380, sParNarrow)
+await page.click('[data-action="toggle-queue-collapse"]')
+
+// Full-width 1440px 3-column canvas (Queue | Selected Progress | Evidence) + branch switch + unbound partial task
+await navigate(URL + 'canvas?scenario=parallel-branches&theme=light')
+const sParWide = await viewport(1440, 900)
+await has(focusCard, '确认 Gate 2 放行范围')
+const threeCol = await page.evaluate(() => {
+  const q = document.querySelector('.progress-queue-column')?.getBoundingClientRect()
+  const d = document.querySelector('.progress-detail-column')?.getBoundingClientRect()
+  const i = document.querySelector('#inspector')?.getBoundingClientRect()
+  return {
+    qRight: Math.round(q?.right ?? 0), dLeft: Math.round(d?.left ?? 0),
+    dRight: Math.round(d?.right ?? 0), iLeft: Math.round(i?.left ?? 0),
+    qWidth: Math.round(q?.width ?? 0), dWidth: Math.round(d?.width ?? 0), iWidth: Math.round(i?.width ?? 0)
+  }
+})
+ensure(threeCol.qWidth >= 260 && threeCol.dWidth >= 340 && Math.abs(threeCol.iWidth - 360) <= 2 &&
+  threeCol.qRight <= threeCol.dLeft && threeCol.dRight <= threeCol.iLeft,
+  `1440px 3-column layout failed: ${JSON.stringify(threeCol)}`)
+await page.click('.delivery-queue-row[data-task-id="t-par-b"] [data-action="select-progress-slice"]')
+await has(focusCard, '局部过渡动画与减弱动效')
+ensure(await page.evaluate(() =>
+  document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() === 'issue-42-motion' &&
+  document.activeElement?.closest('.delivery-queue-row')?.dataset.taskId === 't-par-b'
+), 'switching parallel branch must sync evidence inspector and retain queue focus')
+await assertNoOverflow('parallel-wide-1440-light')
+await capture('after-parallel-wide-1440-light', 1440, 900, sParWide)
+await page.click('.delivery-queue-row[data-task-id="t-partial"] [data-action="select-progress-slice"]')
+await has(focusCard, '待补齐工作树归属任务')
+ensure(await page.evaluate(() =>
+  document.querySelector('#inspector')?.textContent?.includes('暂无可归属') === true &&
+  !document.querySelector('.inspector-evidence-card .inspector-dl')
+), 'selecting unbound partial task must clear stale worktree evidence')
+log.journeys.push({ name: 'parallel-branches', forkAudit, collapsedAudit, threeCol })
+
+// Dirty-worktree re-dispatch counterexample (phase B active development with uncommitted changes)
+for (const [label, path, w, h] of [
+  ['dirty-redispatch-340', '?scenario=dirty-redispatch&theme=light', 340, 1380],
+  ['dirty-redispatch-1440', 'canvas?scenario=dirty-redispatch&theme=light', 1440, 900]
+]) {
+  await navigate(URL + path)
+  const sc = await viewport(w, h)
+  await has(focusCard, '交付进展改版 · 第二阶段')
+  const dirtyAudit = await page.evaluate(() => {
+    const card = document.querySelector('.focus-task-card')
+    const cardText = card?.textContent ?? ''
+    const inspText = document.querySelector('#inspector')?.textContent ?? ''
+    return {
+      pill: document.querySelector('#live-pill')?.textContent?.trim() ?? '',
+      attention: card?.dataset.attention ?? '',
+      summaryAttention: document.querySelector('.progress-summary-bar')?.dataset.attention ?? '',
+      cardText,
+      inspText
+    }
+  })
+  ensure(
+    dirtyAudit.pill === '进行中' && dirtyAudit.attention === 'normal' && dirtyAudit.summaryAttention === 'normal' &&
+      dirtyAudit.cardText.includes('开发中') && dirtyAudit.cardText.includes('有未提交改动') &&
+      dirtyAudit.cardText.includes('有改动待重验') && dirtyAudit.cardText.includes('提交验证后需重新终审') &&
+      !dirtyAudit.cardText.includes('未通过') && !dirtyAudit.cardText.includes('证据不一致') &&
+      !dirtyAudit.cardText.includes('修复失败项') && !dirtyAudit.cardText.includes('Kickoff Bar') &&
+      (w < 960 || (dirtyAudit.inspText.includes('有改动待重验') && !dirtyAudit.inspText.includes('回执无效'))),
+    `${label} dirty-redispatch audit failed: ${JSON.stringify(dirtyAudit)}`
+  )
+  await assertNoOverflow(label)
+  await capture(label, w, h, sc)
+  log.journeys.push({ name: label, pill: dirtyAudit.pill, attention: dirtyAudit.attention })
+}
+
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+const editingScale = await viewport(1440, 900)
+await has(focusCard, 'drive 运行中')
+await page.evaluate(() => window.editDuringVerification())
+await has('#inspector', '有改动待重验')
+const editing = await page.evaluate(() => ({
+  card: document.querySelector('.focus-task-card')?.innerText ?? '',
+  drive: [...document.querySelectorAll('.tree-twig.is-check')].find((row) => row.innerText.startsWith('drive'))?.innerText ?? '',
+  inspector: document.querySelector('#inspector')?.innerText ?? ''
+}))
+ensure(/doctor\s*原提交已通过/.test(editing.card) && editing.drive.includes('运行中') && !editing.drive.includes('通过') &&
+  editing.inspector.includes('drive · RUNNING') && !/drive · RUNNING.*已通过/.test(editing.inspector) &&
+  !/验证通过|通过记录|已验审/.test(editing.card), `editing during verification: ${JSON.stringify(editing)}`)
+await assertNoOverflow('editing-during-verification')
+await capture('editing-during-verification', 1440, 900, editingScale)
+log.journeys.push({ name: 'editing-during-verification', ...editing })
+
+// 8. Empty project hides and disables #routes
 await navigate(URL + '?scenario=empty')
 await page.waitForSelector('#routes', { state: 'hidden' })
 ensure(await page.evaluate(() => document.querySelector('#routes')?.disabled === true),

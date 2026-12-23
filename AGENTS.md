@@ -18,4 +18,7 @@
 | --- | --- |
 | 本次分工按派工与角色归属，历史记录不兜底 | `src/ui.test.ts` · Delivery assignments |
 | 任务和检查栏共用选中项，包括无证据和已归档的任务 | `drive-routes.mjs` · evidence-targets、guidance |
+| 单项检查按其结果和提交显示，工作树有改动只影响适用性 | `src/ui.test.ts` · Editing during verification |
+| PR 监听、等待时长与合并记录按回执覆盖的提交描述 | `src/ui.test.ts` · PR watch scope |
+| 接手只引用一次并可查看原文，复审区分当前动作和发起时间 | `drive-routes.mjs` · delivery-rework、delivery-review-2 |
 | 窄屏抽屉隔离背景焦点，全宽不锁左栏 | `drive-routes.mjs` · drawer-focus |

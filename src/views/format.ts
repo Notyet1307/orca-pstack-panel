@@ -160,18 +160,87 @@ export function formatDecision(row: Decision): string {
     .filter(Boolean).join(' · ')
 }
 
-export function renderVerifySummary(container: HTMLElement, slice: Slice) {
-  const checks = slice.verifyChecks.length ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
-  for (const check of checks) {
+export type VerificationCheckView = {
+  name: string
+  check: Slice['verifyChecks'][number] | NonNullable<Slice['verifySummary']> | null
+  status: 'PASS' | 'FAIL' | 'RUNNING' | null
+  applicability: 'current' | 'reused' | 'edited' | 'previous' | 'unconfirmed' | 'pending' | 'invalid' | 'base-behind' | 'baseline-stale' | 'stale' | 'missing'
+  label: string
+  tone: 'pass' | 'fail' | 'running' | 'warn' | 'muted'
+}
+
+export function verificationCheckViews(slice: Slice, snapshot: Snapshot): VerificationCheckView[] {
+  const editing = isDirtyWorktreeInProgress(slice, snapshot)
+  const gaps = slice.deliveryGaps.flatMap((gap) => {
+    const match = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
+    if (!match) return []
+    const stale = match[1] === '过期检查'
+    return match[2].split('、').map((name) => name.trim()).filter(Boolean).map((name) => ({ name, stale }))
+  })
+  const checks: NonNullable<VerificationCheckView['check']>[] = slice.verifyChecks.length
+    ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
+  const receiptPending = slice.verify === 'pending' && slice.verifyHead &&
+    (!isRunningVerification(slice) || slice.deliveryGaps.includes('本机验审适用性待复核'))
+  const rows = checks.map((check): VerificationCheckView => {
+    const name = check.name?.trim() || '本地验证'
+    const status = 'status' in check ? check.status
+      : check.exitCode === null ? null : check.exitCode === 0 ? 'PASS' : 'FAIL'
+    const head = check.head
+    const reused = status === 'PASS' && slice.verify === 'pass' && head !== slice.head &&
+      head !== null && head === slice.verifyReusedFrom
+    const row = { name, check, status }
+    if (slice.verify === 'invalid' && !editing) {
+      const label = status === 'FAIL' ? '失败 · 回执无效' : status === 'RUNNING' ? '运行中 · 回执无效' : '回执无效'
+      return { ...row, applicability: 'invalid', label, tone: status === 'FAIL' ? 'fail' : 'warn' }
+    }
+    if (slice.baselineStatus === 'base_behind') return { ...row, applicability: 'base-behind', label: '落后于目标基线', tone: 'warn' }
+    if (slice.baselineStatus === 'baseline_stale') return { ...row, applicability: 'baseline-stale', label: '已过期（回执基线已变化）', tone: 'warn' }
+    if (slice.head && head && head !== slice.head && !reused) {
+      return { ...row, applicability: 'previous', label: `旧 HEAD ${head}`, tone: 'warn' }
+    }
+    if (slice.verify === 'stale' || gaps.some((gap) => gap.stale && gap.name.toLowerCase() === name.toLowerCase())) {
+      return { ...row, applicability: 'stale', label: '已过期', tone: 'warn' }
+    }
+    if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
+      label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
+    if (editing) {
+      const label = status === 'RUNNING' ? '原提交运行中'
+        : status === 'PASS' && 'status' in check ? '原提交已通过' : '结果未确认'
+      return { ...row, applicability: 'edited', label, tone: 'muted' }
+    }
+    if (receiptPending && status !== 'RUNNING') {
+      return { ...row, applicability: 'pending', label: '回执适用性待核验', tone: 'warn' }
+    }
+    if (reused) return { ...row, applicability: 'reused', label: `已通过（复用 ${head}）`, tone: 'pass' }
+    if (status === 'RUNNING') return { ...row, applicability: 'current', label: '运行中', tone: 'running' }
+    if (status === 'FAIL') {
+      const code = check.exitCode === null ? '' : `（退出码 ${check.exitCode}）`
+      return { ...row, applicability: 'current', label: `失败${code}`, tone: 'fail' }
+    }
+    return { ...row, applicability: 'current', label: '已通过', tone: 'pass' }
+  })
+  for (const { name, stale } of gaps) {
+    if (rows.some((row) => row.name.toLowerCase() === name.toLowerCase() &&
+      (stale || row.applicability === 'current' || row.applicability === 'reused' || !row.check))) continue
+    rows.push({ name, check: null, status: null, applicability: stale ? 'stale' : 'missing',
+      label: stale ? '已过期' : '缺结果', tone: 'warn' })
+  }
+  return rows
+}
+
+export function renderVerifySummary(container: HTMLElement, slice: Slice, snapshot: Snapshot) {
+  const rows = verificationCheckViews(slice, snapshot)
+  for (const { check, applicability, label } of rows) {
+    if (!check) continue // Delivery gaps have their own evidence section.
     const { name, exitCode, durationMs, head } = check
-    const match = !head || !slice.head || head === slice.verifyReusedFrom ? null
-      : head === slice.head ? `匹配 HEAD ${head}` : `旧 HEAD ${head}`
+    const match = applicability === 'current' ? `匹配 HEAD ${head}`
+      : applicability === 'edited' ? `${label}（有未提交改动）` : applicability === 'reused' ? null : label
     const line = [name, 'status' in check ? check.status : null, exitCode === null ? null : `退出码 ${exitCode}`,
       durationMs === null ? null : `耗时 ${durationMs} ms`, match].filter(Boolean).join(' · ')
     if (line) container.append(element('p', line, 'evidence-note'))
   }
   if (slice.verifyReusedFrom) container.append(element('p', `同树复用验证 · ${slice.verifyReusedFrom}`, 'evidence-note'))
-  if (!checks.length && slice.verify === 'stale' && slice.verifyHead) {
+  if (!rows.some((row) => row.check) && slice.verify === 'stale' && slice.verifyHead) {
     container.append(element('p', `旧 HEAD ${slice.verifyHead}`, 'evidence-note'))
   }
   const baseline = {
@@ -390,6 +459,26 @@ export function currentTaskMemberKeys(task: SwarmTask): readonly string[] {
   const key = task.detail?.attemptMember
   // Only legacy snapshots lack this field. Null explicitly rules out every historical attempt.
   return key === undefined ? task.members : key === null ? [] : [key]
+}
+
+export function currentTaskDispatch(snapshot: Snapshot, task: SwarmTask): string | null {
+  const recent = task.detail?.recentPosts
+  if (!recent?.length) return null
+  const known = new Set(snapshot.board.flatMap((row) =>
+    row.taskId === task.id && recent.includes(row.id) && row.dispatchId ? [row.dispatchId] : []))
+  return known.size === 1 ? known.values().next().value ?? null : null
+}
+
+export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost, task: SwarmTask): boolean {
+  const detail = task.detail
+  if (!detail) return false
+  if (post.sliceKey !== null && post.sliceKey !== detail.sliceKey) return true
+  if (task.at !== null && post.at < task.at) return true
+  const oldMembers = task.members.filter((member) => member !== detail.attemptMember)
+  if (oldMembers.some((member) => member === post.member || member === post.recipient)) return true
+  if (!post.dispatchId) return false
+  const currentDispatch = currentTaskDispatch(snapshot, task)
+  return Boolean(currentDispatch && post.dispatchId !== currentDispatch)
 }
 
 function resolveTaskChildSliceKey(
@@ -649,6 +738,11 @@ export function resolveEffectiveTaskState(
   }
 
   return base
+}
+
+export function isSuccessfulWorkReport(post: BoardPost): boolean {
+  return post.kind === 'inbox' && post.type.toLowerCase() === 'worker_done' &&
+    post.outcome?.trim().toLowerCase() === 'succeeded'
 }
 
 export function formatOutcome(outcome: string | null, post?: Pick<BoardPost, 'kind' | 'type'>): { label: string; tone: SemanticTone } | null {
@@ -1405,30 +1499,49 @@ export function hasBlockingDeliveryGap(slice: Slice): boolean {
   return !slice.explore && !slice.reviewRestartRequired && slice.crossReview === 'pass' && slice.deliveryGaps.length > 0
 }
 
+const DIRTY_WORKTREE_GAP = '工作树有未提交的产品改动'
+
+export function isDirtyWorktreeInProgress(slice: Slice, snapshot?: Snapshot): boolean {
+  if (slice.explore || isSliceCircuitOpen(slice)) return false
+  if (slice.verify !== 'invalid') return false
+  if (!slice.head || slice.verifyHead !== slice.head) return false
+  if (!slice.deliveryGaps.length || !slice.deliveryGaps.every((gap) => gap.includes(DIRTY_WORKTREE_GAP))) return false
+  if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') return false
+  if (slice.failures !== null && slice.failures > 0) return false
+  if (slice.verifyChecks.some((check) => check.status === 'FAIL')) return false
+  if (slice.verifySummary?.exitCode != null && slice.verifySummary.exitCode !== 0) return false
+  if (slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale') return false
+  return slice.reviewRestartRequired || (snapshot ? hasSliceLiveRunEvidence(snapshot, slice) : false)
+}
+
 export function isRunningVerification(slice: Slice): boolean {
   return slice.verify === 'pending' && slice.head !== null &&
     slice.verifyChecks.some((check) => check.status === 'RUNNING' && check.head === slice.head)
 }
 
-export function verifyBadgeTone(slice: Slice): SemanticTone {
+export function verifyBadgeTone(slice: Slice, snapshot?: Snapshot): SemanticTone {
+  if (isDirtyWorktreeInProgress(slice, snapshot)) return 'neutral'
   const raw = assessmentTone(slice.verify)
   return raw === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : raw
 }
 
-export function verifyBadgeLabel(slice: Slice): string {
+export function verifyBadgeLabel(slice: Slice, snapshot?: Snapshot): string {
+  if (isDirtyWorktreeInProgress(slice, snapshot)) return '有改动待重验'
   return slice.verify === 'unknown' && slice.head !== null && !isReadOnlyMainSlice(slice)
     ? '未验证' : ASSESSMENT_LABELS[slice.verify]
 }
 
-export function reviewBadgeTone(slice: Slice): SemanticTone {
+export function reviewBadgeTone(slice: Slice, snapshot?: Snapshot): SemanticTone {
+  if (isDirtyWorktreeInProgress(slice, snapshot) && slice.reviewRestartRequired) return 'neutral'
   const judgment = resolveSliceReviewJudgment(slice)
   return judgment.tone === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : judgment.tone
 }
 
-export function resolveReviewBadgePalette(slice: Slice): BadgePalette {
+export function resolveReviewBadgePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
+  if (isDirtyWorktreeInProgress(slice, snapshot) && slice.reviewRestartRequired) return 'neutral'
   const judgment = resolveSliceReviewJudgment(slice)
   if (judgment.kind === 'in-progress') return 'active'
-  return reviewBadgeTone(slice)
+  return reviewBadgeTone(slice, snapshot)
 }
 
 export function isSliceCircuitOpen(slice: Pick<Slice, 'circuitOpen'>): boolean {
@@ -1466,13 +1579,29 @@ export function hasSliceLiveRunEvidence(
 
 export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
   if (!slice.explore && isSliceCircuitOpen(slice)) return 'circuit'
-  const status = sliceStatus(slice)
-  if (status.tone === 'blocked') return 'danger'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
+  if (isDirtyWorktreeInProgress(slice, snapshot)) {
+    if (mail) return mail.tone
+    return snapshot && !hasSliceLiveRunEvidence(snapshot, slice) ? 'neutral' : 'active'
+  }
+  const status = sliceStatus(slice, snapshot)
+  if (status.tone === 'blocked') return 'danger'
   if (mail) return mail.tone
   if (status.tone === 'idle') return 'neutral'
   if (status.tone === 'pass') return 'pass'
-  if (status.tone === 'warn') return 'warn'
+  if (status.tone === 'warn') {
+    const judgment = resolveSliceReviewJudgment(slice)
+    const staleOnly = (slice.verify === 'stale' || judgment.kind === 'stale') &&
+      slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale' &&
+      !slice.mergeRestriction && slice.ci?.status !== 'unconfirmed' &&
+      !hasBlockingDeliveryGap(slice) && !slice.reviewRestartRequired &&
+      judgment.kind !== 'unverified-pass' && judgment.kind !== 'settled-void' &&
+      slice.stage !== 0 && slice.stage !== 5
+    if (staleOnly && snapshot && hasSliceLiveRunEvidence(snapshot, slice)) {
+      return isRunningVerification(slice) ? 'active' : 'neutral'
+    }
+    return 'warn'
+  }
   if (snapshot && !hasSliceLiveRunEvidence(snapshot, slice)) return 'neutral'
   return 'active'
 }
@@ -1525,7 +1654,7 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
   return tone === desc.tone ? desc : { ...desc, tone }
 }
 
-export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
+export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string; tone: 'pass' | 'active' | 'warn' | 'blocked' | 'idle'; done: number; total: number } {
   const total = STAGES.length
   if (slice.explore) return { label: EXPLORE_LABEL, tone: 'idle', done: slice.stage ?? 0, total }
   if (isReadOnlyMainSlice(slice)) {
@@ -1533,6 +1662,9 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
   }
   const circuit = isSliceCircuitOpen(slice)
   const judgment = resolveSliceReviewJudgment(slice)
+  if (isDirtyWorktreeInProgress(slice, snapshot)) {
+    return { label: '开发中', tone: 'active', done: 1, total }
+  }
   const invalidEvidence = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || slice.verify === 'invalid'
   const reviewFailed = judgment.kind === 'unsettled-fail' || judgment.kind === 'settled-fail'
   const blocked = circuit || invalidEvidence || reviewFailed || slice.verify === 'fail'
@@ -1541,6 +1673,9 @@ export function sliceStatus(slice: Slice): { label: string; tone: 'pass' | 'acti
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
   if (slice.ci?.status === 'unconfirmed') return { label: CI_UNCONFIRMED_LABEL, tone: 'warn', done: 4, total }
+  if (isRunningVerification(slice) && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale') {
+    return { label: '验证中', tone: 'active', done: 2, total }
+  }
   if (slice.verify === 'stale' || judgment.kind === 'stale') {
     const label = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind' ? '基线已过期' : '旧 HEAD'
     return { label, tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
@@ -1638,17 +1773,18 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   for (const slice of slices) {
     if (slice.explore) continue
     const judgment = resolveSliceReviewJudgment(slice)
+    const dirtyDev = isDirtyWorktreeInProgress(slice, snapshot)
     if (isSliceCircuitOpen(slice)) {
       out.push({ priority: 1, kind: 'circuit', slice })
     } else if (judgment.pendingKind === 'review-fail') {
       out.push({ priority: 2, kind: 'review-fail', slice })
-    } else if (slice.verify === 'fail' || slice.verify === 'invalid') {
+    } else if (!dirtyDev && (slice.verify === 'fail' || slice.verify === 'invalid')) {
       out.push({ priority: 3, kind: 'verify-fail', slice })
     } else if (slice.ci?.status === 'unconfirmed') {
       out.push({ priority: 4, kind: 'ci-unconfirmed', slice })
     } else if (slice.mergeRestriction) {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
-    } else if ((slice.verify === 'stale' || judgment.pendingKind === 'stale-head') &&
+    } else if (!dirtyDev && (slice.verify === 'stale' || judgment.pendingKind === 'stale-head') &&
         !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
@@ -1836,8 +1972,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
 
     if (top.kind === 'merge-restricted' || top.kind === 'ci-unconfirmed' || top.kind === 'delivery-gap') {
       return {
-        kind: top.kind, tone: 'warn', title: `${formatSliceStageSummary(slice)} · ${slice.label}`,
-        body: nextStepSuggestion(slice), sourceLine: head, slice, nextPendingSliceKey,
+        kind: top.kind, tone: 'warn', title: `${formatSliceStageSummary(slice, snapshot)} · ${slice.label}`,
+        body: nextStepSuggestion(slice, snapshot), sourceLine: head, slice, nextPendingSliceKey,
         postId: refPost?.id ?? null, otherCount, externalAlertCount
       }
     }
@@ -1969,7 +2105,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     const body = primarySlice?.explore ? EXPLORE_LABEL : activeTask
       ? `正在推进：${activeTask.title}`
       : primarySlice && !isReadOnlyMainSlice(primarySlice)
-        ? `${primarySlice.label} · ${formatSliceStageSummary(primarySlice)}`
+        ? `${primarySlice.label} · ${formatSliceStageSummary(primarySlice, snapshot)}`
         : primarySlice && isReadOnlyMainSlice(primarySlice)
           ? '主控会话正在协调推进，暂无子工作树在运行。'
           : '成员正在处理当前运行任务。'
@@ -2020,7 +2156,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     const label = waiting ? '等待中' : CI_WAITING_LABEL
     return {
       kind: 'waiting', tone: 'neutral', title: `${label} · ${waiting?.title ?? slice?.label}`,
-      body: waiting ? waiting.summary || label : nextStepSuggestion(waitingCi!),
+      body: waiting ? waiting.summary || label : nextStepSuggestion(waitingCi!, snapshot),
       sourceLine: at === null ? null : formatClock(at, now), slice, nextPendingSliceKey: null,
       postId: null, otherCount: 0, externalAlertCount
     }
@@ -2516,20 +2652,23 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   const members = new Map(roster.map((member) => [member.key, member]))
   const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
+  const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
   const interventions = buildBoardThreads(snapshot, snapshot.board, roster).flatMap((thread) => {
-    if (thread.sliceKey && !thread.slice && snapshot.slices.some((slice) => slice.key === thread.sliceKey)) return []
     return thread.openQuestionIds.flatMap((id) => {
       const post = posts.get(id)!
       const task = post.taskId ? tasks.get(post.taskId) ?? null : null
-      if (task && (priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
+      const sliceKey = task?.detail ? task.detail.sliceKey : thread.sliceKey
+      const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
+      if (sliceKey && !slice && snapshot.slices.some((other) => other.key === sliceKey)) return []
+      if (task && (postConflictsWithTaskAttempt(snapshot, post, task) || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
           ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired) return []
       const ciBlocked = ciBlockedPost(post)
-      if (ciBlocked && thread.slice?.ci?.status === 'ready') return []
+      if (ciBlocked && slice?.ci?.status === 'ready') return []
       const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
       const blocked = ciBlocked || /^escalation$/i.test(post.type) || blockedTask !== null
-      return [{ post, task, slice: thread.slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
+      return [{ post, task, slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
         detail: blockedTask && /^(question|ask)$/i.test(post.type) ? `派工受阻：${blockedTask.title}` : post.body || post.subject,
         tone: blocked ? 'danger' as const : 'warn' as const }]
     })
@@ -2619,6 +2758,10 @@ function resolveAuthoritativeTrack(
       const label = judgment.round !== null ? `终审打回 R${judgment.round}` : '终审打回'
       return { label, palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
+    if (isDirtyWorktreeInProgress(ownedSlice, snapshot)) {
+      const live = hasSliceLiveRunEvidence(snapshot, ownedSlice)
+      return { label: '开发中', palette: live ? 'active' : 'neutral', tone: live ? 'active' : 'neutral', source: 'authoritative' }
+    }
     if (ownedSlice.verify === 'fail' || ownedSlice.verify === 'invalid') {
       return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
@@ -2627,7 +2770,7 @@ function resolveAuthoritativeTrack(
     }
     const live = hasSliceLiveRunEvidence(snapshot, ownedSlice)
     if (!live && (ownedSlice.verify === 'stale' || judgment.kind === 'stale')) {
-      return { label: sliceStatus(ownedSlice).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
+      return { label: sliceStatus(ownedSlice, snapshot).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if ((!live && ownedSlice.reviewRestartRequired) || ownedSlice.mergeRestriction) {
       return { label: ownedSlice.reviewRestartRequired ? judgment.label : MERGE_RESTRICTION_LABEL,
@@ -2651,7 +2794,7 @@ function resolveAuthoritativeTrack(
       return { label: '有交付缺口', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (snapshot.alerts.some((alert) => alert.slice === ownedSlice.key && (alert.kind === 'gate1' || alert.kind === 'gate2'))) {
-      return { label: formatSliceStageSummary(ownedSlice), palette: 'warn', tone: 'warn', source: 'authoritative' }
+      return { label: formatSliceStageSummary(ownedSlice, snapshot), palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (ownedSlice.ci?.status === 'waiting') {
       return { label: CI_WAITING_LABEL, palette: 'active', tone: 'active', source: 'authoritative' }
@@ -2838,10 +2981,19 @@ const EXPLORE_LABEL = '探索模式 · 不参与正式交付'
 const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
 const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 
+export function isCiBoundToHead(slice: Slice, snapshot?: Snapshot): boolean {
+  // watchPrReadiness keeps armedAt for older PR watches; only at is scoped to HEAD.
+  const at = slice.ci?.at
+  return !!slice.head && at != null && !snapshot?.timeline.some((event) =>
+    event.slice === slice.key && event.kind === 'commit' && event.at !== null && event.at > at)
+}
+
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
-  if (slice.ci?.merged) return 'PR 已合并，保留本次验证与终审记录供回溯。'
+  if (slice.ci?.merged) return isCiBoundToHead(slice, snapshot)
+    ? 'PR 已合并，保留本次验证与终审记录供回溯。'
+    : 'PR 已合并，尚未确认是否包含当前提交。'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
-  if (mail && sliceStatus(slice).tone !== 'blocked') return mail.detail
+  if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
   if (slice.ci?.status === 'unconfirmed') return `${CI_UNCONFIRMED_LABEL}。请核对当前仓库、PR 与提交的监听回执。`
   if (slice.mergeRestriction) return `CI 检查已通过，但合并前置条件受限（${slice.mergeRestriction}）。请复核 PR 的合并条件。`
@@ -2871,6 +3023,11 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (judgment.kind === 'settled-fail') {
     return '根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。'
   }
+  if (isDirtyWorktreeInProgress(slice, snapshot)) {
+    return slice.reviewRestartRequired
+      ? '工作树有未提交改动，提交后需重新验证并发起独立终审。'
+      : '工作树有未提交改动，提交后需重新运行本地验证。'
+  }
   if (slice.verify === 'fail' || slice.verify === 'invalid') {
     return '修复失败项并在当前 HEAD 重新运行本地验证签发有效验单。'
   }
@@ -2893,7 +3050,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
       : '当前 HEAD 晚于终审回执，请重新验证并再次发起独立终审。'
   }
   if (judgment.kind === 'in-progress') {
-    return '独立终审进行中，待终审报告落盘后运行终审核验。'
+    return '收到报告后核验本轮终审结论。'
   }
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
@@ -2901,6 +3058,9 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (hasBlockingDeliveryGap(slice)) {
     return '请补齐交付缺口后复核放行条件。'
   }
+  if (slice.ci?.status === 'waiting') return isCiBoundToHead(slice, snapshot)
+    ? '等待当前提交的 CI 检查完成。'
+    : '请核对 PR 监听回执是否对应当前提交。'
   if (slice.stage === 5) {
     if (isSliceVerifiedPass(slice) && slice.baselineStatus === 'remote_unverified') {
       return '放行前联网确认远端基线并复核交付门禁。'
@@ -2909,7 +3069,6 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
       ? '证据已齐备，可完成 Gate 2 人工放行与合并收口。'
       : '请先补齐当前 HEAD 的验证与终审回执，再进行 Gate 2 放行。'
   }
-  if (slice.ci?.status === 'waiting') return '等待当前提交的 CI 检查完成。'
   if (slice.ci?.status === 'closed') return '关联的 PR 已关闭或合并。'
   if (slice.stage === 4) return slice.baselineStatus === 'remote_unverified'
     ? 'PR 已关联。远端基线待联网核验，请复核当前提交的 CI 和评审状态。'
@@ -3056,11 +3215,12 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): string {
   if (slice.ci?.merged) return 'PR 已合并'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
-  if (mail && sliceStatus(slice).tone !== 'blocked') return mail.label
+  if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.label
   if (slice.explore) return EXPLORE_LABEL
   if (isReadOnlyMainSlice(slice)) return '只读协调'
   if (slice.ci?.status === 'unconfirmed') return CI_UNCONFIRMED_LABEL
   if (slice.mergeRestriction) return MERGE_RESTRICTION_LABEL
+  if (isDirtyWorktreeInProgress(slice, snapshot)) return '开发中'
   if (slice.reviewRestartRequired) return '待重新终审'
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (hasBlockingDeliveryGap(slice)) return '有交付缺口'
