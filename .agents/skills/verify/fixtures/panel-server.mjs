@@ -45,13 +45,18 @@ async function checkGapFixtures() {
         generator: 'orca-kit verify', product_head: head, verified_at: new Date().toISOString(), status: 'FAIL',
         checks: [{ name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }], ...fields
       }))
-      const { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline } = await readEvidence(
-        root, 'slice-a', head, parseMetrics({ text: '', partial: false }), {
-          mainHead: head, signal: new AbortController().signal,
-          readApplicability: async () => ({ schema_version: 1, product_head: head, verify: 'exact_head', delivery_gaps })
-        }
-      )
-      fixtures[name] = { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline }
+      const readChecks = async (dirty) => {
+        const { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline } = await readEvidence(
+          root, 'slice-a', head, parseMetrics({ text: '', partial: false }), {
+            mainHead: head, signal: new AbortController().signal,
+            readApplicability: async () => ({ schema_version: 1, product_head: head, worktree_dirty: dirty,
+              verify: dirty ? 'diagnostic_dirty' : 'exact_head', cross_review: dirty ? 'diagnostic_dirty' : 'unknown', delivery_gaps })
+          }
+        )
+        return { verify, verifyChecks, verifySummary, verifyHead, deliveryGaps, timeline }
+      }
+      fixtures[name] = await readChecks(false)
+      if (name === 'check-lifecycle') fixtures['check-editing'] = await readChecks(true)
     }
     return fixtures
   } finally {
@@ -451,6 +456,13 @@ switch (scenario) {
       sceneIndex += 1
       snapshot.revision += 1
       snapshot.at = at
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
+    window.editDuringVerification = () => {
+      const { timeline, ...edited } = structuredClone(checkEvidence['check-editing'])
+      edited.verifyChecks.find((check) => check.status === 'RUNNING').startedAt = nowTs - 2 * 60_000
+      Object.assign(lcSlice, edited)
+      snapshot.revision += 1
       listeners.get('swarm.snapshot')(structuredClone(snapshot))
     }
     window.advanceToReview = () => window.advanceDelivery('review-1')

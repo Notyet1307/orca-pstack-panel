@@ -627,7 +627,7 @@ function formatActiveStageWithMeta(
   return meta.length ? `${stage} (${meta.join(' · ')})` : stage
 }
 
-function formatActiveMicroEvent(item: ProgressItem, snapshot?: Snapshot): string | null {
+function formatActiveMicroEvent(item: ProgressItem, snapshot: Snapshot): string | null {
   const { slice } = item
   const checks = verificationCheckViews(slice, snapshot)
   const runningChecks = checks.filter((check) => check.tone === 'running').map(({ name }) => name)

@@ -102,18 +102,6 @@ export type ProvenanceRow = {
   effort: string | null
 }
 
-export type StageStep = {
-  phase: 'planning' | 'implementation' | 'verification' | 'review' | 'ci' | 'release'
-  label: string
-  state: 'ok' | 'current' | 'ask' | 'fail' | 'pending'
-}
-
-export type CheckSummaryItem = {
-  label: string
-  statusText: string
-  tone: 'pass' | 'fail' | 'running' | 'warn' | 'muted'
-}
-
 export type TreeMarkKind = 'pass' | 'run' | 'fail' | 'wait' | 'ask' | 'commit' | 'past' | 'dim'
 
 export type ExecutionTwig = {
@@ -642,118 +630,6 @@ export function describeMemberProvenance(member: RosterMember): ProvenanceRow[] 
       : { sourceLabel: '未确认', sourceKind: 'unconfirmed', cli: null, model: '模型未确认', effort: null })
   }
   return rows
-}
-
-export function buildStageRail(slice: Slice, entry: DeliveryEntry): StageStep[] | null {
-  if (slice.explore || slice.stage === null) return null
-  if (entry.ended && !slice.ci?.merged && !isSliceVerifiedPass(slice) && slice.verify === 'unknown' && slice.crossReview === 'unknown') {
-    return null
-  }
-  const judgment = resolveSliceReviewJudgment(slice)
-  const isCiBlocked = Boolean(entry.intervention && entry.intervention.label === 'CI 受阻')
-  const isAsk = entry.guidance.decisionKind === 'question'
-  const showGate1 = slice.tier === 'L3'
-
-  const verifyDone = slice.verify === 'pass'
-  const verifyFail = slice.verify === 'fail' || slice.verify === 'invalid'
-  const verifyRunning = isRunningVerification(slice) || slice.verify === 'pending'
-
-  const reviewDone = judgment.kind === 'pass'
-  const reviewFail = isSliceCircuitOpen(slice) || slice.crossReview === 'fail' ||
-    judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail' ||
-    judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report'
-  const reviewRunning = judgment.kind === 'in-progress'
-
-  const ciDone = Boolean(slice.ci?.merged || slice.ci?.status === 'ready' || (!slice.ci && entry.progress?.hasCiReady))
-  const ciFail = isCiBlocked || Boolean(slice.mergeRestriction)
-  const ciAsk = slice.ci?.status === 'unconfirmed'
-  const ciRunning = slice.ci?.status === 'waiting' || (slice.stage === 4 && !ciDone && !ciFail && !ciAsk)
-
-  const confirmDone = Boolean(slice.ci?.merged)
-  const confirmAsk = entry.guidance.decisionKind === 'gate' && slice.stage === 5
-
-  const implDone = verifyDone || verifyRunning || verifyFail || reviewDone || reviewRunning || reviewFail || (slice.stage >= 2 && Boolean(slice.head))
-  const implState: StageStep['state'] = implDone
-    ? 'ok'
-    : slice.stage === 1
-      ? (isAsk ? 'ask' : 'current')
-      : 'pending'
-
-  const steps: StageStep[] = []
-  if (showGate1) {
-    steps.push({
-      phase: 'planning', label: '规划',
-      state: slice.stage === 0 ? 'ask' : 'ok'
-    })
-  }
-  steps.push(
-    { phase: 'implementation', label: '实现', state: implState },
-    {
-      phase: 'verification', label: '验证',
-      state: verifyFail ? 'fail' : verifyRunning ? 'current' : verifyDone ? 'ok' : slice.stage === 2 ? 'current' : 'pending'
-    },
-    {
-      phase: 'review', label: '终审',
-      state: reviewFail ? 'fail' : reviewRunning ? 'current' : reviewDone ? 'ok' : slice.stage === 3 ? (hasBlockingDeliveryGap(slice) ? 'ask' : 'current') : 'pending'
-    },
-    {
-      phase: 'ci', label: 'PR/CI',
-      state: ciFail ? 'fail' : ciAsk ? 'ask' : ciDone ? 'ok' : ciRunning ? 'current' : 'pending'
-    },
-    {
-      phase: 'release', label: '确认',
-      state: confirmDone ? 'ok' : confirmAsk ? 'ask' : 'pending'
-    }
-  )
-  return steps
-}
-
-export function buildKeyChecks(slice: Slice, entry: DeliveryEntry, snapshot?: Snapshot): CheckSummaryItem[] {
-  if (slice.explore) return []
-  const items: CheckSummaryItem[] = verificationCheckViews(slice, snapshot).map(({ name, label, tone }) =>
-    ({ label: name, statusText: label, tone }))
-  if (!items.length && slice.verify !== 'unknown') {
-    const tone = isDirtyWorktreeInProgress(slice, snapshot) ? 'muted'
-      : slice.verify === 'pass' ? 'pass' : slice.verify === 'fail' || slice.verify === 'invalid' ? 'fail'
-        : slice.verify === 'pending' ? 'running' : 'warn'
-    items.push({ label: '本地验证', statusText: verifyBadgeLabel(slice, snapshot), tone })
-  } else if (!items.length && slice.stage !== null && slice.stage >= 1) {
-    items.push({ label: '本地验证', statusText: '缺结果 / 未验证', tone: 'muted' })
-  }
-
-  const judgment = resolveSliceReviewJudgment(slice)
-  if (judgment.kind !== 'not-started' || slice.verify === 'pass') {
-    const reviewLabel = judgment.round !== null ? `终审 R${judgment.round}` : '独立终审'
-    const rTone: CheckSummaryItem['tone'] = judgment.kind === 'pass'
-      ? judgment.tone === 'warn' ? 'warn' : 'pass'
-      : judgment.kind === 'in-progress'
-        ? 'running'
-        : judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail' || judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || isSliceCircuitOpen(slice)
-          ? 'fail'
-          : judgment.kind === 'not-started'
-            ? 'muted'
-            : 'warn'
-    items.push({ label: reviewLabel, statusText: judgment.badgeLabel, tone: rTone })
-  }
-
-  const isCiBlocked = Boolean(entry.intervention && entry.intervention.label === 'CI 受阻')
-  if (slice.ci?.merged) {
-    items.push({ label: 'PR / CI', statusText: 'PR 已合并', tone: 'pass' })
-  } else if (isCiBlocked) {
-    items.push({ label: 'CI', statusText: '受阻', tone: 'fail' })
-  } else if (slice.mergeRestriction) {
-    items.push({ label: 'CI', statusText: '通过 · 合并受限', tone: 'warn' })
-  } else if (slice.ci?.status === 'unconfirmed') {
-    items.push({ label: 'CI', statusText: '曾就绪，待核实', tone: 'warn' })
-  } else if (slice.ci?.status === 'waiting') {
-    items.push({ label: 'CI', statusText: '运行中 / 等待结果', tone: 'running' })
-  } else if (slice.ci?.status === 'ready') {
-    items.push({ label: 'CI', statusText: isSliceVerifiedPass(slice) ? '已通过' : '已就绪 · 待验审', tone: isSliceVerifiedPass(slice) ? 'pass' : 'warn' })
-  } else if (slice.ci?.status === 'closed') {
-    items.push({ label: 'PR', statusText: '已关闭或合并', tone: 'muted' })
-  }
-
-  return items
 }
 
 function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
@@ -1357,7 +1233,7 @@ export function buildExecutionTree(
       id: `chk:${row.name}:${row.applicability}:${row.status ?? 'none'}`,
       mark: checkToneToMark(row.tone),
       label: row.name,
-      status: dirtyDev && row.applicability === 'previous' ? '原提交已通过' : row.label,
+      status: row.label,
       tone: row.tone,
       isCheck: true
     }))
@@ -1420,12 +1296,11 @@ export function buildExecutionTree(
     const missCount = vRows.filter((r) => r.applicability === 'missing' || r.applicability === 'stale').length
     let verifyResult: string
     if (dirtyDev) {
-      verifyResult = '有改动待重验'
+      verifyResult = verifyBadgeLabel(slice, snapshot)
     } else if (slice.verify === 'pass' && !baselineBad) {
       if (slice.verifyReusedFrom) verifyResult = `复用 · ${slice.verifyReusedFrom}`
       else if (vRows.length > 1) verifyResult = `${passCount} 项通过`
-      else if (vRows.length === 1) verifyResult = `${vRows[0]!.name} 已通过`
-      else if (slice.verifySummary?.name?.trim()) verifyResult = `${slice.verifySummary.name.trim()} 已通过`
+      else if (vRows.length === 1) verifyResult = `${vRows[0]!.name} ${vRows[0]!.label}`
       else verifyResult = '已通过'
     } else if (isRunningVerification(slice)) {
       const tally = [
@@ -1457,7 +1332,7 @@ export function buildExecutionTree(
       baseline_stale: '回执冻结基线已变化，需重新验审。'
     }
     const verifyNoteParts = dirtyDev
-      ? [`原 ${slice.head} 的通过记录仅属历史，工作树有未提交的产品改动，提交后需重新本地验证。`]
+      ? [`${slice.verifyHead} 的验单不适用于未提交改动。`]
       : [
           slice.verifyReusedFrom ? `同树复用 · 来自 ${slice.verifyReusedFrom}` : null,
           slice.verify === 'pass' && slice.head && !slice.verifyReusedFrom ? `结果适用于 ${slice.head}` : null,
@@ -1733,26 +1608,14 @@ export function buildExecutionTree(
 export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   const { slice, guidance } = entry
   const review = slice ? resolveSliceReviewJudgment(slice) : null
-  const currentRound = review && review.kind !== 'stale' && review.kind !== 'not-started' ? review.round : null
   const stageScope = [snapshot.stream, snapshot.project, snapshot.selectedRun, entry.id]
-  const stages = slice ? buildStageRail(slice, entry)?.map((step) => ({
-    ...step,
-    id: JSON.stringify([...stageScope, step.phase,
-      step.phase === 'verification' || step.phase === 'review' ? slice.head : null,
-      step.phase === 'review' ? currentRound : null]),
-    defaultOpen: step.state === 'current' || step.state === 'fail' || step.state === 'ask',
-    result: step.phase === 'verification' ? verifyBadgeLabel(slice, snapshot)
-      : step.phase === 'review' ? review?.badgeLabel ?? null : null
-  })) ?? null : null
   const resolvedPriorBlocking = review?.kind === 'pass' && slice?.head && slice.lastRound?.head === slice.head &&
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
     ? slice.lastRound.attribution?.priorBlockingResolved ?? null : null
   const heroReportPost = entry.ended ? findHeroReportPost(snapshot, entry) : null
-  const baseDetail = {
+  return {
     attention: entry.attention,
     guidance,
-    stages,
-    checks: slice ? buildKeyChecks(slice, entry, snapshot) : [],
     verification: slice ? verificationCheckViews(slice, snapshot) : [],
     review,
     reviewReusedFrom: review?.kind === 'pass' ? slice?.reviewReusedFrom ?? null : null,
@@ -1770,7 +1633,6 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     recent: buildRecentProgressEvents(snapshot, entry),
     conclusion: buildDeliveryConclusion(entry)
   }
-  return baseDetail
 }
 
 function renderProvenanceRows(roleLabel: string, member: RosterMember): HTMLElement {
@@ -1918,7 +1780,7 @@ export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label
 
 function nextStageHint(snapshot: Snapshot, slice: Slice | null, entry: DeliveryEntry, detail: ReturnType<typeof buildDeliveryDetail>): string | null {
   if (!slice || slice.explore || entry.ended || entry.attention === 'human' || isSliceCircuitOpen(slice)) return null
-  if (isDirtyWorktreeInProgress(slice, snapshot)) return slice.reviewRestartRequired ? '提交改动后重新验证并发起独立终审' : '提交改动后重新运行本地验证'
+  if (isDirtyWorktreeInProgress(slice, snapshot)) return null
   const review = detail.review
   if (slice.stage === 1 && slice.verify === 'unknown' && review?.kind === 'not-started') return '提交后运行本地验证'
   if (slice.stage === 2 && (isRunningVerification(slice) || slice.verify === 'stale' || slice.verify === 'pending')) {
@@ -1997,13 +1859,10 @@ function buildNormalCallout(
   const revName = entry.participants.reviewer?.engine?.trim() || null
   if (slice) {
     if (isDirtyWorktreeInProgress(slice, snapshot)) {
-      const impl = entry.participants.implementer?.engine?.trim() || null
       return {
         tone: entry.tone === 'active' ? 'run' : 'neutral',
-        headline: `${impl ? `${impl} ` : ''}开发中 · 工作树有未提交改动`,
-        body: slice.reviewRestartRequired
-          ? `原提交 ${slice.head ?? ''} 的验审结果仅属历史；提交改动后需重新本地验证并发起独立终审。`.trim()
-          : `原提交 ${slice.head ?? ''} 的验证结果仅属历史；提交改动后需重新本地验证。`.trim(),
+        headline: implName ? `${implName} 开发中` : '开发中',
+        body: guidance.action,
         sub: '暂不需要你答复。',
         reportPost: null
       }

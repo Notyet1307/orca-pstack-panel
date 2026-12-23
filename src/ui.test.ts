@@ -6354,6 +6354,76 @@ test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=
   assert.match(inspHost.textContent, /原会话/)
 }))
 
+function renderDeliveryEvidence(snapshot: Snapshot) {
+  return withStubDocument(() => {
+    const ctx = makeStubCtx(snapshot)
+    renderProgress(ctx)
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    const nodes = redlineNodes(ctx.contentEl)
+    const text = (name: string) => nodes.find((node) => redlineHasClass(node, name))?.textContent ?? ''
+    const check = (name: string) => nodes.find((node) => redlineHasClass(node, 'is-check') && node.textContent.startsWith(`${name} `))
+    return { hero: text('focus-hero'), tree: text('delivery-tree'), recent: text('focus-events'), check,
+      inspector: inspector.textContent, entry: ctx.progressMount!.active! }
+  })
+}
+
+test('Editing during verification changes applicability, never the recorded check outcome', () => withAuditFixture(async (root) => {
+  const head = '612da303'.repeat(5)
+  const doctor = { name: 'doctor', status: 'PASS', exit_code: 0, duration_ms: 42 }
+  const running = { name: 'drive', status: 'RUNNING', exit_code: null, started_at: redlineTime }
+  const read = async (dirty: boolean, checks: object[], missing: string[] = []) => {
+    await writeFile(join(root, '.audit/verify-receipt.json'), JSON.stringify({
+      generator: 'orca-kit verify', product_head: head, verified_at: redlineTime, status: 'FAIL', missing_checks: missing, checks
+    }))
+    const evidence = await readEvidence(root, 'child', head, parseMetrics({ text: '', partial: false }), {
+      mainHead: 'b'.repeat(40), signal: new AbortController().signal,
+      readApplicability: async () => ({ schema_version: 1, product_head: head, worktree_dirty: dirty,
+        verify: dirty ? 'diagnostic_dirty' : 'exact_head', cross_review: dirty ? 'diagnostic_dirty' : 'unknown' })
+    })
+    return mkSlice({ ...evidence, key: 'child', head: head.slice(0, 8), tier: 'L2', stage: 2, decisions: 0 })
+  }
+  const display = (slice: Slice) => renderDeliveryEvidence(redlineSnapshot({
+    slices: [slice], roster: [redlineMember(slice, 'worker', 'working')],
+    timeline: [{ slice: slice.key, kind: 'verify-pass', head: slice.head, at: redlineTime - 1000, round: null }]
+  }))
+  const clean = await read(false, [doctor, running])
+  const editing = await read(true, [doctor, running])
+  assert.deepEqual(editing.verifyChecks, clean.verifyChecks)
+  assert.equal(clean.verify, 'pending')
+  assert.equal(editing.verify, 'invalid')
+  for (const slice of [clean, editing, { ...editing, reviewRestartRequired: true }]) {
+    const view = display(slice)
+    assert.match(view.check('drive')!.textContent, /运行中/)
+    assert.doesNotMatch(view.check('drive')!.textContent, /通过/)
+    assert.match(view.inspector, /drive · RUNNING/)
+    assert.doesNotMatch(view.inspector, /drive · RUNNING[^\n]*已通过/)
+    assert.doesNotMatch(view.hero + view.tree + view.recent, /验证通过|验证 已通过|通过记录|已验审/)
+    if (slice === clean) {
+      assert.match(view.tree, /doctor 已通过/)
+    } else {
+      assert.match(view.tree, /有改动待重验.*doctor 原提交已通过/)
+      assert.equal(view.check('doctor')!.dataset.checkTone, 'muted')
+      assert.match(view.inspector, /有改动待重验.*doctor · PASS.*原提交已通过/)
+      assert.equal(view.entry.waitingSince, null)
+    }
+  }
+  const onlyRunning = display(await read(true, [running]))
+  assert.doesNotMatch(onlyRunning.tree + onlyRunning.inspector, /已通过|通过记录/)
+  const missing = display(await read(false, [doctor, running], ['lint']))
+  assert.match(missing.tree, /lint 缺结果/)
+  const failed = display(await read(true, [doctor, { name: 'drive', status: 'FAIL', exit_code: 2 }]))
+  assert.equal(failed.entry.attention, 'exception')
+  assert.match(failed.tree, /回执无效.*drive .*失败/)
+  assert.match(failed.inspector, /drive · FAIL · 退出码 2/)
+  const unrelated = display(await read(true, [
+    { ...doctor, product_head: 'a'.repeat(40) }, { ...doctor, name: 'lint', product_head: 'unknown' }, running
+  ]))
+  assert.match(unrelated.tree, /doctor 旧 HEAD aaaaaaaa/)
+  assert.match(unrelated.tree, /lint HEAD 未确认/)
+  assert.doesNotMatch(unrelated.tree + unrelated.inspector, /原提交已通过/)
+}))
+
 test('Delivery verification keeps a historical pass distinct from the current partial verification', () => {
   const head = '1234abcd'
   const at = redlineTime + 8_000
@@ -6371,7 +6441,9 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   const detail = buildDeliveryDetail(snapshot, entry)
   assert.equal(entry.waitingSince, at)
   assert.equal(entry.guidance.isWaitingOnHuman, false)
-  assert.equal(detail.stages?.find((step) => step.phase === 'verification')?.state, 'current')
+  const verification = buildExecutionTree(snapshot, entry, detail)?.find((node) => node.phase === 'verification')
+  assert.equal(verification?.mark, 'run')
+  assert.equal(verification?.defaultOpen, true)
   assert.deepEqual(detail.verification.map(({ name, tone, applicability }) => [name, tone, applicability]), [
     ['Doctor', 'pass', 'current'], ['Drive', 'running', 'current'], ['lint', 'warn', 'missing']
   ])
@@ -6438,8 +6510,10 @@ test('Delivery repair requires an acknowledgment from the bound attempt after th
   assert.equal(nextEntry.id, acknowledged.id)
   assert.equal(newDetail.repair, null)
   assert.equal(newDetail.resolvedPriorBlocking, null)
-  assert.notEqual(newDetail.stages?.find((step) => step.phase === 'verification')?.id,
-    buildDeliveryDetail(ackSnapshot, acknowledged).stages?.find((step) => step.phase === 'verification')?.id)
+  const previousTree = buildExecutionTree(ackSnapshot, acknowledged, buildDeliveryDetail(ackSnapshot, acknowledged))!
+  const currentTree = buildExecutionTree(next, nextEntry, newDetail)!
+  assert.notEqual(currentTree.find((node) => node.phase === 'verification')!.id,
+    previousTree.find((node) => node.phase === 'verification')!.id)
   assert.equal(newDetail.rounds[0]?.head, slice.head)
 })
 

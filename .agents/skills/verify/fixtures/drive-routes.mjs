@@ -833,6 +833,23 @@ for (const [label, path, w, h] of [
   log.journeys.push({ name: label, pill: dirtyAudit.pill, attention: dirtyAudit.attention })
 }
 
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+const editingScale = await viewport(1440, 900)
+await has(focusCard, 'drive 运行中')
+await page.evaluate(() => window.editDuringVerification())
+await has('#inspector', '有改动待重验')
+const editing = await page.evaluate(() => ({
+  card: document.querySelector('.focus-task-card')?.innerText ?? '',
+  drive: [...document.querySelectorAll('.tree-twig.is-check')].find((row) => row.innerText.startsWith('drive'))?.innerText ?? '',
+  inspector: document.querySelector('#inspector')?.innerText ?? ''
+}))
+ensure(/doctor\s*原提交已通过/.test(editing.card) && editing.drive.includes('运行中') && !editing.drive.includes('通过') &&
+  editing.inspector.includes('drive · RUNNING') && !/drive · RUNNING.*已通过/.test(editing.inspector) &&
+  !/验证通过|通过记录|已验审/.test(editing.card), `editing during verification: ${JSON.stringify(editing)}`)
+await assertNoOverflow('editing-during-verification')
+await capture('editing-during-verification', 1440, 900, editingScale)
+log.journeys.push({ name: 'editing-during-verification', ...editing })
+
 // 8. Empty project hides and disables #routes
 await navigate(URL + '?scenario=empty')
 await page.waitForSelector('#routes', { state: 'hidden' })

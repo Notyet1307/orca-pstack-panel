@@ -164,12 +164,13 @@ export type VerificationCheckView = {
   name: string
   check: Slice['verifyChecks'][number] | NonNullable<Slice['verifySummary']> | null
   status: 'PASS' | 'FAIL' | 'RUNNING' | null
-  applicability: 'current' | 'reused' | 'previous' | 'unconfirmed' | 'pending' | 'invalid' | 'base-behind' | 'baseline-stale' | 'stale' | 'missing'
+  applicability: 'current' | 'reused' | 'edited' | 'previous' | 'unconfirmed' | 'pending' | 'invalid' | 'base-behind' | 'baseline-stale' | 'stale' | 'missing'
   label: string
   tone: 'pass' | 'fail' | 'running' | 'warn' | 'muted'
 }
 
-export function verificationCheckViews(slice: Slice, snapshot?: Snapshot): VerificationCheckView[] {
+export function verificationCheckViews(slice: Slice, snapshot: Snapshot): VerificationCheckView[] {
+  const editing = isDirtyWorktreeInProgress(slice, snapshot)
   const gaps = slice.deliveryGaps.flatMap((gap) => {
     const match = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
     if (!match) return []
@@ -188,10 +189,10 @@ export function verificationCheckViews(slice: Slice, snapshot?: Snapshot): Verif
     const reused = status === 'PASS' && slice.verify === 'pass' && head !== slice.head &&
       head !== null && head === slice.verifyReusedFrom
     const row = { name, check, status }
-    if (isDirtyWorktreeInProgress(slice, snapshot)) {
-      return { ...row, applicability: 'previous', label: '原提交已通过（有未提交改动）', tone: 'muted' }
+    if (slice.verify === 'invalid' && !editing) {
+      const label = status === 'FAIL' ? '失败 · 回执无效' : status === 'RUNNING' ? '运行中 · 回执无效' : '回执无效'
+      return { ...row, applicability: 'invalid', label, tone: status === 'FAIL' ? 'fail' : 'warn' }
     }
-    if (slice.verify === 'invalid') return { ...row, applicability: 'invalid', label: '回执无效', tone: 'warn' }
     if (slice.baselineStatus === 'base_behind') return { ...row, applicability: 'base-behind', label: '落后于目标基线', tone: 'warn' }
     if (slice.baselineStatus === 'baseline_stale') return { ...row, applicability: 'baseline-stale', label: '已过期（回执基线已变化）', tone: 'warn' }
     if (slice.head && head && head !== slice.head && !reused) {
@@ -202,6 +203,11 @@ export function verificationCheckViews(slice: Slice, snapshot?: Snapshot): Verif
     }
     if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
       label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
+    if (editing) {
+      const label = status === 'RUNNING' ? '原提交运行中'
+        : status === 'PASS' && 'status' in check ? '原提交已通过' : '结果未确认'
+      return { ...row, applicability: 'edited', label, tone: 'muted' }
+    }
     if (receiptPending && status !== 'RUNNING') {
       return { ...row, applicability: 'pending', label: '回执适用性待核验', tone: 'warn' }
     }
@@ -222,12 +228,13 @@ export function verificationCheckViews(slice: Slice, snapshot?: Snapshot): Verif
   return rows
 }
 
-export function renderVerifySummary(container: HTMLElement, slice: Slice, snapshot?: Snapshot) {
+export function renderVerifySummary(container: HTMLElement, slice: Slice, snapshot: Snapshot) {
   const rows = verificationCheckViews(slice, snapshot)
   for (const { check, applicability, label } of rows) {
     if (!check) continue // Delivery gaps have their own evidence section.
     const { name, exitCode, durationMs, head } = check
-    const match = applicability === 'current' ? `匹配 HEAD ${head}` : applicability === 'reused' ? null : label
+    const match = applicability === 'current' ? `匹配 HEAD ${head}`
+      : applicability === 'edited' ? `${label}（有未提交改动）` : applicability === 'reused' ? null : label
     const line = [name, 'status' in check ? check.status : null, exitCode === null ? null : `退出码 ${exitCode}`,
       durationMs === null ? null : `耗时 ${durationMs} ms`, match].filter(Boolean).join(' · ')
     if (line) container.append(element('p', line, 'evidence-note'))
@@ -3009,8 +3016,8 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   }
   if (isDirtyWorktreeInProgress(slice, snapshot)) {
     return slice.reviewRestartRequired
-      ? '工作树有未提交改动，原验审结果仅属历史；提交改动后需重新本地验证并发起独立终审。'
-      : '工作树有未提交改动，原验证结果仅属历史；提交改动后需重新本地验证。'
+      ? '工作树有未提交改动，提交后需重新验证并发起独立终审。'
+      : '工作树有未提交改动，提交后需重新运行本地验证。'
   }
   if (slice.verify === 'fail' || slice.verify === 'invalid') {
     return '修复失败项并在当前 HEAD 重新运行本地验证签发有效验单。'
