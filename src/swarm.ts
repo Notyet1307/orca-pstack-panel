@@ -5,7 +5,7 @@ import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
 import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
-import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, ModelEvidence, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
@@ -123,10 +123,18 @@ export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>
 
 type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[] }
 
+function matchesCompletionRecord(run: RunObservation, taskId: string, id: unknown, sender: string, outcome: unknown): boolean {
+  const result = run.tasks.find((task) => task.id === taskId)?.result
+  const record = typeof result === 'string' ? json(result) : asRecord(result)
+  return (outcome === 'succeeded' || outcome === 'failed') && record.provenance === 'worker_report' &&
+    idOrNull(id) !== null && record.messageId === id && record.reportedBy === sender &&
+    record.completedBy === sender && record.outcome === outcome
+}
+
 function inboxPosts(
   run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
   trees: Map<string, WorktreeView>, key: Key, pullRequests?: PullRequests,
-  workerEvidence?: ReadonlyMap<MemberObservation, ModelEvidence>
+  workerEvidence?: ReadonlyMap<MemberObservation, WorkerDetail>
 ) {
   const actors = actorsFor(run)
   const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
@@ -143,7 +151,7 @@ function inboxPosts(
     (endpoint === run.coordinator || ((run.exclusive || taskScoped) && endpoint === `run:${run.id}`) ||
       (run.exclusive && (endpoint === 'system' || endpoint === 'orca')))
   const recheck: InboxPostSource['recheck'] = (rows, sequence) =>
-    inboxPosts(run, rows, taskIds, trees, key, pullRequests).posts.find((post) => post.sequence === sequence)?.source
+    inboxPosts(run, rows, taskIds, trees, key, pullRequests, workerEvidence).posts.find((post) => post.sequence === sequence)?.source
 
   const ordered = [...rows].sort((a, b) => (timestamp(b.created_at) ?? 0) - (timestamp(a.created_at) ?? 0) ||
     Number(b.sequence) - Number(a.sequence))
@@ -155,23 +163,33 @@ function inboxPosts(
     const payload = typeof row.payload === 'string' ? json(row.payload) : asRecord(row.payload)
     const task = idOrNull(payload.taskId)
     const dispatch = idOrNull(payload.dispatchId)
-    const sender = actorFor(from)
+    const liveSender = actorFor(from)
     const recipient = actorFor(to)
     if ((task && !taskIds.has(task)) || (dispatch && (!dispatches.has(dispatch) || run.foreignHandles.has(`dispatch:${dispatch}`)))) return []
     const scoped = Boolean(task || dispatch)
     const forDispatch = dispatch ? dispatches.get(dispatch) : undefined
+    const completed = row.type === 'worker_done' ? forDispatch : undefined
+    const details = completed && workerEvidence?.get(completed)
+    const transfer = details?.transfer
+    const historical = Boolean(completed && transfer && row.run_id === run.id && task && task === completed.task &&
+      (!liveSender || liveSender === completed || liveSender.dispatch === transfer.owner) &&
+      (from === transfer.terminal || (transfer.session !== null && sessionUuid(from) === transfer.session)) &&
+      at >= Math.floor(transfer.startedAt / 1000) * 1000 && at <= transfer.completedAt &&
+      !foreignHandle(run, from) && !foreignHandle(run, to) &&
+      matchesCompletionRecord(run, task, row.id, from, payload.outcome))
+    const sender = historical ? completed : liveSender
     if (!watch && ((!sender && !recipient && !scoped) || !(sender || onRun(from, scoped)) ||
         !(recipient || onRun(to, scoped)))) return []
     if (row.type === 'worker_done' && forDispatch) {
       if ((task && task !== forDispatch.task) || (sender && sender !== forDispatch)) return []
+      if (forDispatch.transferred && !historical && from !== `dispatch:${dispatch}`) return []
       const exactSender = from === forDispatch.terminal || from === `dispatch:${dispatch}` ||
         (forDispatch.session !== null && sessionUuid(from) === forDispatch.session)
-      if (row.run_id === run.id && task && task === forDispatch.task && sender === forDispatch && exactSender &&
+      if (historical || (row.run_id === run.id && task && task === forDispatch.task && sender === forDispatch && exactSender &&
           forDispatch.settled && (!forDispatch.owner || forDispatch.owner === dispatch) &&
-          !foreignHandle(run, from) && !foreignHandle(run, to)) {
-        const details = workerEvidence?.get(forDispatch)
+          !foreignHandle(run, from) && !foreignHandle(run, to))) {
         const settings = completionEvidence(payload.workerSettings,
-          details?.runtime?.engine ?? details?.configured?.engine ?? forDispatch.modelEvidence.observed?.engine ?? null)
+          details?.settings.runtime?.engine ?? details?.settings.configured?.engine ?? forDispatch.modelEvidence.observed?.engine ?? null)
         // Rows are newest first. A later record can supersede only the sources it actually contains.
         models.set(forDispatch, mergeModelEvidence(settings, models.get(forDispatch) ?? {}))
       }
@@ -181,7 +199,8 @@ function inboxPosts(
     const id = key(`mail:${run.id}:${sequence}`)
     const thread = idOrNull(row.thread_id) ?? task ?? String(sequence)
     const relatedTask = task ?? (dispatch ? dispatches.get(dispatch)?.task : sender?.task)
-    const postRole = watch ? (value: string) => value === from ? '@watch-pr' : role(value) : role
+    const sourceRole = watch ? '@watch-pr' : historical && sender ? handle(effectiveRole(sender, trees)) : null
+    const postRole = sourceRole ? (value: string) => value === from ? sourceRole : role(value) : role
     const subject = redactText(row.subject, 144, postRole)
     const body = redactText(row.body, 384, postRole)
     const detail = body.text ? row.body : row.subject
@@ -316,7 +335,7 @@ export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
   detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests,
-  workerEvidence?: ReadonlyMap<MemberObservation, ModelEvidence>
+  workerEvidence?: ReadonlyMap<MemberObservation, WorkerDetail>
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
@@ -354,7 +373,7 @@ export function swarmView(
     const role = effectiveRole(member, trees)
     roster.set(id, {
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
-      ...memberModel(mergeModelEvidence(recorded, workerEvidence?.get(member) ?? {})),
+      ...memberModel(mergeModelEvidence(recorded, workerEvidence?.get(member)?.settings ?? {})),
       state: member.state, since: member.since,
       retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })

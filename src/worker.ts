@@ -469,7 +469,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
         const details = memberCache?.details
         const selectedDetails = !visibleRun ? undefined : details?.run === visibleRun
-          ? details.evidence : readWorkerEvidence(sources.cli, visibleRun, signal)
+          ? details.evidence : readWorkerEvidence(sources.cli, visibleRun, signal, orchestration.members)
         const loadingInbox = Promise.all(inboxRuns.map(async ({ id }) => {
           const cached = inboxCache.get(id)
           if (reuseMembers && cached && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const

@@ -2019,17 +2019,18 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       .some((button) => /定位终端|打开工作区/.test(button.textContent))
   }))
   assert(retired.text.includes('运行回报 · pi / google-ai-ultra/gemini-4-carbon · max') &&
+    retired.text.includes('运行回报 · codex / gpt-6.2-sol · ultra') && retired.text.includes('初始实现已完成。') &&
     retired.text.includes('已配置 · claude-opus-5-5 · high') && !retired.text.includes('仅请求 · claude-opus-5-5-high') &&
     retired.text.includes('归属检查完成。') && retired.text.includes('回报成功') &&
     retired.text.includes('未确认 · codex') && !retired.liveMain && !retired.retiredJump &&
-    !retired.text.includes('已合并') && !retired.text.includes('gpt-6.2-sol'),
+    !retired.text.includes('已合并') && !retired.text.includes('启动配置有差异'),
   `${surface}: history did not preserve sourced records: ${JSON.stringify(retired)}`)
   await assertCleanLayout(`${surface}-model-evidence-retired`)
   await capture(`${surface}-model-evidence-retired`, width, 850, scale)
   await page.click('#tab-board', { label: 'open retired run handoffs' })
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'show retired review events' })
   const events = await page.evaluate(() => document.querySelector('.board-feed')?.textContent ?? '')
-  assert(events.includes('历史回报') && events.includes('已发起独立跨家族终审轮次') &&
+  assert(events.includes('历史回报') && events.includes('执行已交卷') && events.includes('已发起独立跨家族终审轮次') &&
     events.includes('已解除熔断') && events.includes('隔离复核完成'),
     `${surface}: unexpected retired handoffs: ${events}`)
 }
