@@ -14,6 +14,8 @@ Run `bash scripts/verify.sh`. Unit tests in `src/ui.test.ts` run an exhaustive B
 
 Run `node scripts/verify-drive.mjs` for rendered verification. It checks zero horizontal overflow (`scrollWidth <= clientWidth`), zero XSS execution, 4-tier container breakpoints (`1440px`, `1024px`, `840px` strip+drawer+Esc focus restore, `700px`), narrow sidebar widths (`240px–480px`), incremental scroll preservation on new snapshots, light/dark contrast across 1440 px canvas and 280 px sidebar, and confirmation-only unlock cancellation and submission.
 
+The model evidence journey opens Members & Worktrees at 240 px and 1440 px. It checks the admitted runtime, a conflicting launch configuration, Antigravity's matching embedded effort, and the retired run's Pi completion, partial record, and lack of a live terminal jump. Worker tests exercise late requests, missing details, dispatch and endpoint mismatches, and the detail request limit.
+
 ## Gotchas
 
 The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.

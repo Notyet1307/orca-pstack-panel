@@ -90,12 +90,20 @@ export type Slice = EvidenceSummary & {
   report: { verdict: 'pass' | 'fail' | 'invalid'; independent: boolean; decisions: boolean; gaps: boolean } | null
   unlockable: boolean
 }
+export type ModelSettings = { engine: string | null; model: string | null; effort: string | null }
+export type ModelEvidence = {
+  runtime?: ModelSettings & { reported: boolean }
+  configured?: ModelSettings
+  requested?: ModelSettings
+  observed?: ModelSettings
+}
 export type Member = {
   key: string
   slice: string
   role: Role
   engine: string | null
   model: string | null
+  modelEvidence?: ModelEvidence
   state: AgentState
   since: number | null
   jump: 'terminal' | 'workspace' | null

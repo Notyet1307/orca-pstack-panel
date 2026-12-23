@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
-import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness } from './orchestration.ts'
 import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 
@@ -235,6 +235,10 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
 })
 
 test('query args and pagination failure remain bounded and do not claim completeness', async () => {
+  assert.deepEqual(cliArguments({ kind: 'worker', dispatch: 'ctx_worker' }), [
+    'orchestration', 'worker-show', '--dispatch', 'ctx_worker', '--full', '--environment', 'local', '--json'
+  ])
+  assert.throws(() => cliArguments({ kind: 'worker', dispatch: 'ctx_worker\n--environment' }))
   assert.deepEqual(cliArguments({ kind: 'inbox', id: run }), [
     'orchestration', 'inbox', '--run', run, '--limit', '200', '--full', '--environment', 'local', '--json'
   ])
@@ -253,6 +257,45 @@ test('query args and pagination failure remain bounded and do not claim complete
   assert.equal(count, 5)
   assert.equal(data.state, 'partial')
   assert.deepEqual(data.runs, [])
+})
+
+test('worker details are bounded and require the same local dispatch, task, workspace and incarnation', async () => {
+  const endpoint = 'structured:12345678-1111-2222-3333-123456789012'
+  const rows = Array.from({ length: 20 }, (_, index) => {
+    const row = worker(run, main, `detail_${index}`)
+    return { ...row, resource: { ...row.resource, ownerDispatchId: row.dispatchId, endpointIncarnation: endpoint } }
+  })
+  const otherProject = worker(run, foreign, 'wrong_project')
+  const observed = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [...rows, otherProject] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return { runs: [] }
+  }, project, signal)
+  const calls: string[] = []
+  const result = await readWorkerEvidence(async (query) => {
+    assert.equal(query.kind, 'worker')
+    calls.push(query.dispatch)
+    const row = rows.find(({ dispatchId }) => dispatchId === query.dispatch)!
+    const { dispatchId, runId, taskId } = row
+    const index = rows.indexOf(row)
+    if (index === 0) throw new Error('worker disappeared')
+    return {
+      dispatch: { id: dispatchId, runId: index === 1 ? 'run_other' : runId, taskId: index === 2 ? 'task_old' : taskId },
+      projection: { ...row.projection, dispatchId, runId, taskId,
+        host: { id: index === 3 ? 'remote' : 'local' } },
+      terminalResource: { ...row.resource, endpointIncarnation: index === 4 ? 'different-session' : endpoint,
+        worktreeId: index === 5 ? foreign : main, ownerDispatchId: index === 6 ? 'ctx_reassigned' : dispatchId },
+      worker: { dispatchId, worktreeId: main, agentTerminalHandle: row.agentTerminalHandle,
+        startOptions: { agent: 'codex', runtime: { model: 'gpt-6.2-sol', effort: 'ultra', source: 'admitted' } } }
+    }
+  }, observed.runs[0], signal)
+  assert.deepEqual(calls, rows.slice(0, 8).map(({ dispatchId }) => dispatchId))
+  assert.deepEqual([...result].map(([member, value]) => [member.dispatch, value.runtime]), [
+    [rows[7].dispatchId, { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false }]
+  ])
+  assert.equal(observed.runs[0].members[0].modelEvidence.observed?.model, 'gpt-6')
 })
 
 test('a terminal-bound host falls back to explicit run queries, including run pagination', async () => {

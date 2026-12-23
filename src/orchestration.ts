@@ -1,8 +1,9 @@
-import { gitHash, runId } from './local.ts'
+import { dispatchId, gitHash, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
+import { launchEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { AgentState, Role, Slice } from './protocol.ts'
-import { safeLabel } from './evidence.ts'
+import type { AgentState, ModelEvidence, Role, Slice } from './protocol.ts'
+import { publicLabel as safeLabel } from './redaction.ts'
 
 export type MemberObservation = {
   workspace: string
@@ -14,8 +15,9 @@ export type MemberObservation = {
   handles: string[]
   since: number | null
   role: Role
-  engine: string | null
-  model: string | null
+  modelEvidence: ModelEvidence
+  endpoint: string | null
+  owner: string | null
   state: AgentState
 }
 
@@ -103,7 +105,7 @@ function workerHandles(row: Record<string, unknown>) {
   return [row.agentTerminalHandle, resource.terminalHandle, resource.endpointIncarnation, `dispatch:${row.dispatchId}`].flatMap((value) => {
     const handle = idOrNull(value)
     const session = sessionUuid(handle)
-    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`] : [])] : []
+    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`, `structured:${session}`] : [])] : []
   })
 }
 
@@ -127,12 +129,14 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   const done = stages.some((value) => typeof value === 'string' &&
     ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
   const activity = agentState(stage.activity)
+  const observed = modelSettings({ agent: provider.id, model: provider.model })
   return {
     workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
     session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
     terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
     role: projection.role === 'coordinator' ? 'main' : 'member', handles,
-    engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
+    endpoint: idOrNull(resource.endpointIncarnation), owner: idOrNull(resource.ownerDispatchId),
+    modelEvidence: observed ? { observed } : {},
     state: done ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
     since: timestamp(asRecord(projection.liveness).observedAt)
   }
@@ -187,8 +191,10 @@ export async function readOrchestration(
     const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
       dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
     member.task ??= match?.task ?? null
-    member.engine ??= safeLabel(match?.agent, '') || null
-    member.model ??= safeModel(match?.model)
+    if (match?.run === member.run && match.task && match.task === member.task) {
+      const requested = modelSettings(match)
+      if (requested) member.modelEvidence.requested = requested
+    }
     const members = grouped.get(member.run) ?? []
     members.push(member)
     grouped.set(member.run, members)
@@ -233,7 +239,10 @@ export async function readOrchestration(
       if (workspace) taskWorkspaces.add(workspace)
     }
     for (const member of members) {
-      if (member.role === 'member') member.role = taskRole(titles.get(member.task))
+      if (member.role === 'member') {
+        member.role = exclusive && member.handles.includes(String(metadata?.coordinator_handle))
+          ? 'main' : taskRole(titles.get(member.task))
+      }
     }
     if (found.id !== id || gates?.runId !== id || !Array.isArray(gates.gates) || !gateRows.every(belongsToRun) ||
         taskPage?.runId !== id || !Array.isArray(taskPage.tasks) || !taskRows.every(belongsToRun)) incomplete = true
@@ -262,10 +271,31 @@ export async function readOrchestration(
   return result
 }
 
-export function safeModel(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const provider = value.split('/')
-  return provider.length <= 2 && provider.every((part) => part && safeLabel(part, '') === part) ? value : null
+const MAX_WORKER_DETAILS = 8
+
+export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, signal: AbortSignal) {
+  const selected = run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
+    (!member.owner || member.owner === member.dispatch) && !run.foreignHandles.has(`dispatch:${member.dispatch}`))
+    .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done') || newestFirst(a.since, b.since))
+    .slice(0, MAX_WORKER_DETAILS)
+  const rows = await Promise.all(selected.map(async (member) => {
+    const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)
+    const dispatch = asRecord(result?.dispatch)
+    const projection = asRecord(result?.projection)
+    const worker = asRecord(result?.worker)
+    const resource = asRecord(result?.terminalResource)
+    if (dispatch.id !== member.dispatch || dispatch.runId !== member.run || dispatch.taskId !== member.task ||
+        (dispatch.task_id != null && dispatch.task_id !== member.task) ||
+        projection.dispatchId !== member.dispatch || projection.runId !== member.run || projection.taskId !== member.task ||
+        asRecord(projection.host).id !== 'local' || asRecord(projection.workspace).id !== member.workspace ||
+        worker.dispatchId !== member.dispatch || worker.worktreeId !== member.workspace ||
+        (resource.worktreeId != null && resource.worktreeId !== member.workspace) ||
+        (resource.ownerDispatchId != null && resource.ownerDispatchId !== member.dispatch) ||
+        (member.endpoint && resource.endpointIncarnation !== member.endpoint) ||
+        (member.terminal && worker.agentTerminalHandle !== member.terminal)) return null
+    return [member, launchEvidence(worker.startOptions)] as const
+  }))
+  return new Map(rows.filter((row) => row !== null))
 }
 
 export function configuredReviewer(text: string) {

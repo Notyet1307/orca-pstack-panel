@@ -22,6 +22,7 @@ export type CliQuery =
   | { kind: 'trees'; projectPath: string }
   | { kind: 'runs' }
   | { kind: 'workers'; id?: string; cursor?: string }
+  | { kind: 'worker'; dispatch: string }
   | { kind: 'gates' | 'run' | 'tasks' | 'inbox'; id: string }
 
 export function cliArguments(query: CliQuery): string[] {
@@ -31,6 +32,10 @@ export function cliArguments(query: CliQuery): string[] {
     return ['worktree', 'list', '--repo', `path:${query.projectPath}`, '--limit', '100', ...local]
   }
   if (query.kind === 'runs') return ['orchestration', 'run-list', '--limit', '100', '--full', ...local]
+  if (query.kind === 'worker') {
+    if (!dispatchId(query.dispatch)) throw new Error('invalid dispatch id')
+    return ['orchestration', 'worker-show', '--dispatch', query.dispatch, '--full', ...local]
+  }
   if (query.kind === 'workers') {
     const { id, cursor } = query
     if (id !== undefined && !runId(id)) throw new Error('invalid run id')
@@ -48,6 +53,10 @@ export function cliArguments(query: CliQuery): string[] {
 
 export function runId(value: unknown): value is string {
   return typeof value === 'string' && /^run_[a-z0-9_]{1,50}$/.test(value)
+}
+
+export function dispatchId(value: unknown): value is string {
+  return typeof value === 'string' && /^ctx_[a-z0-9_]{1,64}$/.test(value)
 }
 
 export type ReadCli = (query: CliQuery, signal: AbortSignal) => Promise<Record<string, unknown>>
@@ -156,7 +165,7 @@ export function normalizeIssueRef(value: unknown): string {
 }
 
 export type DispatchIdentity = {
-  run: string | null; task: string | null; dispatch: string | null; agent?: unknown; model?: unknown
+  run: string | null; task: string | null; dispatch: string | null; agent?: unknown; model?: unknown; effort?: unknown
 }
 
 function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | null {
@@ -167,7 +176,7 @@ function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | nul
       (dispatch_id != null && dispatch_id !== '' && !validId(dispatch_id))) return null
   return {
     run: runId(run_id) ? run_id : null, task: validId(task_id) ? task_id : null,
-    dispatch: validId(dispatch_id) ? dispatch_id : null, agent: data.agent, model: data.model
+    dispatch: validId(dispatch_id) ? dispatch_id : null, agent: data.agent, model: data.model, effort: data.effort
   }
 }
 

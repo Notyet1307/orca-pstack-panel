@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, taskOutcome } from '../protocol.ts'
-import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -3107,6 +3107,38 @@ export function formatEngineModel(member: Pick<RosterMember, 'engine' | 'model'>
   if (model) return model
   if (member.role === 'main') return '主控会话未附着'
   return '引擎未知'
+}
+
+function comparableSettings(value: ModelSettings, otherEngine: string | null): ModelSettings {
+  const embedded = (value.engine ?? otherEngine) === 'antigravity' && value.model?.match(/^(.+)-(low|medium|high|xhigh|max)$/)
+  return embedded && (!value.effort || value.effort === embedded[2])
+    ? { ...value, model: embedded[1], effort: embedded[2] }
+    : value
+}
+
+export function formatModelEvidence(evidence: ModelEvidence): string[] {
+  const { runtime, configured, requested, observed } = evidence
+  const compare = (known: ModelSettings, other: ModelSettings) => {
+    const first = comparableSettings(known, other.engine)
+    const second = comparableSettings(other, known.engine)
+    const fields = ['engine', 'model', 'effort'] as const
+    return {
+      covered: fields.every((field) => second[field] === null || first[field] === second[field]),
+      different: fields.some((field) => first[field] !== null && second[field] !== null && first[field] !== second[field])
+    }
+  }
+  const line = (label: string, setting: ModelSettings) =>
+    [label, [setting.engine, setting.model].filter(Boolean).join(' / '), setting.effort].filter(Boolean).join(' · ')
+  const rows: string[] = []
+  if (runtime) rows.push(line(runtime.reported ? '运行回报' : '运行记录', runtime))
+  if (configured && (!runtime || !compare(runtime, configured).covered)) {
+    rows.push(line(runtime && compare(runtime, configured).different ? '启动配置有差异' : '已配置', configured))
+  }
+  const confirmed = configured ?? runtime
+  if (requested && (!confirmed || !compare(confirmed, requested).covered)) rows.push(line('仅请求', requested))
+  if (!confirmed && requested && observed && !compare(requested, observed).covered) rows.push(line('未确认', observed))
+  if (!rows.length) rows.push(observed ? line('未确认', observed) : '模型未确认')
+  return rows
 }
 
 export function memberSortRank(member: Pick<RosterMember, 'state' | 'retired'>): number {

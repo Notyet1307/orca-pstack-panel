@@ -1986,6 +1986,37 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   }
 }
 
+for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
+  await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)
+  const scale = await setViewport(width, 850)
+  await page.click('#tab-members', { label: 'open member model records' })
+  await page.waitForSelector('.member-model-evidence')
+  const live = await page.evaluate(() => document.querySelector('.members-view').textContent)
+  assert(live.includes('运行记录 · codex / gpt-6.2-sol · ultra') &&
+    live.includes('启动配置有差异 · codex / gpt-6.2-sol · high') &&
+    live.includes('未确认 · antigravity') &&
+    live.includes('已配置 · antigravity / gemini-4-neon · xhigh') && !live.includes('仅请求'),
+  `${surface}: model sources or normalized Antigravity settings missing`)
+  await assertCleanLayout(`${surface}-model-evidence-live`)
+  await capture(`${surface}-model-evidence-live`, width, 850, scale)
+
+  await page.selectOption('#run', { label: '历史模型分工 · 已结束' })
+  await page.click('[data-action="toggle-retired"]', { label: 'expand retired model records' })
+  const retired = await page.evaluate(() => ({
+    text: document.querySelector('.retired-list').textContent,
+    liveMain: Boolean(document.querySelector('.worktree-card[data-tree-role="main-root"] .member-row')),
+    retiredJump: [...document.querySelectorAll('.retired-list button')]
+      .some((button) => /定位终端|打开工作区/.test(button.textContent))
+  }))
+  assert(retired.text.includes('运行回报 · pi / google-ai-ultra/gemini-4-carbon · max') &&
+    retired.text.includes('归属检查完成。') && retired.text.includes('回报成功') &&
+    retired.text.includes('未确认 · codex') && !retired.liveMain && !retired.retiredJump &&
+    !retired.text.includes('已合并') && !retired.text.includes('gpt-6.2-sol'),
+  `${surface}: history did not preserve sourced records: ${JSON.stringify(retired)}`)
+  await assertCleanLayout(`${surface}-model-evidence-retired`)
+  await capture(`${surface}-model-evidence-retired`, width, 850, scale)
+}
+
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
 console.log(`Swarm UI passed ${report.checks.length} checks`)

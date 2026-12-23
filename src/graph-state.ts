@@ -60,6 +60,7 @@ function isAttachedMainSource(member: Member): boolean {
 }
 
 export function attachedMainMembers(snapshot: Snapshot): RosterMember[] {
+  if (snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)) return []
   const sliceNames = new Map(snapshot.slices.map((s) => [s.key, s.label]))
   const rosterByKey = new Map(snapshot.roster.map((r) => [r.key, r]))
   const out: RosterMember[] = []
@@ -71,8 +72,6 @@ export function attachedMainMembers(snapshot: Snapshot): RosterMember[] {
     out.push({
       ...member,
       label: matched?.label || sliceNames.get(member.slice) || 'main',
-      engine: member.engine ?? matched?.engine ?? null,
-      model: member.model ?? matched?.model ?? null,
       state: member.state !== 'unknown' ? member.state : (matched?.state ?? 'unknown'),
       since: member.since ?? matched?.since ?? null,
       jump: member.jump === 'terminal' ? 'terminal' : (member.jump ?? matched?.jump ?? null),
@@ -91,14 +90,11 @@ function mergeRosterIntoLive(existing: RosterMember, row: RosterMember): RosterM
   const jump = existing.jump === 'terminal' || row.jump === 'terminal'
     ? 'terminal'
     : existing.jump ?? row.jump
-  const existingIsLive = !existing.retired
   return {
     ...row,
     slice: existing.slice || row.slice,
     label: row.label || existing.label,
     role,
-    engine: existingIsLive ? (existing.engine ?? row.engine) : (row.engine ?? existing.engine),
-    model: existingIsLive ? (existing.model ?? row.model) : (row.model ?? existing.model),
     state: existing.state !== 'unknown' ? existing.state : row.state,
     since: existing.since ?? row.since,
     retired: existing.retired && row.retired,
