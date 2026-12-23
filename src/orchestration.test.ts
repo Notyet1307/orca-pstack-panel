@@ -3,9 +3,13 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
-import { githubRepository, projectWorkspace, readOrchestration, readyPr, watchPrReadiness } from './orchestration.ts'
-import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness } from './orchestration.ts'
+import { readInbox, rosterKey, swarmView, watchPrHandoff } from './swarm.ts'
+import type { InboxPostSource } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
+import { launchEvidence } from './model-evidence.ts'
+import { formatModelEvidence } from './views/format.ts'
+import { terminalTransfer, transferHistory } from './fixtures/terminal-transfer.ts'
 
 const at = Date.now() - 10_000
 const project = 'repo-a'
@@ -232,9 +236,387 @@ test('worker pagination retains retired project Runs and rejects foreign rows, s
   assert.equal(old.goal, 'Review ~/demo [已脱敏]')
   assert.ok(old.board.every(({ sequence }) => sequence === null))
   assert.ok(old.roster.every(({ retired }) => retired))
+  assert.deepEqual(old.board.map(({ type }) => type), ['CIRCUIT_UNLOCK', 'VERIFIED', 'REJECTED', 'STARTED'])
+  assert.ok(old.board.every(({ member, dispatchId, taskId }) => !member && !dispatchId && !taskId))
+
+  const withOtherOwner = { ...data, members: [
+    ...data.members, { ...data.runs[1].members[0], run, dispatch: 'ctx_prior' }
+  ] }
+  const withOtherAssignment = { ...data, runs: data.runs.map((item) =>
+    item.id === run ? { ...item, taskWorkspaces: new Set([removed]) } : item) }
+  for (const [source, fullInventory] of [
+    [withOtherOwner, true], [withOtherAssignment, true], [{ ...data, state: 'partial' as const }, true], [data, false]
+  ] as const) {
+    assert.deepEqual(swarmView(source, history, trees, metrics, inbox, key, fullInventory).board, [])
+  }
+  const laterRun = { ...data, runs: data.runs.map((item) =>
+    item.id === history ? { ...item, at: at + 501 } : item) }
+  assert.deepEqual(swarmView(laterRun, history, trees, metrics, inbox, key, true).board.map(({ type }) => type),
+    ['CIRCUIT_UNLOCK', 'VERIFIED'])
+})
+
+test('completed Antigravity records retain requested CLI and recognize the matching launch alias without worker-show', async () => {
+  const initial = worker(run, main, 'review')
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [{
+      ...initial, dispatchStatus: 'completed', projection: { ...initial.projection, provider: null }
+    }] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [{ id: initial.taskId, title: 'Fresh Cross-Family Read-Only Review' }] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return { runs: [] }
+  }, project, signal)
+  const message = {
+    run_id: run, type: 'worker_done', from_handle: initial.agentTerminalHandle, to_handle: `run:${run}`, created_at: at,
+    sequence: 1, payload: { taskId: initial.taskId, dispatchId: initial.dispatchId, outcome: 'succeeded' }
+  }
+  const tree = { path: current, label: 'main', jump: null }
+  const render = (model: string, effort: string, known: boolean, metrics = parseMetrics(null)) => {
+    const reviewDispatches = new Map([[initial.dispatchId, { agent: 'antigravity', model, effort }]])
+    const trees = known ? new Map([[main, { ...tree, reviewDispatches }]]) : new Map()
+    const mail = { ...message, payload: { ...message.payload, workerSettings: {
+      requested: { model: `${model}-${effort}` }, configured: { model, effort }
+    } } }
+    return swarmView(data, null, trees, metrics, new Map([[run, [mail]]]), key, true).roster[0].modelEvidence!
+  }
+  const known = render('gemini-4-neon', 'xhigh', true)
+  assert.equal(known.runtime, undefined)
+  assert.equal(known.configured?.engine, null)
+  assert.equal(known.requested?.engine, 'antigravity')
+  assert.deepEqual(formatModelEvidence(known), ['已配置 · gemini-4-neon · xhigh', '请求 CLI · antigravity'])
+  assert.deepEqual(formatModelEvidence(render('gemini-4-neon', 'xhigh', false)), ['已配置 · gemini-4-neon · xhigh'])
+  const retired = render('gemini-4-neon', 'xhigh', false, parseMetrics({ partial: false, text: JSON.stringify({
+    repo: current, status: 'STARTED', verdict: 'PENDING', verified_at: at, dispatch_id: initial.dispatchId,
+    reviewer_agent: 'antigravity', reviewer_model: 'gemini-4-neon-xhigh'
+  }) }))
+  assert.deepEqual(formatModelEvidence(retired), formatModelEvidence(known))
+  const claude = render('claude-opus-5-5', 'high', false)
+  assert.deepEqual(claude.requested, { engine: null, model: 'claude-opus-5-5-high', effort: null })
+  assert.deepEqual(formatModelEvidence(claude), ['已配置 · claude-opus-5-5 · high'])
+  for (const request of [
+    { ...claude.requested!, model: 'claude-opus-5-4-high' },
+    { ...claude.requested!, model: 'claude-opus-5-5-xhigh' },
+    { ...claude.requested!, effort: 'xhigh' },
+    { ...claude.requested!, engine: 'pi' }
+  ]) {
+    assert.ok(formatModelEvidence({ ...claude, requested: request })[1]?.startsWith('仅请求'))
+  }
+  assert.deepEqual(formatModelEvidence({ ...known, configured: { ...known.configured!, effort: 'high' } }),
+    ['已配置 · gemini-4-neon · high', '仅请求 · antigravity / gemini-4-neon-xhigh'])
+})
+
+test('dispatch requests retain their own CLI when Orca reports a different execution engine', async (t) => {
+  const original = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' }
+  const echoed = { model: original.model, effort: original.effort }
+  const effective = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' }
+  const runtime = { source: 'admitted', model: effective.model, effort: effective.effort }
+  const cases = [
+    ['omitted CLI with a matching request', original, echoed, 'codex / gpt-6.2-sol · ultra'],
+    ['explicit request CLI', original, { ...echoed, agent: 'pi' }, 'pi / gpt-6.2-sol · ultra'],
+    ['omitted request record', original, undefined, 'codex / gpt-6.2-sol · ultra'],
+    ['no attributable original request', undefined, echoed, 'gpt-6.2-sol · ultra'],
+    ['different request model', original, { ...echoed, model: 'gpt-6.3-astra' }, 'gpt-6.3-astra · ultra'],
+    ['different request effort', original, { ...echoed, effort: 'high' }, 'gpt-6.2-sol · high'],
+    ['matching dispatch context and partial launch', echoed, echoed, 'codex / gpt-6.2-sol · ultra', true],
+    ['a partial restatement retains known effort', { model: echoed.model }, { model: echoed.model },
+      'codex / gpt-6.2-sol · ultra', true],
+    ['a partial launch does not erase an effort conflict', { model: echoed.model }, { ...echoed, effort: 'high' },
+      'gpt-6.2-sol · high', true],
+    ['original request has only a CLI', { agent: 'codex' }, echoed, 'gpt-6.2-sol · ultra'],
+    ['Pi request repeated with split provider and no CLI', { agent: 'pi', model: 'google-ai-ultra/gemini-4-carbon', effort: 'max' },
+      { provider: 'google-ai-ultra', model: 'gemini-4-carbon', effort: 'max' }, 'pi / google-ai-ultra/gemini-4-carbon · max'],
+    ['Pi provider explicitly recorded with the request', original,
+      { agent: 'pi', provider: 'google-ai-ultra', model: 'gemini-4-carbon', effort: 'max' },
+      'pi / google-ai-ultra/gemini-4-carbon · max']
+  ] as const
+  for (const [name, launchRequest, completionRequest, expected, useContext] of cases) await t.test(name, async () => {
+    const retry = worker(run, main, 'retry')
+    const previous = { ...worker(run, main, 'previous_attempt'), taskId: retry.taskId }
+    const workers = [previous, retry].map((row) => ({
+      ...row, dispatchStatus: 'completed', projection: { ...row.projection, provider: { id: effective.agent, model: effective.model } }
+    }))
+    const cli = async (query: CliQuery) => {
+      if (query.kind === 'workers') return { scope: { source: 'all' }, workers }
+      if (query.kind === 'runs') return { runs: [{ id: run }] }
+      if (query.kind === 'run') return { run: { id: run } }
+      if (query.kind === 'tasks') return { runId: run, tasks: [{ id: retry.taskId, title: '实现模型切换', dispatch_id: retry.dispatchId }] }
+      if (query.kind === 'gates') return { runId: run, gates: [] }
+      if (query.kind === 'worker') {
+        const row = workers.find((row) => row.dispatchId === query.dispatch)!
+        const requested = row.dispatchId === retry.dispatchId ? launchRequest : original
+        return {
+          dispatch: { id: row.dispatchId, taskId: row.taskId, runId: run },
+          projection: { ...row.projection, dispatchId: row.dispatchId, taskId: row.taskId, runId: run },
+          worker: { dispatchId: row.dispatchId, worktreeId: main, agentTerminalHandle: row.agentTerminalHandle,
+            startOptions: { agent: effective.agent, launch: { requested, effective }, runtime } },
+          terminalResource: row.resource
+        }
+      }
+      return { messages: [{
+        run_id: run, type: 'worker_done', from_handle: retry.agentTerminalHandle, to_handle: `run:${run}`,
+        sequence: 1, created_at: at, payload: { dispatchId: retry.dispatchId, taskId: retry.taskId, outcome: 'succeeded',
+          workerSettings: { runtime, configured: { model: effective.model, effort: effective.effort },
+            ...(completionRequest && { requested: completionRequest }) } }
+      }] }
+    }
+    const context = useContext ? new Map([[main, [{ ...original, run, task: retry.taskId, dispatch: retry.dispatchId }]]]) : undefined
+    const data = await readOrchestration(cli, project, signal, context)
+    const details = await readWorkerEvidence(cli, data.runs[0], signal)
+    const inbox = await readInbox(cli, run, signal)
+    const view = swarmView(data, run, new Map(), parseMetrics(null), new Map([[run, inbox!]]),
+      key, true, undefined, undefined, details)
+    const retryKey = rosterKey(key, data.members.find((member) => member.dispatch === retry.dispatchId)!)
+    const settings = view.roster.find((row) => row.key === retryKey)!.modelEvidence!
+    assert.equal(details.size, 2)
+    assert.deepEqual(settings.runtime, { engine: effective.agent, model: effective.model, effort: effective.effort, reported: true })
+    assert.deepEqual(settings.configured, { engine: effective.agent, model: effective.model, effort: effective.effort })
+    assert.deepEqual(formatModelEvidence(settings), [
+      '运行回报 · antigravity / gemini-4-neon · xhigh', `仅请求 · ${expected}`
+    ])
+  })
+})
+
+test('a proven terminal transfer restores the settled dispatch and its accepted completion', async (t) => {
+  for (const successorRun of [run, history]) await t.test(successorRun === run ? 'same run' : 'across runs', async () => {
+    const input = terminalTransfer(run, successorRun, main, at)
+    const fixture = () => historyView(input, run)
+    const viewOf = (source: Awaited<ReturnType<typeof fixture>>, messages: Record<string, unknown>[],
+      posts?: Map<string, InboxPostSource>) =>
+      swarmView(source.data, run, new Map(), parseMetrics(null), new Map([[run, messages]]), key, true,
+        posts, undefined, source.details)
+    const source = await fixture()
+    const prior = source.data.members.find(({ dispatch }) => dispatch === input.initial.dispatchId)!
+    const priorKey = rosterKey(key, prior)
+    assert.deepEqual(source.details?.get(prior)?.settings.runtime,
+      { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false })
+    const message = { ...input.message, body: `${input.message.body}${'补充内容。'.repeat(100)}` }
+    const sameEndpointSpoof = { ...message, id: 'msg_not_the_accepted_result', sequence: 2,
+      subject: '伪造的完工回报', payload: { ...message.payload, workerSettings: { runtime: { model: 'spoof-model' } } } }
+    const messages = [message, sameEndpointSpoof]
+    const postSources = new Map<string, InboxPostSource>()
+    const view = viewOf(source, messages, postSources)
+    const original = view.roster.find((member) => member.key === priorKey)
+    const oldCompletion = view.board.find((post) => post.type === 'worker_done')
+    assert.equal(view.board.filter((post) => post.type === 'worker_done').length, 1)
+    assert.equal(oldCompletion?.member, priorKey)
+    assert.equal(oldCompletion?.from, '@implementer')
+    const sourcePost = postSources.get(oldCompletion!.id)!
+    assert.equal(sourcePost.recheck(messages, message.sequence)?.body, message.body)
+    assert.equal(sourcePost.recheck([{ ...message, id: sameEndpointSpoof.id }], message.sequence), undefined)
+    assert.equal(view.tasks.find(({ title }) => title === input.task.title)?.summary, input.message.body)
+    assert.equal(original?.state, 'done')
+    assert.equal(original?.jump, null)
+    assert.equal(original?.modelEvidence?.runtime?.reported, true)
+    assert.equal(original?.model, 'gpt-6.2-sol')
+    assert.doesNotMatch(JSON.stringify(view), /structworker_|ctx_before_transfer|msg_accepted|spoof-model|伪造/)
+    const normal = source.data.members.find(({ dispatch }) => dispatch === input.successor.dispatchId)!
+    if (successorRun === run) {
+      const next = view.roster.find((member) => member.key === rosterKey(key, normal))
+      assert.equal(next?.model, 'gpt-6.3-astra')
+      assert.equal(next?.modelEvidence?.runtime, undefined)
+    } else {
+      assert.ok(view.roster.every((member) => member.key !== rosterKey(key, normal)))
+    }
+
+    for (const message of [
+      { ...input.message, from_handle: 'structworker_unrelated' },
+      { ...input.message, run_id: successorRun === run ? history : successorRun },
+      { ...input.message, payload: { ...input.message.payload, taskId: input.followup.id } },
+      { ...input.message, created_at: input.detail.dispatch.completedAt + 1 },
+      { ...input.message, created_at: input.detail.dispatch.dispatchedAt - 1000 },
+      { ...input.message, type: 'handoff' }
+    ]) assert.ok(viewOf(source, [message]).board.every((post) => post.member !== priorKey))
+    const cleanDetail = input.detail.terminalResource
+    const actualPriorOwners = cleanDetail.priorOwnerDispatchIds
+    for (const [change, restore] of [
+      [() => { input.initial.dispatchStatus = 'dispatched'; input.initial.projection.stage.worker = 'ready'; input.initial.projection.stage.dispatch = 'dispatched' },
+        () => { input.initial.dispatchStatus = 'completed'; input.initial.projection.stage.worker = 'succeeded'; input.initial.projection.stage.dispatch = 'completed' }],
+      [() => { cleanDetail.endpointIncarnation = 'structured:abc00002-0000-0000-0000-000000000002' },
+        () => { cleanDetail.endpointIncarnation = input.detail.dispatch.processIncarnation }],
+      [() => { cleanDetail.priorOwnerDispatchIds = ['ctx_other'] }, () => { cleanDetail.priorOwnerDispatchIds = actualPriorOwners }],
+      [() => { cleanDetail.worktreeId = foreign }, () => { cleanDetail.worktreeId = main }]
+    ]) {
+      change()
+      const rejected = await fixture()
+      assert.deepEqual([...rejected.details!.values()], [null])
+      assert.ok(viewOf(rejected, [input.message]).board.every((post) => post.type !== 'worker_done'))
+      restore()
+    }
+    input.task.result.messageId = 'msg_other_completion'
+    assert.ok(viewOf(await fixture(), [input.message]).board.every((post) => post.type !== 'worker_done'))
+    input.task.result.messageId = input.message.id
+    input.task.result.provenance = 'other'
+    assert.deepEqual(viewOf(await fixture(), [input.message]).board, [])
+    input.task.result.provenance = 'worker_report'
+    input.successor.projection.workspace = { id: foreign }
+    const foreignSuccessor = await fixture()
+    assert.equal(foreignSuccessor.data.members.length, 1)
+    assert.deepEqual([...foreignSuccessor.details!.values()], [null])
+    assert.deepEqual(viewOf(foreignSuccessor, [input.message]).board, [])
+  })
+})
+
+type History = ReturnType<typeof transferHistory>
+
+async function historyView(input: History, selected: string | null, fillers = 0, unavailable = false) {
+  const { previous, successor, followup } = input
+  const workers = [successor, ...previous.map(({ row }) => row).reverse()]
+  const calls: string[] = []
+  const cli = async (query: CliQuery) => {
+    if (query.kind === 'runs') return { runs: [...new Set(workers.map((row) => row.runId))].map((id) => ({ id, created_at: at })) }
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [
+      ...Array.from({ length: fillers }, (_, i) => worker(selected ?? run, main, `filler_${i}`)), ...workers
+    ] }
+    if (query.kind === 'run') return { run: { id: query.id, created_at: at } }
+    if (query.kind === 'gates') return { runId: query.id, gates: [] }
+    if (query.kind === 'tasks') return { runId: query.id,
+      tasks: [followup, ...previous.map(({ task }) => task)].filter(({ run_id }) => run_id === query.id) }
+    if (query.kind === 'inbox') return { messages: previous.map(({ message }) => message).filter((m) => m.run_id === query.id) }
+    if (query.kind === 'worker') {
+      calls.push(query.dispatch)
+      const found = previous.find(({ row }) => row.dispatchId === query.dispatch)
+      if (found && !unavailable) return found.detail
+    }
+    throw new Error('unavailable')
+  }
+  const data = await readOrchestration(cli, project, signal)
+  const visible = selected ? data.runs.filter(({ id }) => id === selected) : data.runs.slice(0, 4)
+  const details = selected ? await readWorkerEvidence(cli, visible[0], signal) : undefined
+  const inbox = new Map(await Promise.all(visible.map(async ({ id }) => [id, (await readInbox(cli, id, signal))!] as const)))
+  const view = swarmView(data, selected, new Map(), parseMetrics(null), inbox, key, true, undefined, undefined, details)
+  const entry = (dispatch: string) => view.roster.find(({ key: id }) => id === rosterKey(key,
+    data.members.find((m) => m.dispatch === dispatch)!))!
+  return { view, calls, entry, data, details }
+}
+
+test('terminal history keeps each accepted report with its own dispatch at every detail budget', async (t) => {
+  for (const runs of [[run], [run, run], [run, history]]) {
+    const ownerRun = runs.includes(history) ? 'run_third' : run
+    const input = transferHistory(runs, ownerRun, main, at)
+    for (const selected of [...new Set(runs), null]) for (const fillers of selected ? [0, 8] : [0]) {
+      await t.test(`${runs.join(' → ')} → ${ownerRun}, ${selected ?? 'all'}, ${fillers} newer`, async () => {
+        const { view, calls, entry } = await historyView(input, selected, fillers)
+        const visible = input.previous.filter(({ row }) => !selected || row.runId === selected)
+        assert.equal(calls.length, selected ? Math.min(8, fillers + visible.length + Number(selected === ownerRun)) : 0)
+        assert.equal(view.board.length, visible.length)
+        for (const { row, message, task } of visible) {
+          const member = entry(row.dispatchId)
+          const post = view.board.find((p) => p.dispatchId === key(`dispatch:${row.runId}:${row.dispatchId}`))!
+          assert.equal(post.member, member.key)
+          assert.equal(post.taskId, key(`task:${row.runId}:${task.id}`))
+          assert.equal(post.from, '@implementer')
+          const original = view.tasks.find((item) => item.id === post.taskId)!
+          assert.deepEqual(original.members, [member.key])
+          assert.equal(original.summary, message.body)
+          assert.equal(member.jump, null)
+          assert.equal(member.retired, true)
+          const engine = calls.includes(row.dispatchId) ? 'codex / ' : ''
+          assert.deepEqual(formatModelEvidence(member.modelEvidence!),
+            [`运行回报 · ${engine}gpt-6.2-sol · ${message.payload.workerSettings.runtime.effort}`])
+        }
+        if (!selected || selected === ownerRun) {
+          assert.deepEqual(formatModelEvidence(entry(input.successor.dispatchId).modelEvidence!), ['未确认 · codex / gpt-6.3-astra'])
+        }
+      })
+    }
+  }
+})
+
+test('terminal history rejects unproven identities, receipts and windows without consulting the current owner for settings', async (t) => {
+  const invalid: Record<string, (input: History) => void> = {
+    'reversed handoffs': ({ successor }) => { successor.resource.priorOwnerDispatchIds.reverse() },
+    'conflicting middle dispatch': ({ previous: [a, b] }) => { b.row.dispatchId = a.row.dispatchId },
+    'wrong middle task projection': ({ previous }) => { previous[1].row.projection.taskId = 'task_wrong' },
+    'wrong owner run projection': ({ successor }) => { successor.projection.runId = 'run_elsewhere' },
+    'different task workspace': ({ previous: [a] }) => { Object.assign(a.task, { worktreeId: removed }) },
+    'missing intermediate': ({ successor }) => { successor.resource.priorOwnerDispatchIds[1] = 'ctx_missing' },
+    'duplicate prior': ({ successor }) => { successor.resource.priorOwnerDispatchIds.push(successor.resource.priorOwnerDispatchIds[0]) },
+    'owner cycle': ({ successor }) => { successor.resource.priorOwnerDispatchIds.push(successor.dispatchId) },
+    'foreign intermediate': ({ previous }) => { previous[1].row.projection.workspace = { id: foreign } },
+    'other worktree': ({ previous }) => { previous[1].row.projection.workspace = { id: removed } },
+    'unsettled reassignment': ({ previous }) => { previous[1].row.dispatchStatus = 'dispatched' },
+    'changed owner terminal': ({ successor }) => { successor.agentTerminalHandle = 'tty_other' },
+    'missing incarnation': ({ successor }) => { successor.resource.endpointIncarnation = '' },
+    'different sender': ({ previous: [a] }) => { a.message.from_handle = 'tty_other' },
+    'dispatch alias is not the terminal': ({ previous: [a] }) => { a.message.from_handle = `dispatch:${a.row.dispatchId}` },
+    'different task': ({ previous: [a, b] }) => { a.message.payload.taskId = b.task.id },
+    'different outcome': ({ previous: [a] }) => { a.task.result.outcome = 'failed' },
+    'forged message': ({ previous: [a] }) => { a.message.id = 'msg_spoof' },
+    'different reporter': ({ previous: [a] }) => { a.task.result.reportedBy = 'tty_other' },
+    'different attempt': ({ previous: [a] }) => { Object.assign(a.task, { dispatch_id: 'ctx_other' }) },
+    'late': ({ previous: [a] }) => { a.message.created_at = a.task.completed_at + 1 },
+    'early': ({ previous: [a] }) => { a.message.created_at = a.task.created_at - 1 }
+  }
+  for (const [name, change] of Object.entries(invalid)) await t.test(name, async () => {
+    const input = transferHistory([run, run], run, main, at)
+    change(input)
+    for (const selected of [null, run]) {
+      const { view, entry } = await historyView(input, selected)
+      const first = entry(input.previous[0].row.dispatchId)
+      assert.ok(view.board.every((p) => p.member !== first.key))
+      assert.notEqual(first.modelEvidence?.runtime?.reported, true)
+    }
+  })
+  const chain = transferHistory([run, run], run, main, at)
+  assert.equal((await historyView(chain, run, 0, true)).view.board.length, 2)
+  const missingStart = structuredClone(chain)
+  Reflect.deleteProperty(missingStart.previous[0].task, 'created_at')
+  assert.equal((await historyView(missingStart, null)).view.board.length, 1)
+  assert.equal((await historyView(missingStart, run)).view.board.length, 2)
+  const mention = structuredClone(chain)
+  mention.previous[0].message.body = `来自 ${chain.successor.resource.endpointIncarnation.replace('structured:', 'orca_session_id:')}`
+  assert.equal((await historyView(mention, null)).view.board.find((p) => p.sequence === 1)?.body, '来自 @implementer')
+  const claimed = structuredClone(chain)
+  const latest = claimed.successor
+  Object.assign(claimed.previous[0].message.payload, { dispatchId: latest.dispatchId, taskId: latest.taskId })
+  const { entry, view } = await historyView(claimed, null)
+  assert.ok(view.board.every((post) => post.member !== entry(latest.dispatchId).key))
+  for (const change of [
+    (input: History) => { input.previous[0].detail.handedOnTo = input.successor.dispatchId },
+    (input: History) => { input.previous[1].detail.handedOnTo = 'ctx_other' },
+    (input: History) => { input.previous[0].detail.dispatch.processIncarnation = 'other' },
+    (input: History) => { input.previous[0].detail.terminalResource.priorOwnerDispatchIds.reverse() },
+    (input: History) => { input.previous[0].detail.dispatch.completedAt = at + 200 }
+  ]) {
+    const input = structuredClone(chain)
+    change(input)
+    const { view, entry } = await historyView(input, run)
+    assert.ok(view.board.every((p) => p.member !== entry(input.previous[0].row.dispatchId).key))
+  }
+})
+
+test('a contradicted intermediate hop also vetoes its predecessors in other runs of the same snapshot', async () => {
+  const input = transferHistory([run, history], 'run_holder', main, at)
+  input.previous[1].detail.handedOnTo = 'ctx_unrelated'
+  const { data, details } = await historyView(input, history)
+  const inbox = new Map(input.previous.map(({ message }) => [message.run_id, [message]]))
+  const all = swarmView(data, null, new Map(), parseMetrics(null), inbox, key, true, undefined, undefined, details)
+  assert.deepEqual(all.board, [])
+  assert.ok(all.roster.every((member) => !member.modelEvidence?.runtime))
+})
+
+test('reused terminals preserve the effective CLI and Pi runtime provider', () => {
+  assert.deepEqual(launchEvidence({ agent: 'pi:google-ai-ultra', runtime: { source: 'admitted', model: 'gemini-4-carbon' } }).runtime,
+    { engine: 'pi', model: 'google-ai-ultra/gemini-4-carbon', effort: null, reported: false })
+  for (const [agent, engine, model, provider, expected] of [
+    ['codex', 'codex', 'gpt-6.2-sol', undefined, 'gpt-6.2-sol'],
+    ['pi', 'pi', 'gemini-4-carbon', 'google-ai-ultra', 'google-ai-ultra/gemini-4-carbon']
+  ] as const) {
+    const evidence = launchEvidence({
+      agent: null, launch: { effective: { agent }, requested: { agent: null, model: null, effort: null } },
+      runtime: { source: 'admitted', model, provider, effort: 'max' }
+    })
+    assert.deepEqual(evidence.runtime, { engine, model: expected, effort: 'max', reported: false })
+    assert.deepEqual(formatModelEvidence({ ...evidence, requested: { engine, model: expected, effort: 'max' } }),
+      [`运行记录 · ${engine} / ${expected} · max`])
+  }
 })
 
 test('query args and pagination failure remain bounded and do not claim completeness', async () => {
+  assert.deepEqual(cliArguments({ kind: 'worker', dispatch: 'ctx_worker' }), [
+    'orchestration', 'worker-show', '--dispatch', 'ctx_worker', '--full', '--environment', 'local', '--json'
+  ])
+  assert.throws(() => cliArguments({ kind: 'worker', dispatch: 'ctx_worker\n--environment' }))
   assert.deepEqual(cliArguments({ kind: 'inbox', id: run }), [
     'orchestration', 'inbox', '--run', run, '--limit', '200', '--full', '--environment', 'local', '--json'
   ])
@@ -253,6 +635,50 @@ test('query args and pagination failure remain bounded and do not claim complete
   assert.equal(count, 5)
   assert.equal(data.state, 'partial')
   assert.deepEqual(data.runs, [])
+})
+
+test('worker details are bounded and require the same local dispatch, task, workspace and incarnation', async () => {
+  const endpoint = 'structured:12345678-1111-2222-3333-123456789012'
+  const rows = Array.from({ length: 20 }, (_, index) => {
+    const row = worker(run, main, `detail_${index}`)
+    return {
+      ...row, dispatchStatus: index >= 7 && index < 19 ? 'completed' : 'dispatched',
+      resource: { ...row.resource, ownerDispatchId: row.dispatchId, endpointIncarnation: endpoint },
+      projection: { ...row.projection, stage: { activity: index === 19 ? 'done' : 'working' } }
+    }
+  })
+  const otherProject = worker(run, foreign, 'wrong_project')
+  const observed = await readOrchestration(async (query) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [...rows, otherProject] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return { runs: [] }
+  }, project, signal)
+  const calls: string[] = []
+  const result = await readWorkerEvidence(async (query) => {
+    assert.equal(query.kind, 'worker')
+    calls.push(query.dispatch)
+    const row = rows.find(({ dispatchId }) => dispatchId === query.dispatch)!
+    const { dispatchId, runId, taskId } = row
+    const index = rows.indexOf(row)
+    if (index === 0) throw new Error('worker disappeared')
+    return {
+      dispatch: { id: dispatchId, runId: index === 1 ? 'run_other' : runId, taskId: index === 2 ? 'task_old' : taskId },
+      projection: { ...row.projection, dispatchId, runId, taskId,
+        host: { id: index === 3 ? 'remote' : 'local' } },
+      terminalResource: { ...row.resource, endpointIncarnation: index === 4 ? 'different-session' : endpoint,
+        worktreeId: index === 5 ? foreign : main, ownerDispatchId: index === 6 ? 'ctx_reassigned' : dispatchId },
+      worker: { dispatchId, worktreeId: main, agentTerminalHandle: row.agentTerminalHandle,
+        startOptions: { agent: 'codex', runtime: { model: 'gpt-6.2-sol', effort: 'ultra', source: 'admitted' } } }
+    }
+  }, observed.runs[0], signal)
+  assert.deepEqual(calls, [...rows.slice(0, 7), rows[19]].map(({ dispatchId }) => dispatchId))
+  assert.equal([...result.values()].filter((detail) => detail === null).length, 6)
+  assert.deepEqual([...result].flatMap(([member, value]) => value ? [[member.dispatch, value.settings.runtime]] : []), [
+    [rows[19].dispatchId, { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false }]
+  ])
+  assert.equal(observed.runs[0].members[0].modelEvidence.observed?.model, 'gpt-6')
 })
 
 test('a terminal-bound host falls back to explicit run queries, including run pagination', async () => {
@@ -344,7 +770,8 @@ test('SQLite task timestamps and graph offsets are UTC in east and west timezone
   const sqliteStart = new Date(start).toISOString().slice(0, 19).replace('T', ' ')
   const member = {
     workspace: main, dispatch: 'ctx_active', task: 'task_active', run, session: null, terminal: null,
-    handles: ['structworker_active'], since: null, role: 'member' as const, engine: null, model: null, state: 'done' as const
+    handles: ['structworker_active'], since: null, role: 'member' as const, modelEvidence: {},
+    owner: null, endpoint: null, settled: true, state: 'done' as const
   }
   const data = {
     state: 'available' as const, members: [member], runCount: 1, runs: [{

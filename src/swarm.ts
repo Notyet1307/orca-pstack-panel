@@ -3,13 +3,13 @@ import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
-import { idOrNull, parsePrRef, safeModel, sessionUuid, taskTitle } from './orchestration.ts'
-import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
+import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
+import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
+import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail, WorkerEvidence } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
-import type { BoardPost, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
+import type { BoardPost, ModelEvidence, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 
-export type ReviewProvider = { engine: unknown; model: unknown }
 export type WorktreeView = {
   path: string | null
   label: string
@@ -17,7 +17,7 @@ export type WorktreeView = {
   runScope?: RunScope
   events?: ReturnType<typeof reviewEvents>
   roles?: ReadonlyMap<MemberObservation, Role>
-  reviewDispatches?: ReadonlyMap<string, ReviewProvider>
+  reviewDispatches?: ReadonlyMap<string, { agent?: unknown; model?: unknown; effort?: unknown }>
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
 }
 type Key = (value: string) => string
@@ -64,8 +64,15 @@ function deps(input: unknown): string[] {
 
 function actorsFor(run: RunObservation) {
   const actors = new Map<string, MemberObservation>()
+  const ambiguous = new Set<string>()
   for (const member of run.members) {
-    for (const name of member.handles) if (!run.foreignHandles.has(name) && !actors.has(name)) actors.set(name, member)
+    for (const name of member.handles) {
+      if (foreignHandle(run, name) || ambiguous.has(name)) continue
+      if (actors.has(name) && actors.get(name) !== member) {
+        actors.delete(name)
+        ambiguous.add(name)
+      } else actors.set(name, member)
+    }
   }
   return actors
 }
@@ -116,17 +123,37 @@ export function watchPrHandoff(run: RunObservation, row: Record<string, unknown>
 
 type PullRequests = { repository: string | null; slices: readonly Pick<Slice, 'pr' | 'main' | 'key'>[] }
 
+function acceptedReport(run: RunObservation, member: MemberObservation, row: Record<string, unknown>,
+  at: number, sender: string, outcome: unknown, detail?: WorkerDetail) {
+  const task = run.tasks.find((task) => task.id === member.task)
+  if (!task || task.run_id !== run.id ||
+      (task.dispatch_id != null && task.dispatch_id !== member.dispatch) ||
+      !['completed', 'succeeded', 'failed'].includes(String(task.status))) return false
+  const record = typeof task.result === 'string' ? json(task.result) : asRecord(task.result)
+  const start = task.created_at == null ? detail?.startedAt : timestamp(task.created_at)
+  const end = timestamp(task.completed_at)
+  // Orca inbox timestamps may have only whole-second precision.
+  const latest = typeof row.created_at === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(row.created_at)
+    ? at + 999 : at
+  return start != null && end !== null && start <= end && latest >= Math.max(start, detail?.startedAt ?? start) &&
+    at <= Math.min(end, detail?.completedAt ?? end) &&
+    (outcome === 'succeeded' || outcome === 'failed') && record.provenance === 'worker_report' &&
+    !!idOrNull(row.id) && record.messageId === row.id && record.reportedBy === sender &&
+    record.completedBy === sender && record.outcome === outcome
+}
+
 function inboxPosts(
   run: RunObservation, rows: Record<string, unknown>[], taskIds: Set<string>,
-  trees: Map<string, WorktreeView>, key: Key, pullRequests?: PullRequests
+  trees: Map<string, WorktreeView>, key: Key, pullRequests?: PullRequests, workerEvidence?: WorkerEvidence
 ) {
   const actors = actorsFor(run)
   const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
   const seen = new Set<number>()
-  const models = new Map<MemberObservation, { at: number; sequence: number; model: string }>()
+  const models = new Map<MemberObservation, ModelEvidence>()
+  const actorFor = (value: string) => actors.get(value) ?? actors.get(value.replace(/^structured:/, 'orca_session_id:'))
   const role = (value: string) => {
     const canonical = value.replace(/^structured:/, 'orca_session_id:')
-    const actor = actors.get(value) ?? actors.get(canonical)
+    const actor = actorFor(value)
     return handle(actor ? effectiveRole(actor, trees) :
       (canonical === run.coordinator || value === `run:${run.id}` ? 'main' : 'member'))
   }
@@ -134,9 +161,11 @@ function inboxPosts(
     (endpoint === run.coordinator || ((run.exclusive || taskScoped) && endpoint === `run:${run.id}`) ||
       (run.exclusive && (endpoint === 'system' || endpoint === 'orca')))
   const recheck: InboxPostSource['recheck'] = (rows, sequence) =>
-    inboxPosts(run, rows, taskIds, trees, key, pullRequests).posts.find((post) => post.sequence === sequence)?.source
+    inboxPosts(run, rows, taskIds, trees, key, pullRequests, workerEvidence).posts.find((post) => post.sequence === sequence)?.source
 
-  const posts = rows.flatMap((row): Post[] => {
+  const ordered = [...rows].sort((a, b) => (timestamp(b.created_at) ?? 0) - (timestamp(a.created_at) ?? 0) ||
+    Number(b.sequence) - Number(a.sequence))
+  const posts = ordered.flatMap((row): Post[] => {
     const envelope = inboxEnvelope(run, row)
     if (!envelope || seen.has(envelope.sequence)) return []
     const { at, sequence, from, to } = envelope
@@ -144,30 +173,45 @@ function inboxPosts(
     const payload = typeof row.payload === 'string' ? json(row.payload) : asRecord(row.payload)
     const task = idOrNull(payload.taskId)
     const dispatch = idOrNull(payload.dispatchId)
-    const sender = actors.get(from)
-    const recipient = actors.get(to)
+    let sender = actorFor(from)
+    const recipient = actorFor(to)
     if ((task && !taskIds.has(task)) || (dispatch && (!dispatches.has(dispatch) || run.foreignHandles.has(`dispatch:${dispatch}`)))) return []
     const scoped = Boolean(task || dispatch)
-    const forDispatch = dispatch ? dispatches.get(dispatch) : undefined
-    if (row.type === 'worker_done' && forDispatch && (!task || task === forDispatch.task) &&
-        !foreignHandle(run, from) && !foreignHandle(run, to) && (recipient || onRun(to, scoped)) &&
-        (sender === forDispatch || (!sender && run.exclusive && forDispatch.state === 'done' && task && task === forDispatch.task))) {
-      const settings = asRecord(payload.workerSettings)
-      const model = safeModel(asRecord(settings.runtime).model) ?? safeModel(asRecord(settings.configured).model) ??
-        safeModel(asRecord(settings.requested).model)
-      const prior = models.get(forDispatch)
-      if (model && (!prior || at > prior.at || (at === prior.at && sequence > prior.sequence))) {
-        models.set(forDispatch, { model, at, sequence })
+    if (!watch && !(recipient || onRun(to, scoped))) return []
+    const completed = row.type === 'worker_done' && dispatch ? dispatches.get(dispatch) : undefined
+    if (row.type === 'worker_done' && !completed && sender?.history) return []
+    const history = completed?.history
+    const session = history ? sessionUuid(history.endpoint) : completed?.session
+    const fromWorker = (value: string) => value === (history?.terminal ?? completed?.terminal) ||
+      (session != null && sessionUuid(value) === session)
+    if (completed) {
+      const detail = detailFor(completed, workerEvidence)
+      const exact = detail !== null && row.run_id === run.id && task && task === completed.task && completed.settled &&
+        !foreignHandle(run, from) && !foreignHandle(run, to)
+      if (completed.transferred || history) {
+        if (!history || !exact || !fromWorker(from) || (sender && sender.dispatch !== history.owner) ||
+            !acceptedReport(run, completed, row, at, from, payload.outcome, detail)) return []
+        sender = completed
+      }
+      if ((task && task !== completed.task) || (sender && sender !== completed)) return []
+      if (exact && sender === completed && (!completed.owner || completed.owner === dispatch) &&
+          (fromWorker(from) || from === `dispatch:${dispatch}`)) {
+        const settings = completionEvidence(payload.workerSettings,
+          detail?.settings.runtime?.engine ?? detail?.settings.configured?.engine ?? completed.modelEvidence.observed?.engine ?? null)
+        // Rows are newest first. A later record can supersede only the sources it actually contains.
+        models.set(completed, mergeModelEvidence(settings, models.get(completed) ?? {}))
       }
     }
-    if (!watch && ((!sender && !recipient && !scoped) || !(sender || onRun(from, scoped)) ||
-        !(recipient || onRun(to, scoped)))) return []
+    if (!watch && !sender && ((!recipient && !scoped) || !onRun(from, scoped))) return []
     seen.add(sequence)
     const type = publicLabel(row.type, 'message')
     const id = key(`mail:${run.id}:${sequence}`)
     const thread = idOrNull(row.thread_id) ?? task ?? String(sequence)
     const relatedTask = task ?? (dispatch ? dispatches.get(dispatch)?.task : sender?.task)
-    const postRole = watch ? (value: string) => value === from ? '@watch-pr' : role(value) : role
+    const postRole = (value: string) => {
+      if (watch && value === from) return '@watch-pr'
+      return history && sender && fromWorker(value) ? handle(effectiveRole(sender, trees)) : role(value)
+    }
     const subject = redactText(row.subject, 144, postRole)
     const body = redactText(row.body, 384, postRole)
     const detail = body.text ? row.body : row.subject
@@ -189,16 +233,21 @@ function inboxPosts(
 }
 
 function reviewPosts(
-  paths: Map<string, string>, orchestration: Orchestration, selectedRunId: string | null,
-  metrics: Metrics, trees: Map<string, WorktreeView>, roster: Map<string, RosterMember>, key: Key
+  paths: Map<string, string>, orchestration: Orchestration, selectedRun: RunObservation | undefined,
+  metrics: Metrics, trees: Map<string, WorktreeView>, roster: Map<string, RosterMember>, key: Key, completeInventory: boolean
 ): Post[] {
   const recent = [...paths].flatMap(([path, workspace]) => {
     const tree = trees.get(workspace)
     const members = orchestration.members.filter((member) => member.workspace === workspace)
+    const inSelectedRun = selectedRun && members.every((member) => member.run === selectedRun.id) &&
+      !orchestration.runs.some((run) => run.id !== selectedRun.id && run.taskWorkspaces.has(workspace))
+    const retiredSince = inSelectedRun && !tree && completeInventory && orchestration.state === 'available' &&
+      selectedRun.exclusive && members.length > 0 ? selectedRun.at : null
     return (tree?.events ?? reviewEvents(metrics, path)).flatMap((event) => {
       const dispatch = event.dispatch ?? (event.id && tree?.reviewDispatchByReviewId?.get(event.id))
       const owners = dispatch ? members.filter((member) => member.dispatch === dispatch) : []
-      if (selectedRunId && owners.some((member) => member.run !== selectedRunId)) return []
+      if (selectedRun && (dispatch ? owners.length !== 1 || owners[0].run !== selectedRun.id
+        : !(inSelectedRun && tree) && !(retiredSince !== null && event.at >= retiredSince))) return []
       return [{ event, workspace, candidate: owners.length === 1 ? owners[0] : null }]
     })
   }).sort((a, b) => b.event.at - a.event.at || b.event.index - a.event.index).slice(0, MAX_POSTS)
@@ -211,8 +260,8 @@ function reviewPosts(
     const member = actor ? roster.get(actor) : undefined
     if (member) {
       member.role = 'reviewer'
-      member.engine ??= engine
-      member.model ??= model
+      const requested = modelSettings({ agent: engine, model })
+      if (requested) Object.assign(member, memberModel(mergeModelEvidence({ requested }, member.modelEvidence ?? {})))
     }
     return {
       id: key(`metric:${workspace}:${id}:${type}:${at}:${index}`), sequence: null, at, type,
@@ -294,7 +343,8 @@ function taskResultSummary(value: unknown): string {
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
-  detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests
+  detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests,
+  workerEvidence?: WorkerEvidence
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
@@ -310,6 +360,8 @@ export function swarmView(
   view.inboxScope = { loadedRuns: inbox.size, totalRuns, truncated: inbox.size < totalRuns }
   const visible = selectedRun ? [selectedRun] : runs
   const members = visible.flatMap((run) => run.members)
+  const dispatchCounts = new Map<string, number>()
+  for (const member of orchestration.members) dispatchCounts.set(member.dispatch, (dispatchCounts.get(member.dispatch) ?? 0) + 1)
   const paths = new Map<string, string>()
   for (const [id, tree] of trees) {
     if (tree.path && (!selectedRun || tree.runScope === 'current' ||
@@ -320,16 +372,19 @@ export function swarmView(
     const tree = trees.get(member.workspace)
     const shared = selectedRun && orchestration.members.some((other) =>
       other.workspace === member.workspace && other.run !== selectedRun.id && other.state !== 'done')
+    const historical = tree?.runScope === 'other' || (member.state === 'done' && Boolean(shared))
     const path = !tree && !shared ? workspacePath(member.workspace) : null
     if (path) paths.set(path, member.workspace)
     const id = rosterKey(key, member)
-    const reviewProvider = tree?.reviewDispatches?.get(member.dispatch)
+    const requested = dispatchCounts.get(member.dispatch) === 1
+      ? modelSettings(tree?.reviewDispatches?.get(member.dispatch)) : undefined
+    const recorded = { ...(requested && { requested }), ...member.modelEvidence }
     const role = effectiveRole(member, trees)
     roster.set(id, {
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
-      engine: member.engine || (reviewProvider ? publicLabel(reviewProvider.engine, '') || null : null),
-      model: member.model ?? safeModel(reviewProvider?.model), state: member.state, since: member.since,
-      retired: completeInventory && !tree, jump: tree?.jump ?? null
+      ...memberModel(mergeModelEvidence(recorded, detailFor(member, workerEvidence)?.settings ?? {})),
+      state: member.state, since: member.since,
+      retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })
   }
 
@@ -343,17 +398,16 @@ export function swarmView(
     }
     const allowed = new Set<string>()
     for (const task of run.tasks.slice(0, MAX_TASKS)) if (typeof task.id === 'string') allowed.add(task.id)
-    const { posts: runPosts, models } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests)
-    runPosts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0))
-    for (const [member, { model }] of models) {
+    const { posts: runPosts, models } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests, workerEvidence)
+    for (const [member, evidence] of models) {
       const entry = roster.get(rosterKey(key, member))
-      if (entry) entry.model ??= model
+      if (entry) Object.assign(entry, memberModel(mergeModelEvidence(entry.modelEvidence ?? {}, evidence)))
     }
-    const byTask = new Map<string, string[]>()
+    const byTask = new Map<string, MemberObservation[]>()
     for (const member of run.members) {
       if (!member.task) continue
       const assigned = byTask.get(member.task) ?? []
-      assigned.push(rosterKey(key, member))
+      assigned.push(member)
       byTask.set(member.task, assigned)
     }
     for (const task of run.tasks.slice(0, MAX_TASKS)) {
@@ -364,20 +418,25 @@ export function swarmView(
       const action = taskAction(task.spec) || taskAction(task.summary)
       const title = taskAction(taskTitle(task)) || firstSentence(action)
       const complete = taskOutcome({ state, completedAt }) !== 'active'
-      const message = runPosts.find((post) => post.taskId === id && (complete ? post.type === 'worker_done'
-        : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
+      const attempt = idOrNull(task.dispatch_id)
+      const assigned = byTask.get(task.id) ?? []
+      const currentDispatch = attempt ? key(`dispatch:${run.id}:${attempt}`) : null
+      const message = runPosts.find((post) => post.taskId === id &&
+        (currentDispatch ? post.dispatchId === currentDispatch : assigned.length <= 1) &&
+        (complete ? post.type === 'worker_done' : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
       const summary = firstSentence(message?.body) || (complete ? taskResultSummary(task.result) : '') ||
         firstSentence(message?.subject) || action || title
       tasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
-        members: (byTask.get(task.id) ?? []).slice(0, 4),
+        members: [...assigned].sort((a, b) => Number(b.dispatch === attempt) - Number(a.dispatch === attempt))
+          .slice(0, 4).map((member) => rosterKey(key, member)),
         dependsOn: deps(task.deps).filter((id) => allowed.has(id)).map((id) => taskKey(key, run.id, id)).slice(0, 6),
         at: timestamp(task.created_at), completedAt
       })
     }
     posts.push(...runPosts)
   }
-  posts.push(...reviewPosts(paths, orchestration, selectedRun?.id ?? null, metrics, trees, roster, key))
+  posts.push(...reviewPosts(paths, orchestration, selectedRun, metrics, trees, roster, key, completeInventory))
   const recent = posts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)).slice(0, MAX_POSTS)
   const threads = new Map<string, SwarmView['threads'][number]>()
   for (const { thread, source, ...post } of recent) {

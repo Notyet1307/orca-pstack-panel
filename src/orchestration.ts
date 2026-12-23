@@ -1,8 +1,9 @@
-import { gitHash, runId } from './local.ts'
+import { dispatchId, gitHash, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
+import { launchEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
-import type { AgentState, Role, Slice } from './protocol.ts'
-import { safeLabel } from './evidence.ts'
+import type { AgentState, ModelEvidence, Role, Slice } from './protocol.ts'
+import { publicLabel as safeLabel } from './redaction.ts'
 
 export type MemberObservation = {
   workspace: string
@@ -14,9 +15,25 @@ export type MemberObservation = {
   handles: string[]
   since: number | null
   role: Role
-  engine: string | null
-  model: string | null
+  modelEvidence: ModelEvidence
+  endpoint: string | null
+  owner: string | null
+  settled: boolean
+  transferred?: true
+  history?: { terminal: string; endpoint: string; owner: string; prior: string[]; next?: MemberObservation }
   state: AgentState
+}
+
+export type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number }
+export type WorkerEvidence = ReadonlyMap<MemberObservation, WorkerDetail | null>
+
+// A contradiction on any later hop breaks the chain. An unread hop is not a contradiction.
+export function detailFor(member: MemberObservation, evidence?: WorkerEvidence) {
+  if (!evidence) return
+  for (let next = member.history?.next; next; next = next.history?.next) {
+    if (evidence.get(next) === null) return null
+  }
+  return evidence.get(member)
 }
 
 export type RunObservation = {
@@ -103,7 +120,7 @@ function workerHandles(row: Record<string, unknown>) {
   return [row.agentTerminalHandle, resource.terminalHandle, resource.endpointIncarnation, `dispatch:${row.dispatchId}`].flatMap((value) => {
     const handle = idOrNull(value)
     const session = sessionUuid(handle)
-    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`] : [])] : []
+    return handle ? [handle, ...(session ? [session, `orca_session_id:${session}`, `structured:${session}`] : [])] : []
   })
 }
 
@@ -124,16 +141,19 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
   const handles = workerHandles(row)
   const stages = [row.dispatchStatus, stage.worker, stage.dispatch]
-  const done = stages.some((value) => typeof value === 'string' &&
+  const settled = stages.some((value) => typeof value === 'string' &&
     ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
   const activity = agentState(stage.activity)
+  const observed = modelSettings({ agent: provider.id, model: provider.model })
   return {
     workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
     session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
     terminal: idOrNull(resource.terminalHandle) ?? idOrNull(row.agentTerminalHandle),
     role: projection.role === 'coordinator' ? 'main' : 'member', handles,
-    engine: safeLabel(provider.id, '') || null, model: safeModel(provider.model),
-    state: done ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
+    endpoint: idOrNull(resource.endpointIncarnation), owner: idOrNull(resource.ownerDispatchId),
+    modelEvidence: observed ? { observed } : {},
+    settled, ...(asRecord(projection.resource).state === 'transferred' && { transferred: true as const }),
+    state: settled ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
     since: timestamp(asRecord(projection.liveness).observedAt)
   }
 }
@@ -169,6 +189,7 @@ export async function readOrchestration(
   if (globalPage.bound && scopeIds.length) {
     state = scopeIds.length === completeRuns.size ? 'available' : 'partial'
   }
+  const workers = new Map<string, ListedWorker | null>()
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
@@ -176,19 +197,29 @@ export async function readOrchestration(
     if (!runId(row.runId)) continue
     const member = localWorker(row, projectId)
     if (!member) {
+      if (dispatchId(row.dispatchId)) workers.set(row.dispatchId, null)
       const rows = foreign.get(row.runId) ?? []
       rows.push(row)
       foreign.set(row.runId, rows)
       continue
     }
     const key = `${member.run}\u0000${member.dispatch}`
-    if (seen.has(key)) continue
+    if (seen.has(key)) {
+      const earlier = workers.get(member.dispatch)?.member
+      if (earlier && (earlier.workspace !== member.workspace || earlier.task !== member.task ||
+          earlier.endpoint !== member.endpoint || earlier.terminal !== member.terminal)) workers.set(member.dispatch, null)
+      continue
+    }
     seen.add(key)
+    const identified = !workers.has(member.dispatch) && member.task && matchesProjection(member, asRecord(row.projection))
+    workers.set(member.dispatch, identified ? { member, row } : null)
     const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
       dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
     member.task ??= match?.task ?? null
-    member.engine ??= safeLabel(match?.agent, '') || null
-    member.model ??= safeModel(match?.model)
+    if (match?.run === member.run && match.task && match.task === member.task) {
+      const requested = modelSettings(match)
+      if (requested) member.modelEvidence.requested = requested
+    }
     const members = grouped.get(member.run) ?? []
     members.push(member)
     grouped.set(member.run, members)
@@ -227,13 +258,23 @@ export async function readOrchestration(
       const workspaces = workspacesOf(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
-    const titles = new Map(tasks.map((task) => [task.id, taskTitle(task)]))
+    const byId = new Map(tasks.map((task) => [task.id, task]))
     for (const task of tasks) {
       const workspace = projectWorkspace(projectId, ...workspacesOf(task))
       if (workspace) taskWorkspaces.add(workspace)
     }
+    const coordinator = exclusive ? idOrNull(metadata?.coordinator_handle) : null
     for (const member of members) {
-      if (member.role === 'member') member.role = taskRole(titles.get(member.task))
+      const task = byId.get(member.task)
+      const listed = workers.get(member.dispatch)
+      if (listed && task) {
+        if (workspacesOf(task).some((id) => id !== member.workspace)) workers.set(member.dispatch, null)
+        else listed.completedAt = timestamp(task.completed_at)
+      }
+      if (member.role === 'member') {
+        member.role = coordinator && member.handles.includes(coordinator)
+          ? 'main' : taskRole(task && taskTitle(task))
+      }
     }
     if (found.id !== id || gates?.runId !== id || !Array.isArray(gates.gates) || !gateRows.every(belongsToRun) ||
         taskPage?.runId !== id || !Array.isArray(taskPage.tasks) || !taskRows.every(belongsToRun)) incomplete = true
@@ -254,18 +295,110 @@ export async function readOrchestration(
     return {
       id, members, exclusive, tasks, taskWorkspaces, waitingGate1, at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
-      coordinator: exclusive ? idOrNull(metadata?.coordinator_handle) : null, foreignHandles
+      coordinator, foreignHandles
     }
   }))
+  bindTerminalHistory(workers, new Set([...foreign.values()].flat().flatMap((row) => {
+    const prior = asRecord(row.resource).priorOwnerDispatchIds
+    return workerHandles(row).concat(Array.isArray(prior) ? prior : [])
+  })))
   result.runs.sort((a, b) => newestFirst(a.at, b.at))
   if (incomplete && result.state === 'available') result.state = 'partial'
   return result
 }
 
-export function safeModel(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const provider = value.split('/')
-  return provider.length <= 2 && provider.every((part) => part && safeLabel(part, '') === part) ? value : null
+const MAX_WORKER_DETAILS = 8
+
+function matchesProjection(member: MemberObservation, projection: Record<string, unknown>) {
+  return projection.dispatchId === member.dispatch && projection.runId === member.run && projection.taskId === member.task &&
+    asRecord(projection.host).id === 'local' && asRecord(projection.workspace).id === member.workspace
+}
+
+type ListedWorker = { member: MemberObservation; row: Record<string, unknown>; completedAt?: number | null }
+
+function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed: Set<string>) {
+  const claims = new Set<string>()
+  for (const listed of workers.values()) {
+    if (!listed) continue
+    const prior = asRecord(listed.row.resource).priorOwnerDispatchIds
+    for (const id of [listed.member.terminal, listed.member.endpoint, ...(Array.isArray(prior) ? prior : [])]) {
+      if (!id) continue
+      if (claims.has(id)) disputed.add(id)
+      claims.add(id)
+    }
+  }
+  for (const listed of workers.values()) {
+    if (!listed) continue
+    const { member, row } = listed
+    const { owner, workspace, terminal, endpoint } = member
+    const resource = asRecord(row.resource)
+    const prior = resource.priorOwnerDispatchIds
+    if (!Array.isArray(prior) || !prior.length || prior.some((id) => !dispatchId(id) || disputed.has(id)) || prior.includes(owner) ||
+        (resource.originDispatchId != null && resource.originDispatchId !== prior[0]) ||
+        !dispatchId(owner) || owner !== member.dispatch || member.transferred || resource.worktreeId !== workspace ||
+        !terminal || terminal !== row.agentTerminalHandle || terminal !== resource.terminalHandle ||
+        !endpoint || member.handles.some((handle) => disputed.has(handle))) continue
+    const times = [...prior, owner].flatMap((id) => workers.get(id)?.completedAt ?? [])
+    if (times.some((time, i) => i > 0 && time < times[i - 1])) continue
+    const history = { terminal, endpoint, owner, prior }
+    let next = member
+    member.history = history
+    for (let i = prior.length - 1; i >= 0; i--) {
+      const previous = workers.get(prior[i])
+      if (!previous) break
+      const { member: old, row } = previous
+      const stage = asRecord(asRecord(row.projection).stage)
+      if (!old.transferred || !old.settled || old.workspace !== workspace || old.terminal || old.endpoint || old.owner ||
+          (row.dispatchStatus !== 'completed' && row.dispatchStatus !== 'failed') ||
+          (stage.dispatch != null && stage.dispatch !== row.dispatchStatus) ||
+          (stage.worker != null && stage.worker !== 'succeeded' && stage.worker !== 'failed')) break
+      old.history = { ...history, next }
+      next = old
+    }
+  }
+}
+
+export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, signal: AbortSignal): Promise<WorkerEvidence> {
+  const selected = run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
+    (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
+    !run.foreignHandles.has(`dispatch:${member.dispatch}`))
+    .sort((a, b) => Number(a.settled) - Number(b.settled) || newestFirst(a.since, b.since))
+    .slice(0, MAX_WORKER_DETAILS)
+  const details = new Map<MemberObservation, WorkerDetail | null>()
+  await Promise.all(selected.map(async (member) => {
+    const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)
+    if (result) details.set(member, workerDetail(member, result))
+  }))
+  return details
+}
+
+function workerDetail(member: MemberObservation, result: Record<string, unknown>): WorkerDetail | null {
+  const dispatch = asRecord(result.dispatch)
+  const projection = asRecord(result.projection)
+  const worker = asRecord(result.worker)
+  const resource = asRecord(result.terminalResource)
+  const { history } = member
+  const { terminal, endpoint } = history ?? member
+  if (!matchesProjection(member, projection) || dispatch.id !== member.dispatch || dispatch.runId !== member.run ||
+      dispatch.taskId !== member.task || (dispatch.task_id != null && dispatch.task_id !== member.task) ||
+      worker.dispatchId !== member.dispatch || worker.worktreeId !== member.workspace ||
+      (endpoint && resource.endpointIncarnation !== endpoint) || (terminal && worker.agentTerminalHandle !== terminal) ||
+      (asRecord(projection.resource).state === 'transferred') !== Boolean(member.transferred)) return null
+  if (history) {
+    const prior = resource.priorOwnerDispatchIds
+    if (resource.ownerDispatchId !== history.owner || resource.terminalHandle !== terminal || resource.worktreeId !== member.workspace ||
+        !Array.isArray(prior) || prior.length !== history.prior.length || prior.some((id, i) => id !== history.prior[i]) ||
+        dispatch.assigneeHandle !== terminal || dispatch.processIncarnation !== endpoint) return null
+  } else if ((resource.worktreeId != null && resource.worktreeId !== member.workspace) ||
+      (resource.ownerDispatchId != null && resource.ownerDispatchId !== member.dispatch)) return null
+  const settings = launchEvidence(worker.startOptions)
+  if (!member.transferred) return { settings }
+  const startedAt = timestamp(dispatch.dispatchedAt)
+  const completedAt = timestamp(dispatch.completedAt)
+  if (!history?.next || result.handedOnTo !== history.next.dispatch || worker.stage !== 'settled' ||
+      (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
+      startedAt === null || completedAt === null || completedAt < startedAt) return null
+  return { settings, startedAt, completedAt }
 }
 
 export function configuredReviewer(text: string) {

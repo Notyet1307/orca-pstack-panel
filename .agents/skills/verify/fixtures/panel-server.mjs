@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
-import { readOrchestration } from '../../../../src/orchestration.ts'
+import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
+import { readOrchestration, readWorkerEvidence } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
@@ -70,6 +71,86 @@ async function runCoverageFixtures() {
   })))
 }
 
+async function modelFixtures() {
+  const live = 'run_live_models'
+  const history = 'run_retired_models'
+  const workspace = 'demo::/fixture/models'
+  const archived = 'demo::/fixture/models-archived'
+  const at = Date.now() - 20_000
+  const key = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
+  const originalRequest = { model: 'gpt-6.2-sol', effort: 'ultra' }
+  const effectiveLaunch = { model: 'gemini-4-neon', effort: 'xhigh' }
+  const admittedRuntime = { ...effectiveLaunch, source: 'admitted' }
+  const rows = [
+    [live, 'execute', workspace, 'active', { id: 'codex', model: 'gpt-6.2-sol' }, '实现运行事实', {
+      agent: 'codex', runtime: { source: 'admitted', model: 'gpt-6.2-sol', effort: 'ultra' },
+      launch: { effective: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' } }
+    }],
+    [live, 'review', workspace, 'active', { id: 'antigravity' }, 'Fresh Cross-Family Read-Only Review', {
+      agent: 'antigravity', launch: { requested: { agent: 'antigravity', model: 'gemini-4-neon-xhigh' },
+        effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } }
+    }],
+    [live, 'changed_cli', workspace, 'completed', { id: 'antigravity', model: effectiveLaunch.model }, '实现 CLI 调整', {
+      agent: 'antigravity', launch: { requested: { agent: 'codex', ...originalRequest },
+        effective: { agent: 'antigravity', ...effectiveLaunch } }, runtime: admittedRuntime
+    }, { requested: originalRequest, configured: effectiveLaunch, runtime: admittedRuntime }],
+    [history, 'history', archived, 'completed', { id: 'pi' }, '修复历史派工', null,
+      { runtime: { model: 'google-ai-ultra/gemini-4-carbon', effort: 'max' } }],
+    [history, 'old_record', archived, 'completed', { id: 'codex' }, '整理旧记录', null],
+    [history, 'historical_review', archived, 'completed', null, 'Fresh Cross-Family Read-Only Review', null,
+      { requested: { model: 'claude-opus-5-5-high' }, configured: { model: 'claude-opus-5-5', effort: 'high' } }]
+  ].map(([runId, id, worktreeId, dispatchStatus, provider, title, options, workerSettings]) => {
+    const dispatchId = `ctx_${id}`
+    const taskId = `task_${id}`
+    const agentTerminalHandle = `dispatch:${dispatchId}`
+    return {
+      row: { runId, dispatchId, taskId, dispatchStatus, agentTerminalHandle, resource: { worktreeId },
+        projection: { runId, dispatchId, taskId, host: { id: 'local' }, workspace: { id: worktreeId }, provider } },
+      detail: { dispatch: { id: dispatchId, runId, taskId },
+        worker: { dispatchId, worktreeId, agentTerminalHandle, startOptions: options } },
+      task: { id: taskId, title, dispatch_id: dispatchId, status: dispatchStatus === 'completed' ? 'succeeded' : 'running' },
+      workerSettings
+    }
+  })
+  const handoff = transferHistory([history, history], live, 'demo::/fixture/handed-off-worktree', at - 1600)
+  rows.push(...handoff.previous, { row: handoff.successor, task: handoff.followup })
+  const cli = async (query) => {
+    if (query.kind === 'runs') return { runs: [{ id: live, created_at: at }, { id: history, created_at: at - 2000 }] }
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: rows.map(({ row }) => row) }
+    if (query.kind === 'worker') {
+      const found = rows.find(({ row }) => row.dispatchId === query.dispatch)
+      if (!found?.detail?.worker.startOptions) throw new Error('worker-show unavailable')
+      return { ...found.detail, projection: found.row.projection }
+    }
+    if (query.kind === 'run') return { run: { id: query.id,
+      objective: query.id === live ? '模型分工' : '历史模型分工', created_at: query.id === live ? at : at - 2000 } }
+    if (query.kind === 'gates') return { runId: query.id, gates: [] }
+    if (query.kind === 'tasks') return { runId: query.id, tasks: rows.filter(({ row }) => row.runId === query.id).map(({ task }) => task) }
+    return { messages: rows.filter(({ row, workerSettings, message }) => row.runId === query.id && (workerSettings || message))
+      .map(({ row, workerSettings, message }, index) => message ? { ...message, sequence: index + 1 } : ({
+        run_id: row.runId, sequence: index + 1, type: 'worker_done', created_at: at,
+        from_handle: row.agentTerminalHandle, to_handle: `run:${row.runId}`,
+        subject: '历史回报', body: '归属检查完成。',
+        payload: { dispatchId: row.dispatchId, taskId: row.taskId, outcome: 'succeeded', workerSettings }
+      })) }
+  }
+  const signal = new AbortController().signal
+  const source = await readOrchestration(cli, 'demo', signal)
+  const trees = new Map([[workspace, { label: '模型工作树', path: null, jump: null }]])
+  const metrics = parseMetrics({ partial: false, text: [
+    { repo: '/fixture/models-archived', head: 'a'.repeat(40), status: 'STARTED', verdict: 'PENDING',
+      verified_at: at - 800, review_id: '123456789abc' },
+    { repo: '/fixture/models-archived', head: 'a'.repeat(40), status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+      verified_at: at - 500, reason: '隔离复核完成' }
+  ].map((row) => JSON.stringify(row)).join('\n') })
+  const views = await Promise.all(source.runs.map(async (run) => {
+    const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, run, signal)])
+    return [key(run.id), swarmView(source, run.id, trees, metrics, new Map([[run.id, inbox]]),
+      key, true, undefined, undefined, evidence)]
+  }))
+  return { initial: key(live), retired: key(history), slice: key(workspace), views: Object.fromEntries(views) }
+}
+
 async function entry(name) {
   const result = await Bun.build({ entrypoints: [`src/${name}.ts`], target: 'browser', format: 'esm', write: false })
   if (!result.success) throw new Error(`Build failed for ${name}`)
@@ -79,8 +160,8 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps, coverageFixtures] = await Promise.all([
-  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures()
+const [panel, canvas, checkGaps, coverageFixtures, modelViews] = await Promise.all([
+  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures()
 ])
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
@@ -192,6 +273,7 @@ const snapshot = {
 }
 const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
+const modelViews = ${JSON.stringify(modelViews)}
 window.showRunHistory = (name) => {
   Object.assign(snapshot, structuredClone(coverageFixtures[name]))
   snapshot.revision += 1
@@ -209,6 +291,15 @@ function emptyRuns() {
   noAlert()
 }
 switch (scenario) {
+  case 'model-evidence':
+    noAlert()
+    snapshot.slices = [{ ...mainSlice, ...ordinary, runScope:'project' },
+      { ...failed, ...ordinary, key:modelViews.slice, label:'模型工作树', stage:1, runScope:'current' }]
+    snapshot.members = snapshot.members.filter((member) => member.role === 'main').map((member) => ({
+      ...member, engine: 'antigravity', model: null, modelEvidence: { observed: { engine:'antigravity', model:null, effort:null } }
+    }))
+    Object.assign(snapshot, modelViews.views[modelViews.initial])
+    break
   case 'empty': case 'non-pstack':
     emptyRuns()
     snapshot.availability = scenario === 'empty' ? 'no-project' : 'non-pstack'
@@ -561,6 +652,14 @@ window.orca = { plugin: {
       return result
     }
     if (name === 'swarm.selectRun') {
+      if (scenario === 'model-evidence' && modelViews.views[data.runId]) {
+        Object.assign(snapshot, structuredClone(modelViews.views[data.runId]))
+        snapshot.slices[1].runScope = data.runId === modelViews.retired ? 'other' : 'current'
+        snapshot.revision += 1
+        const result = structuredClone(snapshot)
+        listeners.get('swarm.snapshot')(result)
+        return result
+      }
       snapshot.selectedRun = data.runId
       snapshot.revision += 1
       snapshot.goal = data.runId === 'retired' ? '查看历史运行：Slice A 协议与脱敏边界' : '交付 Antigravity 风格的四视图 Swarm 面板并保持 L3 解锁与脱敏边界'

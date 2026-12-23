@@ -845,7 +845,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     } : null,
     reviewDispatches: new Map(rounds.flatMap(({ pre }) => {
       const id = preDispatchId(pre)
-      return id ? [[id, { engine: pre.reviewer_agent, model: pre.model }] as const] : []
+      return id ? [[id, { agent: pre.reviewer_agent, model: pre.model, effort: pre.effort }] as const] : []
     })),
     reviewDispatchByReviewId: new Map(rounds.flatMap(({ id: reviewKey, pre }) => {
       const dispatchId = preDispatchId(pre)

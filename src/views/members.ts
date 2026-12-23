@@ -10,6 +10,7 @@ import {
   EVENT_LABELS,
   formatDateTime,
   formatEngineModel,
+  formatModelEvidence,
   formatRoleEngineChip,
   formatSliceStageSummary,
   iconSvg,
@@ -150,16 +151,23 @@ function makeMemberRow(
   roleChip.dataset.roleVariant = roleVariant
   titleGroup.append(filterBtn, statusPill, roleChip)
 
-  const lastPost = newestPosts.find((p) =>
+  const completion = member.state === 'done'
+    ? newestPosts.find((p) => p.member === member.key && p.type === 'worker_done') : undefined
+  const lastPost = completion ?? newestPosts.find((p) =>
     p.member === member.key ||
     (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator'))
   )
   const seq = lastPost ? postReference(lastPost) : null
-  const modelMeta = unattached ? '主控会话未附着' : formatEngineModel(member)
-  const metaEl = element('span', undefined, 'member-meta muted')
-  metaEl.append(document.createTextNode(modelMeta))
+  const settings = unattached ? ['主控会话未附着'] : member.modelEvidence
+    ? formatModelEvidence(member.modelEvidence) : [formatEngineModel(member)]
+  const metaEl = element('span', undefined, 'member-meta muted' + (member.modelEvidence ? ' member-model-evidence' : ''))
+  for (const line of settings) metaEl.append(element('span', line, 'member-model-setting'))
+  const lastSetting = metaEl.lastElementChild!
   if (seq) {
-    metaEl.append(document.createTextNode(' · '), element('span', seq, seq.startsWith('#') ? 'mono' : undefined))
+    lastSetting.append(document.createTextNode(' · '), element('span', seq, seq.startsWith('#') ? 'mono' : undefined))
+  }
+  if (member.retired && (completion?.outcome === 'succeeded' || completion?.outcome === 'failed')) {
+    lastSetting.append(document.createTextNode(completion.outcome === 'succeeded' ? ' · 回报成功' : ' · 回报失败'))
   }
   top.append(titleGroup, metaEl)
   info.append(top)
@@ -540,7 +548,8 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
     const status = memberStatusBadge(member)
     const label = memberLabels.get(member.key) ?? displayHandle(member)
-    const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${formatEngineModel(member)} ${task?.title ?? ''}`.toLowerCase()
+    const model = member.modelEvidence ? formatModelEvidence(member.modelEvidence).join(' ') : formatEngineModel(member)
+    const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${model} ${task?.title ?? ''}`.toLowerCase()
     return hay.includes(needle)
   }
 

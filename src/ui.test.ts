@@ -3173,8 +3173,10 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       session: null,
       terminal: null,
       since: Date.parse('2026-12-16T10:00:00Z') + i * 3_600_000,
-      engine: 'antigravity',
-      model: 'gemini-4-neon',
+      modelEvidence: { observed: { engine: 'antigravity', model: 'gemini-4-neon', effort: null } },
+      endpoint: null,
+      owner: null,
+      settled: !i,
       state: i ? 'working' : 'done'
     }]
   }))
@@ -3203,8 +3205,10 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       session: null,
       terminal: null,
       since: row.verified_at,
-      engine: 'codex',
-      model: 'gpt-6.3-astra',
+      modelEvidence: { observed: { engine: 'codex', model: 'gpt-6.3-astra', effort: null } },
+      endpoint: null,
+      owner: null,
+      settled: true,
       state: 'done'
     })
   }
@@ -4376,8 +4380,10 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
     role: 'implementer',
     state: status === 'running' ? 'working' : 'done',
     since: base,
-    engine: 'codex',
-    model: null
+    modelEvidence: { observed: { engine: 'codex', model: null, effort: null } },
+    endpoint: null,
+    owner: null,
+    settled: status !== 'running'
   }))
   const run: RunObservation = {
     id: 'run1',
@@ -4835,7 +4841,8 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
     const members: MemberObservation[] = tasks.map(({ id, status }) => ({
       workspace, dispatch: `d-${id}`, run: 'dag', task: id, handles: [id],
       session: null, terminal: null, role: 'implementer', state: status === 'running' ? 'working' : 'done',
-      since: redlineTime, engine: 'codex', model: null
+      since: redlineTime, endpoint: null, owner: null, settled: status !== 'running',
+      modelEvidence: { observed: { engine: 'codex', model: null, effort: null } }
     }))
     const run: RunObservation = {
       id: 'dag', goal: '依赖派工', at: redlineTime, coordinator: 'coord', exclusive: true,

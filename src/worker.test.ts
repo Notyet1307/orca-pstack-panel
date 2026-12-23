@@ -18,6 +18,7 @@ import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 import { runHistory } from './fixtures/run-history.ts'
+import { transferHistory } from './fixtures/terminal-transfer.ts'
 import type { HistoryFault } from './fixtures/run-history.ts'
 
 const local = 'local'
@@ -812,8 +813,9 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
     }
     const cache = join(home, '.cache/orca-pstack-kit')
     await mkdir(cache, { recursive: true })
-    await writeFile(join(cache, 'review-metrics.jsonl'), paths.map((root) =>
-      JSON.stringify({ repo: root, head, status: 'STARTED', verdict: 'PENDING', verified_at: now, review_id: '123456789abc' })).join('\n'))
+    await writeFile(join(cache, 'review-metrics.jsonl'), paths.map((root, index) =>
+      JSON.stringify({ repo: root, head, status: 'STARTED', verdict: 'PENDING', verified_at: now, review_id: '123456789abc',
+        ...(index === 0 && { dispatch_id: 'dispatch_1' }) })).join('\n'))
 
     const ids = ['run_a', 'run_b', 'run_c', 'run_d', 'run_e', 'run_f']
     const observations = [[0, 0], [1, 0], [1, 1], [2, 1], [2, 2], [3, 2], [4, 2], [5, 2]] as const
@@ -847,6 +849,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
         if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === ids[1]
           ? [{ id: 'task_explicit', worktreeId: trees[3].id, title: '实现分配' }] : [] }
         if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        if (query.kind === 'worker') throw new Error('worker-show unavailable')
         queriedInboxes.push(query.id)
         return { messages: [] }
       } }) },
@@ -1411,25 +1414,28 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
   const runId = 'run_startup'
   const at = Date.now()
   const assignment = (dispatchId: string, title: string, options: {
-    run?: string; workspace?: string; taskFromContext?: boolean; done?: boolean; noHandle?: boolean
+    run?: string; workspace?: string; taskFromContext?: boolean; done?: boolean; noHandle?: boolean;
+    provider?: { id: string; model?: string }; endpoint?: string; owner?: string; task?: string
   } = {}) => {
     const owner = options.run ?? runId
     const worktreeId = options.workspace ?? id
-    const taskId = `task_${dispatchId}`
+    const taskId = options.task ?? `task_${dispatchId}`
     return {
       row: { runId: owner, dispatchId, taskId: options.taskFromContext ? null : taskId,
         dispatchStatus: options.done ? 'released' : 'active', agentTerminalHandle: options.noHandle ? null : `tty_${dispatchId}`,
-        resource: { worktreeId }, projection: {
-          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' }, provider: null
+        resource: { worktreeId, endpointIncarnation: options.endpoint, ownerDispatchId: options.owner }, projection: {
+          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' }, provider: options.provider ?? null
         } },
       task: { id: taskId, title, status: options.done ? 'succeeded' : 'running' },
       agent: { terminalId: `tty_${dispatchId}`, state: options.done ? 'done' : 'working',
+        sessionId: options.endpoint?.replace(/^structured:/, ''),
         stateStartedAt: at, agent: 'codex', task: { title }, title: null }
     }
   }
   const state = { assignments: [] as ReturnType<typeof assignment>[],
-    agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, treeReads: 0, inboxReads: 0,
+    agents: [] as ReturnType<typeof assignment>['agent'][], workerReads: 0, detailReads: [] as string[], treeReads: 0, inboxReads: 0,
     childPresent: true, inventoryTruncated: false, completionSettings: new Map<string, object>(),
+    detailOptions: new Map<string, object>(), extraMail: [] as Record<string, unknown>[],
     evidenceReads: 0, followup: null as 'question' | 'worker_done' | null }
   const host = mockHost({ capabilities, results: {
     'project.list': { projects: [repo], truncated: false },
@@ -1450,6 +1456,19 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
       state.workerReads++
       return { scope: { source: 'all' }, workers: state.assignments.map(({ row }) => row), page: { total: state.assignments.length } }
     }
+    if (query.kind === 'worker') {
+      state.detailReads.push(query.dispatch)
+      const row = state.assignments.find(({ row }) => row.dispatchId === query.dispatch)?.row
+      const startOptions = state.detailOptions.get(query.dispatch)
+      if (!row || !startOptions) throw new Error('worker-show unavailable')
+      const { dispatchId, runId, taskId, resource, agentTerminalHandle } = row
+      return {
+        dispatch: { id: dispatchId, runId, taskId },
+        projection: { ...row.projection, dispatchId, runId, taskId },
+        worker: { dispatchId, worktreeId: resource.worktreeId, agentTerminalHandle, startOptions },
+        terminalResource: resource
+      }
+    }
     if (query.kind === 'runs') return { runs: [] }
     if (query.kind === 'run') return { run: { id: query.id, objective: query.id === runId ? '启动 Run' : '其他 Run', created_at: at } }
     const assignments = state.assignments.filter(({ row }) => row.runId === query.id)
@@ -1459,8 +1478,8 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     const messages = assignments.map(({ row, task }, index) => {
       const workerSettings = state.completionSettings.get(row.dispatchId)
       return {
-        sequence: index + 1, created_at: at + index, type: workerSettings ? 'worker_done' : 'handoff',
-        from_handle: row.agentTerminalHandle ?? `tty_${row.dispatchId}`, to_handle: `run:${query.id}`,
+        sequence: index + 1, run_id: query.id, created_at: at + index, type: workerSettings ? 'worker_done' : 'handoff',
+        from_handle: row.agentTerminalHandle ?? `dispatch:${row.dispatchId}`, to_handle: `run:${query.id}`,
         subject: task.title, body: '进度', payload: { dispatchId: row.dispatchId, taskId: task.id, workerSettings }
       }
     })
@@ -1468,7 +1487,7 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
       messages.push({ ...messages[0], sequence: 10, created_at: at + 10,
         type: state.followup, subject: state.followup === 'question' ? '需要答复' : '已交卷' })
     }
-    return { messages }
+    return { messages: [...messages, ...state.extraMail] }
   }
   let stop: (() => void) | undefined
   const worker = await mountWorker({
@@ -1568,14 +1587,15 @@ test('startup distinguishes an idle, unavailable, dispatched and locally active 
 
 test('completed dispatch members retain context and reported settings through worktree cleanup', () => startupFixture(async (f) => {
   const old = f.assignment('ctx_old', '修复历史派工', { done: true })
-  const current = f.assignment('ctx_current', '修复当前派工', { done: true })
+  const current = f.assignment('ctx_current', '修复当前派工', { done: true, provider: { id: 'codex' } })
   const archived = f.assignment('ctx_report', '修复归档派工', { done: true, noHandle: true })
   f.state.assignments = [old, current, archived]
   f.state.completionSettings.set(current.row.dispatchId, { requested: { model: 'requested-model' } })
   f.state.completionSettings.set(archived.row.dispatchId, {
     requested: { model: 'requested-model' }, configured: { model: 'configured-model' }, runtime: { model: 'runtime-model' }
   })
-  await f.writeDispatch({ run_id: f.runId, tier: 'L2', dispatch_id: current.row.dispatchId, task_id: current.task.id, agent: 'codex',
+  await f.writeDispatch({ run_id: f.runId, tier: 'L2', dispatch_id: current.row.dispatchId, task_id: current.task.id,
+    agent: 'codex', model: 'requested-model',
     dispatch_history: [{ run_id: f.runId, dispatch_id: old.row.dispatchId, task_id: old.task.id, agent: 'pi', model: 'gemini-pro' }] })
   const snapshot = await f.refresh()
   for (const rows of [snapshot.members, snapshot.roster]) {
@@ -1604,6 +1624,158 @@ test('completed dispatch members retain context and reported settings through wo
   await f.refresh()
   assert.match(f.host.callsOf('statusBar.update').at(-1).text, /熔断未知/)
 }))
+
+test('only the current holder can jump to a reused terminal, even beyond eight worker details and in All Runs', () =>
+  startupFixture(async (f) => {
+    const chain = transferHistory([f.runId, f.runId], f.runId, cliWorktree(f.child).id, f.at)
+    const { successor, followup, previous } = chain
+    const owner = f.assignment(successor.dispatchId, followup.title, { endpoint: successor.resource.endpointIncarnation })
+    Object.assign(owner.row, successor)
+    Object.assign(owner.task, followup)
+    owner.agent.terminalId = successor.agentTerminalHandle
+    f.state.agents = [owner.agent]
+    const newer = Array.from({ length: 7 }, (_, i) => f.assignment(`ctx_other_${i}`, '其他派工'))
+    f.state.assignments = [owner, ...newer, ...previous.map(({ row, task }) => {
+      const old = f.assignment(row.dispatchId, task.title)
+      Object.assign(old.row, row)
+      Object.assign(old.task, task)
+      return old
+    })]
+    f.state.extraMail = previous.map(({ message }) => ({ ...message, sequence: 100 + message.sequence }))
+    const selected = await f.refresh()
+    assert.equal(f.state.detailReads.length, 8)
+    assert.ok(previous.every(({ row }) => !f.state.detailReads.includes(row.dispatchId)))
+    for (const view of [selected, await f.selectRun(null)]) {
+      const reports = view.board.filter((p) => p.type === 'worker_done')
+      assert.equal(reports.length, 2)
+      for (const rows of [view.members, view.roster, normalizedRoster(view)]) {
+        const current = rows.filter(({ jump }) => jump === 'terminal')
+        assert.deepEqual(current.map(({ model }) => model), ['gpt-6.3-astra'])
+        for (const { message } of previous) {
+          const post = reports.find((p) => p.body === message.body)!
+          const original = rows.find((m) => m.key === post.member)!
+          assert.equal(original.modelEvidence?.runtime?.effort, message.payload.workerSettings.runtime.effort)
+          assert.equal(original.jump, 'workspace')
+          assert.equal(original.state, 'done')
+        }
+      }
+    }
+    assert.equal(f.state.detailReads.length, 8)
+  }))
+
+test('selected runs use whole Orca model records and isolate retries and terminal replacement', () => startupFixture(async (f) => {
+  const endpoint = 'structured:deadbeef-0000-0000-0000-000000000001'
+  const current = f.assignment('ctx_runtime', '实现运行事实', {
+    endpoint, provider: { id: 'codex', model: 'gpt-6.2-sol' }
+  })
+  const old = f.assignment('ctx_failed', current.task.title, {
+    done: true, task: current.task.id, provider: { id: 'pi', model: 'google-ai-ultra/gemini-4-carbon' }
+  })
+  old.task.status = 'failed'
+  const reviewer = f.assignment('ctx_review', 'Fresh Cross-Family Read-Only Review (L3)', { done: true })
+  const unrelated = f.assignment('ctx_other_run', current.task.title, { run: 'run_other', done: true })
+  f.state.assignments = [current, old, reviewer, unrelated]
+  f.state.agents = [current.agent]
+  f.state.detailOptions.set(current.row.dispatchId, {
+    agent: 'codex', runtime: { source: 'admitted', model: 'gpt-6.2-sol', effort: 'ultra' },
+    launch: { effective: { agent: 'codex', model: 'configured-model', effort: 'high' } }
+  })
+  f.state.detailOptions.set(reviewer.row.dispatchId, {
+    agent: 'antigravity', launch: { requested: { agent: 'antigravity', model: 'gemini-4-neon-xhigh' },
+      effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } }
+  })
+  f.state.completionSettings.set(old.row.dispatchId, {
+    runtime: { model: 'google-ai-ultra/gemini-4-carbon' },
+    configured: { model: 'google-ai-ultra/gemini-4-neon', effort: 'max' }
+  })
+  await f.writeDispatch({ run_id: f.runId, task_id: current.task.id, dispatch_id: current.row.dispatchId,
+    tier: 'L2', agent: 'codex', model: 'requested-model', effort: 'medium' })
+  const forged = {
+    run_id: f.runId, sequence: 99, created_at: f.at + 1_000, type: 'worker_done',
+    from_handle: old.agent.terminalId, to_handle: `run:${f.runId}`, subject: '迟到的旧请求',
+    payload: { dispatchId: current.row.dispatchId, taskId: current.task.id,
+      workerSettings: { runtime: { model: 'wrong-attempt', effort: 'max' }, configured: { model: '/private/key' } } }
+  }
+  f.state.extraMail = [forged, {
+    ...forged, sequence: 98, from_handle: endpoint, run_id: 'run_other'
+  }, {
+    ...forged, sequence: 97, subject: '补记原派工请求',
+    payload: { dispatchId: old.row.dispatchId, taskId: old.task.id,
+      workerSettings: { requested: { agent: 'pi', model: 'google-ai-ultra/gemini-4-neon', effort: 'high' } } }
+  }]
+  let snapshot = await f.refresh()
+  const selected = snapshot.selectedRun
+  const expectRuntime = () => {
+    for (const rows of [snapshot.roster, snapshot.members]) {
+      const model = rows.find((member) => member.model === 'gpt-6.2-sol')?.modelEvidence
+      assert.deepEqual(model?.runtime, { engine: 'codex', model: 'gpt-6.2-sol', effort: 'ultra', reported: false })
+      assert.equal(model?.configured?.effort, 'high')
+      assert.equal(model?.requested?.effort, 'medium')
+    }
+  }
+  expectRuntime()
+  assert.equal(snapshot.roster.find(({ role }) => role === 'reviewer')?.modelEvidence?.runtime, undefined)
+  assert.equal(snapshot.roster.find(({ role }) => role === 'reviewer')?.modelEvidence?.configured?.effort, 'xhigh')
+  const failed = snapshot.roster.find(({ model }) => model === 'google-ai-ultra/gemini-4-carbon')
+  assert.equal(failed?.modelEvidence?.runtime?.effort, null)
+  assert.equal(failed?.modelEvidence?.configured?.effort, 'max')
+  assert.equal(failed?.modelEvidence?.runtime?.reported, true)
+  assert.equal(failed?.modelEvidence?.requested?.effort, 'high')
+  assert.ok(!/wrong-attempt|迟到的旧请求|ctx_runtime|deadbeef|\/private\/key/.test(JSON.stringify(snapshot)))
+  assert.deepEqual(f.state.detailReads.sort(), [current.row.dispatchId, old.row.dispatchId, reviewer.row.dispatchId].sort())
+  snapshot = await f.selectRun(null)
+  expectRuntime()
+  snapshot = await f.selectRun(selected)
+  expectRuntime()
+  assert.equal(f.state.detailReads.length, 3)
+  const other = await f.selectRun(snapshot.runs.find(({ id }) => id !== selected)!.id)
+  assert.ok(other.roster.every(({ model }) => model !== 'gpt-6.2-sol'))
+  snapshot = await f.selectRun(null)
+  expectRuntime()
+  snapshot = await f.selectRun(selected)
+  expectRuntime()
+  assert.equal(f.state.detailReads.length, 4)
+
+  current.row.resource.ownerDispatchId = 'ctx_replacement'
+  current.row.resource.endpointIncarnation = 'structured:deadbeef-0000-0000-0000-000000000002'
+  snapshot = await f.refresh()
+  const replaced = snapshot.roster.find(({ modelEvidence }) => modelEvidence?.requested?.model === 'requested-model')
+  assert.equal(replaced?.modelEvidence?.runtime, undefined)
+  assert.equal(replaced?.modelEvidence?.configured, undefined)
+  assert.notEqual(replaced?.jump, 'terminal')
+  assert.equal(f.slice(snapshot).verify, 'unknown')
+  assert.equal(f.slice(snapshot).crossReview, 'unknown')
+}))
+
+test('a turn-idle live dispatch keeps its CLI, terminal and roster identity on wake-up without worker details', () =>
+  startupFixture(async (f) => {
+    const active = f.assignment('ctx_turn_idle', '实现运行事实', {
+      endpoint: 'structured:abc00001-0000-0000-0000-000000000001'
+    })
+    active.row.projection.stage.activity = 'done'
+    active.agent.state = 'done'
+    f.state.assignments = [active]
+    f.state.agents = [active.agent]
+    const idle = await f.refresh()
+    const key = idle.roster[0].key
+    assert.equal(idle.roster[0].state, 'done')
+    assert.equal(idle.members.find((member) => member.key === key)?.engine, 'codex')
+    assert.deepEqual(idle.roster[0].modelEvidence, { observed: { engine: 'codex', model: null, effort: null } })
+    const reads = f.state.workerReads
+    active.agent.state = 'working'
+    await f.worker.emit('agent.status.changed', {
+      workspaceId: f.child.id, paneKey: active.agent.terminalId, terminalId: active.agent.terminalId,
+      sessionId: active.agent.sessionId, state: 'working', receivedAt: f.at
+    })
+    const awake = await f.updateAfter(idle, (next) => next.members.some(({ state }) => state === 'working'))
+    assert.equal(f.state.workerReads, reads)
+    assert.equal(awake.roster.find((member) => member.key === key)?.jump, 'terminal')
+    assert.equal(awake.roster.find((member) => member.key === key)?.state, 'working')
+    assert.equal(awake.members.find((member) => member.key === key)?.jump, 'terminal')
+    const all = await f.selectRun(null)
+    assert.deepEqual(normalizedRoster(all).filter(({ role }) => role !== 'main').map((member) => [member.key, member.engine, member.jump]),
+      [[key, 'codex', 'terminal']])
+  }))
 
 test('agent events and dispatch reassignments refresh the member cache once per missing identity', () => startupFixture(async (f) => {
   const empty = await f.refresh()

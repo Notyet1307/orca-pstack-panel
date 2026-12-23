@@ -90,12 +90,29 @@ export type Slice = EvidenceSummary & {
   report: { verdict: 'pass' | 'fail' | 'invalid'; independent: boolean; decisions: boolean; gaps: boolean } | null
   unlockable: boolean
 }
+export type ModelSettings = { engine: string | null; model: string | null; effort: string | null }
+export function sameEmbeddedModel(first: ModelSettings, second: ModelSettings): boolean {
+  const embeds = (alias: ModelSettings, base: ModelSettings) =>
+    base.model !== null && base.effort !== null &&
+    alias.model === `${base.model}-${base.effort}` &&
+    (alias.effort === null || alias.effort === base.effort)
+  return [first.engine, second.engine].every((engine) => engine === null || engine === 'antigravity') &&
+    (embeds(first, second) || embeds(second, first))
+}
+
+export type ModelEvidence = {
+  runtime?: ModelSettings & { reported: boolean }
+  configured?: ModelSettings
+  requested?: ModelSettings
+  observed?: ModelSettings
+}
 export type Member = {
   key: string
   slice: string
   role: Role
   engine: string | null
   model: string | null
+  modelEvidence?: ModelEvidence
   state: AgentState
   since: number | null
   jump: 'terminal' | 'workspace' | null
