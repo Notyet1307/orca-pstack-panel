@@ -9,7 +9,8 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
 import { activateWorker } from './worker.ts'
 import { readEvidence } from './evidence.ts'
-import { createApplicabilityReader } from './kit.ts'
+import { createApplicabilityReader, createRouteReader, SANDBOX } from './kit.ts'
+import type { KitProcess } from './kit.ts'
 import { attachedMainMembers, normalizedRoster } from './graph-state.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
 import { attachWatchers, ignoreReposPath } from './local.ts'
@@ -19,6 +20,8 @@ import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterve
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 import { runHistory } from './fixtures/run-history.ts'
 import { transferHistory } from './fixtures/terminal-transfer.ts'
+import { routeResponse } from './fixtures/routes.ts'
+import { parseRoutes } from './route-query.ts'
 import type { HistoryFault } from './fixtures/run-history.ts'
 
 const local = 'local'
@@ -61,6 +64,102 @@ function context(workspaceId: string) {
 function reply(trees: unknown[]) {
   return { hostScope: { hostIds: [local] }, worktrees: trees, truncated: false }
 }
+
+test('route requests use the admitted project, discard late results and leave snapshots usable', () =>
+  fixture(async (home, alpha, bravo) => {
+    const projects = [project('project-a', alpha, '甲'), project('project-b', bravo, '乙')]
+    const workspaces = projects.map((repo) => workspace(`identity:${repo.id}`, repo))
+    let focused = workspaces[0]
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects, truncated: false },
+      'workspace.list': { workspaces, truncated: false },
+      'workspace.readContext': () => context(focused.id),
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    } })
+    const routes = parseRoutes(routeResponse())
+    const calls: string[] = []
+    const started = Promise.withResolvers<void>()
+    const late = Promise.withResolvers<void>()
+    let rejectKit = false
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => {
+        stop = activateWorker(api, {
+          home, watch: async () => {},
+          cli: async (query) => query.kind === 'trees' ? reply([
+            { ...cliWorktree(workspaces.find((item) => item.path === query.projectPath)!), isMainWorktree: true }
+          ]) : { workers: [], scope: { source: 'all' }, page: { total: 0 } },
+          readRoutes: Object.assign(async (root: string) => {
+            calls.push(root)
+            if (root === alpha) { started.resolve(); await late.promise }
+            if (rejectKit) throw new Error('/Users/private/credentials')
+            return routes
+          }, { invalidate() {} })
+        })
+      },
+      deactivate: () => stop?.()
+    }, { host })
+    try {
+      const first = await worker.request('swarm.refresh', undefined, caller)
+      assert.deepEqual(calls, [])
+      await assert.rejects(worker.request('swarm.routes', { revision: first.revision, repo: bravo } as never, caller))
+      await assert.rejects(worker.request('swarm.routes', { revision: first.revision, model: 'injected' } as never, caller))
+      assert.equal(await worker.request('swarm.routes', { revision: first.revision, taskId: '0'.repeat(24) }, caller), null)
+      const stale = worker.request('swarm.routes', { revision: first.revision }, caller)
+      await started.promise
+      focused = workspaces[1]
+      await worker.emit('workspace.changed', { context: context(focused.id) })
+      const second = await worker.request('swarm.refresh', undefined, caller)
+      assert.deepEqual(await worker.request('swarm.routes', { revision: second.revision }, caller), routes)
+      late.resolve()
+      assert.equal(await stale, null)
+      assert.deepEqual(calls, [alpha, bravo])
+      rejectKit = true
+      assert.equal(await worker.request('swarm.routes', { revision: second.revision }, caller), null)
+      assert.deepEqual(await worker.request('swarm.get', undefined, caller), second)
+    } finally {
+      late.resolve()
+      await worker.deactivate()
+    }
+  }))
+
+test('the route reader bounds calls, caches by project and author, and degrades on process errors', () =>
+  fixture(async (home, alpha, bravo) => {
+    const bin = join(home, 'ops/orca-pstack-kit/bin')
+    const kit = join(bin, 'orca-kit')
+    await mkdir(bin, { recursive: true })
+    await writeFile(kit, '', { mode: 0o700 })
+    await mkdir(join(home, '.local/bin'), { recursive: true })
+    await symlink(kit, join(home, '.local/bin/orca-kit'))
+    const started = Promise.withResolvers<void>()
+    const callbacks: Parameters<KitProcess>[3][] = []
+    const read = createRouteReader(home, (file, args, options, callback) => {
+      assert.equal(file, SANDBOX)
+      assert.match(args[1], /deny network\*/)
+      assert.match(args[1], /deny file-write\*/)
+      assert.deepEqual(args.slice(2, 8), [kit, 'models', 'routes', '--repo', options.cwd, '--assume-pi-gemini-enabled'])
+      assert.equal(options.shell, false)
+      assert.equal(options.timeout, 3000)
+      assert.equal(options.maxBuffer, 128 * 1024)
+      assert.equal(options.env?.HOME, home)
+      assert.equal(options.env?.ORCA_MODEL_POOLS_FILE, undefined)
+      callbacks.push(callback)
+      if (callbacks.length === 2) started.resolve()
+    })
+    const projectQuery = read(alpha)
+    assert.equal(read(alpha), projectQuery)
+    const author = { cli: 'antigravity', model: 'gemini-4-carbon-high', tier: 'L3' } as const
+    const actualQuery = read(alpha, author)
+    await started.promise
+    assert.equal(await read(bravo), null, 'third simultaneous request is bounded')
+    read.invalidate()
+    callbacks[0](null, JSON.stringify(routeResponse()), '')
+    callbacks[1](Object.assign(new Error('private local diagnostics'), { killed: true }), '', '/Users/private')
+    assert.equal(await projectQuery, null, 'a late answer cannot restore an invalidated entry')
+    assert.equal(await actualQuery, null)
+    assert.equal(callbacks.length, 2)
+  }))
 
 test('a focus change fences a delayed old project, filters foreign rows and rejects forged frame messages', () =>
   fixture(async (home, alpha, bravo) => {
@@ -1274,7 +1373,9 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await writeFile(join(checkout, 'HEAD'), head)
     for (const reason of ['pr_closed', 'pr_merged']) {
       await write({ reason })
-      assert.equal((await expect(4, reason)).ci?.status, 'closed')
+      const ci = (await expect(4, reason)).ci
+      assert.equal(ci?.status, 'closed')
+      assert.equal(Boolean(ci?.merged), reason === 'pr_merged')
     }
     await write({ pr_ref: 'another/alpha#30' })
     comment = '[ready] another/alpha#30 CI green; awaiting Gate 2'

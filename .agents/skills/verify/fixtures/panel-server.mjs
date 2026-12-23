@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
+import { routeResponse } from '../../../../src/fixtures/routes.ts'
+import { parseRoutes } from '../../../../src/route-query.ts'
 import { readOrchestration, readWorkerEvidence } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
@@ -188,7 +190,7 @@ const evidenceDefaults = {
 const snapshot = {
   stream:'synthetic', revision:1, project:'demo', pinned:null,
   projects:[{key:'demo',label:'orca-pstack-panel'},{key:'other',label:'demo-service'}],
-  availability:'ready', at:base + 54_000, configuredReviewer:'codex · gpt-6.3-astra',
+  availability:'ready', at:base + 54_000,
   health:'pass', metrics:'available', metricsReason:null, orchestration:'available', inventoryTruncated:false,
   slices:[
     {
@@ -274,6 +276,9 @@ const snapshot = {
 const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
+const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
+const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
+  {cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}))}
 window.showRunHistory = (name) => {
   Object.assign(snapshot, structuredClone(coverageFixtures[name]))
   snapshot.revision += 1
@@ -291,6 +296,34 @@ function emptyRuns() {
   noAlert()
 }
 switch (scenario) {
+  case 'task-details': {
+    noAlert()
+    Object.assign(failed, ordinary, { stage: 1, pr: null, receiptHead: null, verifyHead: null })
+    Object.assign(passed, ordinary, { stage: 1, pr: null, receiptHead: null, verifyHead: null })
+    snapshot.tasks = [
+      { ...snapshot.tasks[2], title: '交付路由', detail: { sliceKey:'slice', attemptMember:'member',
+        goal:'核对模型来源 <img src=x onerror="window.__xss=1">', gateQuestion:null, canPreviewReview:true, recentPosts:[], report:null } },
+      { ...snapshot.tasks[0], title: '等确认兼容范围', members:['m-ui'], state:'waiting', completedAt:null,
+        detail:{ sliceKey:'slice-a', attemptMember:'m-ui', goal:'升级回调', gateQuestion:'是否保留旧版回调字段？',
+          canPreviewReview:false, recentPosts:[], report:null } }
+    ]
+    snapshot.board = []
+    snapshot.threads = []
+    snapshot.timeline = []
+    window.routesCalls = 0
+    window.routeReplies = []
+    window.deferRoutes = false
+    window.switchTaskProject = () => {
+      snapshot.project = 'other'
+      snapshot.tasks = []
+      snapshot.members = []
+      snapshot.roster = []
+      snapshot.slices = [mainSlice]
+      snapshot.revision += 1
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
+    break
+  }
   case 'model-evidence':
     noAlert()
     snapshot.slices = [{ ...mainSlice, ...ordinary, runScope:'project' },
@@ -613,7 +646,7 @@ window.orca = { plugin: {
   async request(name, data) {
     if (name === 'swarm.get') return structuredClone(snapshot)
     if (name === 'swarm.refresh') {
-      if (scenario === 'layered') {
+      if (scenario === 'layered' || scenario === 'task-details') {
         snapshot.revision += 1
         snapshot.at = (snapshot.at ?? Date.now()) + 120_000
       }
@@ -643,6 +676,12 @@ window.orca = { plugin: {
       return window.postDetailAvailable && data.revision === snapshot.revision && data.postId === 'p-2'
         ? { available:true, body:fullPost, truncated:false }
         : { available:false, body:null, truncated:false }
+    }
+    if (name === 'swarm.routes' && scenario === 'task-details') {
+      window.routesCalls += 1
+      const result = window.routesUnavailable ? null : data.taskId ? actualRoutes : projectRoutes
+      if (window.deferRoutes) return new Promise((resolve) => window.routeReplies.push(() => resolve(result)))
+      return structuredClone(result)
     }
     if (name === 'swarm.select') {
       snapshot.pinned = data.key

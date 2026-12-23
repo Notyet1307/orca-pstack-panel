@@ -6,6 +6,7 @@ import type { BoardKindFilter, BoardMemberFilter } from './format.ts'
 import type { MembersMount } from './members.ts'
 import type { ProgressMount } from './progress.ts'
 import type { SwarmSurfaceId } from './surface.ts'
+import type { TaskSelection } from './task-detail.ts'
 
 export type DrawerFocusTarget = {
   el: HTMLElement | null
@@ -26,6 +27,7 @@ export type SwarmViewContext = {
   externalAlertsExpanded: boolean
   archivedProgressExpanded: boolean
   progressFilter: ProgressFilter
+  taskSelection: TaskSelection
   boardFiltersOpen: boolean
   boardHandoffMode: 'key' | 'all'
   boardQuery: string
@@ -58,5 +60,6 @@ export type SwarmViewContext = {
   syncSourceNotice(): void
   openCanvas(intent?: CanvasIntent): Promise<void>
   openReport(key: string): Promise<void>
+  openRoutes(taskId?: string): void
   openPostDetail(post: BoardPost): Promise<void>
 }

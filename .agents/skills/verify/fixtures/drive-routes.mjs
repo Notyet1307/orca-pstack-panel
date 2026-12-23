@@ -1,0 +1,82 @@
+const ensure = (condition, message) => { if (!condition) throw new Error(message) }
+const detail = 'section[aria-label="任务详情"]'
+const picker = detail + ' select'
+const dialog = 'dialog.routes-dialog[open]'
+const label = () => page.evaluate((selector) => document.querySelector(selector + ' option:checked')?.textContent, picker)
+const has = (selector, text) => page.waitForFunction(({ selector, text }) =>
+  document.querySelector(selector)?.textContent.includes(text), { selector, text }, { timeout: 3000 })
+
+async function viewport(width, height) {
+  const apply = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
+    width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: 1, mobile: false
+  })
+  await apply(1)
+  const scale = width / await page.evaluate(() => innerWidth)
+  if (Math.abs(scale - 1) > 0.01) await apply(scale)
+}
+
+await viewport(280, 860)
+await navigate(URL + '?scenario=task-details')
+await has(detail, '是否保留旧版回调字段？')
+ensure(await label() === '等确认兼容范围', 'open approval takes priority')
+await page.selectOption(picker, { label: '交付路由' })
+await has(detail, '核对模型来源')
+await page.click('#refresh')
+ensure(await label() === '交付路由', 'manual task survives refresh')
+await page.click('loc=role:button[name="预览预计终审"]')
+await has(dialog, 'baizhi-responses/gpt-6.3-astra')
+ensure(await page.evaluate(() => !document.querySelector('.routes-dialog select')), 'actual author comes from the chosen task')
+await page.click('loc=role:button[name="关闭"]')
+await page.click('#tab-board')
+await page.click('#routes')
+await has(dialog, 'google-ai-ultra/gemini-4-carbon')
+await page.selectOption('.routes-dialog select[aria-label="任务类型"]', { label: '混合任务' })
+await has(dialog, '建议拆分为 有状态前端 → 视觉前端')
+ensure(await page.evaluate(() => window.routesCalls === 2), 'scenario selectors do not make worker calls')
+ensure(await page.evaluate((selector) => {
+  const modal = document.querySelector(selector)
+  return modal.scrollWidth <= modal.clientWidth + 1
+}, dialog), 'route comparison fits the narrow dialog')
+await page.waitForFunction(() => getComputedStyle(document.querySelector('.routes-dialog')).opacity === '1')
+await page.screenshot({ path: OUTPUT + '/project-routes-sidebar.png' })
+await page.click('loc=role:button[name="关闭"]')
+await page.click('#tab-members')
+await page.click('#routes')
+await has(dialog, '假设恢复 Pi Gemini')
+await page.click('loc=role:button[name="关闭"]')
+await page.click('#tab-progress')
+ensure(await label() === '交付路由', 'tab and route navigation preserve manual selection')
+await page.click('loc=role:button[name="收起任务详情"]')
+await page.click('#refresh')
+ensure(await label() === '查看任务详情', 'manual close survives refresh')
+ensure(await page.evaluate(() => !window.__xss && !document.querySelector('.task-detail img')), 'task content uses text nodes')
+await page.evaluate(() => { window.deferRoutes = true })
+await page.click('#routes')
+await has(dialog, '正在读取本机路由')
+await page.evaluate(() => { window.deferRoutes = false; window.routesUnavailable = true })
+await page.click('loc=role:button[name="重新读取"]')
+await has(dialog, '项目路由暂不可用')
+await page.evaluate(() => window.routeReplies.shift()())
+ensure(await page.evaluate(() => !document.querySelector('.routes-dialog select')), 'late older result does not replace refreshed failure')
+await page.click('loc=role:button[name="关闭"]')
+await page.evaluate(() => { window.deferRoutes = true; window.routesUnavailable = false })
+await page.click('#routes')
+await has(dialog, '正在读取本机路由')
+await page.evaluate(() => {
+  window.switchTaskProject()
+  window.routeReplies.forEach((complete) => complete())
+})
+await page.waitForSelector(dialog, { state: 'hidden' })
+ensure(await page.evaluate((selector) => !document.querySelector(selector), detail), 'previous project selection and routes are cleared')
+
+await viewport(1280, 800)
+await navigate(URL + 'canvas?scenario=task-details')
+await has(detail, '是否保留旧版回调字段？')
+await page.click('[data-progress-filter="active"]')
+await has(detail, '核对模型来源')
+ensure(await label() === '交付路由', 'filter resets selection to the remaining active task')
+await page.screenshot({ path: OUTPUT + '/task-details-canvas.png' })
+await navigate(URL + '?scenario=empty')
+await page.waitForSelector('#routes', { state: 'hidden' })
+ensure(await page.evaluate(() => document.querySelector('#routes').disabled), 'empty project excludes routes from keyboard navigation')
+console.log('Task detail selection, route comparison and project switching passed')

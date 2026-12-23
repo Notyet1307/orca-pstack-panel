@@ -20,6 +20,8 @@ import {
 import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import { renderMembers } from './members.ts'
 import { buildProgressLedger, renderProgress } from './progress.ts'
+import { createRoutesDialog } from './routes.ts'
+import { resolveTaskSelection, taskOptions } from './task-detail.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
@@ -137,6 +139,21 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     getRevision: () => ctx.snapshot.revision,
     requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
   })
+  const routes = createRoutesDialog(
+    () => ctx.snapshot,
+    (revision, taskId) => orca.plugin.request('swarm.routes', taskId ? { revision, taskId } : { revision }),
+    () => request(() => orca.plugin.request('swarm.refresh'))
+  )
+  const routesBtn = element('button', '路由预览', 'toolbar-btn glass-group-item')
+  routesBtn.type = 'button'
+  routesBtn.id = 'routes'
+  routesBtn.hidden = true
+  headerActionGroupEl?.append(routesBtn)
+  const syncRoutesButton = () => {
+    routesBtn.hidden = ctx.snapshot.availability !== 'ready'
+    routesBtn.disabled = routesBtn.hidden || pending || ctx.ui.unlockDialog !== 'closed'
+  }
+  routesBtn.addEventListener('click', () => ctx.openRoutes())
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
@@ -148,6 +165,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const next = reduceUiState(ctx.ui, action)
     if (next === ctx.ui) return
     ctx.ui = next
+    syncRoutesButton()
     if (action.type === 'switchTab' && prevTab === 'progress' && next.tab !== 'progress' &&
         ctx.inspectorMode === 'default' && ctx.inspectorPinned) {
       ctx.inspectorPinned = false
@@ -368,6 +386,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
     renderRuns(runSelect, ctx.snapshot)
     runSelect.disabled = pending || !ctx.snapshot.runs.length
+    syncRoutesButton()
     if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
 
     if (projectSelect) {
@@ -445,8 +464,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.progressMount = null
     }
     ctx.snapshot = next
+    if (ctx.taskSelection.choice !== 'auto' && (ctx.ui.tab !== 'progress' || next.availability !== 'ready')) {
+      const scope = JSON.stringify([next.stream, next.project, next.selectedRun, ctx.progressFilter])
+      const options = next.availability === 'ready' ? taskOptions(next, buildProgressLedger(next), ctx.progressFilter) : []
+      ctx.taskSelection = resolveTaskSelection(ctx.taskSelection, scope, options).selection
+    }
     renderHeader()
     renderActiveTab()
+    routes.update(next)
   }
 
   function selectTab(tab: TabId) {
@@ -534,6 +559,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
     progressFilter: 'all',
+    taskSelection: { scope: '', choice: 'auto' },
     boardFiltersOpen: false,
     boardHandoffMode: 'key',
     boardQuery: '',
@@ -566,6 +592,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     syncSourceNotice,
     openCanvas,
     openReport,
+    openRoutes: (taskId) => {
+      if (!pending && ctx.ui.unlockDialog === 'closed') routes.open(taskId)
+    },
     openPostDetail: postDetail.openPostDetail
   }
 
@@ -616,6 +645,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   async function request(load: () => Promise<Snapshot>) {
     if (pending) return
     pending = true
+    syncRoutesButton()
     refreshBtn.disabled = true
     runSelect.disabled = true
     if (projectSelect) projectSelect.disabled = true
@@ -629,6 +659,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       if (projectSelect) projectSelect.value = ctx.snapshot.pinned ?? ''
     } finally {
       pending = false
+      syncRoutesButton()
       refreshBtn.disabled = false
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false

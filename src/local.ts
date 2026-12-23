@@ -9,7 +9,6 @@ const ORCA = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const MAX_FILE = 1024 * 1024
 export const HOME = homedir()
 export const CACHE = join(HOME, '.cache/orca-pstack-kit')
-export const MODELS = join(HOME, '.agents/pstack-models.md')
 export const ignoreReposPath = (home: string) => join(home, '.config/orca-pstack-kit/ignore-repos.list')
 const CONTRACT_LIMIT = 16 * 1024
 const PSTACK_CONTRACT = /orca-kit|pstack-models\.md|orca-delivery\.md|Orca\s*\+\s*pstack/i

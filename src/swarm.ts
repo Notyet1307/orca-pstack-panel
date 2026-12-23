@@ -2,13 +2,15 @@ import { basename, isAbsolute, normalize } from 'node:path'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
-import type { ReadCli } from './local.ts'
+import type { DispatchIdentity, ReadCli } from './local.ts'
 import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail, WorkerEvidence } from './orchestration.ts'
-import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
+import { asRecord, emptySwarm, recordList, sameEmbeddedModel, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, ModelEvidence, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
+import { routeAuthor } from './route-query.ts'
+import type { RouteAuthor } from './routes.ts'
 
 export type WorktreeView = {
   path: string | null
@@ -19,6 +21,7 @@ export type WorktreeView = {
   roles?: ReadonlyMap<MemberObservation, Role>
   reviewDispatches?: ReadonlyMap<string, { agent?: unknown; model?: unknown; effort?: unknown }>
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
+  delivery?: { dispatch: DispatchIdentity; slice: Slice; reviewUnstarted: boolean }
 }
 type Key = (value: string) => string
 type Post = BoardPost & { thread: string; source?: InboxPostSource }
@@ -150,6 +153,7 @@ function inboxPosts(
   const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
   const seen = new Set<number>()
   const models = new Map<MemberObservation, ModelEvidence>()
+  const reportedModels = new Map<MemberObservation, ModelEvidence>()
   const actorFor = (value: string) => actors.get(value) ?? actors.get(value.replace(/^structured:/, 'orca_session_id:'))
   const role = (value: string) => {
     const canonical = value.replace(/^structured:/, 'orca_session_id:')
@@ -200,6 +204,10 @@ function inboxPosts(
           detail?.settings.runtime?.engine ?? detail?.settings.configured?.engine ?? completed.modelEvidence.observed?.engine ?? null)
         // Rows are newest first. A later record can supersede only the sources it actually contains.
         models.set(completed, mergeModelEvidence(settings, models.get(completed) ?? {}))
+        if (!reportedModels.has(completed) && acceptedReport(run, completed, row, at, from, payload.outcome, detail)) {
+          reportedModels.set(completed, completionEvidence(payload.workerSettings,
+            detail?.settings.runtime?.engine ?? detail?.settings.configured?.engine ?? null))
+        }
       }
     }
     if (!watch && !sender && ((!recipient && !scoped) || !onRun(from, scoped))) return []
@@ -229,7 +237,7 @@ function inboxPosts(
       thread: key(`thread:${run.id}:${thread}`)
     }]
   })
-  return { posts, models }
+  return { posts, models, reportedModels }
 }
 
 function reviewPosts(
@@ -340,11 +348,20 @@ function taskResultSummary(value: unknown): string {
   return firstSentence(result.body) || firstSentence(result.subject)
 }
 
+function actualAuthor(evidence: ModelEvidence, tier: RouteAuthor['tier'], launch?: ModelEvidence): RouteAuthor | null {
+  const { runtime, configured, observed } = evidence
+  const actual = runtime ?? configured
+  if (!actual?.engine || [configured, observed, launch?.configured, launch?.runtime]
+    .some((source) => source?.engine && source.engine !== actual.engine)) return null
+  if (runtime?.model && configured?.model && runtime.model !== configured.model && !sameEmbeddedModel(runtime, configured)) return null
+  return routeAuthor(actual.engine, actual.model, tier)
+}
+
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
   inbox: Map<string, Record<string, unknown>[]>, key: Key, completeInventory: boolean,
   detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests,
-  workerEvidence?: WorkerEvidence
+  workerEvidence?: WorkerEvidence, reviewAuthors?: Map<string, RouteAuthor>
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
@@ -398,7 +415,7 @@ export function swarmView(
     }
     const allowed = new Set<string>()
     for (const task of run.tasks.slice(0, MAX_TASKS)) if (typeof task.id === 'string') allowed.add(task.id)
-    const { posts: runPosts, models } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests, workerEvidence)
+    const { posts: runPosts, models, reportedModels } = inboxPosts(run, inbox.get(run.id) ?? [], allowed, trees, key, pullRequests, workerEvidence)
     for (const [member, evidence] of models) {
       const entry = roster.get(rosterKey(key, member))
       if (entry) Object.assign(entry, memberModel(mergeModelEvidence(entry.modelEvidence ?? {}, evidence)))
@@ -426,12 +443,46 @@ export function swarmView(
         (complete ? post.type === 'worker_done' : !/^(?:dispatch|worker_start(?:ed)?|worker_done|assignment)$/i.test(post.type)))
       const summary = firstSentence(message?.body) || (complete ? taskResultSummary(task.result) : '') ||
         firstSentence(message?.subject) || action || title
+      const current = attempt ? assigned.find((member) => member.dispatch === attempt) :
+        assigned.length === 1 ? assigned[0] : undefined
+      const unambiguous = current && dispatchCounts.get(current.dispatch) === 1 &&
+        !run.foreignHandles.has(`dispatch:${current.dispatch}`)
+      const memberKey = unambiguous ? rosterKey(key, current) : null
+      const tree = unambiguous ? trees.get(current.workspace) : undefined
+      const delivery = tree?.delivery
+      const bound = delivery && current && (!selectedRun || tree?.runScope === 'current') &&
+        delivery.dispatch.run === run.id && delivery.dispatch.task === task.id &&
+        delivery.dispatch.dispatch === current.dispatch
+      const member = memberKey ? roster.get(memberKey) : undefined
+      const sameAttemptPosts = unambiguous ? runPosts.filter((post) => post.taskId === id &&
+        (post.dispatchId === key(`dispatch:${run.id}:${current.dispatch}`) ||
+          (!post.dispatchId && assigned.length === 1 && post.type !== 'worker_done'))) : []
+      const report = complete ? sameAttemptPosts.find((post) =>
+        post.type === 'worker_done' && post.member === memberKey && (post.outcome === 'succeeded' || post.outcome === 'failed')) : undefined
+      const tier = delivery?.slice.tier
+      const launch = current ? detailFor(current, workerEvidence) : undefined
+      const reported = current ? reportedModels.get(current) : undefined
+      const author = reviewAuthors && tier && bound && delivery.reviewUnstarted && current &&
+        member?.role === 'implementer' && !member.retired && !current.transferred &&
+        (!current.owner || current.owner === current.dispatch) && launch !== null && (launch || reported) &&
+        (current.endpoint || current.owner === current.dispatch || launch?.settings.runtime || reported) &&
+        taskOutcome({ state, completedAt }) !== 'failed' &&
+        !orchestration.members.some((other) => other.workspace === current.workspace && effectiveRole(other, trees) === 'reviewer')
+        ? actualAuthor({ observed: current.modelEvidence.observed, ...launch?.settings, ...reported }, tier, launch?.settings) : null
+      if (author) reviewAuthors?.set(id, author)
       tasks.push({
         id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
         members: [...assigned].sort((a, b) => Number(b.dispatch === attempt) - Number(a.dispatch === attempt))
           .slice(0, 4).map((member) => rosterKey(key, member)),
         dependsOn: deps(task.deps).filter((id) => allowed.has(id)).map((id) => taskKey(key, run.id, id)).slice(0, 6),
-        at: timestamp(task.created_at), completedAt
+        at: timestamp(task.created_at), completedAt,
+        detail: {
+          sliceKey: bound ? delivery.slice.key : null, attemptMember: memberKey,
+          goal: redact(action || title, 384, role), report: report?.body || null,
+          gateQuestion: redact(run.waitingGate1.find((gate) => gate.task === task.id)?.question, 384, role) || null,
+          canPreviewReview: Boolean(author),
+          recentPosts: sameAttemptPosts.slice(0, 3).map((post) => post.id)
+        }
       })
     }
     posts.push(...runPosts)
@@ -453,6 +504,11 @@ export function swarmView(
   const taskIds = new Set(view.tasks.map(({ id }) => id))
   for (const task of view.tasks) {
     task.members = task.members.filter((id) => memberIds.has(id))
+    if (task.detail?.attemptMember && !memberIds.has(task.detail.attemptMember)) {
+      task.detail.attemptMember = null
+      task.detail.canPreviewReview = false
+      reviewAuthors?.delete(task.id)
+    }
     task.dependsOn = task.dependsOn.filter((id) => id !== task.id && taskIds.has(id))
   }
   for (const post of view.board) {
