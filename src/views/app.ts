@@ -21,7 +21,7 @@ import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import { renderMembers } from './members.ts'
 import { buildProgressLedger, renderProgress, targetWorktree } from './progress.ts'
 import { createRoutesController } from './routes.ts'
-import { buildDeliveryEntries, progressScope, resolveDeliverySelection } from './task-detail.ts'
+import { buildDeliveryEntries, isRetiredDeliveryRun, progressScope, resolveDeliverySelection } from './task-detail.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
@@ -507,7 +507,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
-      ctx.queueCollapsed = false
+      ctx.queueCollapsed = null
       ctx.externalAlertsExpanded = false
       ctx.stageToggleOverrides.clear()
       ctx.progressFilter = 'all'
@@ -532,7 +532,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
-      ctx.queueCollapsed = false
+      ctx.queueCollapsed = null
       ctx.externalAlertsExpanded = false
       ctx.stageToggleOverrides.clear()
       ctx.progressFilter = 'all'
@@ -551,9 +551,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardMount = null
       ctx.progressMount = null
     }
+    if (isRetiredDeliveryRun(next) !== isRetiredDeliveryRun(ctx.snapshot)) ctx.progressFilter = 'all'
     ctx.snapshot = next
     if (ctx.taskSelection.choice !== 'auto' && (ctx.ui.tab !== 'progress' || next.availability !== 'ready')) {
-      const scope = progressScope(next, ctx.progressFilter)
+      const scope = progressScope(next)
       const entries = next.availability === 'ready'
         ? buildDeliveryEntries(next, buildProgressLedger(next), ctx.progressFilter).all
         : []
@@ -649,7 +650,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     retiredExpanded: false,
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
-    queueCollapsed: false,
+    queueCollapsed: null,
     progressFilter: 'all',
     taskSelection: { scope: '', choice: 'auto' },
     stageToggleOverrides: new Map<string, boolean>(),

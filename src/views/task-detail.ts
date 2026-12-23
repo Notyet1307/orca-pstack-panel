@@ -37,7 +37,7 @@ import {
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
-import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
+import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, TaskStateKind, VerificationCheckView } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 import type { ProgressItem, ProgressLedger, ProgressTier, UnmappedProgressItem } from './progress.ts'
@@ -65,6 +65,15 @@ export type TaskSelection = { scope: string; choice: 'auto'; target?: string } |
   { scope: string; choice: 'manual' | 'closed'; target: string }
 
 export type DeliveryAttention = 'human' | 'exception' | 'normal'
+type DeliveryResult = 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
+
+export const DELIVERY_RESULT_LABELS: Record<DeliveryResult, string> = {
+  reported: '已交卷',
+  verified: '验审通过',
+  merged: 'PR 已合并',
+  unfinished: '已归档·未完成',
+  unconfirmed: '无交付证据'
+}
 
 export type DeliveryEntry = {
   id: string
@@ -81,6 +90,7 @@ export type DeliveryEntry = {
   latestAt: number | null
   waitingSince: number | null
   ended: boolean
+  result: DeliveryResult | null
   priority: number
   guidance: DeliveryGuidance
   participants: ReturnType<typeof resolveParticipants>
@@ -147,8 +157,8 @@ export type DeliveryRelationships = {
   byEntryId: Map<string, DeliveryRelationTag>
 }
 
-export function progressScope(snapshot: Snapshot, filter: ProgressFilter) {
-  return JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun, filter])
+export function progressScope(snapshot: Snapshot) {
+  return JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun])
 }
 
 function lanePriority(lane: ProgressTier): number {
@@ -158,27 +168,29 @@ function lanePriority(lane: ProgressTier): number {
   return 3
 }
 
+function isArchivedTaskState(state: TaskStateKind): boolean {
+  return state === 'archived-failed' || state === 'superseded' || state === 'cancelled'
+}
+
 function bestTaskForProgressItem(
   snapshot: Snapshot,
   item: ProgressItem,
   roster: readonly RosterMember[]
 ): SwarmTask | null {
-  const bound = item.tasks.filter((task) => task.detail)
-  const candidates = bound.length ? bound : item.tasks
-  if (!candidates.length) return null
-  const rank = (task: SwarmTask) => {
-    const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
+  const tasks = item.tasks.map((task) => ({
+    task, state: resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
+  })).filter(({ state }) => item.tier === 'archived' || !isArchivedTaskState(state))
+  const rank = ({ task, state }: typeof tasks[number]) => {
     if (task.detail?.gateQuestion || state === 'blocked') return 0
     if (state === 'active' || state === 'waiting' || state === 'pending') return 1
     if (state === 'reported') return 2
     return 3
   }
-  return [...candidates].sort((a, b) =>
-    rank(a) - rank(b) ||
-    Number(Boolean(b.detail)) - Number(Boolean(a.detail)) ||
-    (b.at ?? b.completedAt ?? -1) - (a.at ?? a.completedAt ?? -1) ||
-    (b.completedAt ?? -1) - (a.completedAt ?? -1)
-  )[0] ?? null
+  return tasks.sort((a, b) =>
+    Number(Boolean(b.task.detail)) - Number(Boolean(a.task.detail)) || rank(a) - rank(b) ||
+    (b.task.at ?? b.task.completedAt ?? -1) - (a.task.at ?? a.task.completedAt ?? -1) ||
+    (b.task.completedAt ?? -1) - (a.task.completedAt ?? -1)
+  )[0]?.task ?? null
 }
 
 function taskHeading(text: string | undefined): string {
@@ -187,26 +199,52 @@ function taskHeading(text: string | undefined): string {
 }
 
 type DeliveryTarget = Omit<DeliveryEntry, 'attention' | 'guidance' | 'participants' | 'jumpMember'>
-type DeliveryEntries = { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[] }
+type DeliveryEntries = { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[]; retired: boolean }
+
+export function isRetiredDeliveryRun(snapshot: Snapshot): boolean {
+  return snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
+}
+
+export function matchesDeliveryFilter(entry: DeliveryEntry, filter: ProgressFilter, retired: boolean): boolean {
+  if (filter === 'all') return true
+  if (!retired) return entry.lane === filter
+  return entry.result === filter
+}
 
 export function filterDeliveryEntries(entries: DeliveryEntries, filter: ProgressFilter): DeliveryEntries {
   if (filter === 'all') return entries
-  const primary = entries.all.filter((entry) => entry.lane === filter)
-  return { primary, archived: [], all: primary }
+  const primary = entries.all.filter((entry) => matchesDeliveryFilter(entry, filter, entries.retired))
+  return { ...entries, primary, archived: [], all: primary }
+}
+
+function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, 'result'>): DeliveryResult | null {
+  const { slice, progress, task, ended } = entry
+  if (slice?.ci?.merged) return 'merged'
+  if (slice && isSliceVerifiedPass(slice)) return 'verified'
+  const failed = task && taskOutcome(task) === 'failed'
+  const reported = task
+    ? taskOutcome({ state: task.state, completedAt: null }) === 'passed' ||
+      (!failed && snapshot.board.some((post) => post.taskId === task.id &&
+        isSuccessfulWorkReport(post) && !postConflictsWithTaskAttempt(snapshot, post, task)))
+    : progress?.hasReportedEvidence
+  if (reported) return 'reported'
+  if (!ended) return null
+  return failed ? 'unfinished' : 'unconfirmed'
 }
 
 export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger, filter: ProgressFilter): DeliveryEntries {
   const roster = normalizedRoster(snapshot)
   const interventions = openInterventions(snapshot)
-  const isRetiredRun = snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
+  const isRetiredRun = isRetiredDeliveryRun(snapshot)
   const usedTaskIds = new Set<string>()
 
-  const makeFromProgress = (item: ProgressItem): DeliveryTarget => {
+  const makeFromProgress = (item: ProgressItem): Omit<DeliveryTarget, 'result'> => {
     const task = bestTaskForProgressItem(snapshot, item, roster)
     if (task) usedTaskIds.add(task.id)
     const intervention = item.intervention ??
       (task ? interventions.find((entry) => entry.task?.id === task.id) ?? null : null)
-    const promotedPending = Boolean(task?.detail?.gateQuestion) && !isRetiredRun && item.tier !== 'pending'
+    const promotedPending = Boolean(task?.detail?.gateQuestion) &&
+      item.tier !== 'archived' && item.tier !== 'pending' && !item.slice.ci?.merged
     const lane: ProgressTier = promotedPending ? 'pending' : item.tier
     const tone: SemanticTone = promotedPending && item.tone !== 'danger' ? 'warn' : item.tone
     const ended = isRetiredRun || lane === 'archived' || Boolean(item.slice.ci?.merged)
@@ -223,13 +261,13 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       task,
       intervention,
       latestAt: item.latestAt ?? task?.completedAt ?? task?.at ?? null,
-      waitingSince: item.waitingSince,
+      waitingSince: ended ? null : item.waitingSince,
       ended,
       priority: lanePriority(lane)
     }
   }
 
-  const makeFromUnmapped = (item: UnmappedProgressItem): DeliveryTarget => {
+  const makeFromUnmapped = (item: UnmappedProgressItem): Omit<DeliveryTarget, 'result'> => {
     if (item.task) usedTaskIds.add(item.task.id)
     return {
       id: `post:${item.post.id}`,
@@ -256,7 +294,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     }
   }
 
-  const targets: DeliveryTarget[] = []
+  const targets: Omit<DeliveryTarget, 'result'>[] = []
   for (const row of ledger.pending) {
     targets.push(row.slice ? makeFromProgress(row) : makeFromUnmapped(row))
   }
@@ -269,7 +307,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     const intervention = interventions.find((entry) => entry.task?.id === task.id) ?? null
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
     const ongoing = state === 'active' || state === 'waiting' || state === 'pending'
-    const lane: ProgressTier = isRetiredRun
+    const lane: ProgressTier = isRetiredRun || isArchivedTaskState(state)
       ? 'archived'
       : intervention || task.detail.gateQuestion || state === 'blocked'
         ? 'pending'
@@ -295,7 +333,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       task,
       intervention,
       latestAt: task.completedAt ?? task.at ?? null,
-      waitingSince: intervention?.tone === 'warn' ? intervention.post.at : null,
+      waitingSince: lane === 'pending' && intervention?.tone === 'warn' ? intervention.post.at : null,
       ended: isRetiredRun || lane === 'archived',
       priority: lanePriority(lane)
     })
@@ -303,7 +341,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
 
   const severityRank = (tone: SemanticTone) =>
     tone === 'danger' ? 0 : tone === 'warn' ? 1 : tone === 'active' ? 2 : tone === 'pass' ? 3 : 4
-  const raw = targets.map((entry): DeliveryEntry => {
+  const raw = targets.map((target): DeliveryEntry => {
+    const entry: DeliveryTarget = { ...target, result: resolveDeliveryResult(snapshot, target) }
     const participants = resolveParticipants(snapshot, entry)
     const guidance = resolveDeliveryNextStep(snapshot, entry)
     const attention: DeliveryAttention = entry.ended
@@ -320,7 +359,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     const provisional: DeliveryEntry = { ...entry, attention, participants, guidance, jumpMember }
     let tone = entry.tone
     if (entry.ended) {
-      tone = entry.slice?.ci?.merged || (entry.slice && isSliceVerifiedPass(entry.slice)) ? 'pass' : 'neutral'
+      tone = entry.result === 'merged' || entry.result === 'verified' ? 'pass' : 'neutral'
     } else if (attention === 'normal' && tone === 'warn') {
       tone = paletteToSemanticTone(deliveryStage(snapshot, provisional).palette)
     }
@@ -339,7 +378,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
   return filterDeliveryEntries({
     primary: liveEntries.length ? liveEntries : archivedEntries,
     archived: liveEntries.length ? archivedEntries : [],
-    all: raw
+    all: raw,
+    retired: isRetiredRun
   }, filter)
 }
 
@@ -634,19 +674,15 @@ export function describeMemberProvenance(member: RosterMember): ProvenanceRow[] 
 }
 
 function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
-  const { slice, progress, task, ended } = entry
+  const { slice, ended, result } = entry
   if (slice?.explore) return null
   if (!ended && entry.lane !== 'passed') return null
-  if (slice?.ci?.merged) return '已合并 · PR 已合并入目标分支'
-  if (slice && isSliceVerifiedPass(slice)) {
-    if (slice.ci?.status === 'ready') return '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'
+  if (result === 'merged') return '已合并 · PR 已合并入目标分支'
+  if (result === 'verified') {
+    if (slice?.ci?.status === 'ready') return '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'
     return '已通过 · 本地验证与跨家族终审均通过，尚无合并记录'
   }
-  const reported = task ? taskOutcome({ state: task.state, completedAt: null }) === 'passed' ||
-    (taskOutcome(task) !== 'failed' && progress?.chain.some(({ post }) => post?.taskId === task.id &&
-      isSuccessfulWorkReport(post)))
-    : progress?.hasReportedEvidence
-  if (reported) {
+  if (result === 'reported') {
     return ended
       ? '任务回报 · 执行者已交卷，运行已结束且未见合并记录'
       : '任务回报 · 执行者已交卷，尚无双验或合并记录'
@@ -1026,10 +1062,7 @@ export function buildExecutionTree(
   const review = detail.review!
   const verifiedPass = isSliceVerifiedPass(slice)
 
-  const priorHead = detail.rounds.find((r) => r.head && slice.head && r.head !== slice.head)?.head ??
-    (slice.verify === 'stale' && slice.verifyHead && slice.head && slice.verifyHead !== slice.head ? slice.verifyHead : null) ??
-    detail.verification.find((v) => v.applicability === 'previous' && v.check?.head && (!slice.head || v.check.head !== slice.head))?.check?.head ??
-    null
+  const { previousHead: priorHead, previousChecks: groupedChecks } = detail
   let hasPriorRejection = false
   if (priorHead) {
     const priorRounds = detail.rounds.filter((r) => r.head === priorHead)
@@ -1115,7 +1148,14 @@ export function buildExecutionTree(
     const twigs: ExecutionTwig[] = [
       { id: `prev-head:${priorHead}`, mark: 'past', label: priorHead, status: '历史提交', tone: 'muted' }
     ]
-    if (priorVerify) {
+    if (groupedChecks) {
+      for (const row of groupedChecks.rows) {
+        twigs.push({
+          id: `prev-check:${row.name}`, mark: 'past', label: row.name,
+          status: '当时已通过', tone: 'muted', isCheck: true
+        })
+      }
+    } else if (priorVerify) {
       twigs.push({ id: `prev-verify:${priorHead}`, mark: 'past', label: '本地验证', status: '当时已通过', tone: 'muted' })
     }
     const seenPriorRounds = new Set<string>()
@@ -1141,7 +1181,7 @@ export function buildExecutionTree(
       ? `${priorFailed.round !== null ? `R${priorFailed.round}` : '终审'} 曾退回`
       : priorPassed
         ? `${priorPassed.round !== null ? `R${priorPassed.round}` : '终审'} 曾通过`
-        : `旧提交 ${priorHead}`
+        : groupedChecks ? '检查回看' : `旧提交 ${priorHead}`
     nodes.push({
       id: stageId('history', priorHead),
       phase: 'history',
@@ -1222,15 +1262,15 @@ export function buildExecutionTree(
     slice.verify !== 'unknown' || detail.verification.length > 0 || slice.deliveryGaps.length > 0
   if (showVerify) {
     const vRows = detail.verification
-    const twigs: ExecutionTwig[] = vRows.map((row) => ({
+    const twigs: ExecutionTwig[] = groupedChecks ? [] : vRows.map((row) => ({
       id: `chk:${row.name}:${row.applicability}:${row.status ?? 'none'}`,
       mark: checkToneToMark(row.tone),
       label: row.name,
-      status: row.label,
+      status: checkTwigLabel(row),
       tone: row.tone,
       isCheck: true
     }))
-    if (!twigs.length) {
+    if (!twigs.length && !groupedChecks) {
       const fallbackTone: ExecutionTwig['tone'] = dirtyDev
         ? 'muted'
         : slice.verify === 'pass'
@@ -1329,8 +1369,8 @@ export function buildExecutionTree(
       : [
           slice.verifyReusedFrom ? `同树复用 · 来自 ${slice.verifyReusedFrom}` : null,
           slice.verify === 'pass' && slice.head && !slice.verifyReusedFrom ? `结果适用于 ${slice.head}` : null,
-          slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
-            ? `旧验单仅适用于 ${slice.verifyHead}，当前提交 ${slice.head ?? '未知'} 尚未重新验证。`
+          !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
+            ? `总验单对应 ${slice.verifyHead}，当前提交待取得适用验单。`
             : null,
           slice.baselineStatus ? baselineNotes[slice.baselineStatus] : null,
           slice.verify === 'fail' && slice.deliveryGaps.some((g) => /^(?:缺失检查|过期检查)\s*·/.test(g.trim()))
@@ -1592,16 +1632,33 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     acknowledgment: repairAcknowledgment(snapshot, entry, review),
     reason: slice.blockingFindings[0] ?? null
   } : null
+  const verification = slice ? verificationCheckViews(slice, snapshot) : []
+  const rounds = slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
+    ...item,
+    roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
+  })) : []
+  const previousHead = rounds.find((round) => round.head && slice?.head && round.head !== slice.head)?.head ??
+    (slice?.verify === 'stale' && slice.head && slice.verifyHead !== slice.head ? slice.verifyHead : null) ??
+    verification.find((row) => row.applicability === 'previous')?.check?.head ?? null
+  const previousChecks = !entry.ended && entry.attention === 'normal' &&
+    slice?.stage === 2 && slice.verify === 'stale' &&
+    slice.head && slice.verifyHead && slice.verifyHead !== slice.head &&
+    previousHead === slice.verifyHead &&
+    !slice.verifyReusedFrom && !slice.baselineStatus && !slice.deliveryGaps.length &&
+    verification.length > 1 && verification.every((row) =>
+      row.applicability === 'previous' && row.check?.head === slice.verifyHead &&
+      row.status === 'PASS' && row.check.exitCode === 0)
+    ? { head: slice.verifyHead, rows: verification }
+    : null
   return {
     attention: entry.attention,
     guidance,
-    verification: slice ? verificationCheckViews(slice, snapshot) : [],
+    verification,
+    previousHead,
+    previousChecks,
     review,
     reviewReusedFrom: review?.kind === 'pass' ? slice?.reviewReusedFrom ?? null : null,
-    rounds: slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
-      ...item,
-      roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
-    })) : [],
+    rounds,
     resolvedPriorBlocking,
     repair,
     participants: entry.participants,
@@ -1609,6 +1666,18 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     recent: buildRecentProgressEvents(snapshot, entry, heroReportPost, repair?.acknowledgment ?? null),
     conclusion: buildDeliveryConclusion(entry)
   }
+}
+
+function checkTwigLabel(row: VerificationCheckView): string {
+  if (!row.check || row.applicability === 'current' || row.applicability === 'reused' ||
+      row.applicability === 'edited' || row.applicability === 'invalid') return row.label
+  if (row.status === 'FAIL') {
+    const code = row.check?.exitCode
+    return `${row.label} · 失败${code == null ? '' : `（退出码 ${code}）`}`
+  }
+  if (row.status === 'RUNNING') return `${row.label} · 运行中`
+  if (row.status === 'PASS') return `${row.label} · 已通过`
+  return row.applicability === 'previous' ? `${row.label} · 结果未确认` : row.label
 }
 
 function renderProvenanceRows(roleLabel: string, member: RosterMember): HTMLElement {
@@ -1712,20 +1781,12 @@ export type FocusCardCallbacks = {
 }
 
 export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label: string; palette: BadgePalette } {
-  const { slice, task } = entry
+  const { slice, task, result } = entry
   if (entry.guidance.decisionKind === 'question') return { label: '待决定', palette: 'warn' }
-  if (slice?.ci?.merged) return { label: 'PR 已合并', palette: 'pass' }
-  if (entry.ended) {
-    if (slice && !isSliceCircuitOpen(slice)) {
-      if (isSliceVerifiedPass(slice)) return { label: '验审通过', palette: 'pass' }
-      if (entry.progress?.hasReportedEvidence) return { label: '已交卷', palette: 'submitted' }
-    }
-    if (task) {
-      const eff = resolveEffectiveTaskState(task, snapshot.tasks, normalizedRoster(snapshot), snapshot.slices)
-      if (eff.kind === 'archived-failed') return { label: '已归档·未完成', palette: 'neutral' }
-      if (eff.kind === 'reported') return { label: '已交卷', palette: 'submitted' }
-    }
-    return { label: '已归档', palette: 'neutral' }
+  if (entry.ended && result) {
+    const palette = result === 'merged' || result === 'verified' ? 'pass'
+      : result === 'reported' ? 'submitted' : 'neutral'
+    return { label: DELIVERY_RESULT_LABELS[result], palette }
   }
   if (slice) {
     if (isDirtyWorktreeInProgress(slice, snapshot)) {
@@ -1778,7 +1839,7 @@ function buildNormalCallout(
   const reportPost = detail.heroReportPost
 
   if (entry.ended) {
-    if (slice?.ci?.merged) {
+    if (entry.result === 'merged' && slice) {
       const pr = formatSlicePr(slice)
       return {
         tone: 'pass',
@@ -1788,10 +1849,10 @@ function buildNormalCallout(
         reportPost
       }
     }
-    if (slice && isSliceVerifiedPass(slice)) {
+    if (entry.result === 'verified') {
       return {
         tone: 'pass',
-        headline: slice.ci?.status === 'ready'
+        headline: slice?.ci?.status === 'ready'
           ? '本地验证、跨家族终审与 CI 均通过，尚无合并记录'
           : '本地验证与跨家族终审均通过，尚无合并记录',
         body: rawReport && rawReport !== entry.title ? rawReport : null,
@@ -1799,8 +1860,7 @@ function buildNormalCallout(
         reportPost
       }
     }
-    const isReported = entry.lane === 'passed' || (detail.conclusion?.startsWith('任务回报') ?? false)
-    if (isReported) {
+    if (entry.result === 'reported') {
       return {
         tone: 'neutral',
         headline: '执行者已交卷，尚无适用的验审或合并记录',
@@ -1878,11 +1938,16 @@ function buildNormalCallout(
       }
     }
     if (slice.stage === 2 && slice.verify === 'stale') {
+      const previous = detail.previousChecks
       return {
         tone: 'neutral',
-        headline: slice.head ? `已提交 ${slice.head}，等待重新验证` : '已提交新改动，等待重新验证',
-        body: guidance.action,
-        sub: slice.verifyHead && slice.verifyHead !== slice.head ? `上次验证仅适用于 ${slice.verifyHead}。` : null,
+        headline: previous
+          ? `新提交待重验，上轮 ${previous.rows.length} 项检查仅适用于 ${previous.head}`
+          : '本地验单待重验',
+        body: !previous && detail.verification.some((row) => row.check?.head === slice.head && row.status)
+          && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale'
+          ? '核对单项检查记录并更新当前提交的验单。' : guidance.action,
+        sub: null,
         reportPost: null
       }
     }
@@ -1951,7 +2016,7 @@ export function renderFocusDeliveryCard(
   const titleRow = element('div', undefined, 'progress-title-row')
   const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
   const stageTone = paletteToSemanticTone(stagePalette)
-  const glyphPalette: BadgePalette = progress?.verifiedPass && (entry.lane === 'passed' || entry.lane === 'archived')
+  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
     ? 'pass'
     : progress?.reportedOnly
       ? 'submitted'

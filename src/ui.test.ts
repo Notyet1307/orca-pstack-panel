@@ -5532,7 +5532,7 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
       ['all', '全部10', 'true'],
       ['pending', '待处理4', 'false'],
       ['active', '进行中4', 'false'],
-      ['passed', '已交卷1', 'false']
+      ['passed', '已通过 / 已交卷1', 'false']
     ]
   )
   assert.equal(nodes.some((n) => redlineHasClass(n, 'progress-tier-count')), false,
@@ -5862,7 +5862,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const emptyPassedSnap = { ...snapshot, slices: [mainSlice, pendingBlocked] }
     ctx.snapshot = emptyPassedSnap
     renderProgress(ctx)
-    assert.match(ctx.contentEl.textContent ?? '', /当前筛选下暂无已交卷项/)
+    assert.match(ctx.contentEl.textContent ?? '', /当前筛选下暂无已通过 \/ 已交卷项/)
     const resetBtn = redlineNodes(ctx.contentEl).find((n) => n.dataset.action === 'reset-progress-filter')!
     resetBtn.click()
     assert.equal(ctx.progressFilter, 'all')
@@ -6504,6 +6504,42 @@ test('Delivery verification keeps a historical pass distinct from the current pa
   ])
 })
 
+test('Only confirmed passes from one previous commit are folded into its history', () => {
+  const previous = 'abcd1234'
+  const doctor = { name: 'doctor', head: previous, status: 'PASS' as const, exitCode: 0, durationMs: 42 }
+  const drive = { ...doctor, name: 'drive' }
+  const slice = mkSlice({ head: 'dcba4321', stage: 2, verify: 'stale', verifyHead: previous, verifyChecks: [doctor, drive] })
+  const snapshot = redlineSnapshot({
+    slices: [slice], roster: [redlineMember(slice, 'worker', 'working')]
+  })
+  const grouped = renderDeliveryEvidence(snapshot)
+  assert.match(grouped.hero, /上轮 2 项检查仅适用于 abcd1234/)
+  assert.match(grouped.tree, /doctor 当时已通过.*drive 当时已通过/)
+  assert.match(grouped.inspector, /drive.*PASS.*旧 HEAD abcd1234/)
+
+  for (const [check, label] of [
+    [{ ...drive, status: 'FAIL', exitCode: 2 }, /drive 旧 HEAD abcd1234 · 失败（退出码 2）/],
+    [{ ...drive, status: 'RUNNING', exitCode: null, durationMs: null }, /drive 旧 HEAD abcd1234 · 运行中/],
+    [{ ...drive, head: slice.head, status: 'FAIL', exitCode: 7 }, /drive 已过期 · 失败（退出码 7）/],
+    [{ ...drive, head: slice.head, status: 'RUNNING', exitCode: null, durationMs: null }, /drive 已过期 · 运行中/],
+    [{ ...drive, head: '4567abcd' }, /drive 旧 HEAD 4567abcd/],
+    [{ ...drive, head: null }, /drive HEAD 未确认/]
+  ] satisfies [Slice['verifyChecks'][number], RegExp][]) {
+    const mixed = renderDeliveryEvidence({ ...snapshot, slices: [{ ...snapshot.slices[0]!, verifyChecks: [doctor, check] }] })
+    assert.doesNotMatch(mixed.hero, /上轮 2 项检查/)
+    assert.match(mixed.hero, /本地验单待重验/)
+    assert.match(mixed.tree, /总验单对应 abcd1234，当前提交待取得适用验单/)
+    assert.doesNotMatch(mixed.hero + mixed.tree, /尚未重新验证|上次验证仅适用于/)
+    assert.match(mixed.tree, /doctor 旧 HEAD abcd1234/)
+    assert.match(mixed.tree, label)
+  }
+  const incomplete = renderDeliveryEvidence({
+    ...snapshot, slices: [{ ...snapshot.slices[0]!, deliveryGaps: ['缺失检查 · lint'] }]
+  })
+  assert.doesNotMatch(incomplete.hero, /上轮 2 项检查/)
+  assert.match(incomplete.tree, /lint 缺结果/)
+})
+
 test('Review summary explains the next action once; recent progress dates the launch', () => {
   const at = redlineTime + 12_000
   const head = 'bbbbbbbb'
@@ -6590,7 +6626,7 @@ test('A refreshed automatically selected entry stays selected when another task 
     recentPosts: [], canPreviewReview: false
   } })
   const snapshot = redlineSnapshot({ slices: [], tasks: [task('first', null)] })
-  const scope = progressScope(snapshot, 'all')
+  const scope = progressScope(snapshot)
   const entries = (snap: Snapshot) => buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all
   const original = resolveDeliverySelection({ scope, choice: 'auto' }, scope, entries(snapshot))
   const refreshed = entries({ ...snapshot, tasks: [...snapshot.tasks, task('urgent', '是否继续？')] })
@@ -6678,6 +6714,28 @@ test('A failed worker report keeps its original record and the archive stays inc
   }
 })
 
+test('A retired attempt’s unanswered question does not promote the active task on the same worktree', () => {
+  const slice = mkSlice({ stage: 1 })
+  const detail = { sliceKey: slice.key, goal: '', report: null, canPreviewReview: false, recentPosts: [] }
+  const archived = redlineTask('old', 'failed', { members: ['old-worker'], detail: {
+    ...detail, attemptMember: 'old-worker', gateQuestion: '旧问题'
+  } })
+  const active = redlineTask('current', 'running', { members: ['worker'], detail: {
+    ...detail, attemptMember: 'worker', gateQuestion: null
+  } })
+  const snapshot = redlineSnapshot({ slices: [slice], tasks: [archived, active], roster: [
+    { ...redlineMember(slice, 'old-worker', 'done'), retired: true }, redlineMember(slice, 'worker', 'working')
+  ] })
+  const ledger = buildProgressLedger(snapshot)
+  assert.deepEqual(buildDeliveryEntries(snapshot, ledger, 'pending').all, [])
+  const { primary, archived: history } = buildDeliveryEntries(snapshot, ledger, 'all')
+  assert.equal(primary[0]?.task?.id, active.id)
+  assert.equal(primary[0]?.lane, 'active')
+  assert.equal(history[0]?.task?.id, archived.id)
+  assert.equal(history[0]?.result, 'unfinished')
+  assert.equal(history[0]?.guidance.isWaitingOnHuman, false)
+})
+
 test('Delivery attention agrees across the summary, queue, selected detail and view data', () => withStubDocument(() => {
   const slices = [
     mkSlice({ key: 'verify-fail', verify: 'fail' }),
@@ -6716,7 +6774,8 @@ test('Delivery attention agrees across the summary, queue, selected detail and v
     const single = makeStubCtx({ ...snapshot, slices: [slice], tasks: slice.key === 'task-blocked' ? [blocked] : [] })
     renderProgress(single)
     const summary = redlineNodes(single.contentEl).find((node) => redlineHasClass(node, 'progress-summary-bar'))
-    const label = attention === 'exception' ? /有异常/ : attention === 'human' ? /等你决定/ : /进行中|已结束/
+    const label = attention === 'exception' ? /有异常/ : attention === 'human' ? /等你决定/
+      : slice.key === 'merged' ? /本次运行 · PR 已合并/ : /进行中/
     assert.equal(summary?.dataset.attention, attention, slice.key)
     assert.match(summary?.textContent ?? '', label, slice.key)
   }

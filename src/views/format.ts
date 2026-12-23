@@ -198,11 +198,11 @@ export function verificationCheckViews(slice: Slice, snapshot: Snapshot): Verifi
     if (slice.head && head && head !== slice.head && !reused) {
       return { ...row, applicability: 'previous', label: `旧 HEAD ${head}`, tone: 'warn' }
     }
+    if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
+      label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
     if (slice.verify === 'stale' || gaps.some((gap) => gap.stale && gap.name.toLowerCase() === name.toLowerCase())) {
       return { ...row, applicability: 'stale', label: '已过期', tone: 'warn' }
     }
-    if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
-      label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
     if (editing) {
       const label = status === 'RUNNING' ? '原提交运行中'
         : status === 'PASS' && 'status' in check ? '原提交已通过' : '结果未确认'
