@@ -43,7 +43,7 @@ import type { DispatchGroup, StatusBadgeOptions } from './format.ts'
 import { buildProgressLedger, targetWorktree } from './progress.ts'
 import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
-import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE, resolveDeliveryNextStep } from './task-detail.ts'
+import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -147,7 +147,7 @@ function inspectorFocus(ctx: SwarmViewContext) {
     empty: null,
     stagePalette: stage?.palette ?? resolveSliceStagePalette(slice, ctx.snapshot),
     stageSummary: stage?.label ?? formatSliceStageSummary(slice, ctx.snapshot),
-    nextStep: entry ? resolveDeliveryNextStep(ctx.snapshot, entry).action : nextStepSuggestion(slice, ctx.snapshot)
+    nextStep: entry?.guidance.action ?? nextStepSuggestion(slice, ctx.snapshot)
   }
 }
 

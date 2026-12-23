@@ -160,18 +160,73 @@ export function formatDecision(row: Decision): string {
     .filter(Boolean).join(' · ')
 }
 
+export type VerificationCheckView = {
+  name: string
+  check: Slice['verifyChecks'][number] | NonNullable<Slice['verifySummary']> | null
+  status: 'PASS' | 'FAIL' | 'RUNNING' | null
+  applicability: 'current' | 'reused' | 'previous' | 'unconfirmed' | 'pending' | 'invalid' | 'base-behind' | 'baseline-stale' | 'stale' | 'missing'
+  label: string
+  tone: 'pass' | 'fail' | 'running' | 'warn' | 'muted'
+}
+
+export function verificationCheckViews(slice: Slice): VerificationCheckView[] {
+  const gaps = slice.deliveryGaps.flatMap((gap) => {
+    const match = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
+    return match ? [{ name: match[2].trim(), stale: match[1] === '过期检查' }] : []
+  })
+  const checks: NonNullable<VerificationCheckView['check']>[] = slice.verifyChecks.length
+    ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
+  const rows = checks.map((check): VerificationCheckView => {
+    const name = check.name?.trim() || '本地验证'
+    const status = 'status' in check ? check.status
+      : check.exitCode === null ? null : check.exitCode === 0 ? 'PASS' : 'FAIL'
+    const head = check.head
+    const reused = status === 'PASS' && slice.verify === 'pass' && head !== slice.head &&
+      head !== null && head === slice.verifyReusedFrom
+    const row = { name, check, status }
+    if (slice.verify === 'invalid') return { ...row, applicability: 'invalid', label: '回执无效', tone: 'warn' }
+    if (slice.baselineStatus === 'base_behind') return { ...row, applicability: 'base-behind', label: '落后于目标基线', tone: 'warn' }
+    if (slice.baselineStatus === 'baseline_stale') return { ...row, applicability: 'baseline-stale', label: '已过期（回执基线已变化）', tone: 'warn' }
+    if (slice.head && head && head !== slice.head && !reused) {
+      return { ...row, applicability: 'previous', label: `旧 HEAD ${head}`, tone: 'warn' }
+    }
+    if (slice.verify === 'stale' || gaps.some((gap) => gap.stale && gap.name.toLowerCase() === name.toLowerCase())) {
+      return { ...row, applicability: 'stale', label: '已过期', tone: 'warn' }
+    }
+    if (!slice.head || !head || !status) return { ...row, applicability: 'unconfirmed',
+      label: !slice.head || !head ? 'HEAD 未确认' : '结果未确认', tone: 'warn' }
+    if (slice.verify === 'pending' && slice.verifyHead && status !== 'RUNNING') {
+      return { ...row, applicability: 'pending', label: '回执适用性待核验', tone: 'warn' }
+    }
+    if (reused) return { ...row, applicability: 'reused', label: `已通过（复用 ${head}）`, tone: 'pass' }
+    if (status === 'RUNNING') return { ...row, applicability: 'current', label: '运行中', tone: 'running' }
+    if (status === 'FAIL') {
+      const code = check.exitCode === null ? '' : `（退出码 ${check.exitCode}）`
+      return { ...row, applicability: 'current', label: `失败${code}`, tone: 'fail' }
+    }
+    return { ...row, applicability: 'current', label: '已通过', tone: 'pass' }
+  })
+  for (const { name, stale } of gaps) {
+    if (rows.some((row) => row.name.toLowerCase() === name.toLowerCase() &&
+      (stale || row.applicability === 'current' || row.applicability === 'reused' || !row.check))) continue
+    rows.push({ name, check: null, status: null, applicability: stale ? 'stale' : 'missing',
+      label: stale ? '已过期' : '缺结果', tone: 'warn' })
+  }
+  return rows
+}
+
 export function renderVerifySummary(container: HTMLElement, slice: Slice) {
-  const checks = slice.verifyChecks.length ? slice.verifyChecks : slice.verifySummary ? [slice.verifySummary] : []
-  for (const check of checks) {
+  const rows = verificationCheckViews(slice)
+  for (const { check, applicability, label } of rows) {
+    if (!check) continue // Delivery gaps have their own evidence section.
     const { name, exitCode, durationMs, head } = check
-    const match = !head || !slice.head || head === slice.verifyReusedFrom ? null
-      : head === slice.head ? `匹配 HEAD ${head}` : `旧 HEAD ${head}`
+    const match = applicability === 'current' ? `匹配 HEAD ${head}` : applicability === 'reused' ? null : label
     const line = [name, 'status' in check ? check.status : null, exitCode === null ? null : `退出码 ${exitCode}`,
       durationMs === null ? null : `耗时 ${durationMs} ms`, match].filter(Boolean).join(' · ')
     if (line) container.append(element('p', line, 'evidence-note'))
   }
   if (slice.verifyReusedFrom) container.append(element('p', `同树复用验证 · ${slice.verifyReusedFrom}`, 'evidence-note'))
-  if (!checks.length && slice.verify === 'stale' && slice.verifyHead) {
+  if (!rows.some((row) => row.check) && slice.verify === 'stale' && slice.verifyHead) {
     container.append(element('p', `旧 HEAD ${slice.verifyHead}`, 'evidence-note'))
   }
   const baseline = {
@@ -390,6 +445,26 @@ export function currentTaskMemberKeys(task: SwarmTask): readonly string[] {
   const key = task.detail?.attemptMember
   // Only legacy snapshots lack this field. Null explicitly rules out every historical attempt.
   return key === undefined ? task.members : key === null ? [] : [key]
+}
+
+export function currentTaskDispatch(snapshot: Snapshot, task: SwarmTask): string | null {
+  const recent = task.detail?.recentPosts
+  if (!recent?.length) return null
+  const known = new Set(snapshot.board.flatMap((row) =>
+    row.taskId === task.id && recent.includes(row.id) && row.dispatchId ? [row.dispatchId] : []))
+  return known.size === 1 ? known.values().next().value ?? null : null
+}
+
+export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost, task: SwarmTask): boolean {
+  const detail = task.detail
+  if (!detail) return false
+  if (post.sliceKey !== null && post.sliceKey !== detail.sliceKey) return true
+  if (task.at !== null && post.at < task.at) return true
+  const oldMembers = task.members.filter((member) => member !== detail.attemptMember)
+  if (oldMembers.some((member) => member === post.member || member === post.recipient)) return true
+  if (!post.dispatchId) return false
+  const currentDispatch = currentTaskDispatch(snapshot, task)
+  return Boolean(currentDispatch && post.dispatchId !== currentDispatch)
 }
 
 function resolveTaskChildSliceKey(
@@ -2516,20 +2591,23 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   const members = new Map(roster.map((member) => [member.key, member]))
   const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
+  const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
   const interventions = buildBoardThreads(snapshot, snapshot.board, roster).flatMap((thread) => {
-    if (thread.sliceKey && !thread.slice && snapshot.slices.some((slice) => slice.key === thread.sliceKey)) return []
     return thread.openQuestionIds.flatMap((id) => {
       const post = posts.get(id)!
       const task = post.taskId ? tasks.get(post.taskId) ?? null : null
-      if (task && (priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
+      const sliceKey = task?.detail ? task.detail.sliceKey : thread.sliceKey
+      const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
+      if (sliceKey && !slice && snapshot.slices.some((other) => other.key === sliceKey)) return []
+      if (task && (postConflictsWithTaskAttempt(snapshot, post, task) || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
           ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired) return []
       const ciBlocked = ciBlockedPost(post)
-      if (ciBlocked && thread.slice?.ci?.status === 'ready') return []
+      if (ciBlocked && slice?.ci?.status === 'ready') return []
       const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
       const blocked = ciBlocked || /^escalation$/i.test(post.type) || blockedTask !== null
-      return [{ post, task, slice: thread.slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
+      return [{ post, task, slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
         detail: blockedTask && /^(question|ask)$/i.test(post.type) ? `派工受阻：${blockedTask.title}` : post.body || post.subject,
         tone: blocked ? 'danger' as const : 'warn' as const }]
     })

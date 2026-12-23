@@ -20,6 +20,12 @@ The task detail and routing journey (`drive-routes.mjs`) exercises the `340 × 1
 
 Check `routes-and-progress-qa.json` for `retry-without-owner` (no previous model or check), `evidence-targets` (unbound task, explicit worktree selection, archive collapse, refresh, filters and tab/route return), `guidance` (merged and awaiting a decision), and `drawer-focus` (both Tab directions, live refresh, background focus refusal and wide/narrow transitions). The unlock journey checks that the native confirmation gets the first Escape.
 
+### Delivery state fixture
+
+The isolated fixture server serves `/?scenario=single-lifecycle&theme=light` and the equivalent `/canvas` route. The page starts with Doctor passed, Drive running, and Lint missing. Use `window.advanceDelivery(scene)` in order with `review-1`, `returned`, `rework`, `submitted`, `reverify`, `review-2`, `ci`, `gate`, and `merged`. Each call delivers a new snapshot through the regular UI entry point and keeps the task and worktree IDs. The fixtures and Drive runner use a fresh loopback server and nonce. Use `window.showEndedOutcome('incomplete-report')` in the `single-ended` scenario for an archived task with a template goal, repeated report, and no bound worktree.
+
+`buildDeliveryDetail(snapshot, entry)` supplies stage identities, initial expansion, check applicability, review judgment and history, assigned roles, and up to three recent events. Consume entries from `buildDeliveryEntries` to keep task and evidence selection aligned. Stage identities include the stream, run, task, phase, and the commit and round where relevant. Nullable round, attribution, and timestamps represent the limits of the snapshot. Repair acknowledgment requires an explicit message linked to the current attempt through its recent posts or their dispatch after a settled rejection. The history still depends on available records, and the fixture makes no claim about stage durations or unrecorded repair work. Show parallel branches only when the underlying task relationships and timing support them.
+
 ## Gotchas
 
 The pointer requires an ignored `.orca/pstack-swarm.json` path in the chosen checkout. A conflicting local object is refused. The project-wide board reads inboxes for the four newest visible Runs; selecting a Run reads that Run's inbox. Live `main` coordinator sessions from `agents.list` remain visible across selected runs without leaking `main` alerts, timeline, or decisions across runs.

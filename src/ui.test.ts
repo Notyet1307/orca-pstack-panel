@@ -85,7 +85,7 @@ import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handof
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { renderProgress } from './views/progress.ts'
 import { createRoutesController } from './views/routes.ts'
-import { buildDeliveryEntries } from './views/task-detail.ts'
+import { buildDeliveryDetail, buildDeliveryEntries, deliveryStage, progressScope, resolveDeliverySelection } from './views/task-detail.ts'
 import { routeResponse } from './fixtures/routes.ts'
 import { parseRoutes } from './route-query.ts'
 import { gotoFixture } from '../.agents/skills/verify/fixtures/fixture-page.mjs'
@@ -6337,3 +6337,116 @@ test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=
   assert.match(inspHost.textContent, /待决定/)
   assert.match(inspHost.textContent, /原会话/)
 }))
+
+test('Delivery verification keeps a historical pass distinct from the current partial verification', () => {
+  const head = '1234abcd'
+  const at = redlineTime + 8_000
+  const slice = mkSlice({
+    head, stage: 2, verify: 'pending', verifyHead: null,
+    deliveryGaps: ['缺失检查 · lint'],
+    verifyChecks: [
+      { name: 'Doctor', head, status: 'PASS', exitCode: 0, durationMs: 42 },
+      { name: 'Drive', head, status: 'RUNNING', exitCode: null, durationMs: null, startedAt: at }
+    ]
+  })
+  const timeline: Snapshot['timeline'] = [{ slice: slice.key, at: at - 1_000, head, kind: 'verify-pass', round: null }]
+  const snapshot = redlineSnapshot({ slices: [slice], timeline })
+  const entry = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all[0]!
+  const detail = buildDeliveryDetail(snapshot, entry)
+  assert.equal(entry.waitingSince, at)
+  assert.equal(entry.guidance.isWaitingOnHuman, false)
+  assert.equal(detail.stages?.find((step) => step.phase === 'verification')?.state, 'current')
+  assert.deepEqual(detail.verification.map(({ name, tone, applicability }) => [name, tone, applicability]), [
+    ['Doctor', 'pass', 'current'], ['Drive', 'running', 'current'], ['lint', 'warn', 'missing']
+  ])
+  assert.equal(detail.recent.items[0]?.label, '历史验证记录')
+  assert.equal(detail.recent.items[0]?.detail, head)
+  assert.equal(detail.review?.kind, 'not-started')
+
+  const pendingReceipt = redlineSnapshot({ slices: [{ ...slice, verifyHead: head }] })
+  const pending = buildDeliveryEntries(pendingReceipt, buildProgressLedger(pendingReceipt), 'all').all[0]!
+  assert.equal(buildDeliveryDetail(pendingReceipt, pending).verification[0]?.applicability, 'pending')
+
+  const behindSnapshot = redlineSnapshot({ slices: [{ ...slice, baselineStatus: 'base_behind', verify: 'stale' }] })
+  const behind = buildDeliveryEntries(behindSnapshot, buildProgressLedger(behindSnapshot), 'all').all[0]!
+  assert.equal(buildDeliveryDetail(behindSnapshot, behind).verification[0]?.applicability, 'base-behind')
+})
+
+test('Delivery repair requires an acknowledgment from the bound attempt after the rejected round', () => {
+  const slice = mkSlice({
+    stage: 3, verify: 'pass', crossReview: 'fail', blockingFindings: ['边界校验失败'],
+    lastRound: { round: 1, head: 'abcdef01', status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: redlineTime + 4_000 }
+  })
+  const task = redlineTask('task', 'running', { members: ['old', 'worker'], detail: {
+    sliceKey: slice.key, attemptMember: 'worker', goal: '修复边界', report: null, gateQuestion: null,
+    recentPosts: ['dispatch'], canPreviewReview: false
+  } })
+  const old = redlinePost('old-repair', 'message', '已接手本轮返工。', 6, { member: 'old', sliceKey: slice.key })
+  const other = redlinePost('other-repair', 'message', '已接手本轮返工。', 7, { taskId: 'other', sliceKey: slice.key })
+  const retired = redlinePost('old-decision', 'question', '是否放弃并归档？', 8, { dispatchId: 'old', member: 'old', sliceKey: slice.key })
+  const before = redlinePost('before-reject', 'message', '已接手本轮返工。', 3, { sliceKey: slice.key })
+  const current = redlinePost('current-repair', 'message', '已接手本轮返工。', 9, { sliceKey: slice.key })
+  const board = [redlineDispatch, old, other, retired, before]
+  const snapshot = redlineSnapshot({ slices: [slice], tasks: [{ ...task, detail: { ...task.detail!, recentPosts: ['dispatch', before.id] } }], board })
+  const onlyEntry = (snap: Snapshot) => buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all[0]!
+  const returned = onlyEntry(snapshot)
+  assert.equal(returned.guidance.isWaitingOnHuman, false)
+  assert.match(returned.guidance.action, /接手未确认/)
+  assert.equal(deliveryStage(snapshot, returned).label, 'R1 退回')
+  assert.equal(buildDeliveryDetail(snapshot, returned).repair?.acknowledgment, null)
+  assert.equal(returned.progress?.chain.some(({ post }) => post?.id === old.id || post?.id === retired.id), false)
+
+  const ackSnapshot = {
+    ...snapshot, board: [...board, current], tasks: [{ ...task, detail: { ...task.detail!, recentPosts: [current.id, 'dispatch'] } }]
+  }
+  const acknowledged = onlyEntry(ackSnapshot)
+  assert.equal(deliveryStage(ackSnapshot, acknowledged).label, '返工中')
+  assert.equal(buildDeliveryDetail(ackSnapshot, acknowledged).repair?.acknowledgment?.id, current.id)
+
+  const nextHead = '2345abcd'
+  const nextSlice: Slice = { ...slice, stage: 2, head: nextHead, verify: 'stale', crossReview: 'stale',
+    blockingFindings: [], lastRound: slice.lastRound }
+  const next = { ...ackSnapshot, slices: [nextSlice] }
+  const nextEntry = onlyEntry(next)
+  const newDetail = buildDeliveryDetail(next, nextEntry)
+  assert.equal(nextEntry.id, acknowledged.id)
+  assert.equal(newDetail.repair, null)
+  assert.equal(newDetail.resolvedPriorBlocking, null)
+  assert.notEqual(newDetail.stages?.find((step) => step.phase === 'verification')?.id,
+    buildDeliveryDetail(ackSnapshot, acknowledged).stages?.find((step) => step.phase === 'verification')?.id)
+  assert.equal(newDetail.rounds[0]?.head, slice.head)
+})
+
+test('A refreshed automatically selected entry stays selected when another task becomes urgent', () => {
+  const task = (id: string, gateQuestion: string | null) => redlineTask(id, 'running', { members: [], detail: {
+    sliceKey: null, attemptMember: null, goal: '核对', report: null, gateQuestion,
+    recentPosts: [], canPreviewReview: false
+  } })
+  const snapshot = redlineSnapshot({ slices: [], tasks: [task('first', null)] })
+  const scope = progressScope(snapshot, 'all')
+  const entries = (snap: Snapshot) => buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all
+  const original = resolveDeliverySelection({ scope, choice: 'auto' }, scope, entries(snapshot))
+  const refreshed = entries({ ...snapshot, tasks: [...snapshot.tasks, task('urgent', '是否继续？')] })
+  assert.equal(refreshed[0]?.task?.id, 'urgent')
+  assert.equal(refreshed[0]?.guidance.isWaitingOnHuman, true)
+  assert.equal(resolveDeliverySelection(original.selection, scope, refreshed).selected?.task?.id, 'first')
+})
+
+test('An open question on an unbound attempt does not acquire the sender’s former worktree', () => {
+  const task = redlineTask('task', 'waiting', { detail: {
+    sliceKey: null, attemptMember: 'worker', goal: '核对', report: null, gateQuestion: null,
+    recentPosts: ['question'], canPreviewReview: false
+  } })
+  const question = redlinePost('question', 'question', '是否继续核对？', 4)
+  const snapshot = redlineSnapshot({
+    tasks: [task], board: [question], roster: [redlineMember(redlineSlice, 'worker', 'waiting')]
+  })
+  const ledger = buildProgressLedger(snapshot)
+  const entries = buildDeliveryEntries(snapshot, ledger, 'all').all
+  const waiting = entries.find((entry) => entry.task?.id === 'task')
+  assert.ok(waiting)
+  assert.equal(waiting.slice, null)
+  assert.equal(waiting.guidance.isWaitingOnHuman, true)
+  assert.equal(buildDeliveryDetail(snapshot, waiting).verification.length, 0)
+  assert.ok(entries.some((entry) => entry.slice?.key === redlineSlice.key && entry.lane !== 'pending'))
+})

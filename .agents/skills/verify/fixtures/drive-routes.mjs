@@ -62,6 +62,8 @@ for (const theme of ['light', 'dark']) {
       noSelect: !document.querySelector('#content select'),
       hasStageRail: Boolean(document.querySelector('.stage-rail')),
       hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 缺结果'),
+      noAggregatePass: !card?.querySelector('.focus-events')?.textContent.includes('验证通过') &&
+        !card?.querySelector('.stage-step[data-stage-id*=verification]')?.classList.contains('is-ok'),
       hasProvenance: text.includes('运行回报') && text.includes('启动配置有差异'),
       hasPreviewBtn: Boolean(document.querySelector('[data-action="focus-preview-review"]')),
       hasRoutesText: document.querySelector('#routes')?.textContent?.includes('模型路由') ?? false,
@@ -71,7 +73,7 @@ for (const theme of ['light', 'dark']) {
   })
   ensure(
     verifyCheck.noQueue && verifyCheck.noSelect && verifyCheck.hasStageRail &&
-      verifyCheck.hasChecks && verifyCheck.hasProvenance && verifyCheck.hasPreviewBtn &&
+      verifyCheck.hasChecks && verifyCheck.noAggregatePass && verifyCheck.hasProvenance && verifyCheck.hasPreviewBtn &&
       verifyCheck.hasRoutesText && verifyCheck.noPercent && verifyCheck.height > 420,
     `340x1380 single verifying check failed (${theme}): ${JSON.stringify(verifyCheck)}`
   )
@@ -79,20 +81,46 @@ for (const theme of ['light', 'dark']) {
   await capture(`after-single-verify-340x1380-${theme}`, 340, 1380, s340)
 
   // Transition live from verifying -> review R1
+  await page.focus('[data-action="focus-open-routes"]')
   await page.evaluate(() => window.advanceToReview())
   await has(focusCard, '终审中')
   const reviewCheck = await page.evaluate(() => {
     const text = document.querySelector('.focus-task-card')?.textContent ?? ''
     return {
+      focusPreserved: document.activeElement?.dataset.action === 'focus-open-routes',
       bothChecksPass: text.includes('doctor 已通过') && text.includes('drive 已通过'),
       hasReviewerConfigured: text.includes('antigravity') && text.includes('已配置') && text.includes('gemini-4-neon') && text.includes('xhigh'),
       hasAuthorActual: text.includes('codex') && text.includes('运行回报')
     }
   })
-  ensure(reviewCheck.bothChecksPass && reviewCheck.hasReviewerConfigured && reviewCheck.hasAuthorActual,
+  ensure(reviewCheck.focusPreserved && reviewCheck.bothChecksPass && reviewCheck.hasReviewerConfigured && reviewCheck.hasAuthorActual,
     `340x1380 verifying->review transition failed (${theme}): ${JSON.stringify(reviewCheck)}`)
   await assertNoOverflow(`single-review-340x1380-${theme}`)
   await capture(`after-single-review-340x1380-${theme}`, 340, 1380, s340)
+  if (theme === 'light') {
+    const transitions = [
+      ['returned', 'R1 退回', 'exception', ['接手未确认', '快速切换批次'], ['返工中']],
+      ['rework', '返工中', 'exception', ['已接手返工'], ['接手未确认']],
+      ['submitted', 'ca46e219', 'normal', ['doctor 旧 HEAD 612da303', '旧 HEAD'], ['doctor 已通过', '已接手返工，提交后']],
+      ['reverify', 'drive 运行中', 'normal', ['doctor 已通过', 'lint 缺结果'], ['同树复用']],
+      ['review-2', '终审 R2 终审中', 'normal', ['doctor 已通过', '终审中'], ['已验审:']],
+      ['ci', '等待 CI', 'normal', ['PR #74', '已验审:ca46e219'], ['待确认事项']],
+      ['gate', '是否放行并合并 PR #74？', 'human', ['主要取舍', '未查证', '原会话'], ['PR 已合并']],
+      ['merged', 'PR 已合并', 'normal', ['当时分工'], ['待确认事项']]
+    ]
+    for (const [scene, visible, attention, includes, excludes] of transitions) {
+      await page.evaluate((next) => window.advanceDelivery(next), scene)
+      await has(focusCard, visible)
+      const state = await page.evaluate(() => {
+        const card = document.querySelector('.focus-task-card')
+        return { taskId: card?.dataset.taskId, attention: card?.dataset.attention, text: card?.textContent ?? '' }
+      })
+      ensure(state.taskId === 't-lc' && state.attention === attention &&
+        includes.every((text) => state.text.includes(text)) && excludes.every((text) => !state.text.includes(text)),
+        `continuous delivery ${scene}: ${JSON.stringify(state)}`)
+      log.journeys.push({ name: `delivery-${scene}`, ...state })
+    }
+  }
   log.journeys.push({ name: `single-lifecycle-${theme}`, verifyCheck, reviewCheck })
 }
 
@@ -123,7 +151,7 @@ for (const [mode, expected] of [
   ['merged', '已合并 · PR 已合并入目标分支'],
   ['passed', '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'],
   ['reported', '任务回报 · 执行者已交卷'],
-  ['archived', '已结束 · 工作树已回收']
+  ['archived', '已结束 · 已归档，未见交付完成记录']
 ]) {
   await page.evaluate((m) => window.showEndedOutcome(m), mode)
   await has(focusCard, expected)
@@ -140,6 +168,19 @@ for (const [mode, expected] of [
   endedOutcomes.push(check)
   if (mode === 'merged') await capture('after-single-ended-340x1380-light', 340, 1380, sEnded)
 }
+await page.evaluate(() => window.showEndedOutcome('incomplete-report'))
+await has(focusCard, '工作区归属不符')
+const incomplete = await page.evaluate(() => {
+  const card = document.querySelector('.focus-task-card')
+  return {
+    text: card?.textContent ?? '',
+    original: Boolean(card?.querySelector('.focus-events [data-action="focus-event-open"]')),
+    time: card?.querySelector('.focus-event-time')?.textContent
+  }
+})
+ensure(incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '--:--' &&
+  !incomplete.text.includes('Kickoff Bar') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
+log.journeys.push({ name: 'incomplete-history', ...incomplete })
 log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
 
 // Idle & Partial degraded feedback
