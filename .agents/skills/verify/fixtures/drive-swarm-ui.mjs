@@ -1995,10 +1995,20 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   assert(live.includes('运行记录 · codex / gpt-6.2-sol · ultra') &&
     live.includes('启动配置有差异 · codex / gpt-6.2-sol · high') &&
     live.includes('未确认 · antigravity') &&
-    live.includes('已配置 · antigravity / gemini-4-neon · xhigh') && !live.includes('仅请求'),
+    live.includes('已配置 · antigravity / gemini-4-neon · xhigh') && !live.includes('gemini-4-neon-xhigh'),
   `${surface}: model sources or normalized Antigravity settings missing`)
   await assertCleanLayout(`${surface}-model-evidence-live`)
   await capture(`${surface}-model-evidence-live`, width, 850, scale)
+  const rerouted = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.member-row')].find((item) =>
+      item.textContent.includes('运行回报 · antigravity / gemini-4-neon · xhigh'))
+    row?.scrollIntoView({ block: 'center', inline: 'nearest' })
+    return [...row?.querySelectorAll('.member-model-setting') ?? []].map((line) => line.textContent)
+  })
+  await capture(`${surface}-request-cli`, width, 850, scale)
+  assert(rerouted[0]?.startsWith('运行回报 · antigravity / gemini-4-neon · xhigh') &&
+    rerouted[1]?.startsWith('仅请求 · codex / gpt-6.2-sol · ultra'),
+  `${surface}: request and runtime CLI attribution: ${JSON.stringify(rerouted)}`)
 
   await page.selectOption('#run', { label: '历史模型分工 · 已结束' })
   await page.click('[data-action="toggle-retired"]', { label: 'expand retired model records' })

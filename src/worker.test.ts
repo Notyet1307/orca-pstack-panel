@@ -1592,7 +1592,8 @@ test('completed dispatch members retain context and reported settings through wo
   f.state.completionSettings.set(archived.row.dispatchId, {
     requested: { model: 'requested-model' }, configured: { model: 'configured-model' }, runtime: { model: 'runtime-model' }
   })
-  await f.writeDispatch({ run_id: f.runId, tier: 'L2', dispatch_id: current.row.dispatchId, task_id: current.task.id, agent: 'codex',
+  await f.writeDispatch({ run_id: f.runId, tier: 'L2', dispatch_id: current.row.dispatchId, task_id: current.task.id,
+    agent: 'codex', model: 'requested-model',
     dispatch_history: [{ run_id: f.runId, dispatch_id: old.row.dispatchId, task_id: old.task.id, agent: 'pi', model: 'gemini-pro' }] })
   const snapshot = await f.refresh()
   for (const rows of [snapshot.members, snapshot.roster]) {

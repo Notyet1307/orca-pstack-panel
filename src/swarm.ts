@@ -3,7 +3,7 @@ import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { json } from './local.ts'
 import type { ReadCli } from './local.ts'
-import { completionEvidence, memberModel, mergeCompletion, modelSettings, safeModel } from './model-evidence.ts'
+import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, taskOutcome, timestamp } from './protocol.ts'
@@ -173,7 +173,7 @@ function inboxPosts(
         const settings = completionEvidence(payload.workerSettings,
           details?.runtime?.engine ?? details?.configured?.engine ?? forDispatch.modelEvidence.observed?.engine ?? null)
         // Rows are newest first. A later record can supersede only the sources it actually contains.
-        models.set(forDispatch, { ...settings, ...models.get(forDispatch) })
+        models.set(forDispatch, mergeModelEvidence(settings, models.get(forDispatch) ?? {}))
       }
     }
     seen.add(sequence)
@@ -350,10 +350,11 @@ export function swarmView(
     const id = rosterKey(key, member)
     const requested = dispatchCounts.get(member.dispatch) === 1
       ? modelSettings(tree?.reviewDispatches?.get(member.dispatch)) : undefined
+    const recorded = { ...(requested && { requested }), ...member.modelEvidence }
     const role = effectiveRole(member, trees)
     roster.set(id, {
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
-      ...memberModel({ ...(requested && { requested }), ...member.modelEvidence, ...workerEvidence?.get(member) }),
+      ...memberModel(mergeModelEvidence(recorded, workerEvidence?.get(member) ?? {})),
       state: member.state, since: member.since,
       retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })
@@ -373,7 +374,7 @@ export function swarmView(
     runPosts.sort((a, b) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0))
     for (const [member, evidence] of models) {
       const entry = roster.get(rosterKey(key, member))
-      if (entry) Object.assign(entry, memberModel(mergeCompletion(entry.modelEvidence ?? {}, evidence)))
+      if (entry) Object.assign(entry, memberModel(mergeModelEvidence(entry.modelEvidence ?? {}, evidence)))
     }
     const byTask = new Map<string, MemberObservation[]>()
     for (const member of run.members) {

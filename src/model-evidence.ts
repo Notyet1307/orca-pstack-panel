@@ -16,54 +16,61 @@ export function safeModel(value: unknown): string | null {
     !(parts.length === 2 && /^(?:users|home|private|tmp|var|volumes|opt|etc|bin|usr)$/i.test(parts[0])) ? value : null
 }
 
-export function modelSettings(value: unknown, engineHint?: string | null): ModelSettings | undefined {
+function parseSettings(value: unknown, executionEngine?: string | null): ModelSettings | undefined {
   const row = asRecord(value)
   const cli = row.agent ?? row.engine
   const piProvider = typeof cli === 'string' && cli.startsWith('pi:') ? modelToken(cli.slice(3)) : null
-  const engine = piProvider ? 'pi' : cli === 'local' ? null : modelToken(cli)
-  const provider = (engine ?? engineHint) === 'pi' ? piProvider ?? modelToken(row.provider) : null
+  const recordedEngine = piProvider ? 'pi' : cli === 'local' ? null : modelToken(cli)
+  const engine = cli == null ? executionEngine ?? null : recordedEngine
+  const provider = engine === 'pi' ? piProvider ?? modelToken(row.provider) : null
   const rawModel = safeModel(row.model)
   const model = provider && rawModel && !rawModel.includes('/') ? safeModel(`${provider}/${rawModel}`) : rawModel
   const effort = modelToken(row.effort)
-  if (!engine && !model && !effort) return undefined
-  // The engine hint identifies this dispatch. Model and effort always come from the same record.
-  return { engine: cli == null ? engineHint ?? null : engine, model, effort }
+  if (!recordedEngine && !model && !effort) return undefined
+  return { engine, model, effort }
+}
+
+export function modelSettings(value: unknown): ModelSettings | undefined {
+  return parseSettings(value)
 }
 
 export function launchEvidence(value: unknown): ModelEvidence {
   const options = asRecord(value)
   const launch = asRecord(options.launch)
   const engine = modelSettings(options)?.engine
-  const configured = modelSettings(launch.effective, engine)
-  const requested = modelSettings(launch.requested, engine)
+  const configured = parseSettings(launch.effective, engine)
+  const requested = modelSettings(launch.requested)
   const runtime = asRecord(options.runtime)
-  const admitted = runtime.source === 'admitted' ? modelSettings(runtime, configured?.engine ?? engine) : undefined
+  const admitted = runtime.source === 'admitted' ? parseSettings(runtime, configured?.engine ?? engine) : undefined
   return {
     ...(configured && { configured }), ...(requested && { requested }),
     ...(admitted && { runtime: { ...admitted, reported: false } })
   }
 }
 
-export function completionEvidence(value: unknown, engine: string | null): ModelEvidence {
+export function completionEvidence(value: unknown, executionEngine: string | null): ModelEvidence {
   const settings = asRecord(value)
   const reported = asRecord(settings.runtime)
-  const runtime = reported.source == null || reported.source === 'admitted' ? modelSettings(reported, engine) : undefined
-  const configured = modelSettings(settings.configured, engine)
-  const requested = modelSettings(settings.requested, engine)
+  const runtime = reported.source == null || reported.source === 'admitted' ? parseSettings(reported, executionEngine) : undefined
+  const configured = parseSettings(settings.configured, executionEngine)
+  const requested = modelSettings(settings.requested)
   return {
     ...(runtime && { runtime: { ...runtime, reported: true } }),
     ...(configured && { configured }), ...(requested && { requested })
   }
 }
 
-export function mergeCompletion(base: ModelEvidence, completion: ModelEvidence): ModelEvidence {
-  const requested = completion.requested
+export function mergeModelEvidence(base: ModelEvidence, newer: ModelEvidence): ModelEvidence {
+  const requested = newer.requested
   const prior = base.requested
-  if (requested && !requested.engine && prior?.engine &&
-      (requested.model === prior.model || sameEmbeddedModel(prior, requested))) {
-    return { ...base, ...completion, requested: { ...requested, engine: prior.engine } }
+  if (requested && !requested.engine && prior?.engine) {
+    const fields = ['model', 'effort'] as const
+    const restatesPrior = fields.every((field) => requested[field] === null || prior[field] === requested[field])
+    if (restatesPrior || sameEmbeddedModel(prior, requested)) {
+      return { ...base, ...newer, requested: restatesPrior ? prior : { ...requested, engine: prior.engine } }
+    }
   }
-  return { ...base, ...completion }
+  return { ...base, ...newer }
 }
 
 export function memberModel(modelEvidence: ModelEvidence) {

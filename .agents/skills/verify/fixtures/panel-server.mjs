@@ -77,6 +77,9 @@ async function modelFixtures() {
   const archived = 'demo::/fixture/models-archived'
   const at = Date.now() - 20_000
   const key = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
+  const originalRequest = { model: 'gpt-6.2-sol', effort: 'ultra' }
+  const effectiveLaunch = { model: 'gemini-4-neon', effort: 'xhigh' }
+  const admittedRuntime = { ...effectiveLaunch, source: 'admitted' }
   const rows = [
     [live, 'execute', workspace, 'active', { id: 'codex', model: 'gpt-6.2-sol' }, '实现运行事实', {
       agent: 'codex', runtime: { source: 'admitted', model: 'gpt-6.2-sol', effort: 'ultra' },
@@ -86,6 +89,10 @@ async function modelFixtures() {
       agent: 'antigravity', launch: { requested: { agent: 'antigravity', model: 'gemini-4-neon-xhigh' },
         effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } }
     }],
+    [live, 'changed_cli', workspace, 'completed', { id: 'antigravity', model: effectiveLaunch.model }, '实现 CLI 调整', {
+      agent: 'antigravity', launch: { requested: { agent: 'codex', ...originalRequest },
+        effective: { agent: 'antigravity', ...effectiveLaunch } }, runtime: admittedRuntime
+    }, { requested: originalRequest, configured: effectiveLaunch, runtime: admittedRuntime }],
     [history, 'history', archived, 'completed', { id: 'pi' }, '修复历史派工', null,
       { runtime: { model: 'google-ai-ultra/gemini-4-carbon', effort: 'max' } }],
     [history, 'old_record', archived, 'completed', { id: 'codex' }, '整理旧记录', null],

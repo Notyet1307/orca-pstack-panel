@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
 import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness } from './orchestration.ts'
-import { readInbox, swarmView, watchPrHandoff } from './swarm.ts'
+import { readInbox, rosterKey, swarmView, watchPrHandoff } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
 import { launchEvidence } from './model-evidence.ts'
 import { formatModelEvidence } from './views/format.ts'
@@ -296,6 +296,75 @@ test('completed Antigravity records retain requested CLI and recognize the match
   }
   assert.deepEqual(formatModelEvidence({ ...known, configured: { ...known.configured!, effort: 'high' } }),
     ['已配置 · gemini-4-neon · high', '仅请求 · antigravity / gemini-4-neon-xhigh'])
+})
+
+test('dispatch requests retain their own CLI when Orca reports a different execution engine', async (t) => {
+  const original = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' }
+  const echoed = { model: original.model, effort: original.effort }
+  const effective = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' }
+  const runtime = { source: 'admitted', model: effective.model, effort: effective.effort }
+  const cases = [
+    ['omitted CLI with a matching request', original, echoed, 'codex / gpt-6.2-sol · ultra'],
+    ['explicit request CLI', original, { ...echoed, agent: 'pi' }, 'pi / gpt-6.2-sol · ultra'],
+    ['omitted request record', original, undefined, 'codex / gpt-6.2-sol · ultra'],
+    ['no attributable original request', undefined, echoed, 'gpt-6.2-sol · ultra'],
+    ['different request model', original, { ...echoed, model: 'gpt-6.3-astra' }, 'gpt-6.3-astra · ultra'],
+    ['different request effort', original, { ...echoed, effort: 'high' }, 'gpt-6.2-sol · high'],
+    ['matching dispatch context and partial launch', echoed, echoed, 'codex / gpt-6.2-sol · ultra', true],
+    ['a partial restatement retains known effort', { model: echoed.model }, { model: echoed.model },
+      'codex / gpt-6.2-sol · ultra', true],
+    ['a partial launch does not erase an effort conflict', { model: echoed.model }, { ...echoed, effort: 'high' },
+      'gpt-6.2-sol · high', true],
+    ['original request has only a CLI', { agent: 'codex' }, echoed, 'gpt-6.2-sol · ultra'],
+    ['Pi provider explicitly recorded with the request', original,
+      { agent: 'pi', provider: 'google-ai-ultra', model: 'gemini-4-carbon', effort: 'max' },
+      'pi / google-ai-ultra/gemini-4-carbon · max']
+  ] as const
+  for (const [name, launchRequest, completionRequest, expected, useContext] of cases) await t.test(name, async () => {
+    const retry = worker(run, main, 'retry')
+    const previous = { ...worker(run, main, 'previous_attempt'), taskId: retry.taskId }
+    const workers = [previous, retry].map((row) => ({
+      ...row, dispatchStatus: 'completed', projection: { ...row.projection, provider: { id: effective.agent, model: effective.model } }
+    }))
+    const cli = async (query: CliQuery) => {
+      if (query.kind === 'workers') return { scope: { source: 'all' }, workers }
+      if (query.kind === 'runs') return { runs: [{ id: run }] }
+      if (query.kind === 'run') return { run: { id: run } }
+      if (query.kind === 'tasks') return { runId: run, tasks: [{ id: retry.taskId, title: '实现模型切换', dispatch_id: retry.dispatchId }] }
+      if (query.kind === 'gates') return { runId: run, gates: [] }
+      if (query.kind === 'worker') {
+        const row = workers.find((row) => row.dispatchId === query.dispatch)!
+        const requested = row.dispatchId === retry.dispatchId ? launchRequest : original
+        return {
+          dispatch: { id: row.dispatchId, taskId: row.taskId, runId: run },
+          projection: { ...row.projection, dispatchId: row.dispatchId, taskId: row.taskId, runId: run },
+          worker: { dispatchId: row.dispatchId, worktreeId: main, agentTerminalHandle: row.agentTerminalHandle,
+            startOptions: { agent: effective.agent, launch: { requested, effective }, runtime } },
+          terminalResource: row.resource
+        }
+      }
+      return { messages: [{
+        run_id: run, type: 'worker_done', from_handle: retry.agentTerminalHandle, to_handle: `run:${run}`,
+        sequence: 1, created_at: at, payload: { dispatchId: retry.dispatchId, taskId: retry.taskId, outcome: 'succeeded',
+          workerSettings: { runtime, configured: { model: effective.model, effort: effective.effort },
+            ...(completionRequest && { requested: completionRequest }) } }
+      }] }
+    }
+    const context = useContext ? new Map([[main, [{ ...original, run, task: retry.taskId, dispatch: retry.dispatchId }]]]) : undefined
+    const data = await readOrchestration(cli, project, signal, context)
+    const details = await readWorkerEvidence(cli, data.runs[0], signal)
+    const inbox = await readInbox(cli, run, signal)
+    const view = swarmView(data, run, new Map(), parseMetrics(null), new Map([[run, inbox!]]),
+      key, true, undefined, undefined, details)
+    const retryKey = rosterKey(key, data.members.find((member) => member.dispatch === retry.dispatchId)!)
+    const settings = view.roster.find((row) => row.key === retryKey)!.modelEvidence!
+    assert.equal(details.size, 2)
+    assert.deepEqual(settings.runtime, { engine: effective.agent, model: effective.model, effort: effective.effort, reported: true })
+    assert.deepEqual(settings.configured, { engine: effective.agent, model: effective.model, effort: effective.effort })
+    assert.deepEqual(formatModelEvidence(settings), [
+      '运行回报 · antigravity / gemini-4-neon · xhigh', `仅请求 · ${expected}`
+    ])
+  })
 })
 
 test('reused terminals preserve the effective CLI and Pi runtime provider', () => {
