@@ -66,15 +66,18 @@ export function resolveFocusedSlice(snapshot: Snapshot, inspectorSliceKey: strin
 export function resolveEffectiveInspectorMode(ctx: {
   snapshot: Snapshot
   ui: { tab: 'progress' | 'board' | 'members' }
-  inspectorMode: 'default' | 'evidence'
+  inspectorMode: 'default' | 'evidence' | 'routes'
   inspectorPinned: boolean
   inspectorSliceKey: string | null
   inspectorDrawerOpen: boolean
   isDrawerViewport(): boolean
-}): 'default' | 'evidence' {
+}): 'default' | 'evidence' | 'routes' {
   if (ctx.isDrawerViewport()) {
-    return ctx.inspectorDrawerOpen && ctx.inspectorMode === 'evidence' ? 'evidence' : 'default'
+    if (!ctx.inspectorDrawerOpen) return 'default'
+    if (ctx.inspectorMode === 'routes') return 'routes'
+    return ctx.inspectorMode === 'evidence' ? 'evidence' : 'default'
   }
+  if (ctx.inspectorMode === 'routes') return 'routes'
   if (ctx.inspectorMode === 'evidence') return 'evidence'
   if (ctx.ui.tab === 'progress' && !ctx.inspectorPinned) {
     const focused = resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)

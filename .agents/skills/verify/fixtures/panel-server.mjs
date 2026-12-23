@@ -279,6 +279,10 @@ const modelViews = ${JSON.stringify(modelViews)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
 const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
   {cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}))}
+window.routesCalls = 0
+window.routeReplies = []
+window.deferRoutes = false
+window.routesUnavailable = false
 window.showRunHistory = (name) => {
   Object.assign(snapshot, structuredClone(coverageFixtures[name]))
   snapshot.revision += 1
@@ -296,6 +300,211 @@ function emptyRuns() {
   noAlert()
 }
 switch (scenario) {
+  case 'single-lifecycle': {
+    noAlert()
+    const nowTs = Date.now()
+    const lcSlice = {
+      ...failed, ...ordinary, key:'slice-lc', label:'revert-44-history', head:'612da303', pr:null, tier:'L3', stage:2,
+      runScope:'current', verify:'pending', crossReview:'unknown',
+      verifyChecks:[
+        { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'612da303' },
+        { name:'drive', status:'RUNNING', exitCode:null, durationMs:null, head:'612da303', startedAt:nowTs - 2 * 60_000 }
+      ],
+      deliveryGaps:['缺失检查 · lint'],
+      diffScope:{ added:48, files:4 }
+    }
+    snapshot.at = nowTs
+    snapshot.goal = '交付单任务生命周期与模型路由体验'
+    snapshot.slices = [{ ...mainSlice }, lcSlice]
+    snapshot.roster = [
+      {
+        key:'m-lc-impl', slice:'slice-lc', label:'revert-44-history', role:'implementer', engine:'codex', model:'gpt-6.2-sol',
+        modelEvidence:{
+          runtime:{ engine:'codex', model:'gpt-6.2-sol', effort:'ultra', reported:true },
+          configured:{ engine:'codex', model:'gpt-6.2-sol', effort:'high' }
+        },
+        state:'working', since:nowTs - 12 * 60_000, retired:false, jump:'terminal'
+      }
+    ]
+    snapshot.tasks = [{
+      id:'t-lc', title:'恢复到手动翻批前的版本', summary:'计划同时撤回 #45 和 #46，保留原提交历史。', state:'running',
+      members:['m-lc-impl'], dependsOn:[], at:nowTs - 12 * 60_000, completedAt:null,
+      detail:{
+        sliceKey:'slice-lc', attemptMember:'m-lc-impl', goal:'计划同时撤回 #45 和 #46，保留原提交历史。',
+        report:null, gateQuestion:null, canPreviewReview:true, recentPosts:['p-lc-1']
+      }
+    }]
+    snapshot.board = [
+      { ...postDefaults, id:'p-lc-1', sequence:1, at:nowTs - 11 * 60_000, type:'dispatch', subject:'派给 Codex 执行，等级 L3',
+        body:'按 L3 流程恢复旧版运行列表并验证交互。', from:'@main', to:'@implementer', member:'m-main', recipient:'m-lc-impl', taskId:'t-lc', dispatchId:'d-lc', outcome:null }
+    ]
+    snapshot.threads = [{ id:'th-lc', subject:'恢复到手动翻批前的版本', posts:['p-lc-1'] }]
+    snapshot.timeline = [
+      { slice:'slice-lc', at:nowTs - 8 * 60_000, kind:'commit', head:'612da303', round:null },
+      { slice:'slice-lc', at:nowTs - 4 * 60_000, kind:'verify-pass', head:'612da303', round:null }
+    ]
+    snapshot.decisions = [
+      { slice:'slice-lc', at:nowTs - 6 * 60_000, phase:'implementation', decision:'保留原提交历史', why:'避免强推改写共享历史', result:'已提交' }
+    ]
+    window.advanceToReview = () => {
+      const nextTs = Date.now()
+      Object.assign(lcSlice, {
+        stage:3, verify:'pass', crossReview:'pending', verifyHead:'612da303',
+        verifyChecks:[
+          { name:'doctor', status:'PASS', exitCode:0, durationMs:42, head:'612da303' },
+          { name:'drive', status:'PASS', exitCode:0, durationMs:68, head:'612da303' }
+        ],
+        deliveryGaps:[],
+        lastRound:{ round:1, head:'612da303', status:'STARTED', verdict:'PENDING', reasonCode:null, at:nextTs - 60_000 }
+      })
+      snapshot.roster.push({
+        key:'m-lc-rev', slice:'slice-lc', label:'revert-44-history', role:'reviewer', engine:'antigravity', model:'gemini-4-neon',
+        modelEvidence:{
+          requested:{ engine:'antigravity', model:'gemini-4-neon-xhigh', effort:null },
+          configured:{ engine:'antigravity', model:'gemini-4-neon', effort:'xhigh' }
+        },
+        state:'working', since:nextTs - 60_000, retired:false, jump:'terminal'
+      })
+      snapshot.tasks[0].detail.canPreviewReview = false
+      snapshot.timeline.push({ slice:'slice-lc', at:nextTs - 60_000, kind:'review-start', head:'612da303', round:1 })
+      snapshot.revision += 1
+      snapshot.at = nextTs
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
+    break
+  }
+  case 'single-ended': {
+    noAlert()
+    const nowTs = Date.now()
+    const endRound = { round:1, head:'af1249ee', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 34 * 60_000 }
+    const endSlice = {
+      ...passed, key:'slice-end', label:'time-display', head:'af1249ee', pr:47, tier:'L2', stage:5, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound,
+      ci:{ status:'closed', at:nowTs - 30 * 60_000, armedAt:null, merged:true }
+    }
+    const endTask = {
+      id:'t-end', title:'简化交接记录的时间显示', summary:'完成侧栏中交接消息的时间格式调整。', state:'completed',
+      members:['m-end-impl'], dependsOn:[], at:nowTs - 50 * 60_000, completedAt:nowTs - 30 * 60_000,
+      detail:{
+        sliceKey:'slice-end', attemptMember:'m-end-impl', goal:'统一交接消息时间显示并保留当时分工。',
+        report:'已完成侧栏交接消息时间格式调整并附独立终审回执。', gateQuestion:null, canPreviewReview:false, recentPosts:[]
+      }
+    }
+    const endPost = {
+      ...postDefaults, id:'p-end-done', sequence:1, at:nowTs - 32 * 60_000, type:'worker_done', subject:'执行者交卷，附独立终审回执',
+      body:'已完成侧栏交接消息时间格式调整并附独立终审回执。', from:'@implementer', to:'@main', member:'m-end-impl', recipient:'m-main', taskId:'t-end', dispatchId:'d-end', outcome:'succeeded'
+    }
+    snapshot.at = nowTs
+    snapshot.runs = [{ id:'retired', label:'简化交接记录的时间显示', at:nowTs - 60 * 60_000, retired:true }]
+    snapshot.selectedRun = 'retired'
+    snapshot.goal = '简化交接记录的时间显示'
+    snapshot.slices = [{ ...mainSlice }, endSlice]
+    snapshot.roster = [
+      {
+        key:'m-end-impl', slice:'slice-end', label:'time-display', role:'implementer', engine:'antigravity', model:'gemini-4-neon',
+        modelEvidence:{ configured:{ engine:'antigravity', model:'gemini-4-neon', effort:'high' } },
+        state:'done', since:nowTs - 50 * 60_000, retired:true, jump:null
+      },
+      {
+        key:'m-end-rev', slice:'slice-end', label:'time-display', role:'reviewer', engine:'pi', model:'baizhi-responses/gpt-6.3-astra',
+        modelEvidence:{ runtime:{ engine:'pi', model:'baizhi-responses/gpt-6.3-astra', effort:'high', reported:true } },
+        state:'done', since:nowTs - 35 * 60_000, retired:true, jump:null
+      }
+    ]
+    snapshot.tasks = [structuredClone(endTask)]
+    snapshot.board = [structuredClone(endPost)]
+    snapshot.timeline = [
+      { slice:'slice-end', at:nowTs - 42 * 60_000, kind:'verify-pass', head:'af1249ee', round:null },
+      { slice:'slice-end', at:nowTs - 34 * 60_000, kind:'review-pass', head:'af1249ee', round:1 }
+    ]
+    window.showEndedOutcome = (mode) => {
+      if (mode === 'merged') {
+        Object.assign(endSlice, { verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound, ci:{ status:'closed', at:nowTs - 30 * 60_000, armedAt:null, merged:true } })
+        snapshot.tasks = [structuredClone(endTask)]
+        snapshot.board = [structuredClone(endPost)]
+      } else if (mode === 'passed') {
+        Object.assign(endSlice, { verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound, ci:{ status:'ready', at:nowTs - 30 * 60_000, armedAt:null } })
+        snapshot.tasks = [structuredClone(endTask)]
+        snapshot.board = [structuredClone(endPost)]
+      } else if (mode === 'reported') {
+        Object.assign(endSlice, { verify:'unknown', crossReview:'unknown', verifyHead:null, receiptHead:null, lastRound:null, ci:undefined })
+        snapshot.tasks = [structuredClone(endTask)]
+        snapshot.board = [structuredClone(endPost)]
+      } else {
+        Object.assign(endSlice, { verify:'unknown', crossReview:'unknown', verifyHead:null, receiptHead:null, lastRound:null, ci:undefined })
+        snapshot.tasks = []
+        snapshot.board = []
+        snapshot.timeline = []
+      }
+      snapshot.revision += 1
+      listeners.get('swarm.snapshot')(structuredClone(snapshot))
+    }
+    break
+  }
+  case 'long-content': {
+    noAlert()
+    const nowTs = Date.now()
+    const longModel = 'custom-provider-gateway/gemini-4-neon-experimental-20261223-xhigh'
+    const longSlice = {
+      ...passed, key:'slice-long', label:'long-chinese-layout-boundary-worktree', head:'99aa88bb', pr:512, tier:'L3', stage:5, runScope:'current',
+      verify:'pass', crossReview:'pass', verifyHead:'99aa88bb', receiptHead:'99aa88bb',
+      verifyChecks:[
+        { name:'doctor', status:'PASS', exitCode:0, durationMs:41, head:'99aa88bb' },
+        { name:'drive', status:'PASS', exitCode:0, durationMs:892, head:'99aa88bb' },
+        { name:'unit-tests', status:'PASS', exitCode:0, durationMs:210, head:'99aa88bb' },
+        { name:'typecheck', status:'PASS', exitCode:0, durationMs:125, head:'99aa88bb' },
+        { name:'accessibility-audit', status:'PASS', exitCode:0, durationMs:310, head:'99aa88bb' },
+        { name:'overflow-matrix', status:'PASS', exitCode:0, durationMs:190, head:'99aa88bb' }
+      ],
+      implicitDecisions:[
+        '在窄长侧栏单任务视图直接呈现阶段、检查、分工与最近三条推进，不再重复套娃选择框与列表。',
+        '保留既有确认式解锁弹窗边界，不向面板引入修改池开关、余额或自动合并按钮。'
+      ],
+      notCovered:[
+        'Windows 高分屏缩放与超长多行系统字体组合下的极端排版场景。',
+        '远端 GitHub 仓库分支保护规则变更后的在线联动验收。'
+      ],
+      independentVerification:{ kind:'executed', execution:'EXECUTED', result:'PASS', summary:'已在独立隔离样例上完成 240 至 1440 像素与浅深色回归检查。' },
+      diffScope:{ added:284, files:9 },
+      ci:{ status:'ready', at:nowTs - 6 * 60_000, armedAt:null }
+    }
+    snapshot.at = nowTs
+    snapshot.goal = '验证超长中文标题、超长模型标识与较多检查项在窄侧栏与全宽检查栏中均可完整阅读不溢出'
+    snapshot.slices = [{ ...mainSlice }, longSlice]
+    snapshot.alerts = [{ slice:'slice-long', kind:'gate2' }]
+    snapshot.roster = [
+      {
+        key:'m-long-impl', slice:'slice-long', label:'long-chinese-layout-boundary-worktree', role:'implementer',
+        engine:'pi', model:longModel,
+        modelEvidence:{ runtime:{ engine:'pi', model:longModel, effort:'xhigh', reported:true } },
+        state:'done', since:nowTs - 30 * 60_000, retired:false, jump:'terminal'
+      },
+      {
+        key:'m-long-rev', slice:'slice-long', label:'long-chinese-layout-boundary-worktree', role:'reviewer',
+        engine:'pi', model:'baizhi-responses/gpt-6.3-astra-long-review-candidate-20261223',
+        modelEvidence:{ configured:{ engine:'pi', model:'baizhi-responses/gpt-6.3-astra-long-review-candidate-20261223', effort:'max' } },
+        state:'done', since:nowTs - 12 * 60_000, retired:false, jump:null
+      }
+    ]
+    snapshot.tasks = [{
+      id:'t-long', title:'验证超长中文标题与长模型标识在窄侧栏和全宽分栏中都能完整换行阅读且无横向溢出',
+      summary:'检查长中文目标、六项本地检查记录、完整隐含决策与长模型标识的完整可读性。', state:'completed',
+      members:['m-long-impl'], dependsOn:[], at:nowTs - 30 * 60_000, completedAt:nowTs - 8 * 60_000,
+      detail:{
+        sliceKey:'slice-long', attemptMember:'m-long-impl',
+        goal:'验证超长中文标题、六项命名检查、完整证据报告与超长模型标识在 240 至 1440 像素范围内均完整可读。',
+        report:'已完成全部六项验证检查与跨家族终审，等待最终合并确认。',
+        gateQuestion:null, canPreviewReview:false, recentPosts:[]
+      }
+    }]
+    snapshot.decisions = Array.from({ length: 5 }, (_, idx) => ({
+      slice:'slice-long', at:nowTs - (25 - idx * 3) * 60_000, phase:'design',
+      decision:'保留完整模型标识换行规则 #' + (idx + 1),
+      why:'禁止通过裁切、缩小字号或隐藏功能消除横向溢出',
+      result:'通过'
+    }))
+    break
+  }
   case 'task-details': {
     noAlert()
     Object.assign(failed, ordinary, { stage: 1, pr: null, receiptHead: null, verifyHead: null })
@@ -690,7 +899,7 @@ window.orca = { plugin: {
         ? { available:true, body:fullPost, truncated:false }
         : { available:false, body:null, truncated:false }
     }
-    if (name === 'swarm.routes' && scenario === 'task-details') {
+    if (name === 'swarm.routes') {
       window.routesCalls += 1
       const result = window.routesUnavailable ? null : data.taskId ? actualRoutes : projectRoutes
       if (window.deferRoutes) return new Promise((resolve) => window.routeReplies.push(() => resolve(result)))

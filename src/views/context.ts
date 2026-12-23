@@ -12,6 +12,14 @@ export type DrawerFocusTarget = {
   el: HTMLElement | null
   action: string | null
   sliceKey: string | null
+  taskId?: string | null
+}
+
+export type RoutesReturnState = {
+  mode: 'default' | 'evidence'
+  pinned: boolean
+  sliceKey: string | null
+  drawerWasOpen: boolean
 }
 
 export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed'
@@ -35,11 +43,14 @@ export type SwarmViewContext = {
   boardMemberFilter: BoardMemberFilter | null
   boardTaskFilter: { ids: string[]; label: string } | null
   boardKindFilter: BoardKindFilter
-  inspectorMode: 'default' | 'evidence'
+  inspectorMode: 'default' | 'evidence' | 'routes'
   inspectorPinned: boolean
   inspectorSliceKey: string | null
   inspectorDrawerOpen: boolean
   drawerReturnFocus: DrawerFocusTarget | null
+  routesTaskId: string | null
+  routesReturnState: RoutesReturnState | null
+  routesReturnFocus: DrawerFocusTarget | null
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   readonly expandedProgressChains: Set<string>
@@ -60,6 +71,7 @@ export type SwarmViewContext = {
   syncSourceNotice(): void
   openCanvas(intent?: CanvasIntent): Promise<void>
   openReport(key: string): Promise<void>
-  openRoutes(taskId?: string): void
+  openRoutes(taskId?: string, triggerEl?: HTMLElement | null): void
+  closeRoutes(restoreFocus?: boolean): void
   openPostDetail(post: BoardPost): Promise<void>
 }

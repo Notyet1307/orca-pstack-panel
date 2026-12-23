@@ -41,7 +41,9 @@ import {
 } from './format.ts'
 import type { DispatchGroup, StatusBadgeOptions } from './format.ts'
 import { buildProgressLedger } from './progress.ts'
+import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
+import { buildDeliveryEntries } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -66,7 +68,7 @@ type TaskGroupEntry = {
 }
 
 type InspectorState = {
-  mode: 'default' | 'evidence' | null
+  mode: 'default' | 'evidence' | 'routes' | null
   taskListEl: HTMLElement | null
   taskCountEl: HTMLElement | null
   taskEmptyEl: HTMLElement | null
@@ -199,6 +201,15 @@ function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice): HTMLEle
   select.value = activeSlice.key
   select.addEventListener('change', () => {
     ctx.inspectorSliceKey = select.value
+    if (ctx.ui.tab === 'progress') {
+      const ledger = buildProgressLedger(ctx.snapshot)
+      const entries = buildDeliveryEntries(ctx.snapshot, ledger, ctx.progressFilter).all
+      const matched = entries.find((entry) => entry.slice?.key === select.value)
+      if (matched) {
+        const scope = JSON.stringify([ctx.snapshot.stream, ctx.snapshot.project, ctx.snapshot.selectedRun, ctx.progressFilter])
+        ctx.taskSelection = { scope, choice: 'manual', target: matched.id }
+      }
+    }
     ctx.renderInspector()
     if (!ctx.isDrawerViewport() && ctx.ui.tab === 'progress') ctx.renderActiveTab()
   })
@@ -758,11 +769,37 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   inspectorEl.append(card)
 }
 
+function routesBackLabel(ctx: SwarmViewContext): string {
+  const tabNames = { progress: '交付进展', board: '交接记录', members: '成员与工作树' } as const
+  if (ctx.isDrawerViewport()) return `← 返回${tabNames[ctx.ui.tab]}`
+  const prev = ctx.routesReturnState
+  if (prev?.mode === 'evidence' || (ctx.ui.tab === 'progress' && !prev?.pinned)) return '← 返回证据'
+  return '← 返回派工列表'
+}
+
+function syncInspectorA11y(
+  ctx: SwarmViewContext,
+  inspectorEl: HTMLElement,
+  effectiveMode: 'default' | 'evidence' | 'routes'
+) {
+  const drawerActive = ctx.isDrawerViewport() && ctx.inspectorDrawerOpen
+  if (drawerActive) {
+    inspectorEl.setAttribute('role', 'dialog')
+    inspectorEl.setAttribute('aria-modal', 'true')
+    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '工作台检查栏')
+  } else {
+    inspectorEl.removeAttribute?.('role')
+    inspectorEl.removeAttribute?.('aria-modal')
+    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '检查栏')
+  }
+}
+
 export function renderCanvasInspector(
   ctx: SwarmViewContext,
   inspectorEl: HTMLElement | null,
   workbenchEl: HTMLElement | null,
-  backdropEl: HTMLElement | null
+  backdropEl: HTMLElement | null,
+  routesController?: RoutesController
 ) {
   if (!inspectorEl) return
   if (ctx.snapshot.availability !== 'ready') {
@@ -770,6 +807,7 @@ export function renderCanvasInspector(
     ctx.inspectorDrawerOpen = false
     workbenchEl?.classList.remove('is-drawer-open')
     if (backdropEl) backdropEl.hidden = true
+    syncInspectorA11y(ctx, inspectorEl, 'default')
     return
   }
 
@@ -778,7 +816,27 @@ export function renderCanvasInspector(
   if (backdropEl) backdropEl.hidden = !ctx.inspectorDrawerOpen
 
   const state = getInspectorState(inspectorEl)
-  if (resolveEffectiveInspectorMode(ctx) === 'evidence') {
+  const effectiveMode = resolveEffectiveInspectorMode(ctx)
+  syncInspectorA11y(ctx, inspectorEl, effectiveMode)
+
+  if (effectiveMode === 'routes' && routesController) {
+    if (state.mode !== 'routes') {
+      state.mode = 'routes'
+      state.evidenceSig = ''
+      state.taskGroups.clear()
+      state.taskListEl = null
+      state.focusSectionEl = null
+    }
+    routesController.mount(inspectorEl, {
+      backLabel: routesBackLabel(ctx),
+      showCloseBtn: ctx.isDrawerViewport(),
+      onBack: () => ctx.closeRoutes(true),
+      onCloseDrawer: () => ctx.closeRoutes(true)
+    })
+    return
+  }
+
+  if (effectiveMode === 'evidence') {
     renderEvidenceInspector(ctx, inspectorEl, state)
   } else {
     updateDefaultInspector(ctx, inspectorEl, state)
@@ -802,7 +860,7 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     stripEl.hidden = true
     return
   }
-  if (ctx.ui.tab === 'progress' && buildProgressLedger(ctx.snapshot).totalCount > 0) {
+  if (ctx.ui.tab === 'progress' && buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all.length > 0) {
     stripEl.hidden = true
     return
   }
