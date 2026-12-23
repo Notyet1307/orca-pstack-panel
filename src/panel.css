@@ -2721,18 +2721,6 @@ body.swarm-canvas .post-body-wrap.is-clamped::after {
   color: var(--sw-fg-muted);
 }
 
-.progress-proof-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  padding: 7px 9px;
-  border-radius: var(--sw-radius-inner);
-  border: 1px solid color-mix(in oklab, var(--sw-fg) 6%, var(--sw-border));
-  background: var(--sw-subtle);
-  min-width: 0;
-}
-
 .proof-chip {
   display: inline-flex;
   align-items: center;
@@ -3283,7 +3271,181 @@ dialog:modal {
 .delivery-queue {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.delivery-queue-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+}
+
+.delivery-queue-compact-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--sw-border);
+  border-radius: 10px;
+  background: var(--sw-subtle);
+  min-width: 0;
+}
+
+.delivery-queue-compact-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 130px;
+}
+
+.delivery-queue-compact-title {
+  font-size: var(--fs-sub);
+  font-weight: 600;
+  color: var(--sw-fg);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.delivery-queue-compact-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--sw-border);
+  border-radius: 7px;
+  background: var(--sw-surface);
+  color: var(--sw-fg);
+  font-size: var(--fs-h);
+  line-height: 1;
+}
+
+@media (hover: hover) {
+  .queue-nav-btn:hover {
+    background: var(--sw-subtle-hover);
+    border-color: var(--sw-border-strong);
+  }
+}
+
+.queue-collapse-toggle {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  min-block-size: 26px;
+  padding: 2px 4px;
+}
+
+.queue-urgent-pill {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 22px;
+  padding: 1px 7px;
+  border-radius: var(--sw-radius-pill);
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  border: 1px solid var(--sw-amber-border);
+  background: var(--sw-amber-bg);
+  color: var(--sw-amber-fg);
+}
+
+.queue-urgent-pill.is-exception {
+  border-color: var(--sw-red-border);
+  background: var(--sw-red-bg);
+  color: var(--sw-red-fg);
+}
+
+.queue-pending-alert {
+  justify-self: start;
+  font-size: var(--fs-sub);
+  font-weight: 600;
+  color: var(--sw-amber-fg);
+}
+
+/* Evidence-backed parallel branch fork in queue */
+.queue-fork-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+
+.queue-fork-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 0;
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.queue-fork-icon {
+  color: var(--sw-blue);
+  flex-shrink: 0;
+}
+
+.queue-fork-label {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.queue-fork-branches {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding-inline-start: 16px;
+  min-width: 0;
+}
+
+.queue-fork-branch {
+  position: relative;
+  min-width: 0;
+}
+
+.queue-fork-branch::before,
+.queue-fork-branch:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: -11px;
+  pointer-events: none;
+}
+
+.queue-fork-branch::before {
+  top: 0;
+  width: 11px;
+  height: 50%;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--sw-blue) 52%, var(--sw-border-strong));
+  border-bottom: 1.5px solid color-mix(in oklab, var(--sw-blue) 52%, var(--sw-border-strong));
+  border-end-start-radius: 7px;
+}
+
+.queue-fork-branch:not(:last-child)::after {
+  top: 50%;
+  bottom: -6px;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--sw-blue) 52%, var(--sw-border-strong));
+}
+
+.progress-queue-column,
+.progress-detail-column {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
 }
 
 .delivery-queue-stack {
@@ -3420,6 +3582,20 @@ dialog:modal {
   overflow: hidden;
 }
 
+.focus-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.focus-pathway,
+.focus-support {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  min-width: 0;
+}
+
 .focus-section {
   padding: 14px 16px;
   display: grid;
@@ -3428,16 +3604,19 @@ dialog:modal {
   min-width: 0;
 }
 
-.focus-task-card > .focus-section + .focus-section {
+.focus-pathway > .focus-section + .focus-section,
+.focus-support > .focus-section + .focus-section,
+.focus-card-body > .focus-support,
+.focus-task-card > .focus-section {
   border-top: 1px solid var(--sw-border);
 }
 
 .focus-hero.is-decide {
-  background: color-mix(in oklab, var(--sw-amber) 7%, var(--sw-surface));
+  background: color-mix(in oklab, var(--sw-amber) 6%, var(--sw-surface));
 }
 
-.focus-task-card.is-danger > .focus-hero.is-decide {
-  background: color-mix(in oklab, var(--sw-red) 6%, var(--sw-surface));
+.focus-task-card.is-danger > .focus-card-body > .focus-pathway > .focus-hero.is-decide {
+  background: color-mix(in oklab, var(--sw-red) 5%, var(--sw-surface));
 }
 
 .focus-worktree {
@@ -3455,16 +3634,97 @@ dialog:modal {
   overflow-wrap: anywhere;
 }
 
-.focus-decision {
+.focus-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: var(--fs-sub);
+  min-width: 0;
+}
+
+.focus-commit-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.focus-diff-inline {
+  overflow-wrap: anywhere;
+}
+
+.focus-callout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: 5px;
   padding: 10px 12px;
-  border-radius: var(--sw-radius-inner);
+  border-radius: 4px 10px 10px 4px;
+  border-inline-start: 2.5px solid var(--sw-border-strong);
+  background: var(--sw-subtle);
+  min-width: 0;
+}
+
+.focus-callout.is-run {
+  border-inline-start-color: var(--sw-blue);
+  background: color-mix(in oklab, var(--sw-blue) 7%, var(--sw-surface));
+}
+
+.focus-callout.is-pass {
+  border-inline-start-color: var(--sw-green);
+  background: color-mix(in oklab, var(--sw-green) 8%, var(--sw-surface));
+}
+
+.focus-callout.is-neutral {
+  border-inline-start-color: var(--sw-border-strong);
+  background: var(--sw-subtle);
+}
+
+.focus-callout-title {
+  font-size: var(--fs-body);
+  font-weight: 620;
+  line-height: 1.45;
+  color: var(--sw-fg);
+  overflow-wrap: anywhere;
+}
+
+.focus-callout.is-run .focus-callout-title {
+  color: var(--sw-blue-fg);
+}
+
+.focus-callout.is-pass .focus-callout-title {
+  color: var(--sw-green-fg);
+}
+
+.focus-callout-body {
+  margin: 0;
+  font-size: var(--fs-sub);
+  line-height: 1.55;
+  color: var(--sw-fg);
+  overflow-wrap: anywhere;
+}
+
+.focus-callout-sub {
+  margin: 0;
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.focus-callout-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0 0;
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+}
+
+.focus-decision {
   border: 1px solid var(--sw-amber-border);
   border-inline-start: 3px solid var(--sw-amber);
+  border-radius: var(--sw-radius-inner);
   background: color-mix(in oklab, var(--sw-amber) 9%, var(--sw-surface));
-  min-width: 0;
 }
 
 .focus-decision.is-danger {
@@ -3494,6 +3754,11 @@ dialog:modal {
 
 .focus-decision.is-danger .focus-decision-label {
   color: var(--sw-red-fg);
+}
+
+.focus-audit-extra {
+  display: grid;
+  gap: 3px;
 }
 
 .focus-audit-line {
@@ -3544,8 +3809,8 @@ dialog:modal {
 
 .focus-next {
   margin: 2px 0 0;
-  font-size: var(--fs-body);
-  line-height: 1.55;
+  font-size: var(--fs-sub);
+  line-height: 1.5;
   color: var(--sw-fg);
   overflow-wrap: anywhere;
 }
@@ -3558,139 +3823,333 @@ dialog:modal {
   color: var(--sw-amber-fg);
 }
 
-/* Evidence-based Stage Rail (zero percentages) */
-.stage-rail {
-  list-style: none;
-  margin: 0;
-  padding: 4px 0 2px;
-  display: flex;
-  align-items: flex-start;
+/* Vertical Dynamic Execution Tree (R2) */
+.focus-tree-section {
+  padding-block: 11px 13px;
+  gap: 6px;
+}
+
+.delivery-tree {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 
-.stage-step {
+.tree-rail {
   position: relative;
-  flex: 1 1 0;
   min-width: 0;
-  text-align: center;
-  color: var(--sw-fg-muted);
-  font-size: var(--fs-meta);
-  line-height: 1.3;
-  isolation: isolate;
+  --tree-tone: var(--sw-fg-muted);
+  --tree-rail-color: var(--sw-border-strong);
 }
 
-.stage-step:not(:last-child)::after {
+.tree-rail.is-pass { --tree-tone: var(--sw-green-fg); --tree-rail-color: var(--sw-green); }
+.tree-rail.is-run { --tree-tone: var(--sw-blue-fg); --tree-rail-color: var(--sw-blue); }
+.tree-rail.is-fail { --tree-tone: var(--sw-red-fg); --tree-rail-color: var(--sw-red); }
+.tree-rail.is-wait,
+.tree-rail.is-ask { --tree-tone: var(--sw-amber-fg); --tree-rail-color: var(--sw-amber); }
+.tree-rail.is-commit,
+.tree-rail.is-past,
+.tree-rail.is-dim { --tree-tone: var(--sw-fg-muted); --tree-rail-color: var(--sw-border-strong); }
+
+.tree-rail:not(:last-child)::before {
   content: "";
   position: absolute;
-  top: 9px;
-  inset-inline-start: 50%;
-  width: 100%;
-  height: 1.5px;
+  width: 1.5px;
+  inset-inline-start: 8px;
+  top: 22px;
+  bottom: -16px;
+  pointer-events: none;
   background: var(--sw-border-strong);
-  z-index: -1;
 }
 
-.stage-step.is-ok:not(:last-child)::after {
-  background: var(--sw-green-border);
+.tree-rail.is-pass:not(:last-child)::before {
+  background: color-mix(in oklab, var(--sw-green) 48%, var(--sw-border));
 }
 
-.stage-step-dot {
-  display: grid;
-  place-items: center;
-  margin: 0 auto 5px;
-  width: 19px;
-  height: 19px;
-  border-radius: 50%;
-  border: 1.5px solid var(--sw-border-strong);
-  background: var(--sw-surface);
-  font-size: var(--fs-meta);
-  font-weight: 700;
-  line-height: 1;
+.tree-rail-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 36px;
+  padding: 5px 4px 5px 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  position: relative;
+  min-width: 0;
+  transition: background-color 0.14s ease-out;
 }
 
-.stage-step-label {
-  display: block;
+.tree-rail-bar:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .tree-rail-bar:not(:disabled):hover {
+    background: var(--sw-subtle);
+  }
+}
+
+.tree-rail-label {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--sw-fg);
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.stage-step.is-ok {
-  color: var(--sw-green-fg);
+.tree-rail-result-wrap {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  max-width: 58%;
+  min-width: 0;
 }
 
-.stage-step.is-ok .stage-step-dot {
+.tree-rail-result {
+  font-size: var(--fs-sub);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--tree-tone);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.tree-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--sw-fg-muted);
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tree-chevron {
+    transition: transform 0.2s cubic-bezier(0.24, 0.68, 0.25, 1);
+  }
+}
+
+.tree-rail-bar[aria-expanded="true"] > .tree-chevron {
+  transform: rotate(90deg);
+}
+
+.tree-mark {
+  width: 17px;
+  height: 17px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  color: var(--tree-tone);
+  background: var(--sw-surface);
+  position: relative;
+  border: 1.5px solid var(--tree-rail-color);
+  box-shadow: 0 0 0 2px var(--sw-surface);
+}
+
+.tree-mark svg {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.4;
+}
+
+.tree-mark.is-pass {
+  color: var(--sw-bg);
   background: var(--sw-green);
   border-color: var(--sw-green);
-  color: var(--sw-bg);
 }
 
-.stage-step.is-current {
-  color: var(--sw-blue-fg);
-  font-weight: 600;
+.tree-mark.is-fail {
+  color: #ffffff;
+  background: var(--sw-red-solid);
+  border-color: var(--sw-red-solid);
 }
 
-.stage-step.is-current .stage-step-dot {
-  border-color: var(--sw-blue);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--sw-blue) 18%, transparent);
+.tree-mark.is-wait,
+.tree-mark.is-ask {
+  color: var(--sw-amber-fg);
+  background: var(--sw-amber-bg);
+  border-color: var(--sw-amber);
 }
 
-.stage-step.is-current .stage-step-dot::after {
+.tree-mark.is-run {
+  border-color: color-mix(in oklab, var(--sw-blue) 26%, var(--sw-surface));
+  border-top-color: var(--sw-blue);
+  border-right-color: var(--sw-blue);
+  border-width: 1.8px;
+}
+
+.tree-mark.is-run::after {
   content: "";
-  width: 7px;
-  height: 7px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--sw-blue);
 }
 
-.stage-step.is-ask {
-  color: var(--sw-amber-fg);
-  font-weight: 600;
+@media (prefers-reduced-motion: no-preference) {
+  .tree-mark.is-run {
+    animation: sw-tree-spin 1.2s linear infinite;
+  }
 }
 
-.stage-step.is-ask .stage-step-dot {
-  background: var(--sw-amber-bg);
-  border-color: var(--sw-amber);
-  color: var(--sw-amber-fg);
+@keyframes sw-tree-spin {
+  to { transform: rotate(360deg); }
 }
 
-.stage-step.is-fail {
-  color: var(--sw-red-fg);
-  font-weight: 600;
+.tree-mark.is-commit {
+  border: 0;
+  color: var(--sw-fg-muted);
 }
 
-.stage-step.is-fail .stage-step-dot {
-  background: var(--sw-red-bg);
-  border-color: var(--sw-red);
-  color: var(--sw-red-fg);
+.tree-mark.is-commit svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.8;
 }
 
-/* Key Checks Breakdown */
-.focus-checks {
+.tree-mark.is-past {
+  color: var(--sw-fg-muted);
+  border-color: var(--sw-border-strong);
+}
+
+.tree-mark.is-dim {
+  width: 13px;
+  height: 13px;
+  margin-inline: 2px;
+  border: 1.5px solid var(--sw-border-strong);
+}
+
+.tree-twigbox {
+  padding: 0 0 6px 24px;
+  display: flow-root;
+  min-width: 0;
+}
+
+.tree-twig-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.tree-twig {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px 12px;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0 5px 20px;
+  min-block-size: 30px;
   font-size: var(--fs-sub);
+  line-height: 1.45;
   min-width: 0;
+  --twig-tone: var(--sw-fg-muted);
 }
 
-.focus-check-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.tree-twig.is-pass { --twig-tone: var(--sw-green-fg); }
+.tree-twig.is-run { --twig-tone: var(--sw-blue-fg); }
+.tree-twig.is-fail { --twig-tone: var(--sw-red-fg); }
+.tree-twig.is-wait,
+.tree-twig.is-ask { --twig-tone: var(--sw-amber-fg); }
+
+.tree-twig .tree-mark {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  box-shadow: none;
+}
+
+.tree-twig .tree-mark svg {
+  width: 9px;
+  height: 9px;
+}
+
+.tree-twig .tree-mark.is-run::after {
+  width: 4px;
+  height: 4px;
+}
+
+.tree-twig .tree-mark.is-dim {
+  width: 12px;
+  height: 12px;
+  margin-inline: 1px;
+}
+
+.tree-twig::before,
+.tree-twig:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 1px;
+  pointer-events: none;
+}
+
+.tree-twig::before {
+  top: 0;
+  width: 13px;
+  height: 14px;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--tree-rail-color) 55%, var(--sw-border-strong));
+  border-bottom: 1.5px solid color-mix(in oklab, var(--tree-rail-color) 55%, var(--sw-border-strong));
+  border-end-start-radius: 7px;
+}
+
+.tree-twig:not(:last-child)::after {
+  top: 14px;
+  bottom: 0;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--tree-rail-color) 55%, var(--sw-border-strong));
+}
+
+.tree-twig-label {
+  color: var(--sw-fg);
   font-weight: 500;
+  min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.tree-twig-status {
+  margin-inline-start: auto;
+  color: var(--twig-tone);
+  text-align: right;
+  font-size: var(--fs-sub);
+  max-width: 58%;
+  overflow-wrap: anywhere;
+}
+
+.tree-explain {
+  margin: 4px 0 4px 1px;
+  padding-inline-start: 11px;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--tree-rail-color) 46%, var(--sw-border-strong));
+  display: grid;
+  gap: 4px;
   min-width: 0;
 }
 
-.focus-check-glyph {
-  font-size: var(--fs-meta);
-  flex-shrink: 0;
+.tree-explain-text {
+  margin: 0;
+  font-size: var(--fs-sub);
+  line-height: 1.55;
+  color: var(--sw-fg-muted);
+  overflow-wrap: anywhere;
 }
 
-.focus-check-item.is-pass { color: var(--sw-green-fg); }
-.focus-check-item.is-fail { color: var(--sw-red-fg); }
-.focus-check-item.is-running { color: var(--sw-blue-fg); }
-.focus-check-item.is-warn { color: var(--sw-amber-fg); }
-.focus-check-item.is-muted { color: var(--sw-fg-muted); }
+.tree-explain-link {
+  justify-self: start;
+  font-size: var(--fs-sub);
+  font-weight: 600;
+}
+
+.tree-next-hint {
+  margin: 4px 0 0 25px;
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.tree-next-key {
+  font-weight: 600;
+}
 
 /* Assignment & Provenance */
 .focus-section-head {
@@ -3716,7 +4175,7 @@ dialog:modal {
 
 .assignment-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: 4px 10px;
   padding: 8px 0;
   align-items: start;
@@ -3728,6 +4187,8 @@ dialog:modal {
 }
 
 .assignment-role {
+  min-width: 44px;
+  justify-content: center;
   font-size: var(--fs-sub);
   font-weight: 600;
   color: var(--sw-fg-muted);
@@ -5434,6 +5895,35 @@ dialog dd {
   font-size: var(--fs-sub);
 }
 
+@container canvas-shell (min-width: 1180px) {
+  .progress-ledger.has-multi-layout {
+    grid-template-columns: minmax(276px, 316px) minmax(0, 1fr);
+    gap: 14px 16px;
+    align-items: start;
+  }
+
+  .progress-ledger.has-multi-layout > .progress-summary-bar,
+  .progress-ledger.has-multi-layout > .progress-external-panel {
+    grid-column: 1 / -1;
+  }
+
+  .delivery-queue:not(.is-collapsed) > .delivery-queue-compact-bar {
+    display: none;
+  }
+
+  .focus-task-card.is-wide-single > .focus-card-body {
+    grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
+  }
+
+  .focus-task-card.is-wide-single > .focus-card-body > .focus-pathway {
+    border-inline-end: 1px solid var(--sw-border);
+  }
+
+  .focus-task-card.is-wide-single > .focus-card-body > .focus-support {
+    border-top: 0;
+  }
+}
+
 @container canvas-shell (min-width: 960px) {
   .canvas-workbench:has(.inspector-unbound) .focus-converged {
     display: none;
@@ -5800,8 +6290,12 @@ dialog dd {
 
   .assignment-row,
   .route-role-row {
-    grid-template-columns: 36px minmax(0, 1fr);
+    grid-template-columns: max-content minmax(0, 1fr);
     gap: 3px 8px;
+  }
+
+  .assignment-role {
+    min-width: 38px;
   }
 
   .routes-facts-dl {
@@ -5822,11 +6316,6 @@ dialog dd {
     width: 0;
     margin: 0;
     border: 0;
-  }
-
-  .progress-proof-bar {
-    padding: 5px 7px;
-    gap: 4px;
   }
 
   .progress-row-active {
@@ -6061,9 +6550,69 @@ dialog dd {
     gap: 4px 6px;
   }
 
-  .stage-step-dot {
-    width: 17px;
-    height: 17px;
+  .tree-rail-bar {
+    display: grid;
+    grid-template-columns: 17px minmax(0, 1fr) 12px;
+    gap: 2px 7px;
+    align-items: center;
+  }
+
+  .tree-rail-bar > .tree-mark {
+    grid-column: 1;
+    grid-row: 1 / 3;
+  }
+
+  .tree-rail-bar > .tree-rail-label {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .tree-rail-bar > .tree-rail-result-wrap {
+    grid-column: 2;
+    grid-row: 2;
+    margin-inline-start: 0;
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+
+  .tree-rail-bar > .tree-rail-result-wrap .tree-rail-result {
+    text-align: left;
+  }
+
+  .tree-rail-bar > .tree-chevron {
+    grid-column: 3;
+    grid-row: 1 / 3;
+  }
+
+  .tree-twigbox {
+    padding-inline-start: 14px;
+  }
+
+  .tree-twig {
+    padding-inline-start: 16px;
+    flex-wrap: wrap;
+    gap: 3px 6px;
+  }
+
+  .tree-twig-status {
+    max-width: 100%;
+    text-align: left;
+  }
+
+  .tree-twig::before {
+    width: 10px;
+  }
+
+  .tree-next-hint {
+    margin-inline-start: 16px;
+  }
+}
+
+@media (pointer: coarse) {
+  .tree-rail-bar,
+  .queue-nav-btn,
+  .queue-collapse-toggle {
+    min-block-size: 40px;
   }
 }
 
@@ -6135,8 +6684,17 @@ dialog dd {
   }
 
   .board-tree-item::before,
-  .board-tree-subitem::before {
+  .board-tree-subitem::before,
+  .tree-twig::before,
+  .queue-fork-branch::before {
     border-left-color: CanvasText;
     border-bottom-color: CanvasText;
+  }
+
+  .tree-rail:not(:last-child)::before,
+  .tree-twig:not(:last-child)::after,
+  .queue-fork-branch:not(:last-child)::after {
+    background: CanvasText;
+    border-left-color: CanvasText;
   }
 }

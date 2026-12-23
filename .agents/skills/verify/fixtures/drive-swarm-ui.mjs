@@ -58,7 +58,8 @@ async function assertCleanLayout(label) {
       multiColoredRows: [
         '.progress-summary-bar',
         '.progress-title-row',
-        '.progress-proof-bar',
+        '.tree-rail-bar',
+        '.delivery-queue-head',
         '.progress-row-active',
         '.progress-row-passed',
         '.worktree-title-row',
@@ -342,8 +343,9 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     }
     const bodyBg = getComputedStyle(document.body).backgroundColor
     const cardBg = getComputedStyle(document.querySelector('.progress-card')).backgroundColor
-    const proofBarEl = document.querySelector('.progress-proof-bar')
-    const proofBarBg = isVisible(proofBarEl) ? getComputedStyle(proofBarEl).backgroundColor : null
+    const calloutEl = document.querySelector('.focus-callout')
+    const calloutBg = isVisible(calloutEl) ? getComputedStyle(calloutEl).backgroundColor : null
+    const calloutFg = isVisible(calloutEl) ? getComputedStyle(calloutEl).color : null
     const brandBg = document.querySelector('.brand-mark')
       ? getComputedStyle(document.querySelector('.brand-mark')).backgroundColor
       : null
@@ -378,7 +380,7 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
     const statusPill = statusPillEl
       ? { text: statusPillEl.textContent?.trim() ?? '', fg: getComputedStyle(statusPillEl).color }
       : null
-    return { bodyBg, cardBg, proofBarBg, brandBg, neutral, semanticBadges, statusPill }
+    return { bodyBg, cardBg, calloutBg, calloutFg, brandBg, neutral, semanticBadges, statusPill }
   })
 
   const gruvboxBg = [251, 241, 199]
@@ -396,10 +398,13 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
   assert(rgbEqual(cardRgb, gruvboxCard) && !rgbEqual(cardRgb, pureWhite),
     `${label}: expected .progress-card bg rgb(242,229,188), got ${tokens.cardBg} (${JSON.stringify(cardRgb)})`)
 
-  assert(tokens.proofBarBg, `${label}: expected visible .progress-proof-bar`)
-  const proofBarRgb = await resolveColorRgba(tokens.proofBarBg, `${label} progress-proof-bar bg`)
-  assert(!rgbEqual(proofBarRgb, gruvboxBg) && !rgbEqual(proofBarRgb, gruvboxCard),
-    `${label}: .progress-proof-bar subtle bg must differ from both body and card surfaces, got ${JSON.stringify(proofBarRgb)}`)
+  assert(tokens.calloutBg && tokens.calloutFg, `${label}: expected visible .focus-callout`)
+  const calloutBgRgb = await resolveColorRgba(tokens.calloutBg, `${label} focus-callout bg`)
+  const calloutFgRgb = await resolveColorRgba(tokens.calloutFg, `${label} focus-callout fg`)
+  assert(!rgbEqual(calloutBgRgb, gruvboxBg) && !rgbEqual(calloutBgRgb, gruvboxCard),
+    `${label}: .focus-callout tinted bg must differ from both body and card surfaces, got ${JSON.stringify(calloutBgRgb)}`)
+  assert(contrastRatio(calloutFgRgb, calloutBgRgb) >= 4.5,
+    `${label}: .focus-callout contrast < 4.5 (${tokens.calloutFg} on ${tokens.calloutBg})`)
 
   assert(tokens.brandBg, `${label}: expected .brand-mark element`)
   const brandRgb = await resolveColorRgba(tokens.brandBg, `${label} brand-mark bg`)
@@ -526,7 +531,7 @@ for (const theme of ['light', 'dark']) {
       pendingCardText: document.querySelector('.focus-task-card[data-slice-key="slice"]')?.textContent ?? '',
       passedRows: document.querySelectorAll('.progress-tier-passed .progress-row-passed').length,
       passedRowText: document.querySelector('.progress-row-passed')?.textContent ?? '',
-      proofBarText: document.querySelector('.progress-proof-bar')?.textContent ?? '',
+      treeText: document.querySelector('.delivery-tree')?.textContent ?? '',
       evidenceTitle: document.querySelector('.inspector-evidence-card .inspector-slice-title')?.textContent?.trim() ?? '',
       evidenceText: document.querySelector('.inspector-evidence-card')?.textContent ?? '',
       mainWidth: Math.round(mainRect?.width ?? 0),
@@ -563,7 +568,7 @@ for (const theme of ['light', 'dark']) {
       wideAudit.passedRows === 1 &&
       wideAudit.passedRowText.includes('issue-1a') && wideAudit.passedRowText.includes('PR #37') &&
       wideAudit.passedRowText.includes('已验审') && wideAudit.passedRowText.includes('90a43bc1') &&
-      wideAudit.proofBarText.includes('面板验证') && wideAudit.proofBarText.includes('PR #38') &&
+      wideAudit.treeText.includes('面板验证') && wideAudit.treeText.includes('PR #38') &&
       wideAudit.evidenceTitle === '演示工作树' && wideAudit.evidenceText.includes('PR #38'),
     `canvas Master-Detail Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`
   )
@@ -1727,7 +1732,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       archivedToggle: document.querySelector('.progress-archived-toggle')?.textContent?.trim() ?? '',
       activeTexts: activeRows.map((el) => el.textContent?.trim() ?? ''),
       activeJumpCount: document.querySelectorAll('.progress-tier-active [data-action="progress-row-jump"]').length,
-      activeHasProofBar: Boolean(document.querySelector('.progress-tier-active .progress-proof-bar')),
+      activeHasTree: Boolean(document.querySelector('.progress-tier-active .delivery-tree')),
       focusCount: document.querySelectorAll('.focus-task-card').length,
       unbound: focusCard?.dataset.postId === 'p-layered-esc' && !document.querySelector('.inspector-evidence-card, .inspector-slice-title, #inspector .unlock-offer'),
       focusText: focusCard?.textContent ?? ''
@@ -1748,7 +1753,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       layeredWide.passedText.includes('PR #34') &&
       layeredWide.archivedToggle.includes('已归档 / 历史') && layeredWide.archivedToggle.includes('1') &&
       layeredWide.activeJumpCount === 2 &&
-      !layeredWide.activeHasProofBar &&
+      !layeredWide.activeHasTree &&
       layeredWide.activeTexts.some((t) => t.includes('issue-35-ui') && t.includes('首页分层布局与窄栏适配') && t.includes('实现中 (antigravity · 第2次) · 提交 ee55ff66 · 最近进展 3 分钟前')) &&
       layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('跨家族终审核验') && t.includes('终审中 R2 (codex) · 验证通过 1122aabb · 已等待 18 分钟')) &&
       layeredWide.activeTexts.some((t) => t.includes('issue-35-wait') && t.includes('等待 CI · PR #36 · 提交 3344ccdd · 已等待 26 分钟')),
@@ -1757,14 +1762,14 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   await page.click('.delivery-queue-row[data-slice-key="slice-ci-old"] [data-action="select-progress-slice"]', { label: 'inspect ci-unconfirmed pending item in focus card' })
   const ciCheck = await page.evaluate(() => {
     const card = document.querySelector('.focus-task-card[data-slice-key="slice-ci-old"]')
-    const proof = card?.querySelector('.progress-proof-bar')?.textContent ?? ''
+    const tree = card?.querySelector('.delivery-tree')?.textContent ?? ''
     const evidence = document.querySelector('.inspector-evidence-card')?.textContent ?? ''
-    return { text: card?.textContent ?? '', proof, evidence }
+    return { text: card?.textContent ?? '', tree, evidence }
   })
   assert(
     ciCheck.text.includes('CI 曾就绪，待核实') && ciCheck.text.includes('PR #35') &&
       ciCheck.text.includes('主要取舍') && ciCheck.text.includes('未查证') &&
-      ciCheck.proof.includes('CI 曾就绪，待核实') && !ciCheck.proof.includes('✓ 已验审') && !ciCheck.proof.includes('CI 就绪') &&
+      ciCheck.tree.includes('CI 曾就绪，待核实') && !ciCheck.tree.includes('✓ 已验审') && !ciCheck.tree.includes('CI 已就绪') &&
       ciCheck.evidence.includes('issue-35-ci'),
     `layered ci-unconfirmed focus sync failed (${theme}): ${JSON.stringify(ciCheck)}`
   )
@@ -1814,9 +1819,17 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     )
 
     await page.click('.progress-row-active[data-slice-key="slice-impl"] [data-action="select-progress-slice"]', { label: 'inspect an implementation before its checks start' })
-    const initialProof = await page.evaluate(() =>
-      document.querySelector('.focus-task-card[data-slice-key="slice-impl"] .progress-proof-bar')?.textContent ?? '')
-    assert(initialProof.includes('未验证') && initialProof.includes('未终审'), `initial evidence labels: ${initialProof}`)
+    const initialEvidence = await page.evaluate(() => ({
+      tree: document.querySelector('.focus-task-card[data-slice-key="slice-impl"] .focus-tree-section')?.textContent ?? '',
+      hasFutureReview: Boolean(document.querySelector('.focus-task-card[data-slice-key="slice-impl"] .tree-rail[data-stage-phase="review"]')),
+      inspector: document.querySelector('.inspector-evidence-card')?.textContent ?? ''
+    }))
+    assert(
+      initialEvidence.tree.includes('实现') && initialEvidence.tree.includes('提交后运行本地验证') &&
+        !initialEvidence.hasFutureReview &&
+        initialEvidence.inspector.includes('未验证') && initialEvidence.inspector.includes('未终审'),
+      `initial evidence labels: ${JSON.stringify(initialEvidence)}`
+    )
 
     const beforeRefresh = await page.evaluate(() => ({
       snapTime: document.querySelector('#snapshot-time')?.textContent?.trim() ?? '',
@@ -1842,12 +1855,12 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     await page.click('.progress-row-active[data-slice-key="slice-ci-wait"] [data-action="select-progress-slice"]', { label: 'select compact active row into focus card' })
     const focusedActive = await page.evaluate(() => {
       const card = document.querySelector('.focus-task-card[data-slice-key="slice-ci-wait"]')
-      const proof = card?.querySelector('.progress-proof-bar')?.textContent ?? ''
+      const tree = card?.querySelector('.delivery-tree')?.textContent ?? ''
       const collapse = card?.querySelector('[data-action="collapse-task-detail"]')?.textContent?.trim() ?? ''
-      return { focused: Boolean(card), proof, collapse }
+      return { focused: Boolean(card), tree, collapse }
     })
     assert(
-      focusedActive.focused && focusedActive.proof.includes('等待 CI') && focusedActive.proof.includes('PR #36') && focusedActive.collapse === '收起详情',
+      focusedActive.focused && focusedActive.tree.includes('等待 CI') && focusedActive.tree.includes('PR #36') && focusedActive.collapse === '收起详情',
       `focusing active row failed: ${JSON.stringify(focusedActive)}`
     )
     await page.evaluate(() => window.pushStatusOnlySnapshot())

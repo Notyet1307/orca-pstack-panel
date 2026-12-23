@@ -33,8 +33,10 @@ export type SwarmViewContext = {
   retiredExpanded: boolean
   externalAlertsExpanded: boolean
   archivedProgressExpanded: boolean
+  queueCollapsed: boolean
   progressFilter: ProgressFilter
   taskSelection: TaskSelection
+  readonly stageToggleOverrides: Map<string, boolean>
   boardFiltersOpen: boolean
   boardHandoffMode: 'key' | 'all'
   boardQuery: string

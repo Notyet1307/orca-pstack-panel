@@ -23,6 +23,7 @@ export {
   hasSliceLiveRunEvidence,
   HEALTHY_THREAD_NODE_CAP,
   headerStatus,
+  isDirtyWorktreeInProgress,
   isReadOnlyMainSlice,
   isSliceCircuitOpen,
   isSliceVerifiedPass,

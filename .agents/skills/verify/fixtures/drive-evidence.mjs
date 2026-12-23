@@ -79,10 +79,10 @@ for (const [scenario, gap, extra] of checkGapCases) {
   for (const canvas of [false, true]) {
     await load(scenario, canvas)
     const cardSelector = '.progress-card[data-slice-key="slice-a"]'
-    await page.waitForSelector(cardSelector + ' .progress-proof-bar')
-    const proof = await text(cardSelector + ' .progress-proof-bar')
-    assert(proof.includes('验证 未通过 · doctor PASS') && proof.includes(gap) &&
-      (extra === undefined || proof.includes(extra)) && !proof.includes('已验审'), scenario + ' progress proof')
+    await page.waitForSelector(cardSelector + ' .delivery-tree')
+    const proof = await text(cardSelector + ' .delivery-tree')
+    assert(proof.includes('未通过') && proof.includes('doctor 已通过') && proof.includes(gap) &&
+      (extra === undefined || proof.includes(extra)) && !proof.includes('已验审'), scenario + ' progress tree: ' + proof)
     await page.click(cardSelector + ' [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
     const card = await text('.inspector-evidence-card')
@@ -138,9 +138,9 @@ for (const [scenario, expected] of scenarios) {
       'tree-only empty ledger must keep #situation-strip visible')
   }
   if (scenario === 'ci-unconfirmed') {
-    const proof = await text('.progress-card[data-slice-key="slice-ci-old"] .progress-proof-bar')
-    assert(proof.includes('CI 曾就绪，待核实') && !proof.includes('✓ 已验审') && !proof.includes('CI 就绪'),
-      'ci-unconfirmed progress proof bar must downgrade stale ready state: ' + proof)
+    const proof = await text('.progress-card[data-slice-key="slice-ci-old"] .delivery-tree')
+    assert(proof.includes('CI 曾就绪，待核实') && !proof.includes('✓ 已验审') && !proof.includes('CI 已就绪'),
+      'ci-unconfirmed progress tree must downgrade stale ready state: ' + proof)
     await page.click('.progress-card[data-slice-key="slice-ci-old"] [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
     const card = await text('.inspector-evidence-card')
