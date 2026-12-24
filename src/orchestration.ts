@@ -162,6 +162,11 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   }
 }
 
+export function taskWorkspaceIds(task: Record<string, unknown>): unknown[] {
+  return [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
+    .filter((value) => value != null)
+}
+
 export function taskTitle(task: Record<string, unknown>) {
   return task.task_title ?? task.title ?? task.display_name
 }
@@ -252,23 +257,20 @@ export async function readOrchestration(
     const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
     const gateRows = gates?.runId === id ? recordList(gates.gates) : []
     const belongsToRun = (row: Record<string, unknown>) => row.run_id == null || row.run_id === id
-    const workspacesOf = (task: Record<string, unknown>) =>
-      [task.worktreeId, task.workspaceId, asRecord(task.workspace).id, asRecord(task.resource).worktreeId]
-        .filter((value) => value != null)
     const taskWorkspaces = new Set<string>()
     const tasks = taskRows.filter((task) => {
       if (typeof task.id !== 'string' || foreignTasks.has(task.id) || !belongsToRun(task)) return false
-      const workspaces = workspacesOf(task)
+      const workspaces = taskWorkspaceIds(task)
       return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
     })
     const complete = globalPage.state === 'available' || completeRuns.has(id)
     const exclusive = complete && others.length === 0 && !taskRows.some((task) => {
-      const workspaces = workspacesOf(task)
+      const workspaces = taskWorkspaceIds(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
     const byId = new Map(tasks.map((task) => [task.id, task]))
     for (const task of tasks) {
-      const workspace = projectWorkspace(projectId, ...workspacesOf(task))
+      const workspace = projectWorkspace(projectId, ...taskWorkspaceIds(task))
       if (workspace) taskWorkspaces.add(workspace)
     }
     const coordinator = exclusive ? idOrNull(metadata?.coordinator_handle) : null
@@ -276,7 +278,7 @@ export async function readOrchestration(
       const task = byId.get(member.task)
       const listed = workers.get(member.dispatch)
       if (listed && task) {
-        if (workspacesOf(task).some((id) => id !== member.workspace)) workers.set(member.dispatch, null)
+        if (taskWorkspaceIds(task).some((id) => id !== member.workspace)) workers.set(member.dispatch, null)
         else listed.completedAt = timestamp(task.completed_at)
       }
       if (member.role === 'member') {
@@ -284,7 +286,10 @@ export async function readOrchestration(
           ? 'main' : taskRole(task && taskTitle(task))
       }
     }
-    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun)
+    const taskPaging = asRecord(taskPage?.page)
+    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun) &&
+      !taskPage.nextCursor && !taskPaging.nextCursor && taskPage.hasMore !== true && taskPaging.hasMore !== true &&
+      !(Number(taskPage.total ?? taskPaging.total) > taskRows.length)
     const gateInputsKnown = tasksKnown && gates?.runId === id && Array.isArray(gates.gates) && gateRows.every(belongsToRun)
     if (!detailKnown || !gateInputsKnown) incomplete = true
     const waitingGate1: RunObservation['waitingGate1'] = []
@@ -295,14 +300,14 @@ export async function readOrchestration(
           !belongsToRun(gate) ||
           !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
       const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
-      const taskWorkspace = projectWorkspace(projectId, ...workspacesOf(task))
+      const taskWorkspace = projectWorkspace(projectId, ...taskWorkspaceIds(task))
       if (taskWorkspace) workspaces.add(taskWorkspace)
       if (workspaces.size === 1) for (const workspace of workspaces) {
         waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(question), question })
       }
     }
     return {
-      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, detailKnown, tasksKnown, gatesKnown: complete && gateInputsKnown,
+      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, detailKnown, tasksKnown: complete && tasksKnown, gatesKnown: complete && gateInputsKnown,
       at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator, foreignHandles
@@ -368,14 +373,28 @@ function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed
   }
 }
 
-export async function readWorkerEvidence(cli: ReadCli, run: RunObservation, signal: AbortSignal): Promise<WorkerEvidence> {
-  const selected = run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
+export function workerDetailTargets(runs: readonly RunObservation[]): MemberObservation[] {
+  const queues = runs.map((run) => run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
     !run.foreignHandles.has(`dispatch:${member.dispatch}`))
-    .sort((a, b) => Number(a.settled) - Number(b.settled) || newestFirst(a.since, b.since))
-    .slice(0, MAX_WORKER_DETAILS)
+    .sort((a, b) => newestFirst(a.since, b.since)))
+  const targets: MemberObservation[] = []
+  // Take one current member per run before taking a second, and read settled members with the remaining budget.
+  for (const settled of [false, true]) {
+    const priority = queues.map((members) => members.filter((member) => member.settled === settled))
+    for (let i = 0; targets.length < MAX_WORKER_DETAILS && priority.some((members) => i < members.length); i++) {
+      for (const members of priority) {
+        if (members[i]) targets.push(members[i])
+        if (targets.length === MAX_WORKER_DETAILS) return targets
+      }
+    }
+  }
+  return targets
+}
+
+export async function readWorkerEvidence(cli: ReadCli, members: readonly MemberObservation[], signal: AbortSignal): Promise<WorkerEvidence> {
   const details = new Map<MemberObservation, WorkerDetail | null>()
-  await Promise.all(selected.map(async (member) => {
+  await Promise.all(members.slice(0, MAX_WORKER_DETAILS).map(async (member) => {
     const result = await cli({ kind: 'worker', dispatch: member.dispatch }, signal).catch(() => null)
     if (result) details.set(member, workerDetail(member, result))
   }))

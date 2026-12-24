@@ -206,9 +206,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   function syncSourceNotice() {
     if (runCoverageEl) {
-      const { availability, orchestration, runs, runCount } = ctx.snapshot
-      const coverage = availability === 'ready' && orchestration === 'available' && runs.length < runCount
+      const { availability, orchestration, runs, runCount, selectedRun, tasks, taskScope } = ctx.snapshot
+      const runCoverage = orchestration === 'available' && runs.length < runCount
         ? `已加载最近 ${runs.length} / ${runCount} 次运行` : ''
+      const taskCoverage = taskScope && tasks.length
+        ? `${selectedRun ? '当前运行' : '全部运行'}任务 ${tasks.length}${taskScope.total === null ? ' 项，总数未知' : ` / ${taskScope.total}`}（上限 ${taskScope.limit}）`
+        : ''
+      const coverage = availability === 'ready' ? [runCoverage, taskCoverage].filter(Boolean).join(' · ') : ''
       if (runCoverageEl.textContent !== coverage) runCoverageEl.textContent = coverage
       runCoverageEl.hidden = !coverage
     }

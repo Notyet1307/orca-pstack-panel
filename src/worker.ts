@@ -9,7 +9,7 @@ import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, saf
 import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, INBOX_LIMIT, isPstackProject, json, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { memberModel, modelSettings } from './model-evidence.ts'
-import { agentState, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
+import { agentState, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness, workerDetailTargets } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, AlertKind, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
@@ -260,7 +260,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let status = ''
   let memberCache: {
     at: number; source: Orchestration; dispatches: Map<string, string>; stale: boolean
-    queried: Set<RunObservation>; details: Map<MemberObservation, WorkerDetail | null>
+    details: Map<MemberObservation, WorkerDetail | null>
   } | null = null
   const agentRetries = new Map<string, number>()
   const agentCache = new Map<string, { at: number; agents: HostResult<'agents.list'>['agents'] }>()
@@ -522,7 +522,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const orchestration = reuseMembers ? cachedMembers.source : await readOrchestration(sources.cli, project.id, signal, identities)
         if (!current() || !await checkAdmission()) return
         if (!reuseMembers) memberCache = {
-          at: Date.now(), source: orchestration, dispatches, stale: false, queried: new Set(), details: new Map()
+          at: Date.now(), source: orchestration, dispatches, stale: false, details: new Map()
         }
         next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
@@ -550,8 +550,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           for (const run of candidates) loadedRuns.add(run)
           return { inputs, candidates }
         })
-        const selectedDetails = visibleRun && !memberCache?.queried.has(visibleRun)
-          ? readWorkerEvidence(sources.cli, visibleRun, signal) : undefined
+        const pendingDetails = workerDetailTargets(visibleRun ? [visibleRun] : orchestration.runs)
+          .filter((member) => !memberCache?.details.has(member))
+        const loadingDetails = readWorkerEvidence(sources.cli, pendingDetails, signal)
         const loadingInbox = Promise.all([...loadedRuns].map(async ({ id }) => {
           const cached = inboxCache.get(id)
           if (reuseMembers && cached?.rows && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
@@ -559,17 +560,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           if (current()) inboxCache.set(id, { at: Date.now(), rows })
           return [id, rows] as const
         }))
-        const [inboxRows, details] = await Promise.all([loadingInbox, selectedDetails])
+        const [inboxRows, details] = await Promise.all([loadingInbox, loadingDetails])
         if (!current()) return
-        if (memberCache && visibleRun && details) {
-          memberCache.queried.add(visibleRun)
-          for (const [member, detail] of details) memberCache.details.set(member, detail)
-        }
+        for (const [member, detail] of details) memberCache?.details.set(member, detail)
+        const detailFailures = pendingDetails.length - details.size
+        if (detailFailures) next.workerDetailFailures = detailFailures
         const readRows = new Map(inboxRows)
-        const inbox = new Map(inboxRuns.flatMap(({ id }) => {
-          const rows = readRows.get(id)
-          return rows ? [[id, rows] as const] : []
-        }))
+        const inbox = new Map(inboxRuns.map(({ id }) => [id, readRows.get(id) ?? null]))
         const watchInboxes = new Map([...loadedRuns].map((run) => {
           const rows = readRows.get(run.id)
           if (!rows) return [run, undefined] as const
@@ -763,7 +760,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             reviewDispatches: evidence?.reviewDispatches,
             reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId,
             delivery: tree.active && workspace && checkout && dispatch ? {
-              dispatch, slice,
+              dispatch, history: evidence?.dispatchHistory, slice,
               reviewUnstarted: consistent && !explore && slice.crossReview === 'unknown' &&
                 !slice.reviewRestartRequired && !slice.circuitOpen && evidence?.hasReviewHistory === false &&
                 slice.lastRound === null && slice.receiptHead === null && linked === null && !gate1
@@ -1002,7 +999,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     if (!source || !fresh()) return absent
     const runId = source.runId
     let cached = inboxCache.get(runId)
-    if (!cached || Date.now() - cached.at >= ORCHESTRATION_INTERVAL) {
+    if (!cached?.rows || Date.now() - cached.at >= ORCHESTRATION_INTERVAL) {
       let loading = inboxReloads.get(runId)
       if (!loading) {
         loading = readInbox(sources.cli, runId, controller.signal)
@@ -1010,12 +1007,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       }
       const rows = await loading
       if (inboxReloads.get(runId) === loading) inboxReloads.delete(runId)
-      if (!readyRevision(revision)) return absent
+      if (!readyRevision(revision) || postSources.get(id) !== source) return absent
       if (inboxCache.get(runId) === cached) inboxCache.set(runId, { at: Date.now(), rows })
       cached = inboxCache.get(runId)
     }
     if (!fresh() || !cached?.rows) return absent
-    const detail = cached.rows === source.rows ? source : source.recheck(cached.rows, source.sequence)
+    const detail = cached.rows === source.rows ? source : source.recheck(cached.rows)
     if (!detail) return absent
     const { text, truncated } = redactText(detail.body, 8192, detail.role)
     return { available: true, body: text, truncated }

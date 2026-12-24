@@ -1960,7 +1960,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     ['16', '', ''],
     ['17', '已加载最近 16 / 17 次运行', ''],
     ['18', '已加载最近 16 / 18 次运行', ''],
-    ['fault', '', '数据不完整：编排部分可见'],
+    ['fault', '', '数据不完整：编排部分可见 · 1 次运行任务读取不全'],
     ['paged', '', '数据不完整：编排部分可见'],
     ['missing-list', '', '数据不完整：编排部分可见'],
     ['worker-page', '', '数据不完整：编排部分可见'],
@@ -1999,6 +1999,49 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     await assertCleanLayout(label)
     report.runCoverage.push({ surface, width, scenario, ...result })
     if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
+  }
+}
+
+report.taskCoverage = []
+for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
+  const entry = surface === 'canvas' ? `${URL}canvas` : URL
+  for (const scenario of ['task-coverage', 'task-overflow']) {
+    await navigate(`${entry}?scenario=${scenario}`)
+    const scale = await setViewport(width, 760)
+    await page.waitForFunction(() => document.querySelector('#run-coverage')?.textContent.includes('48 / 49'))
+    await page.waitForFunction(() => {
+      const range = document.querySelector('#run-coverage')
+      const rect = range.getBoundingClientRect()
+      return !range.hidden && rect.top >= 0 && rect.bottom <= innerHeight
+    })
+    await page.click('#tab-board')
+    if (scenario === 'task-overflow') await page.click('button:text-is("全部 1 条")')
+    await page.waitForFunction(() => [...document.querySelectorAll('.board-post')]
+      .some((post) => post.textContent.includes('当前任务提问')))
+    const state = await page.evaluate(() => {
+      const range = document.querySelector('#run-coverage')
+      const post = [...document.querySelectorAll('.board-post')].find((row) => row.textContent.includes('当前任务提问'))
+      return { range: range.textContent, clipped: range.scrollWidth > range.clientWidth || range.scrollHeight > range.clientHeight,
+        pending: post.textContent.includes('待回复') }
+    })
+    assert(state.range === '当前运行任务 48 / 49（上限 48）' && !state.clipped, JSON.stringify(state))
+    assert(state.pending === (scenario === 'task-coverage'), JSON.stringify(state))
+    await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
+    await page.waitForFunction(() => document.querySelector('.post-detail-dialog[open] pre')?.textContent.endsWith('正文尾部标记。'))
+    await page.click('.post-detail-dialog button:text-is("关闭")')
+    await page.evaluate(() => document.querySelector('#run-coverage').scrollIntoView({ block: 'nearest' }))
+    await assertCleanLayout(`${surface}-${scenario}`)
+    await capture(`${surface}-${scenario}`, width, 760, scale)
+    if (scenario === 'task-coverage') {
+      await page.selectOption('#run', '')
+      await page.waitForFunction(() => document.querySelector('#run-coverage')?.textContent === '全部运行任务 48 / 52（上限 48）' &&
+        document.querySelector('#run')?.disabled === false)
+      await page.waitForFunction(() => [...document.querySelectorAll('.board-post')]
+        .some((post) => post.textContent.includes('另一运行待答提问')))
+      await assertCleanLayout(`${surface}-task-coverage-all`)
+      await capture(`${surface}-task-coverage-all`, width, 760, scale)
+    }
+    report.taskCoverage.push({ surface, scenario, ...state, expanded: true })
   }
 }
 
