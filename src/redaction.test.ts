@@ -107,7 +107,8 @@ test('a bare home leaves the following prose and separately written relative pat
     ['Check', String.raw`C:\Users\sample`, String.raw`with ..\src\format.ts`],
     ['目录', '/Users/alice', '下存在 读/写 冲突'],
     ['目录', '/Users/alice', '下 读/写 冲突'],
-    ['目录', '/home/sample', '中出现 输入/输出 不一致']
+    ['目录', '/home/sample', '中出现 输入/输出 不一致'],
+    ['目录', '/home/sample', '中出现 输入/输出，请核对']
   ]) {
     assert.equal(redact(`${lead} ${home} ${suffix}`, 384), `${lead} [本机路径] ${suffix}`)
   }
@@ -132,6 +133,27 @@ test('source references retain their line numbers, separators and notes', () => 
   }
 })
 
+test('Chinese punctuation separates a source reference from prose without a space', () => {
+  for (const reference of [
+    'src/evidence.ts（第 42 行）有变更', 'src/evidence.ts，请核对', 'src/evidence.ts：有变更',
+    'src/evidence.ts；请检查', 'src/evidence.ts:42，有变更', 'src/evidence.ts、src/swarm.ts（共 2 处）有变更',
+    'lib/view.ts (line 3)有变更', 'tests/unit.ts:8:2-9:4。请核对', 'docs/guide.md。'
+  ]) {
+    assert.equal(redact(`路径 /Users/alice 下的 ${reference}`, 384), `路径 [本机路径] 下的 ${reference}`)
+  }
+})
+
+test('source ranges, lists and notes do not change the home boundary', () => {
+  for (const suffix of [
+    'then check src/evidence.ts:42-50', 'when src/redaction.ts:10,16 failed',
+    'when src/file.ts:42:5-48:7, 2 checks failed', 'when src/file.ts:42 - failed',
+    'when src/file.ts (line 3), src/other.ts (line 7) failed', 'when docs/guide.md#L1-L3 changed',
+    'when src/file.ts:3-5,src/other.ts:7-9 failed'
+  ]) {
+    assert.equal(redact(`See /home/sample ${suffix}`, 384), `See [本机路径] ${suffix}`)
+  }
+})
+
 test('an ambiguous home path keeps space-separated name components private', () => {
   for (const path of [
     '/Users/first lastname/repo', '/home/测试 账号/repo', '/Users/测试\u3000账号/repo',
@@ -145,7 +167,13 @@ test('an ambiguous home path keeps space-separated name components private', () 
   }
   assert.equal(redact('/Users/first because lastname/repo.ts failed', 384), '~/repo.ts failed')
   assert.equal(redact('/Users/测试 账号/仓库 失败', 384), '~/仓库 失败')
-  assert.equal(redact('/Users/first lastname src/file.ts', 384), '~/file.ts')
+  for (const file of ['file.ts', 'file.ts:42', 'file.ts:42-50']) {
+    assert.equal(redact(`/Users/first lastname src/${file}`, 384), `~/${file}`)
+  }
+  assert.equal(redact('/Users/测试 账号/文件.ts:42，请核对', 384), '~/文件.ts:42，请核对')
+  assert.equal(redact('/Users/测试 账号/资料，请核对', 384), '~/资料，请核对')
+  assert.equal(redact('/Users/测试 下 账号/资料。', 384), '~/资料。')
+  assert.equal(redact(String.raw`C:\Users\first lastname\repo.ts（第 42 行）有变更`, 384), '~/repo.ts（第 42 行）有变更')
 })
 
 test('Chinese slash compounds and slash commands remain readable alongside absolute paths', () => {

@@ -498,10 +498,13 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       dispatch: { ok: true, result: { dispatchId, taskId, runId: run, workspace: branchTree.id } }
     })
     await writeFile(prePath, pre)
+    const finding = '路径 /Users/alice 下的 src/evidence.ts（第 42 行）有变更。'
+    const safeFinding = '路径 [本机路径] 下的 src/evidence.ts（第 42 行）有变更。'
     await writeFile(reportPath, [
       '## BLOCKING',
       '- 核对 /private/fixture/path ghp_example ya29.fixture-evidence。',
       '- Blocked in /Users/alice because src/evidence.ts:42 failed.',
+      '- ' + finding,
       'CROSS_REVIEW_VERDICT: FAIL'
     ].join('\n'))
     await writeFile(join(cache, 'review-metrics.jsonl'), `${JSON.stringify({
@@ -531,6 +534,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       'Checking diff.',
       'Blocked in /Users/alice because src/evidence.ts:42 failed (ya29.fixture-inbox).',
       'ORCA_AGENT_SESSION_SPAWN_TOKEN: "fixture body value" removed.',
+      finding,
       '- 中文交接很长。'.repeat(80),
       '- 核对 /Users/fixture/repo /private/fixture/data /tmp/fixture /var/fixture /Volumes/fixture /opt/fixture ghp_fixture',
       '<script>fixture text</script>',
@@ -634,13 +638,14 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       const post = all.board.find((row) => row.kind === 'inbox')!
       assert.equal(post.truncated, true)
       assert.equal(post.subject, subjectLead + '[已脱敏] done')
-      const safeExcerpt = 'Blocked in [本机路径] because src/evidence.ts:42 failed ([已脱敏]).\n[已脱敏] removed.'
-      assert.ok(post.body.includes(safeExcerpt))
       assert.equal(slice.reviewMessageId, post.id)
       assert.deepEqual(slice.blockingFindings, [
         '核对 [本机路径] [已脱敏] [已脱敏]。',
-        'Blocked in [本机路径] because src/evidence.ts:42 failed.'
+        'Blocked in [本机路径] because src/evidence.ts:42 failed.',
+        safeFinding
       ])
+      const safeExcerpt = `Blocked in [本机路径] because src/evidence.ts:42 failed ([已脱敏]).\n[已脱敏] removed.\n${safeFinding}`
+      assert.ok(post.body.includes(safeExcerpt))
       assert.ok(!JSON.stringify(all).includes(reportPath))
       const requestDetail = (revision = all.revision, postId = post.id) =>
         worker.request('swarm.post.detail', { revision, postId }, caller)
