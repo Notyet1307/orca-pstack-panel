@@ -44,13 +44,65 @@ import type {
   BoardThread,
   BoardThreadDepth,
   BoardThreadNode,
+  PendingTarget,
   PostActionContext,
+  PrimarySituation,
   RoleChipVariant,
   SemanticTone
 } from './format.ts'
 import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
 import { buildKeyHandoffPlan } from './key-handoffs.ts'
+
+export function situationActionLabel(target: PendingTarget): string {
+  switch (target.kind) {
+    case 'slice': return '核对证据'
+    case 'post': return '查看交接'
+    case 'task': return '查看派工'
+    case 'member': return '查看成员'
+  }
+}
+
+export function openSituationTarget(ctx: SwarmViewContext, target: PendingTarget, trigger: HTMLElement) {
+  switch (target.kind) {
+    case 'slice':
+      ctx.inspectSliceEvidence(target.key, trigger)
+      break
+    case 'post': {
+      const post = ctx.snapshot.board.find((item) => item.id === target.key)
+      if (post) void ctx.openPostDetail(post)
+      break
+    }
+    case 'member': {
+      if (ctx.inspectorDrawerOpen) ctx.closeInspectorDrawer(false)
+      ctx.memberQuery = ''
+      if (ctx.ui.tab === 'members') ctx.renderActiveTab()
+      else ctx.dispatch({ type: 'switchTab', tab: 'members' })
+      const row = Array.from(ctx.contentEl.querySelectorAll<HTMLElement>('[data-member-key]'))
+        .find((item) => item.dataset.memberKey === target.key)
+      row?.querySelector<HTMLElement>('[data-action="filter-member"]')?.focus()
+      break
+    }
+    case 'task': {
+      ctx.openInspectorDefault(trigger)
+      const rows = document.querySelector('#inspector')?.querySelectorAll<HTMLElement>('.inspector-task-row')
+      const row = Array.from(rows ?? [])
+        .find((item) => item.dataset.taskId === target.key)
+      row?.focus()
+      break
+    }
+  }
+}
+
+export function renderNextPendingButton(ctx: SwarmViewContext, situation: PrimarySituation, focusedSliceKey?: string) {
+  const target = situation.nextPending
+  if (!target || (target.kind === 'slice' && target.key === focusedSliceKey)) return null
+  const button = element('button', `另有 ${situation.otherCount} 项待处理 →`, 'sb-inline-link')
+  button.type = 'button'
+  button.dataset.action = 'next-pending'
+  button.addEventListener('click', () => openSituationTarget(ctx, target, button))
+  return button
+}
 
 export { buildBoardThreads } from './format.ts'
 export type { BoardThread, BoardThreadDepth, BoardThreadNode } from './format.ts'
@@ -191,7 +243,8 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     ? (filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
         item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))?.slice ?? null)
     : null
-  const targetSliceKey = resolveSituationTargetSlice(ctx.snapshot, situation)?.key ?? null
+  const targetSlice = resolveSituationTargetSlice(ctx.snapshot, situation)
+  const target = targetSlice ? { kind: 'slice' as const, key: targetSlice.key } : situation.target
 
   const nextSig = JSON.stringify({
     showTaskBanner,
@@ -212,8 +265,8 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     body: situation.body,
     sourceLine: situation.sourceLine,
     sliceKey: situation.slice?.key ?? null,
-    targetSliceKey,
-    nextPending: situation.nextPendingSliceKey,
+    target,
+    nextPending: situation.nextPending,
     otherCount: situation.otherCount,
     extCount: situation.externalAlertCount
   })
@@ -276,15 +329,8 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     appendSourceTokens(source, situation.sourceLine)
     metaRow.append(source)
   }
-  if (situation.otherCount > 0) {
-    const moreBtn = element('button', `另有 ${situation.otherCount} 项待处理 →`, 'sb-inline-link')
-    moreBtn.type = 'button'
-    moreBtn.addEventListener('click', () => {
-      if (situation.nextPendingSliceKey) ctx.inspectSliceEvidence(situation.nextPendingSliceKey, moreBtn)
-      else ctx.dispatch({ type: 'switchTab', tab: 'members' })
-    })
-    metaRow.append(moreBtn)
-  }
+  const moreBtn = renderNextPendingButton(ctx, situation)
+  if (moreBtn) metaRow.append(moreBtn)
   if (situation.externalAlertCount > 0) {
     const extBtn = element('button', `其他工作树 ${situation.externalAlertCount} 项提醒`, 'sb-inline-link')
     extBtn.type = 'button'
@@ -297,13 +343,12 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (metaRow.childNodes.length > 0) main.append(metaRow)
 
   const actions = element('div', undefined, 'canvas-situation-actions')
-  const inspectBtn = element('button', '核对证据', 'primary-btn')
+  const inspectBtn = element('button', target ? situationActionLabel(target) : '核对证据', 'primary-btn')
   inspectBtn.type = 'button'
   inspectBtn.dataset.action = 'card-inspect-evidence'
-  inspectBtn.disabled = targetSliceKey === null
+  inspectBtn.disabled = target === null
   inspectBtn.addEventListener('click', () => {
-    if (!targetSliceKey) return
-    ctx.inspectSliceEvidence(targetSliceKey, inspectBtn)
+    if (target) openSituationTarget(ctx, target, inspectBtn)
   })
   actions.append(inspectBtn)
 

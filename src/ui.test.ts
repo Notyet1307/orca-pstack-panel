@@ -590,7 +590,7 @@ test('pickPrimarySituation follows pending priority and counts secondary items',
   }, now)
   assert.equal(orderedPending.kind, 'circuit')
   assert.equal(orderedPending.otherCount, 1)
-  assert.equal(orderedPending.nextPendingSliceKey, 's-ver')
+  assert.deepEqual(orderedPending.nextPending, { kind: 'slice', key: 's-ver' })
 
   const blockedRun = pickPrimarySituation({
     ...base,
@@ -5264,6 +5264,152 @@ test('a reply leaves CI blockers open, and blocked dispatches take precedence ov
   assert.equal(buildDispatchGroups(blocked)[0]?.badge.label, '受阻')
   assert.equal(pickPrimarySituation(blocked).kind, 'blocked')
   assert.equal(buildProgressLedger(blocked).pending[0]?.tone, 'danger')
+})
+
+test('primary situation counts questions alongside worktree blockers and independent blocked members', () => {
+  const circuit = mkSlice({ key: 'circuit', label: '熔断树', circuitOpen: true, stage: 3 })
+  const question = redlinePost('ask-next', 'question', '第二棵树是否继续？', 2)
+  const mixed = redlineSnapshot({
+    slices: [circuit, redlineSlice], board: [question], tasks: [redlineTask('task', 'waiting')]
+  })
+  const independentMembers = redlineSnapshot({
+    slices: [], roster: ['first', 'second'].map((key) => ({
+      ...redlineMember(redlineSlice, key, 'blocked'), label: key, slice: ''
+    }))
+  })
+  assert.deepEqual([mixed, independentMembers].map((snapshot) => {
+    const situation = pickPrimarySituation(snapshot)
+    return [situation.kind, situation.otherCount]
+  }), [['circuit', 1], ['blocked', 1]])
+  assert.deepEqual(pickPrimarySituation(mixed).nextPending, { kind: 'post', key: question.id })
+  assert.deepEqual(pickPrimarySituation(independentMembers).nextPending, { kind: 'member', key: 'second' })
+})
+
+test('situation deduplicates task and member signals while independent questions keep exact targets', () => {
+  const ask = redlinePost('ask-first', 'question', '是否保留？', 1)
+  const second = redlinePost('ask-second', 'question', '何时交卷？', 2)
+  const worker = redlineMember(redlineSlice, 'worker', 'blocked')
+  for (const state of ['running', 'blocked']) {
+    const snapshot = redlineSnapshot({ roster: [worker], tasks: [redlineTask('task', state)], board: [ask] })
+    assert.deepEqual(pickPrimarySituation(snapshot).target, { kind: 'post', key: ask.id })
+    assert.equal(pickPrimarySituation(snapshot).otherCount, 0, state)
+    const two = pickPrimarySituation({ ...snapshot, board: [ask, second] })
+    assert.equal(two.postId, second.id)
+    assert.equal(two.otherCount, 1)
+    assert.deepEqual(two.nextPending, { kind: 'post', key: ask.id })
+  }
+
+  const circuit = { ...redlineSlice, circuitOpen: true }
+  const sameTree = redlineSnapshot({ slices: [circuit], roster: [worker], tasks: [redlineTask('task', 'running')], board: [ask] })
+  assert.deepEqual(pickPrimarySituation(sameTree).nextPending, { kind: 'post', key: ask.id })
+  assert.equal(pickPrimarySituation(sameTree).otherCount, 1)
+  const parallel = redlineSnapshot({ slices: [circuit], roster: [worker, { ...worker, key: 'worker-2' }],
+    tasks: [
+      redlineTask('task', 'blocked', { completedAt: redlineTime + 3_000 }),
+      redlineTask('task-2', 'blocked', { members: ['worker-2'], at: redlineTime + 1_000, completedAt: redlineTime + 4_000 })
+    ] })
+  assert.equal(pickPrimarySituation(parallel).otherCount, 2)
+  assert.deepEqual(pickPrimarySituation(parallel).nextPending, { kind: 'task', key: 'task' })
+
+  const unbound = { ...ask, taskId: null, dispatchId: null, member: null }
+  const reply = redlinePost('reply-unbound', 'reply', '可以保留', 2, {
+    ...redlineToWorker, taskId: null, dispatchId: null, recipient: null
+  })
+  const noTree = redlineSnapshot({ slices: [circuit], roster: [], board: [unbound] })
+  assert.deepEqual(pickPrimarySituation(noTree).nextPending, { kind: 'post', key: unbound.id })
+  assert.equal(pickPrimarySituation({
+    ...noTree, board: [unbound, reply], threads: [{ id: 'answered', subject: '确认', posts: [unbound.id, reply.id] }]
+  }).otherCount, 0)
+})
+
+test('situation keeps live standalone worktrees in the overview and excludes archived attempts', () => {
+  const runs = [{ id: 'archive', label: '已结束运行', at: redlineTime, retired: true }]
+  const circuit = { ...redlineSlice, runScope: 'project', circuitOpen: true } satisfies Slice
+  const gate2 = { ...circuit, circuitOpen: false, stage: 5 }
+  for (const [slice, kind] of [[circuit, 'circuit'], [gate2, 'gate2']] as const) {
+    const snapshot = redlineSnapshot({ runs, slices: [slice], roster: [],
+      alerts: [{ kind, slice: slice.key }] })
+    assert.equal(pickPrimarySituation(snapshot).kind, kind)
+    const archived = pickPrimarySituation({ ...snapshot, selectedRun: 'archive',
+      slices: [{ ...slice, runScope: 'current' }],
+      externalAlerts: [{ kind, slice: 'external', label: '其他运行', reason: 'other-run' }] })
+    assert.equal(archived.kind, 'retired')
+    assert.equal(archived.otherCount, 0)
+    assert.equal(archived.externalAlertCount, 1)
+  }
+
+  const oldWorker = redlineMember(redlineSlice, 'worker', 'blocked')
+  const newWorker = redlineMember(redlineSlice, 'new-worker', 'working')
+  const retiredWorker = { ...redlineMember(redlineSlice, 'retired-worker', 'blocked'), retired: true }
+  const old = redlinePost('old-ask', 'question', '旧尝试问题', 1)
+  const current = redlinePost('new-ask', 'question', '现有任务问题', 3, {
+    member: newWorker.key, dispatchId: 'retry'
+  })
+  const snapshot = redlineSnapshot({
+    roster: [oldWorker, newWorker, retiredWorker],
+    board: [old, current, redlinePost('archive-ask', 'ask', '已归档问题', 4, {
+      member: retiredWorker.key, taskId: 'archived', dispatchId: 'old'
+    })],
+    tasks: [
+      redlineTask('task', 'running', { members: [oldWorker.key, newWorker.key], at: redlineTime + 2_000, detail: {
+        sliceKey: redlineSlice.key, attemptMember: newWorker.key, goal: '', report: null,
+        gateQuestion: null, canPreviewReview: false, recentPosts: [current.id]
+      } }),
+      redlineTask('archived', 'failed', { members: [retiredWorker.key] })
+    ]
+  })
+  const situation = pickPrimarySituation(snapshot)
+  assert.equal(situation.postId, current.id)
+  assert.equal(situation.otherCount, 0)
+})
+
+test('current blockers outrank newer development while old evidence keeps its applicability', () => {
+  const active = mkSlice({ key: 'active', label: '活跃树', stage: 1 })
+  const activeMember = redlineMember(active, 'active-worker', 'working')
+  const dirty = { verify: 'invalid', verifyHead: redlineSlice.head, deliveryGaps: ['工作树有未提交的产品改动'] } as const
+  const invalidReport = { verdict: 'invalid', independent: false, decisions: false, gaps: false } as const
+  const variants: Array<{ status: Partial<Slice>; live: boolean; palette: string; kind: string; rank: number }> = [
+    { status: { circuitOpen: true }, live: true, palette: 'circuit', kind: 'circuit', rank: 0 },
+    { status: { verify: 'fail' }, live: true, palette: 'danger', kind: 'verify-fail', rank: 0 },
+    { status: { crossReview: 'fail' }, live: true, palette: 'danger', kind: 'review-fail', rank: 0 },
+    { status: { crossReview: 'invalid', receiptHead: redlineSlice.head }, live: true, palette: 'danger', kind: 'review-fail', rank: 0 },
+    { status: { ...dirty, deliveryGaps: [...dirty.deliveryGaps], crossReview: 'invalid', receiptHead: null,
+      report: invalidReport, reviewRestartRequired: true }, live: true, palette: 'danger', kind: 'review-fail', rank: 0 },
+    { status: { verify: 'stale', verifyHead: 'old-head' }, live: true, palette: 'active', kind: 'active', rank: 1 },
+    { status: { verify: 'stale', verifyHead: 'old-head' }, live: false, palette: 'warn', kind: 'stale-head', rank: 2 },
+    { status: { ...dirty, deliveryGaps: [...dirty.deliveryGaps] }, live: true, palette: 'active', kind: 'active', rank: 1 },
+    { status: { verify: 'stale', verifyHead: 'old-head', crossReview: 'stale',
+      ci: { status: 'closed', at: redlineTime, merged: true } }, live: false, palette: 'pass', kind: 'active', rank: 2 }
+  ]
+  for (const { status, live, palette, kind, rank } of variants) {
+    const slice = { ...redlineSlice, stage: 3, verify: 'pass', ...status } satisfies Slice
+    const snapshot = redlineSnapshot({
+      slices: [active, slice],
+      roster: [activeMember, redlineMember(slice, 'worker', live ? 'working' : 'done')],
+      tasks: [redlineTask('task', live ? 'running' : 'done'), redlineTask('active-task', 'running', { members: [activeMember.key] })],
+      board: [
+        redlinePost('active-post', 'handoff', '正在实现', 2, {
+          taskId: 'active-task', member: activeMember.key, dispatchId: 'active-dispatch'
+        }),
+        redlinePost('evidence-post', 'handoff', '核对验审证据', 1)
+      ]
+    })
+    const plan = buildKeyHandoffPlan(snapshot)
+    assert.deepEqual([
+      resolveSliceStagePalette(slice, snapshot),
+      pickPrimarySituation(snapshot).kind,
+      buildDispatchGroups(snapshot)[0]?.badge.palette,
+      plan.priorityByThreadKey.get(`slice:${slice.key}`),
+      plan.threads[0]?.sliceKey
+    ], [palette, kind, palette, rank, rank === 0 ? slice.key : active.key], JSON.stringify(status))
+    if (status.verify === 'stale') assert.equal(verifyBadgeTone(slice, snapshot), 'warn')
+    if (slice.crossReview === 'invalid') {
+      const withQuestion = { ...snapshot, board: [...snapshot.board, redlinePost('ask', 'ask', '下一步如何处理？', 3)] }
+      const entry = buildDeliveryEntries(withQuestion, buildProgressLedger(withQuestion), 'all').all
+        .find((entry) => entry.slice?.key === slice.key)!
+      assert.deepEqual(deliveryStage(withQuestion, entry), { label: '证据不一致', palette: 'danger' })
+    }
+  }
 })
 
 test('CI states populate the four ledger sections with the same labels as home and evidence', () => withStubDocument(() => {

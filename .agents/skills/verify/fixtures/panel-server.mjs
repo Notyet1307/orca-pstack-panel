@@ -328,6 +328,68 @@ function emptyRuns() {
   noAlert()
 }
 switch (scenario) {
+  case 'pending-order': {
+    snapshot.slices = [mainSlice, failed, { ...passed, ...ordinary, label:'待回复树', stage:1 }]
+    snapshot.tasks = []
+    snapshot.threads = []
+    snapshot.board = [
+      snapshot.board.find((post) => post.id === 'p-5'),
+      { ...postDefaults, id:'pending-ask', sequence:6, at:base+55_000, type:'question',
+        from:'@implementer', to:'@main', member:'pending-worker', recipient:'m-main',
+        subject:'核对待回复树', body:'待回复树是否可以继续？', sliceKey:'slice-a' }
+    ]
+    snapshot.roster = [
+      { ...snapshot.roster[0], key:'pending-worker', slice:'slice-a', label:'待回复执行者', state:'waiting' }
+    ]
+    snapshot.timeline = []
+    snapshot.decisions = []
+    const target = new URL(location).searchParams.get('pending-target')
+    if (target === 'member') {
+      snapshot.slices = [mainSlice]
+      snapshot.roster = ['first', 'second'].map((key) => ({
+        ...snapshot.roster[0], key, label:key, slice:'', state:'blocked', jump:null
+      }))
+      snapshot.board = []
+      noAlert()
+    } else if (target === 'task' || target === 'task-pair') {
+      snapshot.board.pop()
+      snapshot.tasks = [{ id:'unbound-task', title:'未绑定工作树的受阻派工', summary:'等待素材', state:'blocked',
+        members:[], dependsOn:[], at:base, completedAt:null }]
+      if (target === 'task-pair') {
+        noAlert()
+        snapshot.slices = [mainSlice]
+        snapshot.board = []
+        snapshot.tasks.unshift({ ...snapshot.tasks[0], id:'first-task', title:'第一条受阻派工' })
+      }
+    } else if (target === 'slice') {
+      snapshot.board.pop()
+      Object.assign(snapshot.slices[2], { label:'验证失败树', verify:'fail', stage:2 })
+    } else if (target === 'unbound') {
+      Object.assign(snapshot.board[1], { sliceKey:null, member:null, taskId:null, dispatchId:null })
+    } else if (target === 'invalid-review') {
+      noAlert()
+      Object.assign(failed, { ...ordinary, label:'损坏报告树', stage:3, verify:'pass', crossReview:'invalid',
+        report:{ verdict:'invalid', independent:false, decisions:false, gaps:false } })
+      const activeWorker = { ...snapshot.roster[0], state:'working' }
+      const reviewWorker = { ...activeWorker, key:'broken-worker', label:'终审证据执行者', slice:failed.key }
+      snapshot.roster = [activeWorker, reviewWorker]
+      snapshot.tasks = snapshot.roster.map((member) => ({
+        id:member.key, title:member.label, summary:'', state:'running', members:[member.key],
+        dependsOn:[], at:base, completedAt:null
+      }))
+      snapshot.board = [
+        { ...postDefaults, id:'old-review-evidence', sequence:6, at:base+55_000, type:'handoff',
+          sliceKey:failed.key, taskId:reviewWorker.key, member:reviewWorker.key,
+          from:'@implementer', to:'@main', recipient:'m-main', dispatchId:'broken-dispatch', outcome:null,
+          subject:'核对损坏报告', body:'终审报告缺少有效结论。' },
+        { ...postDefaults, id:'new-active-handoff', sequence:7, at:base+56_000, type:'handoff',
+          sliceKey:'slice-a', taskId:activeWorker.key, member:activeWorker.key,
+          from:'@implementer', to:'@main', recipient:'m-main', dispatchId:'active-dispatch', outcome:null,
+          subject:'继续实现功能', body:'当前工作树正在实现。' }
+      ]
+    }
+    break
+  }
   case 'single-lifecycle': {
     noAlert()
     const nowTs = Date.now() - 15 * 60_000
@@ -1174,6 +1236,11 @@ window.orca = { plugin: {
   async request(name, data) {
     if (name === 'swarm.get') return structuredClone(snapshot)
     if (name === 'swarm.refresh') {
+      if (scenario === 'pending-order') {
+        snapshot.revision += 1
+        const question = snapshot.board.find((post) => post.id === 'pending-ask')
+        if (question) Object.assign(question, { id:'pending-new', sequence:7, body:'刷新后应打开的新问题。' })
+      }
       if (scenario === 'layered' || scenario === 'task-details') {
         snapshot.revision += 1
         snapshot.at = (snapshot.at ?? Date.now()) + 120_000

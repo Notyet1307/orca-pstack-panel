@@ -49,6 +49,86 @@ async function assertNoOverflow(label) {
 
 const log = { journeys: [] }
 
+// Use the visible entry point at each width.
+const pendingJourneys = []
+for (const [prefix, width, params] of [
+  ['', 240, '&pending-target=unbound'],
+  ['', 280, ''],
+  ['canvas', 1440, '']
+]) {
+  await navigate(URL + prefix + '?scenario=pending-order&theme=light' + params)
+  const scale = await viewport(width, 900)
+  await page.click('#tab-board')
+  const selector = width < 900 ? '#situation-strip' : '.canvas-situation-card'
+  const next = selector + ' button:has-text("另有 1 项待处理")'
+  await has(selector, '已熔断')
+  const card = await page.evaluate((selector) => document.querySelector(selector).innerText, selector)
+  await capture('pending-order-' + width, width, 900, scale)
+  ensure(card.includes('另有 1 项待处理'), `pending count at ${width}: ${card}`)
+  await page.click(next)
+  await has('.post-detail-dialog[open]', '待回复树是否可以继续？')
+  const target = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+  await page.click('.post-detail-dialog button')
+  await page.click('#refresh')
+  await page.waitForFunction(() => document.body.innerText.includes('刷新后应打开的新问题。'))
+  await page.click(next)
+  await has('.post-detail-dialog[open]', '刷新后应打开的新问题。')
+  const afterRefresh = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+  await page.click('.post-detail-dialog button')
+  await assertNoOverflow('pending-order-' + width)
+  pendingJourneys.push({ width, card, target, afterRefresh })
+}
+
+await navigate(URL + '?scenario=pending-order&pending-target=member')
+await viewport(280, 900)
+await page.click('#tab-board')
+await page.click('[data-action="strip-next-pending"]')
+await page.waitForFunction(() => document.activeElement.closest('[data-member-key]')?.dataset.memberKey === 'second')
+
+await navigate(URL + '?scenario=pending-order&pending-target=task')
+await viewport(280, 900)
+await page.click('#tab-board')
+await page.click('[data-action="strip-next-pending"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'unbound-task' &&
+  document.querySelector('#inspector').getAttribute('aria-modal') === 'true')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-next-pending')
+
+await navigate(URL + '?scenario=pending-order&pending-target=task-pair')
+await viewport(280, 900)
+await page.click('#tab-board')
+await page.click('[data-action="strip-inspect-evidence"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'first-task')
+await page.click('#inspector [data-action="next-pending"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'unbound-task')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-inspect-evidence')
+
+await navigate(URL + '?scenario=pending-order&pending-target=slice')
+await viewport(280, 900)
+await page.click('#tab-board')
+await page.click('[data-action="strip-inspect-evidence"]')
+await has('.inspector-evidence-card', '演示工作树')
+await page.click('.drawer-close-btn')
+await page.click('[data-action="strip-next-pending"]')
+await has('.inspector-evidence-card', '验证失败树')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-next-pending')
+
+await navigate(URL + 'canvas?scenario=pending-order&pending-target=invalid-review')
+await viewport(1440, 900)
+await page.click('#tab-board')
+await has('.canvas-situation-card', '终审证据不一致 · 损坏报告树')
+const observedReview = await page.evaluate(() => {
+  const first = document.querySelector('.board-thread')
+  const dispatch = document.querySelector('.inspector-task-row[data-task-id="broken-worker"] .sb-badge')
+  return { firstHandoff: first?.dataset.threadKey, dispatch: dispatch?.dataset.palette }
+})
+ensure(observedReview.firstHandoff === 'slice:slice' && observedReview.dispatch === 'danger',
+  `invalid review order and dispatch: ${JSON.stringify(observedReview)}`)
+log.journeys.push({ name: 'pending-order', pendingJourneys, member: 'second', task: 'unbound-task',
+  worktree: '验证失败树', observedReview })
+
 // 1. Single-task tall-narrow sidebar (340 x 1380): verifying -> review transition + direct route preview
 for (const theme of ['light', 'dark']) {
   await navigate(URL + '?scenario=single-lifecycle&theme=' + theme)
