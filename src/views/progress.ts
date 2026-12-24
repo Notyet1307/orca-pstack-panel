@@ -4,6 +4,7 @@ import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../pro
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
+  EXTERNAL_ALERT_REASONS,
   buildDispatchGroups,
   buildPendingCandidates,
   circuitBadgeText,
@@ -1087,7 +1088,7 @@ function renderExternalAlertsPanel(ctx: SwarmViewContext, onRerender: () => void
   const list = element('ul', undefined, 'progress-external-list')
   for (const item of alerts) {
     const li = element('li', undefined, 'progress-external-item')
-    const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
+    const reason = EXTERNAL_ALERT_REASONS[item.reason]
     li.append(
       element('strong', item.label),
       document.createTextNode(` · ${ALERT_LABELS[item.kind]}（${reason}）`)

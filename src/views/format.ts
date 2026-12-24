@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
-import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ExternalAlert, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -335,6 +335,12 @@ export const ALERT_LABELS = {
   circuit: '连续终审未通过已熔断',
   gate2: 'CI 已就绪，待 Gate 2 放行'
 } as const
+
+export const EXTERNAL_ALERT_REASONS: Record<ExternalAlert['reason'], string> = {
+  'other-run': '不属于本运行',
+  'shared-worktree': '归属不唯一',
+  'unassigned-worktree': '未关联运行'
+}
 
 export const ROLE_LABELS: Record<Role, string> = {
   main: '主管',

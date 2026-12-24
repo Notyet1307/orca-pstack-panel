@@ -5,6 +5,7 @@ import type { RosterMember, Slice, SwarmTask } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
+  EXTERNAL_ALERT_REASONS,
   buildDispatchGroups,
   currentTaskMemberKeys,
   formatClock,
@@ -197,11 +198,11 @@ function renderExternalAlertsBox(ctx: SwarmViewContext): HTMLElement | null {
   details.addEventListener('toggle', () => {
     ctx.externalAlertsExpanded = details.open
   })
-  const summary = element('summary', `其他工作树 ${alerts.length} 项提醒（不属于本运行 / 归属不唯一）`, 'inspector-external-summary')
+  const summary = element('summary', `其他工作树 ${alerts.length} 项提醒`, 'inspector-external-summary')
   const list = element('ul', undefined, 'inspector-external-list')
   for (const item of alerts) {
     const li = element('li')
-    const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
+    const reason = EXTERNAL_ALERT_REASONS[item.reason]
     li.append(
       element('strong', item.label),
       document.createTextNode(` · ${ALERT_LABELS[item.kind]}（${reason}）`)

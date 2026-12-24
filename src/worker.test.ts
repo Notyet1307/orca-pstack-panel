@@ -919,6 +919,231 @@ test('run history coverage is project-wide and independent of orchestration read
     }
   }))
 
+test('project alerts and notifications use the same facts across run and project selections', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repos = [project('github:demo/alpha', alpha, '甲'), project('github:demo/bravo', bravo, '乙')]
+    const main = workspace('identity:alpha', repos[0])
+    const other = workspace('identity:bravo', repos[1])
+    const paths = ['run-b', 'standalone'].map((name) => join(home, name))
+    const spaces = paths.map((path, i) => workspace(`identity:alert-${i}`, { ...repos[0], path }))
+    const trees = spaces.map((item, i) => ({
+      ...cliWorktree(item), displayName: ['B 工作树', '独立工作树'][i], linkedPR: 30 + i, workspaceStatus: 'in-review',
+      comment: `[ready] demo/alpha#${30 + i} CI green; awaiting Gate 2`
+    }))
+    for (const [i, root] of paths.entries()) {
+      const git = join(alpha, '.git/worktrees', `alert-${i}`)
+      await mkdir(git, { recursive: true })
+      await mkdir(join(root, '.audit'), { recursive: true })
+      await writeFile(join(git, 'HEAD'), head)
+      await writeFile(join(git, 'gitdir'), join(root, '.git'))
+      await writeFile(join(git, 'commondir'), '../..')
+      await writeFile(join(root, '.git'), `gitdir: ${git}\n`)
+    }
+    const at = Math.floor(Date.now() / 1000) * 1000 - 5000
+    const runIds = ['run_a', 'run_c', 'run_d', 'run_e', 'run_b']
+    const runB = runIds[4]
+    const ref = 'demo/alpha#30'
+    const receipt = (i: number, fields: object) => writeFile(join(paths[i], '.audit/watch-pr-receipt.json'),
+      JSON.stringify({ generation: 1, pr_ref: `demo/alpha#${30 + i}`, worktree: paths[i], armed_at: at, ...fields }))
+    const mail = (sequence: number, tag: string, pr = ref, body = `HEAD: ${head} · B 交接正文`, run = runB) => ({
+      sequence, run_id: run, created_at: at + sequence * 1000, type: 'handoff',
+      from_handle: 'orca_session_id:abc00001-0000-0000-0000-000000000001', to_handle: `run:${runB}`,
+      subject: `[${tag}] ${pr}`, body
+    })
+    let messages: ReturnType<typeof mail>[] = []
+    let inboxFailure = false
+    let listFailure = false
+    let partial = false
+    let duplicateOwner = false
+    let gate1Open = false
+    let enabled = true
+    const inboxReads: string[] = []
+    const metrics = join(home, '.cache/orca-pstack-kit/review-metrics.jsonl')
+    await mkdir(join(home, '.cache/orca-pstack-kit'), { recursive: true })
+    const circuits = (open: boolean) => writeFile(metrics, open ? paths.flatMap((repo) => [1, 2, 3].map((i) =>
+      JSON.stringify({ repo, head, review_id: String(i).padStart(12, '0'), status: 'REJECTED', verdict: 'FAIL',
+        verified_at: at + i }))).join('\n') : '')
+    await circuits(false)
+    await mkdir(join(bravo, '.audit'))
+    await writeFile(join(bravo, '.audit/watch-pr-receipt.json'), JSON.stringify({
+      pr_ref: 'demo/bravo#30', generation: 1, head_sha: head, status: 'armed'
+    }))
+
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: repos, truncated: false },
+      'workspace.list': { workspaces: [main, other, ...spaces], truncated: false },
+      'workspace.readContext': context(main.id), 'statusBar.update': { ok: true },
+      'settings.get': () => ({ settings: { notifyOnAlert: enabled } })
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        if (query.kind === 'trees') {
+          if (query.projectPath === bravo) return reply([{
+            ...cliWorktree(other), isMainWorktree: true, linkedPR: 30, workspaceStatus: 'in-review',
+            comment: '[ready] demo/bravo#30 CI green; awaiting Gate 2'
+          }])
+          if (listFailure) throw new Error('inventory unavailable')
+          const independent = duplicateOwner ? { ...trees[1], linkedPR: 30 } : trees[1]
+          return { ...reply([{ ...cliWorktree(main), isMainWorktree: true }, trees[0], independent]), truncated: partial }
+        }
+        if (query.kind === 'runs') return { runs: runIds.map((id, i) => ({ id, created_at: at - i })) }
+        if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: runIds.length },
+          workers: runIds.map((runId, i) => {
+            const id = runId === runB ? trees[0].id : cliWorktree(main).id
+            return { runId, taskId: `task_${i}`, dispatchId: `ctx_alert_${i}`, dispatchStatus: i ? 'released' : 'active',
+              resource: { worktreeId: id }, projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } } }
+          }) }
+        if (query.kind === 'run') return { run: { id: query.id, created_at: at - runIds.indexOf(query.id) } }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === runB
+          ? [{ id: 'task_4', worktreeId: trees[0].id, title: 'B 实现' }] : [] }
+        if (query.kind === 'gates') return { runId: query.id, gates: query.id === runB && gate1Open
+          ? [{ task_id: 'task_4', status: 'pending', question: '[L3] Gate 1 等待确认' }] : [] }
+        if (query.kind === 'worker') return {}
+        inboxReads.push(query.id)
+        if (query.id === runB && inboxFailure) throw new Error('inbox unavailable')
+        return { messages: query.id === runB ? messages : [] }
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const refresh = (): Promise<Snapshot> => worker.request('swarm.refresh', undefined, caller)
+      const selectRun = (runId: string | null): Promise<Snapshot> => worker.request('swarm.selectRun', { runId }, caller)
+      const selectProject = (key: string): Promise<Snapshot> => worker.request('swarm.select', { key }, caller)
+      const status = () => host.callsOf('statusBar.update').at(-1).text
+      const notices = () => host.callsOf('notifications.show')
+      const auto = await refresh()
+      const [a, , , , b] = auto.runs
+      assert.equal(auto.selectedRun, a.id)
+      assert.equal(notices().length, 0)
+
+      await receipt(0, { status: 'armed', notify_target: `run:${runB}` })
+      await receipt(1, { status: 'armed', head_sha: head })
+      messages = [mail(1, 'ready')]
+      inboxReads.length = 0
+      const scoped = await refresh()
+      assert.match(status(), /待 Gate 2 · 未熔断/)
+      assert.deepEqual(inboxReads.sort(), [runIds[0], runB])
+      assert.deepEqual(scoped.alerts, [])
+      assert.deepEqual(scoped.externalAlerts.map(({ reason, kind }) => [reason, kind]), [['other-run', 'gate2'], ['unassigned-worktree', 'gate2']])
+      assert.ok(scoped.timeline.every(({ slice }) => slice === scoped.slices[0].key))
+      assert.doesNotMatch(JSON.stringify(scoped), /B 交接正文/)
+      assert.deepEqual(notices(), [{ title: 'Pstack Swarm', body: '当前项目有新的关卡或熔断记录。' }])
+      const updates = host.callsOf('statusBar.update').length
+      const selected = await selectRun(b.id)
+      const post = selected.board.find(({ from }) => from === '@watch-pr')!
+      assert.match(post.body, /B 交接正文/)
+      const all = await selectRun(null)
+      assert.equal(all.inboxScope.loadedRuns, 4)
+      assert.doesNotMatch(JSON.stringify(all.board), /B 交接正文/)
+      assert.equal(all.alerts.length, 2)
+      const backToA = await selectRun(a.id)
+      assert.equal((await worker.request('swarm.post.detail', { revision: backToA.revision, postId: post.id }, caller)).available, false)
+      assert.equal(host.callsOf('statusBar.update').length, updates)
+      assert.equal(notices().length, 1)
+
+      inboxFailure = true
+      assert.equal((await refresh()).externalAlerts.length, 1)
+      assert.match(status(), /待 Gate ≥1/)
+      listFailure = true
+      assert.equal((await refresh()).availability, 'unavailable')
+      assert.match(status(), /待 Gate 未知/)
+      inboxFailure = listFailure = false
+      partial = true
+      await refresh()
+      assert.match(status(), /待 Gate ≥2/)
+      partial = false
+      await refresh()
+      assert.equal((await selectProject(auto.projects[1].key)).alerts.length, 1)
+      assert.match(status(), /待 Gate 1 ·/)
+      assert.equal(notices().length, 1, 'first observation of a project with an active alert is silent')
+      await selectProject(auto.projects[0].key)
+      assert.match(status(), /待 Gate 2/)
+      assert.equal(notices().length, 1)
+
+      inboxFailure = true
+      await receipt(1, { status: 'closed' })
+      await refresh()
+      assert.match(status(), /待 Gate 未知/)
+      await receipt(1, { status: 'armed', head_sha: head })
+      await refresh()
+      assert.match(status(), /待 Gate ≥1/)
+      assert.equal(notices().length, 2, 'A 恢复独立树的 Gate 2 通知，B 仍未读到')
+      inboxFailure = false
+      await refresh()
+      assert.equal(notices().length, 2, '恢复 B 的读取没有新增告警')
+
+      messages = Array.from({ length: 200 }, (_, i) => ({ ...mail(i + 2, 'ready'), type: 'message' }))
+      assert.equal((await refresh()).externalAlerts.length, 1)
+      assert.match(status(), /待 Gate ≥1/, 'capped inbox without the relevant handoff')
+      messages = [mail(1, 'ready')]
+      await refresh()
+      assert.equal(notices().length, 2, 'same handoff after an incomplete inbox')
+
+      await writeFile(join(paths[1], '.audit/watch-pr-receipt.json'), '{')
+      assert.equal((await refresh()).externalAlerts.length, 1)
+      assert.match(status(), /待 Gate ≥1/)
+      await receipt(1, { status: 'armed', head_sha: head })
+      await refresh()
+      assert.match(status(), /待 Gate 2/)
+      assert.equal(notices().length, 2, '恢复同一份回执没有新增告警')
+
+      const expectUnconfirmed = async (gates = 1) => {
+        assert.equal((await refresh()).slices.find(({ pr }) => pr === 30)?.ci?.status, 'unconfirmed')
+        assert.ok(status().startsWith(`待 Gate ${gates} ·`), status())
+      }
+      messages = [mail(1, 'ready'), mail(2, 'ci-blocked')]
+      await expectUnconfirmed()
+      messages[1] = mail(2, 'watch-timeout')
+      await expectUnconfirmed()
+      messages = [mail(1, 'ready', 'demo/bravo#30'), mail(2, 'ready', ref, `HEAD: ${head}`, 'run_a')]
+      await expectUnconfirmed()
+      messages = [mail(1, 'ready')]
+      await writeFile(join(alpha, '.git/worktrees/alert-0/HEAD'), 'b'.repeat(40))
+      await expectUnconfirmed()
+      await writeFile(join(alpha, '.git/worktrees/alert-0/HEAD'), head)
+      duplicateOwner = true
+      await expectUnconfirmed(0)
+      duplicateOwner = false
+      await receipt(0, { status: 'cancelled', notify_target: `run:${runB}` })
+      await refresh()
+      assert.match(status(), /待 Gate 2/)
+      assert.equal(notices().length, 3)
+
+      enabled = false
+      await circuits(true)
+      await refresh()
+      assert.match(status(), /已熔断/)
+      assert.equal(notices().length, 3)
+      enabled = true
+      await refresh()
+      assert.equal(notices().length, 3)
+      await circuits(false)
+      await receipt(0, { status: 'cancelled', head_sha: 'b'.repeat(40) })
+      await receipt(1, { status: 'cancelled', head_sha: 'b'.repeat(40) })
+      await refresh()
+      assert.match(status(), /待 Gate 0 · 未熔断/)
+      await circuits(true)
+      assert.equal((await refresh()).externalAlerts.filter(({ kind }) => kind === 'circuit').length, 2)
+      assert.match(status(), /待 Gate 0 · 已熔断/)
+      assert.equal(notices().length, 4)
+
+      // Keep B in the bounded run history while the project's total becomes unknown.
+      runIds.push(...Array.from({ length: 23 }, (_, i) => `run_older_${i}`))
+      const capped = await refresh()
+      assert.equal(capped.runCount, 28)
+      assert.equal(capped.runs.length, 16)
+      for (const [open, noticesExpected] of [[true, 5], [false, 5], [true, 6]] as const) {
+        gate1Open = open
+        const snapshot = await refresh()
+        assert.equal(snapshot.externalAlerts.some(({ kind }) => kind === 'gate1'), open)
+        assert.match(status(), open ? /待 Gate ≥1/ : /待 Gate 未知/)
+        assert.equal(notices().length, noticesExpected)
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
 test('automatic Run selection, explicit all mode and scoped alerts survive a truncated inventory', () =>
   fixture(async (home, alpha) => {
     const repo = project('github:demo/alpha', alpha, '甲')
@@ -995,7 +1220,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       assert.equal(auto.availability, 'ready')
       assert.equal(auto.inventoryTruncated, true)
       assert.equal(auto.orchestration, 'available')
-      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate ≥2/)
+      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate ≥4/)
       assert.deepEqual(auto.runs.map(({ label }) => label), ['Run 1', 'Run 2', 'Run 3', 'Run 4', 'Run 5', 'Run 6'])
       assert.equal(auto.selectedRun, auto.runs[1].id)
       assert.deepEqual(queriedInboxes, [ids[1]])
@@ -1378,13 +1603,13 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       assert.ok(!JSON.stringify(slice).includes(root))
       return slice
     }
-    const expectUnconfirmed = async (label: string) => {
+    const expectUnconfirmed = async (label: string, coverage = '0') => {
       const slice = await expect(4, label)
       assert.equal(slice.ci?.status, 'unconfirmed', label)
       assert.equal(slice.ci.at, null, label)
       assert.match(formatSliceStageSummary(slice), /CI 曾就绪，待核实/, label)
       const status = host.callsOf('statusBar.update').at(-1)
-      assert.match(status.text, /待 Gate 0.*CI 曾就绪，待核实/, label)
+      assert.match(status.text, new RegExp(`待 Gate ${coverage}.*CI 曾就绪，待核实`), label)
       assert.equal(status.tone, 'warning', label)
     }
 
@@ -1519,7 +1744,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await write({ status: 'armed', armed_at: checkedAt })
 
     await rm(config)
-    await expectUnconfirmed('cannot establish local repository identity')
+    await expectUnconfirmed('cannot establish local repository identity', '未知')
     await writeFile(config, '[remote "origin"]\n  url = https://github.com/demo/alpha.git\n')
     workspaceStatus = 'done'
     await expect(4, 'no longer in-review')

@@ -537,11 +537,23 @@ async function activePresent(audit: string, path: string) {
 async function readWatchPrReceipt(root: string, audit: string) {
   const path = join(audit, WATCH_PR_RECEIPT)
   const file = await readFile(root, path, 32 * 1024)
-  if (!file) return await activePresent(audit, path) ? {} : null
-  const receipt = json(file.text)
-  const worktree = receipt.worktree
-  return worktree == null || (typeof worktree === 'string' && (worktree === root || await canonicalDirectory(worktree) === root))
-    ? receipt : {}
+  if (!file) {
+    const isMissing = (error: unknown) => asRecord(error).code === 'ENOENT'
+    const missing = await lstat(audit).then(
+      (directory) => directory.isDirectory() && lstat(path).then(() => false, isMissing), isMissing
+    )
+    return { watchPrReceipt: null, watchPrReceiptKnown: missing }
+  }
+  try {
+    const parsed: unknown = JSON.parse(file.text)
+    const receipt = asRecord(parsed)
+    if (receipt !== parsed) return { watchPrReceipt: null, watchPrReceiptKnown: false }
+    const worktree = receipt.worktree
+    const bound = worktree == null || (typeof worktree === 'string' && (worktree === root || await canonicalDirectory(worktree) === root))
+    return { watchPrReceipt: bound ? receipt : {}, watchPrReceiptKnown: true }
+  } catch {
+    return { watchPrReceipt: null, watchPrReceiptKnown: false }
+  }
 }
 
 function sameVerifyBaseline(run: Record<string, unknown>, app: Record<string, unknown>) {
@@ -815,7 +827,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
   }
   return {
     ...excerpts,
-    explore, reviewRestartRequired, watchPrReceipt: await readWatchPrReceipt(root, audit),
+    explore, reviewRestartRequired, ...await readWatchPrReceipt(root, audit),
     verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
     verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus,
     deliveryGaps: applicabilityGap ? [applicabilityGap, ...(!aggregatePresent ? checkGaps.checks : [])]

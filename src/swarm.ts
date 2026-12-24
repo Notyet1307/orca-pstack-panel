@@ -1,7 +1,7 @@
 import { basename, isAbsolute, normalize } from 'node:path'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
-import { json } from './local.ts'
+import { INBOX_LIMIT, json } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
 import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle } from './orchestration.ts'
@@ -82,7 +82,7 @@ function actorsFor(run: RunObservation) {
 
 export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) {
   const page = await cli({ kind: 'inbox', id: run }, signal).catch(() => null)
-  return Array.isArray(page?.messages) ? recordList(page.messages).slice(0, 200) : null
+  return Array.isArray(page?.messages) ? recordList(page.messages).slice(0, INBOX_LIMIT) : null
 }
 
 function inboxEnvelope(run: RunObservation, row: Record<string, unknown>) {

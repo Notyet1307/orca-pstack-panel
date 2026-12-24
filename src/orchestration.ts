@@ -46,6 +46,7 @@ export type RunObservation = {
   members: MemberObservation[]
   taskWorkspaces: Set<string>
   waitingGate1: { workspace: string; task: string; explicitL3: boolean; question?: string }[]
+  gatesKnown?: boolean
   exclusive: boolean
 }
 
@@ -276,8 +277,9 @@ export async function readOrchestration(
           ? 'main' : taskRole(task && taskTitle(task))
       }
     }
-    if (found.id !== id || gates?.runId !== id || !Array.isArray(gates.gates) || !gateRows.every(belongsToRun) ||
-        taskPage?.runId !== id || !Array.isArray(taskPage.tasks) || !taskRows.every(belongsToRun)) incomplete = true
+    const gateInputsKnown = gates?.runId === id && Array.isArray(gates.gates) && gateRows.every(belongsToRun) &&
+      taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun)
+    if (found.id !== id || !gateInputsKnown) incomplete = true
     const waitingGate1: RunObservation['waitingGate1'] = []
     for (const gate of gateRows) {
       const question = typeof gate.question === 'string' ? gate.question.trim() : ''
@@ -293,7 +295,7 @@ export async function readOrchestration(
       }
     }
     return {
-      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, at: timestamp(metadata?.created_at),
+      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, gatesKnown: complete && gateInputsKnown, at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator, foreignHandles
     }
@@ -451,8 +453,8 @@ function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
 
 export function watchPrReadiness(
   receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string,
-  handoffs: readonly WatchPrHandoff[] = []
-): NonNullable<Slice['ci']> & { mergeRestriction: string | null } {
+  handoffs?: readonly WatchPrHandoff[]
+): NonNullable<Slice['ci']> & { mergeRestriction: string | null; needsHandoff?: true; handoffObserved?: true } {
   const row = receipt ?? {}
   const { generation, pr_ref, head_sha, status } = row
   const samePr = matchesPr(pr_ref, linked, repo)
@@ -481,13 +483,14 @@ export function watchPrReadiness(
   const commentReady = readyPr(comment, linked, repo)
   if (valid && repo !== null && commentReady && (status === 'armed' || (status === 'cancelled' && armedAt !== null))) {
     if (head_sha != null) return { ...waiting, status: current ? 'ready' : 'unconfirmed' }
+    if (!handoffs) return { ...waiting, status: 'unconfirmed', needsHandoff: true }
     const earliest = armedAt === null ? 0 : Math.floor(armedAt / 1000) * 1000
     const latest = handoffs.filter((mail) => mail.repo === repo && mail.number === linked &&
       mail.at >= earliest && ['ready', 'ci-blocked', 'watch-timeout'].includes(mail.tag))
       .sort((a, b) => b.at - a.at || b.sequence - a.sequence)[0]
     return latest?.tag === 'ready' && matchesHandoffHead(latest, head)
       ? { ...waiting, status: 'ready', at: latest.at }
-      : { ...waiting, status: 'unconfirmed' }
+      : { ...waiting, status: 'unconfirmed', ...(latest && { handoffObserved: true }) }
   }
   if (samePr && head_sha === head && row.required_checks_passed === false) return waiting
   if (!current) {

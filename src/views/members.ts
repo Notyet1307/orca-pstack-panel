@@ -5,6 +5,7 @@ import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
+  EXTERNAL_ALERT_REASONS,
   clipPathLine,
   disambiguateMemberLabels,
   EVENT_LABELS,
@@ -682,7 +683,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
       const list = element('ul', undefined, 'external-alert-list')
       for (const item of ctx.snapshot.externalAlerts) {
         const li = element('li', undefined, 'external-alert-row')
-        const reason = item.reason === 'shared-worktree' ? '归属不唯一' : '不属于本运行'
+        const reason = EXTERNAL_ALERT_REASONS[item.reason]
         const reasonBadge = renderStatusBadge({ label: reason, palette: 'warn' })
         li.append(
           element('strong', item.label),
