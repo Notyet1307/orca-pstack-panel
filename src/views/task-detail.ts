@@ -33,6 +33,7 @@ import {
   resolveRoleChipVariant,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
+  sliceBlockingKind,
   sliceReviewHistory,
   StatusBadgeKind,
   statusGlyphForPalette,
@@ -1792,7 +1793,10 @@ export type FocusCardCallbacks = {
 
 export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label: string; palette: BadgePalette } {
   const { slice, task, result } = entry
-  if (entry.guidance.decisionKind === 'question') return { label: '待决定', palette: 'warn' }
+  if (entry.guidance.decisionKind === 'question' &&
+      !(slice?.crossReview === 'invalid' && sliceBlockingKind(slice, snapshot))) {
+    return { label: '待决定', palette: 'warn' }
+  }
   if (entry.ended && result) {
     const palette = result === 'merged' || result === 'verified' ? 'pass'
       : result === 'reported' ? 'submitted' : 'neutral'

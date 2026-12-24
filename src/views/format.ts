@@ -59,8 +59,9 @@ export function resolveFocusedSlice(snapshot: Snapshot, inspectorSliceKey: strin
   ) {
     return situation.slice
   }
-  if (situation.nextPendingSliceKey) {
-    const nextPending = slices.find((s) => s.key === situation.nextPendingSliceKey)
+  const next = situation.otherPending[0]
+  if (next?.kind === 'slice') {
+    const nextPending = slices.find((s) => s.key === next.key)
     if (nextPending && (!hasChildSlice || !isReadOnlyMainSlice(nextPending))) {
       return nextPending
     }
@@ -1004,7 +1005,7 @@ function formatSettledStreak(slice: Pick<Slice, 'failures' | 'failuresLowerBound
 export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): SliceReviewJudgment {
   const head = slice.head ?? 'HEAD 未知'
   const lastRound = slice.lastRound
-  if (slice.reviewRestartRequired) {
+  if (slice.reviewRestartRequired && slice.crossReview !== 'invalid' && slice.crossReview !== 'fail') {
     const label = '待重新终审'
     return {
       kind: 'not-started', tone: 'warn', badgeLabel: label, label, detail: RESTART_REVIEW_GUIDANCE,
@@ -1298,7 +1299,7 @@ export function isDirtyWorktreeInProgress(slice: Slice, snapshot?: Snapshot): bo
   if (slice.verify !== 'invalid') return false
   if (!slice.head || slice.verifyHead !== slice.head) return false
   if (!slice.deliveryGaps.length || !slice.deliveryGaps.every((gap) => gap.includes(DIRTY_WORKTREE_GAP))) return false
-  if (slice.crossReview === 'fail' || slice.crossReview === 'invalid') return false
+  if (resolveSliceReviewJudgment(slice).pendingKind === 'review-fail') return false
   if (slice.failures !== null && slice.failures > 0) return false
   if (slice.verifyChecks.some((check) => check.status === 'FAIL')) return false
   if (slice.verifySummary?.exitCode != null && slice.verifySummary.exitCode !== 0) return false
@@ -1341,6 +1342,14 @@ export function isSliceCircuitOpen(slice: Pick<Slice, 'circuitOpen'>): boolean {
   return slice.circuitOpen
 }
 
+export function sliceBlockingKind(slice: Slice, snapshot?: Snapshot): 'circuit' | 'review-fail' | 'verify-fail' | null {
+  if (slice.explore || isReadOnlyMainSlice(slice)) return null
+  if (isSliceCircuitOpen(slice)) return 'circuit'
+  if (resolveSliceReviewJudgment(slice).pendingKind === 'review-fail') return 'review-fail'
+  if ((slice.verify === 'fail' || slice.verify === 'invalid') && !isDirtyWorktreeInProgress(slice, snapshot)) return 'verify-fail'
+  return null
+}
+
 export function earlyCircuitReason(slice: Slice): string | null {
   if (!isSliceCircuitOpen(slice) || (slice.failures ?? slice.failuresLowerBound) !== 2) return null
   const rounds = slice.failures === null ? '至少 2' : '2'
@@ -1371,14 +1380,13 @@ export function hasSliceLiveRunEvidence(
 }
 
 export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
-  if (!slice.explore && isSliceCircuitOpen(slice)) return 'circuit'
+  const status = sliceStatus(slice, snapshot)
+  if (status.tone === 'blocked') return isSliceCircuitOpen(slice) ? 'circuit' : 'danger'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (isDirtyWorktreeInProgress(slice, snapshot)) {
     if (mail) return mail.tone
     return snapshot && !hasSliceLiveRunEvidence(snapshot, slice) ? 'neutral' : 'active'
   }
-  const status = sliceStatus(slice, snapshot)
-  if (status.tone === 'blocked') return 'danger'
   if (mail) return mail.tone
   if (status.tone === 'idle') return 'neutral'
   if (status.tone === 'pass') return 'pass'
@@ -1391,7 +1399,7 @@ export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): Bad
       judgment.kind !== 'unverified-pass' && judgment.kind !== 'settled-void' &&
       slice.stage !== 0 && slice.stage !== 5
     if (staleOnly && snapshot && hasSliceLiveRunEvidence(snapshot, slice)) {
-      return isRunningVerification(slice) ? 'active' : 'neutral'
+      return 'active'
     }
     return 'warn'
   }
@@ -1453,17 +1461,15 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
   if (isReadOnlyMainSlice(slice)) {
     return { label: '只读协调', tone: 'idle', done: 0, total }
   }
-  const circuit = isSliceCircuitOpen(slice)
+  const blocker = sliceBlockingKind(slice, snapshot)
   const judgment = resolveSliceReviewJudgment(slice)
+  if (blocker) {
+    const invalid = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || slice.verify === 'invalid'
+    const label = blocker === 'circuit' ? '已熔断' : invalid ? '证据不一致' : '受阻'
+    return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
+  }
   if (isDirtyWorktreeInProgress(slice, snapshot)) {
     return { label: '开发中', tone: 'active', done: 1, total }
-  }
-  const invalidEvidence = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report' || slice.verify === 'invalid'
-  const reviewFailed = judgment.kind === 'unsettled-fail' || judgment.kind === 'settled-fail'
-  const blocked = circuit || invalidEvidence || reviewFailed || slice.verify === 'fail'
-  if (blocked) {
-    const label = circuit ? '已熔断' : invalidEvidence ? '证据不一致' : '受阻'
-    return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
   if (isCurrentDeliveryMerged(slice, snapshot)) return { label: PR_MERGED_LABEL, tone: 'pass', done: total, total }
   if (slice.ci?.status === 'unconfirmed') return { label: CI_UNCONFIRMED_LABEL, tone: 'warn', done: 4, total }
@@ -1532,11 +1538,13 @@ export type PrimarySituation = {
   body: string
   sourceLine: string | null
   slice: Slice | null
-  nextPendingSliceKey: string | null
+  target: PendingTarget | null
+  otherPending: PendingTarget[]
   postId: string | null
-  otherCount: number
   externalAlertCount: number
 }
+
+export type PendingTarget = { kind: 'slice' | 'post' | 'task' | 'member'; key: string }
 
 type PendingCandidate = {
   priority: number
@@ -1559,6 +1567,7 @@ function findLatestSlicePost(posts: BoardPost[], sliceKey: string, preferReview:
 }
 
 export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
+  if (snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)) return []
   const slices = visibleSlices(snapshot)
   const gate1Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate1').map((a) => a.slice))
   const gate2Alerts = new Set(snapshot.alerts.filter((a) => a.kind === 'gate2').map((a) => a.slice))
@@ -1566,19 +1575,15 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
 
   for (const slice of slices) {
     if (slice.explore) continue
-    const judgment = resolveSliceReviewJudgment(slice)
-    const dirtyDev = isDirtyWorktreeInProgress(slice, snapshot)
-    if (isSliceCircuitOpen(slice)) {
-      out.push({ priority: 1, kind: 'circuit', slice })
-    } else if (judgment.pendingKind === 'review-fail') {
-      out.push({ priority: 2, kind: 'review-fail', slice })
-    } else if (!dirtyDev && (slice.verify === 'fail' || slice.verify === 'invalid')) {
-      out.push({ priority: 3, kind: 'verify-fail', slice })
+    const blocker = sliceBlockingKind(slice, snapshot)
+    if (blocker) {
+      out.push({ priority: { circuit: 1, 'review-fail': 2, 'verify-fail': 3 }[blocker], kind: blocker, slice })
     } else if (slice.ci?.status === 'unconfirmed') {
       out.push({ priority: 4, kind: 'ci-unconfirmed', slice })
     } else if (slice.mergeRestriction) {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
-    } else if (!dirtyDev && (slice.verify === 'stale' || judgment.pendingKind === 'stale-head') &&
+    } else if ((slice.verify === 'stale' || resolveSliceReviewJudgment(slice).pendingKind === 'stale-head') &&
+        !isDirtyWorktreeInProgress(slice, snapshot) &&
         !isCurrentDeliveryMerged(slice, snapshot) && !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
@@ -1604,28 +1609,171 @@ export function resolveSituationTargetSlice(snapshot: Snapshot, situation: Prima
   return strictOwnership ? null : preferNonMainSlice(slices)
 }
 
-export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): PrimarySituation {
-  const posts = newestBoard(snapshot)
-  const pending = buildPendingCandidates(snapshot)
-  const externalAlertCount = snapshot.externalAlerts.length
+type SituationPresentation = Omit<PrimarySituation, 'target' | 'otherPending' | 'externalAlertCount'>
+
+type SituationAction = { priority: number; target: PendingTarget } &
+  ({ candidate: PendingCandidate } | { presentation: SituationPresentation })
+
+function buildSituationQueue(
+  snapshot: Snapshot, posts: BoardPost[], roster: RosterMember[], blockedTasks: SwarmTask[], now: number
+): SituationAction[] {
+  const sliceCandidates = buildPendingCandidates(snapshot)
   const mail = openInterventions(snapshot)
-  const message = mail[0]
-  if (message && (pending[0]?.priority ?? Infinity) > (message.tone === 'danger' ? 1 : 3)) {
-    return {
-      kind: message.tone === 'danger' ? 'blocked' : 'question',
-      tone: message.tone,
-      title: `${message.label} · ${message.slice?.label ?? message.task?.title ?? '当前运行'}`,
-      body: message.detail,
-      sourceLine: [postReference(message.post), formatClock(message.post.at, now)].filter(Boolean).join(' · '),
-      slice: message.slice, nextPendingSliceKey: pending[0]?.slice.key ?? null,
-      postId: message.post.id, otherCount: mail.length - 1 + pending.length, externalAlertCount
-    }
+  const queue: SituationAction[] = sliceCandidates.map((candidate) => ({
+    priority: candidate.priority,
+    target: { kind: 'slice', key: candidate.slice.key },
+    candidate
+  }))
+  const sourceLine = (post: BoardPost) =>
+    [postReference(post), formatClock(post.at, now)].filter(Boolean).join(' · ')
+  for (const message of mail) {
+    queue.push({
+      priority: message.tone === 'danger' ? 1.5 : 3.75,
+      target: { kind: 'post', key: message.post.id },
+      presentation: {
+        kind: message.tone === 'danger' ? 'blocked' : 'question',
+        tone: message.tone,
+        title: `${message.label} · ${message.slice?.label ?? message.task?.title ?? '当前运行'}`,
+        body: message.detail,
+        sourceLine: sourceLine(message.post),
+        slice: message.slice,
+        postId: message.post.id
+      }
+    })
   }
 
-  if (pending.length > 0) {
-    const top = pending[0]
-    const otherCount = Math.max(0, pending.length - 1)
-    const nextPendingSliceKey = pending[1]?.slice.key ?? null
+  const rosterByKey = new Map(roster.map((member) => [member.key, member]))
+  const allSlices = new Map(snapshot.slices.map((slice) => [slice.key, slice]))
+  const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
+  const isOutsideRun = (key: string) => {
+    const slice = allSlices.get(key)
+    return slice && !slice.main && !ownedSlices.has(key)
+  }
+  const blockingSlices = new Set(sliceCandidates.filter((candidate) => candidate.priority <= 3).map((candidate) => candidate.slice.key))
+  const coveredTasks = new Set(mail.flatMap((message) => message.task ? [message.task.id] : []))
+  const coveredMembers = new Set(mail.flatMap(({ post, task }) => {
+    if (post.member) return [post.member]
+    const taskMembers = task ? currentTaskMemberKeys(task) : []
+    return taskMembers.length === 1 ? taskMembers : []
+  }))
+  const blockedOwners = blockedTasks.map((task) => {
+    const memberKeys = currentTaskMemberKeys(task)
+    const member = memberKeys.map((key) => rosterByKey.get(key)).find(Boolean)
+    const sliceKey = task.detail ? task.detail.sliceKey : member?.slice ?? null
+    return { task, memberKeys, member, sliceKey }
+  })
+  const blockedTaskCountBySlice = new Map<string, number>()
+  for (const { sliceKey } of blockedOwners) {
+    if (sliceKey) blockedTaskCountBySlice.set(sliceKey, (blockedTaskCountBySlice.get(sliceKey) ?? 0) + 1)
+  }
+  for (const { task, memberKeys, member, sliceKey } of blockedOwners) {
+    if (sliceKey && isOutsideRun(sliceKey)) continue
+    for (const key of memberKeys) coveredMembers.add(key)
+    if (coveredTasks.has(task.id) ||
+        (sliceKey && blockingSlices.has(sliceKey) && blockedTaskCountBySlice.get(sliceKey) === 1)) continue
+    const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
+    const post = posts.find((post) => post.taskId === task.id && !postConflictsWithTaskAttempt(snapshot, post, task))
+    queue.push({
+      priority: 3.5,
+      target: { kind: 'task', key: task.id },
+      presentation: {
+        kind: 'blocked', tone: 'danger',
+        title: `运行受阻 · ${slice?.label ?? member?.label ?? task.title}`,
+        body: `派工受阻：${task.title}${task.summary && task.summary !== task.title ? `（${task.summary}）` : ''}`,
+        sourceLine: post ? sourceLine(post) : slice?.head ?? null,
+        slice, postId: post?.id ?? null
+      }
+    })
+  }
+
+  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
+  const currentMembers = new Set(snapshot.tasks.filter((task) => !priorTaskIds.has(task.id)).flatMap(currentTaskMemberKeys))
+  const attemptedMembers = new Set(snapshot.tasks.flatMap((task) => task.members))
+  for (const member of roster) {
+    if (member.retired || member.state !== 'blocked' || coveredMembers.has(member.key) || isOutsideRun(member.slice)) continue
+    if (attemptedMembers.has(member.key) && !currentMembers.has(member.key)) continue
+    const slice = ownedSlices.get(member.slice) ?? null
+    queue.push({
+      priority: 3.5,
+      target: { kind: 'member', key: member.key },
+      presentation: {
+        kind: 'blocked', tone: 'danger',
+        title: `运行受阻 · ${slice?.label ?? member.label}`,
+        body: `${displayHandle(member)} 处于受阻状态，请查看交接或核对证据。`,
+        sourceLine: slice?.head ?? null,
+        slice, postId: null
+      }
+    })
+  }
+  return queue.sort((a, b) => a.priority - b.priority)
+}
+
+export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): PrimarySituation {
+  const posts = newestBoard(snapshot)
+  const externalAlertCount = snapshot.externalAlerts.length
+  const roster = normalizedRoster(snapshot)
+  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
+  const currentSlices = visibleSlices(snapshot)
+  const sliceByKey = new Map(currentSlices.map((s) => [s.key, s]))
+  const resolveSliceForMember = (member: RosterMember | null | undefined): Slice | null => {
+    if (!member?.slice) return null
+    const inVisible = sliceByKey.get(member.slice)
+    if (inVisible) return inVisible
+    return snapshot.selectedRun ? null : (snapshot.slices.find((s) => s.key === member.slice) ?? null)
+  }
+  const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
+    if (!task) return { member: null, slice: null }
+    for (const memberId of currentTaskMemberKeys(task)) {
+      const member = rosterByKey.get(memberId)
+      if (member) return { member, slice: resolveSliceForMember(member) }
+    }
+    return { member: null, slice: null }
+  }
+
+  const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
+  const waitingMembers = roster.filter((m) => !m.retired && m.state === 'waiting')
+  const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
+  const effectiveTaskKinds = new Map(
+    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
+  )
+  const activeTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'active')
+  const waitingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'waiting')
+  const runningTasks = activeTasks.filter((t) => !areAllTaskMembersWaiting(t, rosterByKey))
+  const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
+  const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
+  const pending = buildSituationQueue(snapshot, posts, roster, blockedTasks, now)
+  const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
+  const liveRunningSlices = currentSlices.filter((s) => !s.main &&
+    (resolveSliceReviewJudgment(s).kind === 'in-progress' || isRunningVerification(s)))
+  const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting')
+
+  const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
+  const hasRunContext = selectedRun !== null || snapshot.runs.length > 0
+  const runConcluded = hasRunContext &&
+    workingMembers.length === 0 &&
+    waitingMembers.length === 0 &&
+    blockedMembers.length === 0 &&
+    activeTasks.length === 0 &&
+    waitingTasks.length === 0 &&
+    pendingTasks.length === 0 &&
+    blockedTasks.length === 0 &&
+    pending.length === 0 &&
+    snapshot.alerts.length === 0 &&
+    openChildSlices.length === 0
+  const isRetiredRun = selectedRun?.retired === true ||
+    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && pending.length === 0 &&
+      workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0) ||
+    runConcluded
+
+  const first = pending[0]
+  if (first && !isRetiredRun) {
+    const pendingMeta = {
+      target: first.target,
+      otherPending: pending.slice(1).map(({ target }) => target),
+      externalAlertCount
+    }
+    if ('presentation' in first) return { ...first.presentation, ...pendingMeta }
+    const top = first.candidate
     const slice = top.slice
     const head = slice.head ?? 'HEAD 未知'
     const refPost = findLatestSlicePost(posts, slice.key, top.kind === 'circuit' || top.kind === 'review-fail' || top.kind === 'stale-head')
@@ -1658,10 +1806,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
-        nextPendingSliceKey,
         postId: refPost?.id ?? null,
-        otherCount,
-        externalAlertCount
+        ...pendingMeta
       }
     }
 
@@ -1686,10 +1832,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body: judgment.cardBody ?? '当前 HEAD 终审未通过。',
         sourceLine,
         slice,
-        nextPendingSliceKey,
         postId: refPost?.id ?? null,
-        otherCount,
-        externalAlertCount
+        ...pendingMeta
       }
     }
 
@@ -1712,10 +1856,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
-        nextPendingSliceKey,
         postId: refPost?.id ?? null,
-        otherCount,
-        externalAlertCount
+        ...pendingMeta
       }
     }
 
@@ -1742,10 +1884,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body,
         sourceLine,
         slice,
-        nextPendingSliceKey,
         postId: refPost?.id ?? null,
-        otherCount,
-        externalAlertCount
+        ...pendingMeta
       }
     }
 
@@ -1757,18 +1897,16 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         body: 'L3 变更尚未确认三行边界与方案，请确认后再推进实现。',
         sourceLine: `L3 · ${head}`,
         slice,
-        nextPendingSliceKey,
         postId: refPost?.id ?? null,
-        otherCount,
-        externalAlertCount
+        ...pendingMeta
       }
     }
 
     if (top.kind === 'merge-restricted' || top.kind === 'ci-unconfirmed' || top.kind === 'delivery-gap') {
       return {
         kind: top.kind, tone: 'warn', title: `${formatSliceStageSummary(slice, snapshot)} · ${slice.label}`,
-        body: nextStepSuggestion(slice, snapshot), sourceLine: head, slice, nextPendingSliceKey,
-        postId: refPost?.id ?? null, otherCount, externalAlertCount
+        body: nextStepSuggestion(slice, snapshot), sourceLine: head, slice,
+        postId: refPost?.id ?? null, ...pendingMeta
       }
     }
 
@@ -1788,93 +1926,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         ciEvent?.at !== null && ciEvent?.at !== undefined ? formatClock(ciEvent.at, now) : null
       ].filter(Boolean).join(' · '),
       slice,
-      nextPendingSliceKey,
       postId: refPost?.id ?? null,
-      otherCount,
-      externalAlertCount
-    }
-  }
-
-  const roster = normalizedRoster(snapshot)
-  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const currentSlices = visibleSlices(snapshot)
-  const sliceByKey = new Map(currentSlices.map((s) => [s.key, s]))
-  const resolveSliceForMember = (member: RosterMember | null | undefined): Slice | null => {
-    if (!member?.slice) return null
-    const inVisible = sliceByKey.get(member.slice)
-    if (inVisible) return inVisible
-    return snapshot.selectedRun ? null : (snapshot.slices.find((s) => s.key === member.slice) ?? null)
-  }
-  const resolveOwnerForTask = (task: SwarmTask | null | undefined): { member: RosterMember | null; slice: Slice | null } => {
-    if (!task) return { member: null, slice: null }
-    for (const memberId of currentTaskMemberKeys(task)) {
-      const member = rosterByKey.get(memberId)
-      if (member) return { member, slice: resolveSliceForMember(member) }
-    }
-    return { member: null, slice: null }
-  }
-
-  const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
-  const waitingMembers = roster.filter((m) => !m.retired && m.state === 'waiting')
-  const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
-  const effectiveTaskKinds = new Map(
-    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
-  )
-  const activeTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'active')
-  const waitingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'waiting')
-  const runningTasks = activeTasks.filter((t) => !areAllTaskMembersWaiting(t, rosterByKey))
-  const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
-  const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
-  const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
-  const liveRunningSlices = currentSlices.filter((s) => !s.main &&
-    (resolveSliceReviewJudgment(s).kind === 'in-progress' || isRunningVerification(s)))
-  const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting')
-
-  const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
-  const hasRunContext = selectedRun !== null || snapshot.runs.length > 0
-  const runConcluded = hasRunContext &&
-    workingMembers.length === 0 &&
-    waitingMembers.length === 0 &&
-    blockedMembers.length === 0 &&
-    activeTasks.length === 0 &&
-    waitingTasks.length === 0 &&
-    pendingTasks.length === 0 &&
-    blockedTasks.length === 0 &&
-    snapshot.alerts.length === 0 &&
-    openChildSlices.length === 0
-  const isRetiredRun = selectedRun?.retired === true ||
-    (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0) ||
-    runConcluded
-
-  if (!isRetiredRun && (blockedTasks.length > 0 || blockedMembers.length > 0)) {
-    const blockedTask = blockedTasks[0] ?? null
-    const taskOwner = resolveOwnerForTask(blockedTask)
-    const ownerMember = blockedTask ? taskOwner.member : (blockedMembers[0] ?? null)
-    const targetSlice = blockedTask ? taskOwner.slice : resolveSliceForMember(ownerMember)
-    const blockedPost = (blockedTask ? posts.find((p) => p.taskId === blockedTask.id) : null) ??
-      (ownerMember ? posts.find((p) => p.member === ownerMember.key || p.recipient === ownerMember.key) : null) ??
-      null
-    const targetLabel = targetSlice?.label || ownerMember?.label || '当前运行'
-    const body = blockedTask
-      ? `派工受阻：${blockedTask.title}${blockedTask.summary && blockedTask.summary !== blockedTask.title ? `（${blockedTask.summary}）` : ''}`
-      : `${displayHandle(ownerMember!)} 处于受阻状态，请查看交接或核对证据。`
-    const sourceLine = blockedPost
-      ? [postReference(blockedPost), formatClock(blockedPost.at, now)].filter(Boolean).join(' · ')
-      : targetSlice?.head ?? null
-    const secondBlockedSlice = blockedTasks.slice(1)
-      .map((t) => resolveOwnerForTask(t).slice)
-      .find((s) => s && s.key !== targetSlice?.key) ?? null
-    return {
-      kind: 'blocked',
-      tone: 'danger',
-      title: `运行受阻 · ${targetLabel}`,
-      body,
-      sourceLine,
-      slice: targetSlice,
-      nextPendingSliceKey: secondBlockedSlice?.key ?? null,
-      postId: blockedPost?.id ?? null,
-      otherCount: Math.max(0, blockedTasks.length - 1),
-      externalAlertCount
+      ...pendingMeta
     }
   }
 
@@ -1913,9 +1966,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       body,
       sourceLine,
       slice: primarySlice,
-      nextPendingSliceKey: null,
+      target: null, otherPending: [],
       postId: latestPost?.id ?? null,
-      otherCount: 0,
       externalAlertCount
     }
   }
@@ -1934,9 +1986,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         ? `运行时间 ${formatClock(selectedRun.at, now)}`
         : null,
       slice: primarySlice,
-      nextPendingSliceKey: null,
+      target: null, otherPending: [],
       postId: latestPost?.id ?? null,
-      otherCount: 0,
       externalAlertCount
     }
   }
@@ -1951,8 +2002,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     return {
       kind: 'waiting', tone: 'neutral', title: `${label} · ${waiting?.title ?? slice?.label}`,
       body: waiting ? waiting.summary || label : nextStepSuggestion(waitingCi!, snapshot),
-      sourceLine: at === null ? null : formatClock(at, now), slice, nextPendingSliceKey: null,
-      postId: null, otherCount: 0, externalAlertCount
+      sourceLine: at === null ? null : formatClock(at, now), slice, target: null, otherPending: [],
+      postId: null, externalAlertCount
     }
   }
   const pendingVerification = groups.filter((g) => g.pendingVerify)
@@ -1982,9 +2033,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     body: idleBody,
     sourceLine: null,
     slice: primarySlice,
-    nextPendingSliceKey: null,
+    target: null, otherPending: [],
     postId: posts[0]?.id ?? null,
-    otherCount: 0,
     externalAlertCount
   }
 }
@@ -2133,7 +2183,8 @@ function resolveGroupInfo(
   post: BoardPost,
   sliceByKey: Map<string, Slice>,
   rosterByKey: Map<string, RosterMember>,
-  taskById: Map<string, SwarmTask>
+  taskById: Map<string, SwarmTask>,
+  sourceThreadId: string | undefined
 ): { key: string; sliceKey: string | null } {
   const childSliceKey = resolveChildSliceKey(post, sliceByKey, rosterByKey, taskById)
   const key = childSliceKey
@@ -2142,7 +2193,9 @@ function resolveGroupInfo(
       ? `task:${post.taskId}`
       : post.dispatchId
         ? `dispatch:${post.dispatchId}`
-        : `singleton:${post.id}`
+        : sourceThreadId
+          ? `thread:${sourceThreadId}`
+          : `singleton:${post.id}`
   return { key, sliceKey: childSliceKey }
 }
 
@@ -2182,7 +2235,7 @@ export function buildBoardThreads(
 
   const groups = new Map<string, { sliceKey: string | null; fullPosts: BoardPost[]; visiblePosts: BoardPost[] }>()
   for (const post of fullPostsById.values()) {
-    const { key, sliceKey } = resolveGroupInfo(post, allSliceByKey, rosterByKey, taskById)
+    const { key, sliceKey } = resolveGroupInfo(post, allSliceByKey, rosterByKey, taskById, postSourceThreadId.get(post.id))
     let group = groups.get(key)
     if (!group) {
       group = { sliceKey, fullPosts: [], visiblePosts: [] }
@@ -2193,8 +2246,11 @@ export function buildBoardThreads(
   }
 
   const threads: BoardThread[] = []
-  for (const [key, group] of groups) {
+  for (const [groupKey, group] of groups) {
     if (!group.visiblePosts.length) continue
+    const key = groupKey.startsWith('thread:') && group.fullPosts.length === 1
+      ? `singleton:${group.fullPosts[0]!.id}`
+      : groupKey
     const fullSorted = [...group.fullPosts].sort(
       (a, b) =>
         a.at - b.at ||
@@ -2501,6 +2557,7 @@ export type DispatchGroup = {
   executionBadge: DispatchBadge
   authoritativeBadge: DispatchBadge | null
   badge: DispatchBadge
+  running: boolean
   closed: boolean
   pendingVerify: boolean
   needsAttention: boolean
@@ -2543,20 +2600,23 @@ function resolveAuthoritativeTrack(
       return { label: EXPLORE_LABEL, palette: latestKind === 'reported' ? 'submitted' : 'neutral',
         tone: 'neutral', source: 'authoritative' }
     }
-    const judgment = resolveSliceReviewJudgment(ownedSlice)
-    if (isSliceCircuitOpen(ownedSlice)) {
+    const blocker = sliceBlockingKind(ownedSlice, snapshot)
+    if (blocker === 'circuit') {
       return { label: circuitBadgeText(ownedSlice), palette: 'circuit', tone: 'danger', source: 'authoritative' }
     }
-    if (judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail') {
-      const label = judgment.round !== null ? `终审打回 R${judgment.round}` : '终审打回'
+    const judgment = resolveSliceReviewJudgment(ownedSlice)
+    if (blocker === 'review-fail') {
+      const label = judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report'
+        ? judgment.label
+        : judgment.round !== null ? `终审打回 R${judgment.round}` : '终审打回'
       return { label, palette: 'danger', tone: 'danger', source: 'authoritative' }
+    }
+    if (blocker === 'verify-fail') {
+      return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
     if (isDirtyWorktreeInProgress(ownedSlice, snapshot)) {
       const live = hasSliceLiveRunEvidence(snapshot, ownedSlice)
       return { label: '开发中', palette: live ? 'active' : 'neutral', tone: live ? 'active' : 'neutral', source: 'authoritative' }
-    }
-    if (ownedSlice.verify === 'fail' || ownedSlice.verify === 'invalid') {
-      return { label: '验证未过', palette: 'danger', tone: 'danger', source: 'authoritative' }
     }
     if (ownedSlice.ci?.status === 'unconfirmed') {
       return { label: CI_UNCONFIRMED_LABEL, palette: 'warn', tone: 'warn', source: 'authoritative' }
@@ -2570,11 +2630,7 @@ function resolveAuthoritativeTrack(
       return { label: ownedSlice.reviewRestartRequired ? judgment.label : MERGE_RESTRICTION_LABEL,
         palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
-    if (
-      (!live && (judgment.kind === 'settled-void' || judgment.kind === 'unverified-pass')) ||
-      judgment.kind === 'invalid-receipt' ||
-      judgment.kind === 'invalid-report'
-    ) {
+    if (!live && (judgment.kind === 'settled-void' || judgment.kind === 'unverified-pass')) {
       return { label: '待复核', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if (judgment.kind === 'in-progress') {
@@ -2685,10 +2741,11 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     const intervention = interventions.find(({ post, slice }) => post.taskId === latest.id ||
       (post.taskId === null && (post.member !== null ? latestMembers.includes(post.member) : slice?.key === sliceKey)))
     const allMembersWaiting = areAllTaskMembersWaiting(latest, rosterByKey)
+    const running = latestEffective.kind === 'active' && !allMembersWaiting
     let executionBadge: DispatchBadge
     if (intervention && !['reported', 'cancelled', 'archived-failed'].includes(latestEffective.kind)) {
       executionBadge = { label: intervention.label, palette: intervention.tone, tone: intervention.tone, source: 'execution' }
-    } else if (latestEffective.kind === 'active' && !allMembersWaiting) {
+    } else if (running) {
       executionBadge = { label: '执行中', palette: 'active', tone: 'active', source: 'execution' }
     } else if (latestEffective.kind === 'waiting' || (latestEffective.kind === 'active' && allMembersWaiting)) {
       executionBadge = { label: '等待中', palette: 'neutral', tone: 'neutral', source: 'execution' }
@@ -2747,6 +2804,7 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
       executionBadge,
       authoritativeBadge,
       badge,
+      running,
       closed,
       pendingVerify,
       needsAttention,
@@ -3042,6 +3100,10 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 
 export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): string {
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
+  if (slice.crossReview === 'invalid') {
+    const status = sliceStatus(slice, snapshot)
+    if (status.tone === 'blocked') return status.label
+  }
   if (slice.ci?.merged) {
     const status = sliceStatus(slice, snapshot)
     return mail && status.tone !== 'blocked' && status.tone !== 'pass' ? mail.label : status.label

@@ -8,11 +8,11 @@ import {
   isBroadcastHandle,
   isHandoffWithPrefix,
   isMainHandle,
-  isSliceCircuitOpen,
   newestBoard,
+  openInterventions,
   pickPrimarySituation,
   resolveEffectiveTaskState,
-  resolveSliceReviewJudgment
+  sliceBlockingKind
 } from './format.ts'
 import type { BoardThread, BoardThreadNode, DispatchGroup, TaskStateKind } from './format.ts'
 
@@ -76,7 +76,7 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
   const { snapshot, roster, dispatchGroups, effectiveTaskKind, priorTaskIds, situationPostId } = context
   const nodes = thread.nodes
   const nodeById = new Map(nodes.map((n) => [n.post.id, n]))
-  const openQSet = new Set(thread.openQuestionIds)
+  const openQSet = new Set(openInterventions(snapshot).filter(({ post }) => nodeById.has(post.id)).map(({ post }) => post.id))
   const threadTaskIds = new Set(nodes.map((n) => n.post.taskId).filter((id): id is string => Boolean(id)))
   const threadGroups = dispatchGroups.filter((g) =>
     (thread.sliceKey !== null && g.sliceKey === thread.sliceKey) ||
@@ -84,27 +84,17 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
   )
 
   const ownedSlice = thread.slice
-  const ownedJudgment = ownedSlice ? resolveSliceReviewJudgment(ownedSlice) : null
-  const ownedSliceBlocked = Boolean(
-    ownedSlice && (
-      isSliceCircuitOpen(ownedSlice) ||
-      ownedJudgment?.kind === 'settled-fail' ||
-      ownedJudgment?.kind === 'unsettled-fail' ||
-      ownedSlice.verify === 'fail' ||
-      ownedSlice.verify === 'invalid'
-    )
-  )
+  const ownedSliceBlocked = ownedSlice && sliceBlockingKind(ownedSlice, snapshot)
   const handoffPosts = nodes
     .map((n) => n.post)
     .filter((p) => p.kind === 'inbox' && /^handoff$/i.test(p.type))
     .sort((a, b) => a.at - b.at || (a.sequence ?? 0) - (b.sequence ?? 0))
   const latestHandoff = handoffPosts.at(-1) ?? null
-  const latestHandoffBlocked = Boolean(latestHandoff && isHandoffWithPrefix(latestHandoff, /^\[ci-blocked\]/i))
 
   const isPriorPost = (p: BoardPost): boolean => Boolean(p.taskId && priorTaskIds.has(p.taskId))
 
   const hasCurrentAttemptBlocker = nodes.some(({ post }) => {
-    if (post.kind !== 'inbox' || isPriorPost(post)) return false
+    if (post.kind !== 'inbox' || post.taskOmitted || isPriorPost(post)) return false
     const tKind = post.taskId ? effectiveTaskKind.get(post.taskId) : undefined
     if (tKind === 'superseded' || tKind === 'archived-failed' || tKind === 'reported' || tKind === 'cancelled') {
       return false
@@ -120,14 +110,13 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
 
   const isBlocked = Boolean(
     ownedSliceBlocked ||
-    threadGroups.some((g) => g.badge.palette === 'circuit' || g.badge.palette === 'danger') ||
-    thread.openQuestionIds.length > 0 ||
-    hasCurrentAttemptBlocker ||
-    latestHandoffBlocked
+    threadGroups.some((g) => effectiveTaskKind.get(g.latest.id) === 'blocked') ||
+    openQSet.size > 0 ||
+    hasCurrentAttemptBlocker
   )
 
   const isActive = !isBlocked && Boolean(
-    threadGroups.some((g) => g.badge.palette === 'active' || g.executionBadge.palette === 'active') ||
+    threadGroups.some((g) => g.running || g.ownedSlice?.ci?.status === 'waiting') ||
     (ownedSlice && hasSliceLiveRunEvidence(snapshot, ownedSlice, roster))
   )
 
@@ -484,6 +473,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
 
   const roster = normalizedRoster(snapshot)
   const canonicalThreads = buildBoardThreads(snapshot, allPosts, roster)
+  const openInterventionIds = new Set(openInterventions(snapshot).map(({ post }) => post.id))
   const dispatchGroups = buildDispatchGroups(snapshot)
   const situationPostId = pickPrimarySituation(snapshot, snapshot.at ?? 0).postId
   const effectiveTaskKind = new Map(
@@ -518,10 +508,7 @@ export function buildKeyHandoffPlan(snapshot: Snapshot): KeyHandoffPlan {
         single.kind === 'unlock' ||
         (!isBroadcast && !isPlainChat && /^(handoff|question|ask|escalation|worker_done)$/i.test(single.type))
       if (!keepSingle) continue
-      const isBlockedSingle = single.kind === 'inbox' &&
-        (/^(escalation)$/i.test(single.type) ||
-          (/^handoff$/i.test(single.type) && isHandoffWithPrefix(single, /^\[ci-blocked\]/i)) ||
-          thread.openQuestionIds.includes(single.id))
+      const isBlockedSingle = openInterventionIds.has(single.id)
       scoredThreads.push({
         thread,
         priority: isBlockedSingle ? 0 : 2,

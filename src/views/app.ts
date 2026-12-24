@@ -327,7 +327,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.inspectorPinned = !openDrawer && ctx.ui.tab === 'progress'
     ctx.inspectorSliceKey = null
     if (openDrawer) {
-      captureDrawerFocus(triggerEl)
+      if (!ctx.inspectorDrawerOpen) captureDrawerFocus(triggerEl)
       ctx.inspectorDrawerOpen = true
     }
     renderInspector()
@@ -347,7 +347,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.inspectorPinned = true
     const openDrawer = isDrawerBreakpoint()
     if (openDrawer) {
-      captureDrawerFocus(triggerEl)
+      if (!ctx.inspectorDrawerOpen) captureDrawerFocus(triggerEl)
       ctx.inspectorDrawerOpen = true
     }
     if (ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key) renderActiveTab()

@@ -49,6 +49,154 @@ async function assertNoOverflow(label) {
 
 const log = { journeys: [] }
 
+async function openPendingBoard() {
+  await page.waitForFunction(async () => {
+    const tab = document.querySelector('#tab-board')
+    if (!tab || !document.querySelector('#count-members')?.textContent || !tab.getBoundingClientRect().width) return false
+    const bounds = () => {
+      const { x, y, width, height } = tab.getBoundingClientRect()
+      return [x, y, width, height].join(',')
+    }
+    const initial = bounds()
+    for (let frame = 0; frame < 5; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      if (bounds() !== initial) return false
+    }
+    return true
+  }, undefined, { timeout: 4000 })
+  await page.click('#tab-board')
+}
+
+const pendingJourneys = []
+for (const [prefix, width, params] of [
+  ['', 240, '&pending-target=unbound'],
+  ['', 280, ''],
+  ['canvas', 1440, '']
+]) {
+  await navigate(URL + prefix + '?scenario=pending-order&theme=light' + params)
+  const scale = await viewport(width, 900)
+  await openPendingBoard()
+  const selector = width < 900 ? '#situation-strip' : '.canvas-situation-card'
+  const next = selector + ' button:has-text("另有 1 项待处理")'
+  await has(selector, '已熔断')
+  const card = await page.evaluate((selector) => document.querySelector(selector).innerText, selector)
+  await capture('pending-order-' + width, width, 900, scale)
+  ensure(card.includes('另有 1 项待处理'), `pending count at ${width}: ${card}`)
+  await page.click(next)
+  await has('.post-detail-dialog[open]', '待回复树是否可以继续？')
+  const target = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+  await page.click('.post-detail-dialog button')
+  await page.click('#refresh')
+  await page.waitForFunction(() => document.body.innerText.includes('刷新后应打开的新问题。'))
+  await page.click(next)
+  await has('.post-detail-dialog[open]', '刷新后应打开的新问题。')
+  const afterRefresh = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+  await page.click('.post-detail-dialog button')
+  await assertNoOverflow('pending-order-' + width)
+  pendingJourneys.push({ width, card, target, afterRefresh })
+}
+
+await navigate(URL + '?scenario=pending-order&pending-target=member')
+await viewport(280, 900)
+await openPendingBoard()
+await page.click('[data-action="strip-next-pending"]')
+await page.waitForFunction(() => document.activeElement.closest('[data-member-key]')?.dataset.memberKey === 'second')
+
+await navigate(URL + '?scenario=pending-order&pending-target=task')
+await viewport(280, 900)
+await openPendingBoard()
+await page.click('[data-action="strip-next-pending"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'unbound-task' &&
+  document.querySelector('#inspector').getAttribute('aria-modal') === 'true')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-next-pending')
+
+await navigate(URL + '?scenario=pending-order&pending-target=task-pair')
+await viewport(280, 900)
+await openPendingBoard()
+await page.click('[data-action="strip-inspect-evidence"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'first-task')
+await page.click('#inspector [data-action="next-pending"]')
+await page.waitForFunction(() => document.activeElement.dataset.taskId === 'unbound-task')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-inspect-evidence')
+
+await navigate(URL + '?scenario=pending-order&pending-target=slice')
+await viewport(280, 900)
+await openPendingBoard()
+await page.click('[data-action="strip-inspect-evidence"]')
+await has('.inspector-evidence-card', '演示工作树')
+await page.click('.drawer-close-btn')
+await page.click('[data-action="strip-next-pending"]')
+await has('.inspector-evidence-card', '验证失败树')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-next-pending')
+
+await navigate(URL + 'canvas?scenario=pending-order&pending-target=invalid-review')
+await viewport(1440, 900)
+await openPendingBoard()
+await has('.canvas-situation-card', '终审证据不一致 · 损坏报告树')
+const observedReview = await page.evaluate(() => {
+  const first = document.querySelector('.board-thread')
+  const dispatch = document.querySelector('.inspector-task-row[data-task-id="broken-worker"] .sb-badge')
+  return { firstHandoff: first?.dataset.threadKey, dispatch: dispatch?.dataset.palette }
+})
+ensure(observedReview.firstHandoff === 'slice:slice' && observedReview.dispatch === 'danger',
+  `invalid review order and dispatch: ${JSON.stringify(observedReview)}`)
+log.journeys.push({ name: 'pending-order', pendingJourneys, member: 'second', task: 'unbound-task',
+  worktree: '验证失败树', observedReview })
+
+const pairedPending = []
+for (const [prefix, width] of [['', 280], ['canvas', 1440]]) {
+  const primary = width === 280 ? '[data-action="strip-inspect-evidence"]'
+    : '[data-action="card-inspect-evidence"]'
+  const more = width === 280 ? '[data-action="strip-next-pending"]'
+    : '.canvas-situation-card [data-action="next-pending"]'
+  for (const [variant, message] of [
+    ['question-gate', '是否按既定范围放行？'],
+    ['escalation-invalid', '依赖未满足，暂时无法继续。']
+  ]) {
+    await navigate(URL + prefix + '?scenario=pending-order&pending-target=' + variant)
+    const scale = await viewport(width, 900)
+    await openPendingBoard()
+    await has(primary, '查看交接')
+    await has(more, '另有 1 项待处理')
+    await page.click(primary)
+    await has('.post-detail-dialog[open]', message)
+    const body = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+    await page.click('.post-detail-dialog button')
+    await page.waitForFunction((selector) => document.activeElement.matches(selector), primary)
+    await page.click(more)
+    await has('.inspector-evidence-card', '同树验审证据')
+    await has('.inspector-evidence-card', variant === 'escalation-invalid' ? '证据不一致' : '独立终审')
+    const evidence = await page.evaluate(() => document.querySelector('.inspector-evidence-card').innerText)
+    await capture('pending-' + variant + '-' + width, width, 900, scale)
+    if (width === 280) {
+      await page.click('.drawer-close-btn')
+      await page.waitForFunction((selector) => document.activeElement.matches(selector), more)
+    }
+    pairedPending.push({ width, variant, body, evidence })
+  }
+}
+
+await navigate(URL + 'canvas?scenario=pending-order&pending-target=escalation-invalid-extra')
+await viewport(1440, 900)
+await openPendingBoard()
+await has('#inspector [data-action="next-pending"]', '另有 1 项待处理')
+await page.click('#inspector [data-action="next-pending"]')
+await has('.inspector-evidence-card', '另一棵待放行树')
+
+await navigate(URL + '?scenario=pending-order&pending-target=question-only')
+await viewport(280, 900)
+await openPendingBoard()
+await has('[data-action="strip-inspect-evidence"]', '查看交接')
+await page.click('[data-action="strip-source-evidence"]')
+await has('.inspector-evidence-card', '同树验审证据')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-source-evidence')
+log.journeys.push({ name: 'pending-same-worktree', pairedPending, inspectorNext: '另一棵待放行树',
+  retainedEvidence: '同树验审证据' })
+
 // 1. Single-task tall-narrow sidebar (340 x 1380): verifying -> review transition + direct route preview
 for (const theme of ['light', 'dark']) {
   await navigate(URL + '?scenario=single-lifecycle&theme=' + theme)
