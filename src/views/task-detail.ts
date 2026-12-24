@@ -36,6 +36,7 @@ import {
   sliceReviewHistory,
   StatusBadgeKind,
   statusGlyphForPalette,
+  verificationBaselineNote,
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
@@ -1337,7 +1338,7 @@ export function buildExecutionTree(
     const runCount = vRows.filter((r) => r.tone === 'running').length
     const missCount = vRows.filter((r) => r.applicability === 'missing' || r.applicability === 'stale').length
     let verifyResult: string
-    if (dirtyDev) {
+    if (dirtyDev || (slice.verify === 'stale' && entry.result === 'merged')) {
       verifyResult = verifyBadgeLabel(slice, snapshot)
     } else if (slice.verify === 'pass' && !baselineBad) {
       if (slice.verifyReusedFrom) verifyResult = `复用 · ${slice.verifyReusedFrom}`
@@ -1368,20 +1369,15 @@ export function buildExecutionTree(
     } else {
       verifyResult = '未验证'
     }
-    const baselineNotes: Record<NonNullable<Slice['baselineStatus']>, string> = {
-      remote_unverified: '本地基线已核对（远端待联网确认）。',
-      base_behind: '候选提交落后于目标基线，需同步后重新验审。',
-      baseline_stale: '回执冻结基线已变化，需重新验审。'
-    }
+    const baselineNote = verificationBaselineNote(slice, snapshot)
+    const previousReceipt = !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
     const verifyNoteParts = dirtyDev
       ? [`${slice.verifyHead} 的验单不适用于未提交改动。`]
       : [
           slice.verifyReusedFrom ? `同树复用 · 来自 ${slice.verifyReusedFrom}` : null,
           slice.verify === 'pass' && slice.head && !slice.verifyReusedFrom ? `结果适用于 ${slice.head}` : null,
-          !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
-            ? `总验单对应 ${slice.verifyHead}，当前提交待取得适用验单。`
-            : null,
-          slice.baselineStatus ? baselineNotes[slice.baselineStatus] : null,
+          previousReceipt ? `总验单对应 ${slice.verifyHead}${entry.result === 'merged' ? '' : '，当前提交待取得适用验单'}。` : null,
+          baselineNote ? `${baselineNote}。` : null,
           slice.verify === 'fail' && slice.deliveryGaps.some((g) => /^(?:缺失检查|过期检查)\s*·/.test(g.trim()))
             ? slice.deliveryGaps.filter((g) => /^(?:缺失检查|过期检查)\s*·/.test(g.trim())).join(' · ')
             : null,
@@ -1634,7 +1630,7 @@ export function buildExecutionTree(
 
 export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   const { slice, guidance } = entry
-  const review = slice ? resolveSliceReviewJudgment(slice) : null
+  const review = slice ? resolveSliceReviewJudgment(slice, snapshot) : null
   const stageScope = [snapshot.stream, snapshot.project, snapshot.selectedRun, entry.id]
   const resolvedPriorBlocking = review?.kind === 'pass' && slice?.head && slice.lastRound?.head === slice.head &&
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'

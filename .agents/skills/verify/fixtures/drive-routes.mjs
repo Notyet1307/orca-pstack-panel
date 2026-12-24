@@ -747,12 +747,18 @@ for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) 
   const completedScale = await viewport(width, height)
   await has(focusCard, 'PR 已合并')
   await has('#live-pill', '空闲')
-  await page.click('#tab-board')
+  const progress = await page.evaluate(() => document.querySelector('.focus-task-card').innerText +
+    (document.querySelector('.inspector-evidence-card')?.innerText ?? ''))
+  await page.click('#tab-board', { label: '核对合并后的派工与提醒' })
   await has('#situation-strip', '1 项派工均已完成')
   if (prefix === 'canvas') {
     await has('.inspector-task-row', 'PR 已合并')
     await has('.inspector-count', '1 / 1 完成')
+    await has('.inspector-focus', '终审基线已过期')
   }
+  const focus = await page.evaluate(() => document.querySelector('.inspector-focus')?.innerText ?? '')
+  ensure(progress.includes('已过期') && !/需(?:更新后|同步后)?重新|待重验|旧 HEAD/.test(progress + focus),
+    `post-merge stale guidance ${width}: ${progress} ${focus}`)
   await capture(`post-merge-base-behind-${width}`, width, height, completedScale)
 
   await navigate(URL + prefix + '?scenario=historical-pr-merge&theme=light')

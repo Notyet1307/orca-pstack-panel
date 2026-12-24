@@ -6467,7 +6467,10 @@ test('PR watch scope keeps a merged dispatch complete after main advances', () =
     ci: watch(evidence.watchPrReceipt), decisions: 0 })
   const snapshot = redlineSnapshot({ slices: [slice], tasks: [redlineTask('task', 'completed')] })
   assert.deepEqual([slice.baselineStatus, slice.verify, slice.crossReview], ['base_behind', 'stale', 'stale'])
-  assert.equal(renderDeliveryEvidence(snapshot).entry.result, 'merged')
+  const view = renderDeliveryEvidence(snapshot)
+  assert.equal(view.entry.result, 'merged')
+  assert.match(view.inspector, /基线已过期/)
+  assert.doesNotMatch(view.tree + view.inspector, /需(?:更新后|同步后)?重新|待重验|旧 HEAD/)
   const groups = buildDispatchGroups(snapshot)
   assert.equal(formatDispatchHeaderCounter(groups), '1 / 1 完成')
   assert.deepEqual([groups[0]!.badge.label, groups[0]!.badge.palette], ['PR 已合并', 'pass'])
@@ -6484,7 +6487,11 @@ test('PR watch scope keeps a merged dispatch complete after main advances', () =
     assert.equal(formatDispatchHeaderCounter(buildDispatchGroups(uncovered)), '0 / 1 完成 · 1 需处理')
     assert.equal(pickPrimarySituation(uncovered).kind, 'stale-head')
     assert.equal(headerStatus(uncovered).text, '待确认')
+    assert.match(renderDeliveryEvidence(uncovered).inspector, /需重新验证和终审/)
   }
+  const circuit = { ...snapshot, slices: [{ ...slice, circuitOpen: true, failures: 3 }] }
+  assert.equal(pickPrimarySituation(circuit).kind, 'circuit')
+  assert.match(renderDeliveryEvidence(circuit).inspector, /需重新验证和终审/)
   const gated: Snapshot = { ...snapshot, alerts: [{ slice: slice.key, kind: 'gate1' }] }
   assert.equal(pickPrimarySituation(gated).kind, 'gate1')
   assert.equal(buildDispatchGroups(gated)[0]!.badge.label, '待 Gate 1')

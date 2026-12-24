@@ -265,7 +265,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
     if (!unmapped) host.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
   } else {
     const card = element('div', undefined, 'inspector-card')
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
 
     const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
       ? 'blocked'
@@ -574,7 +574,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const history = sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   const slices = pickerSlices(ctx)
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const vTone = readOnly ? null : verifyBadgeTone(slice, ctx.snapshot)
   const rTone = readOnly ? null : reviewBadgeTone(slice, ctx.snapshot)

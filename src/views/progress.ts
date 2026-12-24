@@ -453,7 +453,7 @@ export function buildCausalChain(
       currentAssessment: slice.crossReview,
       reusedFrom: slice.reviewReusedFrom,
       unlockLimit: slice.unlockLimit
-    })
+    }, isCurrentDeliveryMerged(slice, snapshot))
     const isFail = desc.countsForBreaker || slice.lastRound.verdict?.toUpperCase() === 'FAIL'
     const roundTone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
     raw.push({

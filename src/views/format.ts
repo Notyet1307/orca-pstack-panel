@@ -228,6 +228,15 @@ export function verificationCheckViews(slice: Slice, snapshot: Snapshot): Verifi
   return rows
 }
 
+export function verificationBaselineNote(slice: Slice, snapshot: Snapshot): string | null {
+  if (!slice.baselineStatus) return null
+  if (slice.baselineStatus === 'remote_unverified') return '本地基线已核对（远端待联网确认）'
+  if (isCurrentDeliveryMerged(slice, snapshot)) return '目标基线已变化，原记录仅供回溯'
+  return slice.baselineStatus === 'base_behind'
+    ? '候选提交落后于目标基线，需更新后重新验审'
+    : '回执冻结基线已过期，需重新验审'
+}
+
 export function renderVerifySummary(container: HTMLElement, slice: Slice, snapshot: Snapshot) {
   const rows = verificationCheckViews(slice, snapshot)
   for (const { check, applicability, label } of rows) {
@@ -240,15 +249,11 @@ export function renderVerifySummary(container: HTMLElement, slice: Slice, snapsh
     if (line) container.append(element('p', line, 'evidence-note'))
   }
   if (slice.verifyReusedFrom) container.append(element('p', `同树复用验证 · ${slice.verifyReusedFrom}`, 'evidence-note'))
-  if (!rows.some((row) => row.check) && slice.verify === 'stale' && slice.verifyHead) {
+  if (!rows.some((row) => row.check) && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
     container.append(element('p', `旧 HEAD ${slice.verifyHead}`, 'evidence-note'))
   }
-  const baseline = {
-    remote_unverified: '本地基线已核对（远端待联网确认）',
-    base_behind: '候选提交落后于目标基线，需更新后重新验审',
-    baseline_stale: '回执冻结基线已过期，需重新验审'
-  }
-  if (slice.baselineStatus) container.append(element('p', baseline[slice.baselineStatus], 'evidence-note'))
+  const baseline = verificationBaselineNote(slice, snapshot)
+  if (baseline) container.append(element('p', baseline, 'evidence-note'))
 }
 
 function reviewerExcerpt(snapshot: Snapshot, slice: Slice): string | null {
@@ -1052,7 +1057,7 @@ const REVIEW_STATE_TABLE = new Map<string, ReviewRuleEntry>([
   }]
 ])
 
-export function describeReviewState(input: ReviewStateInput): ReviewStateDescription {
+export function describeReviewState(input: ReviewStateInput, currentDeliveryMerged = false): ReviewStateDescription {
   const status = input.status.trim().toUpperCase()
   const verdict = input.verdict?.trim().toUpperCase() || null
   const reasonCode = input.reasonCode?.trim().toUpperCase() || null
@@ -1090,10 +1095,12 @@ export function describeReviewState(input: ReviewStateInput): ReviewStateDescrip
   const isUnverifiedCurrentPass = entry.code === 'VERIFIED/PASS' && !isInvalidPass && !isStalePass &&
     input.currentAssessment !== undefined && input.currentAssessment !== null && input.currentAssessment !== 'pass'
   const staleLabel = input.head && input.head === input.currentHead ? '终审回执已过期' : '旧 HEAD 曾通过'
+  const detail = reused ? `同树复用终审 · ${input.reusedFrom}`
+    : currentDeliveryMerged && isStalePass ? '当时终审已通过，原回执仅供回溯' : entry.detail(input)
   return {
     code: entry.code,
     label: isInvalidPass ? '终审回执已失效' : isStalePass ? staleLabel : entry.label,
-    detail: reviewDetail(reused ? `同树复用终审 · ${input.reusedFrom}` : entry.detail(input), input.attribution),
+    detail: reviewDetail(detail, input.attribution),
     tone: isInvalidPass ? 'danger' : isStalePass || isUnverifiedCurrentPass ? 'warn' : entry.tone,
     countsForBreaker: entry.countsForBreaker,
     isVoid: entry.isVoid
@@ -1215,7 +1222,7 @@ function formatSettledStreak(slice: Pick<Slice, 'failures' | 'failuresLowerBound
   return ''
 }
 
-export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
+export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): SliceReviewJudgment {
   const head = slice.head ?? 'HEAD 未知'
   const lastRound = slice.lastRound
   if (slice.reviewRestartRequired) {
@@ -1447,8 +1454,10 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
     const staleRound = lastRound && (!slice.head || !lastRound.head || lastRound.head !== slice.head) ? lastRound.round : null
     const outdatedBase = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
     const label = outdatedBase ? '终审基线已过期' : hadPassReceipt ? '旧 HEAD 曾通过' : '旧 HEAD 终审记录'
-    const detail = outdatedBase ? '目标基线已变化，需重新验证和终审' : hadPassReceipt
-      ? (oldHead ? `旧提交 ${oldHead} 曾通过终审，当前 HEAD 需重新终审` : '旧提交曾通过终审，当前 HEAD 需重新终审')
+    const merged = snapshot && isCurrentDeliveryMerged(slice, snapshot)
+    const detail = merged ? '原终审回执仅供回溯'
+      : outdatedBase ? '目标基线已变化，需重新验证和终审'
+      : hadPassReceipt ? (oldHead ? `旧提交 ${oldHead} 曾通过终审，当前 HEAD 需重新终审` : '旧提交曾通过终审，当前 HEAD 需重新终审')
       : (oldHead ? `最近终审记录停留在旧提交 ${oldHead}，当前 HEAD 尚未发起终审` : '最近终审记录属于旧提交，当前 HEAD 尚未发起终审')
     const cardBody = outdatedBase ? `当前 HEAD ${head}，${detail}。` : hadPassReceipt
       ? `当前 HEAD ${head}，终审回执指向旧 HEAD ${oldHead ?? '未知'}，需重新终审。`
@@ -1456,7 +1465,7 @@ export function resolveSliceReviewJudgment(slice: Slice): SliceReviewJudgment {
     return {
       kind: 'stale',
       tone: 'warn',
-      badgeLabel: ASSESSMENT_LABELS.stale,
+      badgeLabel: merged ? '已过期' : ASSESSMENT_LABELS.stale,
       label,
       detail,
       note: `${roundPrefix(staleRound)}${label}：${detail}`,
@@ -1531,6 +1540,7 @@ export function verifyBadgeTone(slice: Slice, snapshot?: Snapshot): SemanticTone
 
 export function verifyBadgeLabel(slice: Slice, snapshot?: Snapshot): string {
   if (isDirtyWorktreeInProgress(slice, snapshot)) return '有改动待重验'
+  if (slice.verify === 'stale' && snapshot && isCurrentDeliveryMerged(slice, snapshot)) return '已过期'
   return slice.verify === 'unknown' && slice.head !== null && !isReadOnlyMainSlice(slice)
     ? '未验证' : ASSESSMENT_LABELS[slice.verify]
 }
@@ -1652,7 +1662,7 @@ export function describeBoardReviewPost(snapshot: Snapshot, post: BoardPost): Re
     attribution: post.attribution,
     unlockLimit: slice?.unlockLimit ?? null,
     isLiveOpenRound
-  })
+  }, !!slice && isCurrentDeliveryMerged(slice, snapshot))
   const bothPass = slice ? isSliceVerifiedPass(slice) : false
   const tone: SemanticTone = desc.tone === 'pass' && !bothPass ? 'neutral' : desc.tone
   return tone === desc.tone ? desc : { ...desc, tone }
@@ -3368,6 +3378,7 @@ export type SliceReviewEntry = {
 }
 
 export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceReviewEntry[] {
+  const merged = isCurrentDeliveryMerged(slice, snapshot)
   const posts = newestBoard(snapshot).filter(
     (p) => (p.kind === 'review' || p.kind === 'unlock') && p.sliceKey === slice.key
   )
@@ -3395,7 +3406,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         isLiveOpenRound: post.kind === 'review' && post.type.trim().toUpperCase() === 'STARTED'
           ? isLiveOpenStartedReview(snapshot, slice, post)
           : undefined
-      })
+      }, merged)
     }))
   }
   const lastMatchesHead = slice.lastRound !== null &&
@@ -3435,7 +3446,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
         currentHead: slice.head,
         currentAssessment: slice.crossReview,
         unlockLimit: slice.unlockLimit
-      })
+      }, merged)
     }]
   }
   return []
