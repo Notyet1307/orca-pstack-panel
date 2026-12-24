@@ -591,6 +591,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
   const decisionTotal = Math.max(slice.decisions, decisionRows.length)
   const prLabel = formatSlicePr(slice)
+  const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
   const nextSig = JSON.stringify({
     key: slice.key,
     label: slice.label,
@@ -647,6 +648,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     decisions: latestDecisions.map(formatDecision),
     decisionTotal,
     nextStep,
+    mergeHistory,
     sliceKeys: slices.map((s) => [s.key, s.label]),
     canOpenCanvas: ctx.canOpenCanvas,
     availability: ctx.snapshot.availability
@@ -721,7 +723,6 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     })
   }
 
-  const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
   if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
   renderDetailRow(dl, '下一步', (dd) => {
     dd.textContent = nextStep

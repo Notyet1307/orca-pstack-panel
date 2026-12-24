@@ -764,6 +764,14 @@ for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) 
     `historical PR merge ${width}: ${JSON.stringify(state)}`)
   await capture(`historical-pr-merge-${width}`, width, height, scale)
   log.journeys.push({ name: `historical-pr-merge-${width}`, ...state })
+  if (prefix === 'canvas') {
+    await page.evaluate(() => window.showHistoricalMerge(false))
+    await page.waitForFunction(() =>
+      !document.querySelector('#inspector').innerText.includes('尚未确认是否包含当前提交'), undefined, { timeout: 4000 })
+    await page.evaluate(() => window.showHistoricalMerge(true))
+    await has('#inspector', '尚未确认是否包含当前提交')
+    await has('#inspector', '已熔断')
+  }
 }
 
 await navigate(URL + 'canvas?scenario=task-details&theme=dark')

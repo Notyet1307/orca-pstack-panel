@@ -538,6 +538,11 @@ switch (scenario) {
       snapshot.board = []
       snapshot.timeline.push({ slice:'slice-end', at:nowTs - 20 * 60_000, kind:'commit', head, round:null })
       snapshot.alerts = [{ slice:'slice-end', kind:'circuit' }]
+      window.showHistoricalMerge = (visible) => {
+        endSlice.ci = visible ? ${mergedCi(newHead)} : { status:'waiting', at:null, armedAt:null }
+        snapshot.revision += 1
+        listeners.get('swarm.snapshot')(structuredClone(snapshot))
+      }
     }
     window.showEndedOutcome = (mode) => {
       if (mode === 'merged') {

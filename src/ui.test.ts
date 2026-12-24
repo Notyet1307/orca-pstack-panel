@@ -6363,8 +6363,9 @@ function renderDeliveryEvidence(snapshot: Snapshot) {
     const nodes = redlineNodes(ctx.contentEl)
     const text = (name: string) => nodes.find((node) => redlineHasClass(node, name))?.textContent ?? ''
     const check = (name: string) => nodes.find((node) => redlineHasClass(node, 'is-check') && node.textContent.startsWith(`${name} `))
+    const entry = ctx.progressMount!.active!
     return { hero: text('focus-hero'), tree: text('delivery-tree'), recent: text('focus-events'), check,
-      inspector: inspector.textContent, entry: ctx.progressMount!.active! }
+      inspector: inspector.textContent, entry, stage: deliveryStage(snapshot, entry) }
   })
 }
 
@@ -6410,19 +6411,32 @@ test('PR watch scope stays separate from locally verified commits in progress an
     ['merged', 'passed', true, outOfScope.map(() => [null, 'pending', false])])
   assert.match(merged.hero, /PR #74 已合并/)
   assert.doesNotMatch(merged.hero + merged.tree + merged.inspector, /尚未确认是否包含当前提交|Gate 2/)
+  assert.equal(merged.entry.latestAt, redlineTime)
+  assert.equal(render(head, true, redlineTime, undefined, { verify: 'unknown', crossReview: 'unknown' }).entry.result, 'merged')
   const verified = render(previous, true)
   assert.deepEqual([verified.entry.result, verified.entry.ended], ['verified', false])
   assert.match(verified.hero, /本地验证与跨家族终审均通过，当前提交的合并范围待确认/)
   assert.match(verified.tree, /历史 PR 已合并/)
   assert.doesNotMatch(verified.hero, /尚无合并记录/)
   assert.equal(render(head, true, redlineTime, '2026').entry.result, 'verified')
-  const dirty = render(previous, true, redlineTime, undefined, {
+  const dirty = render(head, true, redlineTime, undefined, {
     verify: 'invalid', crossReview: 'unknown', reviewRestartRequired: true,
     deliveryGaps: ['工作树有未提交的产品改动，验审回执待重新核验']
   })
-  assert.equal(dirty.entry.ended, false)
+  assert.deepEqual([dirty.entry.result, dirty.entry.lane, dirty.entry.ended], [null, 'active', false])
+  assert.equal(dirty.stage.label, '开发中')
   assert.match(dirty.hero, /开发中.*有未提交改动/)
-  assert.match(dirty.inspector, /尚未确认是否包含当前提交/)
+  assert.match(dirty.tree, /历史 PR 已合并/)
+  assert.match(dirty.inspector, /PR 已合并，工作树仍有未提交改动/)
+  assert.doesNotMatch(dirty.inspector, /尚未确认是否包含当前提交|已完成/)
+  const reviewing = render(previous, true, redlineTime, undefined, {
+    crossReview: 'pending', receiptHead: null,
+    lastRound: { round: 1, head: head.slice(0, 8), status: 'STARTED', verdict: 'PENDING', reasonCode: null, at }
+  })
+  assert.equal(reviewing.stage.label, '终审中')
+  assert.equal(reviewing.entry.lane, 'active')
+  assert.equal(reviewing.entry.guidance.owner, '终审成员')
+  assert.match(reviewing.tree, /历史 PR 已合并/)
   for (const view of outOfScope) {
     assert.match(view.hero, /熔断/)
     assert.match(view.inspector, /熔断/)
@@ -6430,6 +6444,30 @@ test('PR watch scope stays separate from locally verified commits in progress an
     assert.doesNotMatch(view.hero + view.tree + view.inspector, /已完成|已验审|可合并/)
   }
 })
+
+test('The existing evidence inspector refreshes historical PR records without a stage change', () => withStubDocument(() => {
+  const head = 'bbbbbbbb'.repeat(5)
+  const receipt = { pr_ref: 'demo/repo#74', generation: 1, status: 'already_settled', reason: 'pr_merged',
+    head_sha: 'a'.repeat(40), checked_at: new Date(redlineTime).toISOString() }
+  const historical = watchPrReadiness(receipt, null, 74, 'demo/repo', head)
+  const waiting = watchPrReadiness(null, null, 74, 'demo/repo', head)
+  const slice = mkSlice({ head: head.slice(0, 8), pr: 74, stage: 4, verify: 'pass', crossReview: 'fail',
+    failures: 1, ci: waiting, lastRound: {
+      round: 1, head: head.slice(0, 8), status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: redlineTime
+    } })
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }))
+  const inspector = new StubDomNode('aside')
+  const refresh = (ci: Slice['ci']) => {
+    ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [{ ...slice, ci }] }
+    renderProgress(ctx)
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.match(inspector.textContent, /R1 退回/)
+    return inspector.textContent
+  }
+  assert.doesNotMatch(refresh(waiting), /PR 记录/)
+  assert.match(refresh(historical), /PR 记录PR 已合并，尚未确认是否包含当前提交/)
+  assert.doesNotMatch(refresh(waiting), /PR 记录/)
+}))
 
 test('Editing during verification changes applicability, never the recorded check outcome', () => withAuditFixture(async (root) => {
   const head = '612da303'.repeat(5)

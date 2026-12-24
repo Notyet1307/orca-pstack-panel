@@ -1501,6 +1501,10 @@ export function hasBlockingDeliveryGap(slice: Slice): boolean {
 
 const DIRTY_WORKTREE_GAP = '工作树有未提交的产品改动'
 
+function hasUncommittedProductChanges(slice: Slice): boolean {
+  return slice.deliveryGaps.some((gap) => gap.includes(DIRTY_WORKTREE_GAP))
+}
+
 export function isDirtyWorktreeInProgress(slice: Slice, snapshot?: Snapshot): boolean {
   if (slice.explore || isSliceCircuitOpen(slice)) return false
   if (slice.verify !== 'invalid') return false
@@ -1672,6 +1676,7 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
     const label = circuit ? '已熔断' : invalidEvidence ? '证据不一致' : '受阻'
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
+  if (isCurrentDeliveryMerged(slice, snapshot)) return { label: 'PR 已合并', tone: 'pass', done: total, total }
   if (slice.ci?.status === 'unconfirmed') return { label: CI_UNCONFIRMED_LABEL, tone: 'warn', done: 4, total }
   if (isRunningVerification(slice) && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale') {
     return { label: '验证中', tone: 'active', done: 2, total }
@@ -1691,16 +1696,15 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
   if (hasBlockingDeliveryGap(slice)) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
-  if (prMergeCoversHead(slice, snapshot)) return { label: 'PR 已合并', tone: 'pass', done: total, total }
+  if ((slice.stage === 3 || slice.ci?.merged) && judgment.kind === 'in-progress') {
+    return { label: '终审中', tone: 'active', done: 3, total }
+  }
   if (slice.ci?.merged) return { label: 'PR 合并范围待核对', tone: 'warn', done: 4, total }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: slice.ci?.status === 'closed' ? 'PR 已关闭或合并' : CI_WAITING_LABEL, tone: 'idle', done: 4, total }
   if (slice.stage === 3) {
     if (judgment.kind === 'pass') {
       return { label: '终审已通过', tone: isSliceVerifiedPass(slice) ? 'pass' : 'idle', done: 4, total }
-    }
-    if (judgment.kind === 'in-progress') {
-      return { label: '终审中', tone: 'active', done: 3, total }
     }
     return { label: '待终审', tone: 'idle', done: 3, total }
   }
@@ -2989,17 +2993,23 @@ export function isCiBoundToHead(slice: Slice, snapshot?: Snapshot): boolean {
     event.slice === slice.key && event.kind === 'commit' && event.at !== null && event.at > at)
 }
 
-export function prMergeCoversHead(slice: Slice, snapshot?: Snapshot): boolean {
-  return slice.ci?.merged === true && isCiBoundToHead(slice, snapshot)
+export function isCurrentDeliveryMerged(slice: Slice, snapshot?: Snapshot): boolean {
+  return slice.ci?.merged === true && isCiBoundToHead(slice, snapshot) &&
+    !hasUncommittedProductChanges(slice) && !isSliceCircuitOpen(slice) && !slice.reviewRestartRequired &&
+    !hasBlockingDeliveryGap(slice) &&
+    ![slice.verify, slice.crossReview].some((status) => status === 'fail' || status === 'invalid' || status === 'pending')
 }
 
 export function historicalPrMerge(slice: Slice, snapshot?: Snapshot): string | null {
-  return slice.ci?.merged && !prMergeCoversHead(slice, snapshot)
-    ? 'PR 已合并，尚未确认是否包含当前提交。' : null
+  if (!slice.ci?.merged || isCurrentDeliveryMerged(slice, snapshot)) return null
+  if (!isCiBoundToHead(slice, snapshot)) return 'PR 已合并，尚未确认是否包含当前提交。'
+  return hasUncommittedProductChanges(slice)
+    ? 'PR 已合并，工作树仍有未提交改动。'
+    : 'PR 已合并，当前交付仍有事项待处理。'
 }
 
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
-  if (prMergeCoversHead(slice, snapshot)) return 'PR 已合并，保留本次验证与终审记录供回溯。'
+  if (isCurrentDeliveryMerged(slice, snapshot)) return 'PR 已合并，保留本次验证与终审记录供回溯。'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
@@ -3222,10 +3232,11 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 }
 
 export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): string {
-  if (prMergeCoversHead(slice, snapshot)) return 'PR 已合并'
-  const historicalMergeStatus = slice.ci?.merged ? sliceStatus(slice, snapshot) : null
-  if (historicalMergeStatus?.tone === 'blocked') return historicalMergeStatus.label
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
+  if (slice.ci?.merged) {
+    const status = sliceStatus(slice, snapshot)
+    return mail && status.tone !== 'blocked' && status.tone !== 'pass' ? mail.label : status.label
+  }
   if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.label
   if (slice.explore) return EXPLORE_LABEL
   if (isReadOnlyMainSlice(slice)) return '只读协调'
@@ -3236,7 +3247,6 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (hasBlockingDeliveryGap(slice)) return '有交付缺口'
   if (slice.ci?.status === 'waiting') return CI_WAITING_LABEL
-  if (historicalMergeStatus) return historicalMergeStatus.label
   if (slice.ci?.status === 'closed') return 'PR 已关闭或合并'
   if (resolveSliceReviewJudgment(slice).kind === 'in-progress') return '终审中'
   if (isRunningVerification(slice)) return '验证中'

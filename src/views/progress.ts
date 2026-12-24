@@ -24,13 +24,13 @@ import {
   hasBlockingDeliveryGap,
   iconSvg,
   isCiBoundToHead,
+  isCurrentDeliveryMerged,
   isDirtyWorktreeInProgress,
   isReadOnlyMainSlice,
   isRunningVerification,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isSuccessfulWorkReport,
-  prMergeCoversHead,
   newestBoard,
   nextStepSuggestion,
   openInterventions,
@@ -792,12 +792,12 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const needsIntervention = Boolean(candidate || intervention || blocked)
     const verifiedPass = isSliceVerifiedPass(slice)
     const ongoing = judgment.kind === 'in-progress' || slice.verify === 'pending' || slice.ci?.status === 'waiting' ||
-      hasActiveMember || hasActiveTask
+      hasActiveMember || hasActiveTask || (slice.ci?.merged && isDirtyWorktreeInProgress(slice, snapshot))
 
     let tier: ProgressTier
     if (isRetiredRun) {
       tier = 'archived'
-    } else if (prMergeCoversHead(slice, snapshot)) {
+    } else if (isCurrentDeliveryMerged(slice, snapshot)) {
       tier = 'passed'
     } else if (needsIntervention) {
       tier = 'pending'

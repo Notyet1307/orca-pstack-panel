@@ -471,7 +471,7 @@ export function watchPrReadiness(
     const merged = valid && repo !== null && (status === 'already_settled' || status === 'closed') &&
       reason !== 'pr_closed' && prState !== 'closed' && (prState === 'merged' || reason === 'pr_merged')
     const checked = row.checked_at
-    const preciseTime = typeof checked === 'number' ? Number.isSafeInteger(checked)
+    const preciseTime = typeof checked === 'number' ? Number.isSafeInteger(checked) && checked > 0
       : typeof checked === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(checked)
     const observedAt = merged && current && gitHash(head) && preciseTime ? timestamp(checked) : null
     return { ...waiting, status: 'closed', ...(merged && {

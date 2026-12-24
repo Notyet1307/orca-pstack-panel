@@ -17,6 +17,7 @@ import {
   historicalPrMerge,
   iconSvg,
   isCiBoundToHead,
+  isCurrentDeliveryMerged,
   isDirtyWorktreeInProgress,
   isLiveOpenStartedReview,
   isRunningVerification,
@@ -27,7 +28,6 @@ import {
   openInterventions,
   paletteToSemanticTone,
   postConflictsWithTaskAttempt,
-  prMergeCoversHead,
   renderStatusBadge,
   resolveEffectiveTaskState,
   resolveRoleChipVariant,
@@ -221,7 +221,7 @@ export function filterDeliveryEntries(entries: DeliveryEntries, filter: Progress
 
 function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, 'result'>): DeliveryResult | null {
   const { slice, progress, task, ended } = entry
-  if (slice && prMergeCoversHead(slice, snapshot)) return 'merged'
+  if (slice && isCurrentDeliveryMerged(slice, snapshot)) return 'merged'
   if (slice && isSliceVerifiedPass(slice)) return 'verified'
   const failed = task && taskOutcome(task) === 'failed'
   const reported = task
@@ -245,7 +245,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     if (task) usedTaskIds.add(task.id)
     const intervention = item.intervention ??
       (task ? interventions.find((entry) => entry.task?.id === task.id) ?? null : null)
-    const merged = prMergeCoversHead(item.slice, snapshot)
+    const merged = isCurrentDeliveryMerged(item.slice, snapshot)
     const promotedPending = Boolean(task?.detail?.gateQuestion) &&
       item.tier !== 'archived' && item.tier !== 'pending' && !merged
     const lane: ProgressTier = promotedPending ? 'pending' : item.tier
@@ -1555,9 +1555,9 @@ export function buildExecutionTree(
       ciNote = `${prLabel} 已合入目标分支。`
     } else if (dirtyDev) {
       ciMark = 'dim'
-      ciResult = '待新提交后更新'
+      ciResult = mergeHistory ? '历史 PR 已合并' : '待新提交后更新'
       ciNote = mergeHistory
-        ? '当前工作树有未提交改动，提交后重新验证并核对关联 PR。'
+        ? '提交改动后重新验证并核对关联 PR。'
         : '当前工作树有未提交改动，待提交验证并推送后同步更新 PR 检查。'
     } else if (isCiBlocked) {
       ciMark = 'fail'
