@@ -15,6 +15,55 @@ const load = async (scenario, canvas = false) => {
 }
 const text = (selector) => page.evaluate((selector) => document.querySelector(selector)?.textContent ?? '', selector)
 
+const explicitBaseProof = {}
+for (const [scenario, verify, review, label] of [
+  ['reviewing', true, 'is-run', '终审中'],
+  ['complete', true, 'is-pass', '通过'],
+  ['old-review', true, 'is-wait', '终审回执的基线已过期'],
+  ['unresolved', false, 'is-wait', '无法核验目标基线'],
+  ['changed', false, 'is-wait', '旧 HEAD'],
+  ['remote', true, 'is-pass', '通过'],
+  ['missing-pr', false, 'is-wait', '关联 PR 的目标基线待核验'],
+  ['standalone-review', false, 'is-pass', '未验证'],
+  ['conflicting-review', true, 'is-wait', '需要复核终审回执的目标基线']
+]) {
+  await load('explicit-base-' + scenario, true)
+  const selector = '.progress-card[data-slice-key="slice-a"] .delivery-tree'
+  await page.waitForSelector(selector)
+  const proof = await page.evaluate((selector) => {
+    const tree = document.querySelector(selector)
+    return Object.fromEntries(['verification', 'review'].map((phase) => {
+      const row = tree.querySelector('[data-stage-phase="' + phase + '"]')
+      return [phase, { text: row?.textContent ?? '', mark: row?.classList[1] ?? '' }]
+    }))
+  }, selector)
+  assert((proof.verification.mark === 'is-pass') === verify && proof.review.mark === review,
+    scenario + ' verification and review rows: ' + JSON.stringify(proof))
+  assert(!label || Object.values(proof).some((row) => row.text.includes(label)),
+    scenario + ' expected ' + label + ': ' + JSON.stringify(proof))
+  if (scenario === 'unresolved' || scenario === 'missing-pr' || scenario === 'old-review') {
+    assert(Object.values(proof).every((row) => !row.text.includes('旧 HEAD')), scenario + ' mislabels the same HEAD')
+  }
+  if (scenario === 'complete' || scenario === 'reviewing') {
+    await page.screenshot({ path: OUTPUT + '/explicit-base-' + scenario + '.png' })
+  }
+  explicitBaseProof[scenario] = proof
+}
+for (const [scenario, label] of [
+  ['old-review', '终审回执的基线已过期'],
+  ['advanced', '基线已过期'],
+  ['behind', '落后于目标基线'],
+  ['changed', '旧 HEAD']
+]) {
+  await load('explicit-base-' + scenario)
+  await page.click('.progress-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
+  await page.waitForSelector('.inspector-evidence-card')
+  const drawer = await text('.inspector-evidence-card')
+  assert(drawer.includes(label) && (scenario === 'changed' || !drawer.includes('旧 HEAD')), scenario + ' drawer: ' + drawer)
+  explicitBaseProof[scenario] = { ...explicitBaseProof[scenario], drawer }
+}
+await writeFile(OUTPUT + '/explicit-base-rendering.json', JSON.stringify(explicitBaseProof, null, 2) + '\n')
+
 await load('quota')
 assert(await page.evaluate(() => document.querySelector('#situation-strip')?.hidden === true), 'narrow progress with items hides duplicate situation strip')
 await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')

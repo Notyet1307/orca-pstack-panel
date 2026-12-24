@@ -11,6 +11,7 @@ import { routeResponse } from '../../../../src/fixtures/routes.ts'
 import { parseRoutes } from '../../../../src/route-query.ts'
 import { readOrchestration, readWorkerEvidence, watchPrReadiness, workerDetailTargets } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
+import { explicitBaseFixtures } from './explicit-base.mjs'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
 
@@ -206,8 +207,9 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps, coverageFixtures, modelViews, taskViews] = await Promise.all([
-  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures(), taskCoverageFixtures()
+const [panel, canvas, checkGaps, coverageFixtures, modelViews, taskViews, explicitBases] = await Promise.all([
+  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures(), taskCoverageFixtures(),
+  explicitBaseFixtures(process.env.PSTACK_VERIFY_OUTPUT)
 ])
 const watchedHead = 'af1249ee'.repeat(5)
 const newHead = 'd8e6a510'.repeat(5)
@@ -334,6 +336,7 @@ const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
 const taskViews = ${JSON.stringify(taskViews)}
 const checkEvidence = ${JSON.stringify(checkGaps)}
+const explicitBaseEvidence = ${JSON.stringify(explicitBases)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
 const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
   {cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}))}
@@ -836,6 +839,24 @@ switch (scenario) {
     snapshot.slices = [passed]
     snapshot.alerts = [{slice:'slice-a',kind:'gate2'}]
     break
+  case 'explicit-base-reviewing':
+  case 'explicit-base-complete':
+  case 'explicit-base-old-review':
+  case 'explicit-base-unresolved':
+  case 'explicit-base-changed':
+  case 'explicit-base-advanced':
+  case 'explicit-base-behind':
+  case 'explicit-base-remote':
+  case 'explicit-base-missing-pr':
+  case 'explicit-base-standalone-review':
+  case 'explicit-base-conflicting-review': {
+    const { timeline, ...evidence } = explicitBaseEvidence[scenario]
+    snapshot.slices = [{ ...passed, ...ordinary, stage:3, tier:'L2', pr:null, ...evidence }]
+    snapshot.timeline = timeline
+    snapshot.board = []
+    noAlert()
+    break
+  }
   case 'check-missing':
   case 'check-stale':
   case 'check-pr-gap': {

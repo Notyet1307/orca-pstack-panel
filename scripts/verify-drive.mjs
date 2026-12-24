@@ -51,7 +51,7 @@ async function drive() {
   const output = await mkdtemp(join(audit, 'drive-run-'))
   signal.throwIfAborted()
   const server = spawn('bun', [fileURLToPath(new URL('panel-server.mjs', fixtures))], {
-    cwd: root, env: { ...process.env, PSTACK_VERIFY_NONCE: nonce },
+    cwd: root, env: { ...process.env, PSTACK_VERIFY_NONCE: nonce, PSTACK_VERIFY_OUTPUT: output },
     stdio: ['ignore', 'pipe', 'inherit'], detached: true
   })
   const stopped = childExit(server)

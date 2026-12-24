@@ -1033,9 +1033,9 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
   const currentAt = roundMatchesCurrentHead ? (lastRound?.at ?? null) : null
   const roundPrefix = (round: number | null) => round !== null ? `第 ${round} 轮 · ` : ''
   const roundSource = (round: number | null, fallback = '独立终审') => round !== null ? `终审 R${round}` : fallback
-  const unverifiedPass = (): SliceReviewJudgment => {
-    const label = '通过待核验'
-    const detail = '终审报告写明通过，但尚未完成核验回执（不计入熔断）'
+  const unverifiedPass = (targetPending = false): SliceReviewJudgment => {
+    const label = targetPending ? '终审回执待核验' : '通过待核验'
+    const detail = targetPending ? '需要复核终审回执的目标基线' : '终审报告写明通过，但尚未完成核验回执（不计入熔断）'
     return {
       kind: 'unverified-pass',
       tone: 'warn',
@@ -1168,6 +1168,7 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
   }
 
   if (slice.crossReview === 'pending') {
+    if (slice.reviewTargetStatus === 'pending') return unverifiedPass(true)
     if (currentRoundEvent?.countsForBreaker) {
       const streak = formatSettledStreak(slice, false)
       return {
@@ -1232,11 +1233,11 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
     const hadPassReceipt = Boolean(slice.receiptHead) ||
       (lastRound?.status.trim().toUpperCase() === 'VERIFIED' && lastRound?.verdict?.trim().toUpperCase() === 'PASS')
     const staleRound = lastRound && (!slice.head || !lastRound.head || lastRound.head !== slice.head) ? lastRound.round : null
-    const outdatedBase = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
+    const outdatedBase = slice.reviewTargetStatus === 'stale' || slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
     const label = outdatedBase ? '终审基线已过期' : hadPassReceipt ? '旧 HEAD 曾通过' : '旧 HEAD 终审记录'
     const merged = snapshot && isCurrentDeliveryMerged(slice, snapshot)
     const detail = merged ? '原终审回执仅供回溯'
-      : outdatedBase ? '目标基线已变化，需重新验证和终审'
+      : outdatedBase ? (slice.verify === 'pass' ? '终审回执的基线已过期，需重新终审' : '目标基线已变化，需重新验证和终审')
       : hadPassReceipt ? (oldHead ? `旧提交 ${oldHead} 曾通过终审，当前 HEAD 需重新终审` : '旧提交曾通过终审，当前 HEAD 需重新终审')
       : (oldHead ? `最近终审记录停留在旧提交 ${oldHead}，当前 HEAD 尚未发起终审` : '最近终审记录属于旧提交，当前 HEAD 尚未发起终审')
     const cardBody = outdatedBase ? `当前 HEAD ${head}，${detail}。` : hadPassReceipt
@@ -1245,7 +1246,7 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
     return {
       kind: 'stale',
       tone: 'warn',
-      badgeLabel: merged ? '已过期' : ASSESSMENT_LABELS.stale,
+      badgeLabel: merged ? '已过期' : outdatedBase ? '基线已过期' : ASSESSMENT_LABELS.stale,
       label,
       detail,
       note: `${roundPrefix(staleRound)}${label}：${detail}`,
@@ -1320,7 +1321,11 @@ export function verifyBadgeTone(slice: Slice, snapshot?: Snapshot): SemanticTone
 
 export function verifyBadgeLabel(slice: Slice, snapshot?: Snapshot): string {
   if (isDirtyWorktreeInProgress(slice, snapshot)) return '有改动待重验'
-  if (slice.verify === 'stale' && snapshot && isCurrentDeliveryMerged(slice, snapshot)) return '已过期'
+  if (slice.verify === 'stale') {
+    if (snapshot && isCurrentDeliveryMerged(slice, snapshot)) return '已过期'
+    if (slice.baselineStatus === 'base_behind') return '落后于目标基线'
+    if (slice.baselineStatus === 'baseline_stale') return '基线已过期'
+  }
   return slice.verify === 'unknown' && slice.head !== null && !isReadOnlyMainSlice(slice)
     ? '未验证' : ASSESSMENT_LABELS[slice.verify]
 }
@@ -1394,6 +1399,7 @@ export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): Bad
     const judgment = resolveSliceReviewJudgment(slice)
     const staleOnly = (slice.verify === 'stale' || judgment.kind === 'stale') &&
       slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale' &&
+      slice.reviewTargetStatus !== 'stale' &&
       !slice.mergeRestriction && slice.ci?.status !== 'unconfirmed' &&
       !hasBlockingDeliveryGap(slice) && !slice.reviewRestartRequired &&
       judgment.kind !== 'unverified-pass' && judgment.kind !== 'settled-void' &&
@@ -1477,7 +1483,8 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
     return { label: '验证中', tone: 'active', done: 2, total }
   }
   if (slice.verify === 'stale' || judgment.kind === 'stale') {
-    const label = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind' ? '基线已过期' : '旧 HEAD'
+    const label = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind' ||
+      slice.reviewTargetStatus === 'stale' ? '基线已过期' : '旧 HEAD'
     return { label, tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 2)), total }
   }
   if (judgment.kind === 'unverified-pass') {
@@ -2914,6 +2921,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (slice.verify === 'pending') return '等待验证完成或复核当前 HEAD 的验单适用性。'
   if (slice.reviewRestartRequired) return RESTART_REVIEW_GUIDANCE
   if (judgment.kind === 'unverified-pass') {
+    if (slice.reviewTargetStatus === 'pending') return '请核对目标基线与终审回执。'
     return '运行终审核验命令签发当前 HEAD 的独立终审回执。'
   }
   if (judgment.kind === 'stale') {
@@ -2949,7 +2957,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (isSliceVerifiedPass(slice)) {
     return slice.baselineStatus === 'remote_unverified'
       ? '当前 HEAD 验审均已通过。远端基线待联网核验，确认后可推送并创建 PR 或等待 CI 就绪。'
-      : '当前 HEAD 验审均已通过，可推送并创建 PR 或等待 CI 就绪。'
+      : '当前 HEAD 验审均已通过，请按交付目标复核后续步骤。'
   }
   if (slice.verify === 'pass' && judgment.kind === 'not-started') {
     return '当前 HEAD 本地验证已通过，可发起跨家族独立终审。'

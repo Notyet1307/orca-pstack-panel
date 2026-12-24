@@ -793,6 +793,7 @@ test('the applicability reader runs the trusted local kit with no network Git tr
   await symlink(executable, join(installed, 'orca-kit'))
   let calls = 0
   let code = 1
+  let base: string[] = []
   const read = createApplicabilityReader(home, (file, args, options, callback) => {
     if (args[2] === '/usr/bin/git') {
       assert.equal(file, '/usr/bin/sandbox-exec')
@@ -804,6 +805,7 @@ test('the applicability reader runs the trusted local kit with no network Git tr
     calls += 1
     assert.equal(file, '/usr/bin/sandbox-exec')
     assert.deepEqual(args, ['-p', '(version 1) (allow default) (deny network*)', executable, 'pr-check', '--repo', root, '--head', head,
+      ...base,
       '--frozen-manifest', join(root, '.audit/verify-receipt.json'),
       '--cross-review-receipt', join(root, '.audit/cross-review-receipt.json'),
       '--require-manifest', '--require-pass', '--require-cross-review'])
@@ -839,6 +841,11 @@ test('the applicability reader runs the trusted local kit with no network Git tr
   code = 0
   assert.equal((await read({ ...inputs, fingerprint: 'v3' }, signal))?.verify, 'tree_reused')
   assert.equal(calls, 5)
+  base = ['--base', 'refs/heads/release/train']
+  assert.equal((await read({ ...inputs, fingerprint: 'v3', baseRef: base[1] }, signal))?.verify, 'tree_reused')
+  assert.equal(calls, 6)
+  assert.equal(await read({ ...inputs, fingerprint: 'v3', baseRef: 'refs/heads/../--pr' }, signal), null)
+  assert.equal(calls, 6)
 }))
 
 test('a declared stacked baseline ref invalidates applicability without moving main or the candidate', () => fixture(async (root) => {
@@ -851,13 +858,15 @@ test('a declared stacked baseline ref invalidates applicability without moving m
     writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ base_branch: 'refs/heads/release/train' })),
     writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
       product_head: head, generator: 'orca-kit verify', status: 'PASS', verified_at: verifiedAt,
+      explicit_base_ref: 'refs/heads/release/train', target_branch: 'refs/heads/release/train',
       checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
     }))
   ])
   const fingerprints: string[] = []
   const options = {
     mainHead: head, commonGit, signal: new AbortController().signal,
-    async readApplicability({ fingerprint }: { fingerprint: string }) {
+    async readApplicability({ fingerprint, baseRef }: { fingerprint: string; baseRef?: string }) {
+      assert.equal(baseRef, 'refs/heads/release/train')
       fingerprints.push(fingerprint)
       return { schema_version: 1, product_head: head, verify: fingerprints.length === 1 ? 'exact_head' : 'baseline_stale' }
     }

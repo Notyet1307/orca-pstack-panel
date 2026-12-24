@@ -565,9 +565,31 @@ type EvidenceOptions = {
   mainHead: string | null
   readApplicability: ReadApplicability
   requiresDispatch?: boolean
+  linkedPR?: boolean
   signal: AbortSignal
   gitFingerprint?: string
   commonGit?: string
+}
+
+function explicitLocalBase(dispatchBase: unknown, receipt: Record<string, unknown>) {
+  const explicit = receipt.explicit_base_ref
+  if (diagnostic(receipt) || typeof explicit !== 'string' || explicit !== receipt.target_branch) return undefined
+  const ref = explicit.startsWith('refs/') ? explicit : `refs/heads/${explicit}`
+  if (!ref.startsWith('refs/heads/') || !gitRef(ref)) return undefined
+  const branch = ref.slice('refs/heads/'.length)
+  if (gitHash(branch) || branch === 'HEAD') return undefined
+  // A short name with a slash may also name a remote-tracking ref.
+  return dispatchBase === ref || (dispatchBase === branch && !branch.includes('/')) ? ref : undefined
+}
+
+function conflictingExplicitTarget({ explicit_base_ref: explicit, target_branch: target }: Record<string, unknown>) {
+  if (explicit == null) return false
+  if (typeof explicit !== 'string' || typeof target !== 'string' || !explicit || !target) return true
+  if (explicit === target) return false
+  if (explicit.startsWith('refs/') === target.startsWith('refs/')) return true
+  const qualified = explicit.startsWith('refs/') ? explicit : target
+  const short = qualified === explicit ? target : explicit
+  return !gitRef(qualified) || qualified.replace(/^refs\/(?:heads|remotes)\//, '') !== short
 }
 
 function declaredBaselineRefs(common: string | undefined, hints: unknown[]) {
@@ -597,9 +619,16 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const runs = aggregatePresent ? [] : (await readVerifyRuns(root)).filter((run) =>
     gitHash(run.product_head) && !diagnostic(run))
   const verifyDigest = fileDigest(verifyFile)
+  const baseEvidence = verificationReceipt.generator === 'orca-kit verify' ? verificationReceipt
+    : !aggregatePresent && !runs.length && receipt.verdict === 'PASS' && receipt.tree_unchanged === true &&
+      receipt.verify_receipt_sha256 == null ? receipt : null
+  const localBase = baseEvidence ? explicitLocalBase(context?.data.base_branch, baseEvidence) : undefined
+  const baseRef = options?.linkedPR ? undefined : localBase
+  const conflictingVerifyTarget = conflictingExplicitTarget(verificationReceipt)
+  const conflictingReviewTarget = conflictingExplicitTarget(receipt)
   const commonGit = options?.commonGit
   const baselineRefs = declaredBaselineRefs(commonGit, [
-    context?.data.base_branch, verificationReceipt.explicit_base_ref, receipt.explicit_base_ref,
+    context?.data.base_branch, baseRef, verificationReceipt.explicit_base_ref, receipt.explicit_base_ref,
     ...runs.map((run) => run.target_branch)
   ])
   const matches = files.filter((name) => /^cross-review-pre-[a-f\d]{12}-[a-f\d]{12}\.json$/.test(name))
@@ -623,7 +652,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
         .map(fileDigest)
     ])).digest('hex')
     const result = await options.readApplicability({
-      root, head, mainHead: options.mainHead, fingerprint, hasVerify: !!verifyFile, hasReview: !!receiptFile
+      root, head, mainHead: options.mainHead, fingerprint, hasVerify: !!verifyFile, hasReview: !!receiptFile, baseRef
     }, options.signal).catch(() => null)
     const [afterVerify, afterReview, afterActive, afterContext] = await Promise.all([
       readFile(root, verifyPath), readFile(root, receiptPath), readFile(root, activePath), readDispatchContext(root)
@@ -642,14 +671,27 @@ export async function readEvidence(root: string, slice: string, head: string | n
     }
   }
   const dirty = app.worktree_dirty === true || (app.verify === 'diagnostic_dirty' && app.cross_review === 'diagnostic_dirty')
+  // Without a dispatch target, Kit may choose a saved receipt's explicit target.
+  const receiptSelectedTarget = !String(scopedContext?.data.base_branch ?? '').trim() &&
+    (verificationReceipt.explicit_base_ref != null || receipt.explicit_base_ref != null)
+  const checkedLocalTarget = typeof app.target_branch === 'string' &&
+    (app.target_branch.startsWith('refs/heads/') || app.target_branch === localBase?.slice('refs/heads/'.length))
+  const missingPRTarget = options?.linkedPR && (receiptSelectedTarget || checkedLocalTarget)
+  const ancestor = missingPRTarget ? 'unverifiable' : app.ancestor_status
+  const unresolvedTarget = ancestor === 'unverifiable'
+  const reviewBaselineStale = !unresolvedTarget && app.cross_review === 'baseline_stale'
   const runningChecks = head && !changed ? runs.filter((run) =>
-    run.product_head === head || (!block && !dirty && app.ancestor_status !== 'base_behind' && sameVerifyBaseline(run, app))) : []
+    run.product_head === head || (!block && !dirty && !unresolvedTarget &&
+      ancestor !== 'base_behind' && sameVerifyBaseline(run, app))) : []
   const checks = verifyChecks(aggregatePresent ? verificationReceipt : { product_head: head, checks: runningChecks.map((run) =>
     ({ ...run, product_head: head })) })
-  const ancestor = app.ancestor_status
   const bindingState = (kind: 'verify' | 'cross_review') => {
     if (!options) return undefined
     if (block || dirty || app[kind] === 'diagnostic_dirty') return 'diagnostic_dirty'
+    if (unresolvedTarget || (kind === 'verify' && conflictingVerifyTarget)) return 'pending_unverified'
+    if (kind === 'cross_review' && conflictingReviewTarget && (app[kind] === 'exact_head' || app[kind] === 'tree_reused')) {
+      return 'pending_unverified'
+    }
     if (['exact_head', 'tree_reused', 'baseline_stale', 'head_mismatch'].includes(String(app[kind]))) return app[kind]
     return 'pending_unverified'
   }
@@ -718,7 +760,11 @@ export async function readEvidence(root: string, slice: string, head: string | n
   }
 
   const held = activePending || newerPre || changed
-  const staleBaseline = ancestor === 'base_behind' || app.cross_review === 'baseline_stale'
+  const reviewTargetPending = !!receiptFile && reviewBinding === 'pending' && !held &&
+    (unresolvedTarget || conflictingReviewTarget)
+  const reviewTargetStatus: EvidenceSummary['reviewTargetStatus'] = reviewBaselineStale ? 'stale'
+    : reviewTargetPending ? 'pending' : undefined
+  const staleBaseline = ancestor === 'base_behind' || reviewBaselineStale
   const invalidEvidence = malformedActive || reviewBinding === 'invalid' || (receiptFile && !Object.keys(receipt).length)
   let crossReview: Assessment
   if (invalidEvidence) crossReview = 'invalid'
@@ -753,7 +799,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     : { implicitDecisions: [], notCovered: [], independentVerification: null, diffScope: null }
   const summary = checks.find((check) => check.status === 'FAIL') ?? checks.find((check) => check.status === 'RUNNING') ?? checks[0]
   const baselineStatus: EvidenceSummary['baselineStatus'] = ancestor === 'base_behind' ? 'base_behind'
-    : app.verify === 'baseline_stale' || app.cross_review === 'baseline_stale' ? 'baseline_stale'
+    : !unresolvedTarget && (app.verify === 'baseline_stale' || (!aggregatePresent && !runningChecks.length && reviewBaselineStale)) ? 'baseline_stale'
     : ancestor === 'remote_unverified' ? 'remote_unverified' : null
   for (const entry of rounds) {
     const round = scoped.state === 'available' ? failureStreak(scopedMetrics.filter((row) =>
@@ -818,8 +864,17 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const applicabilityGap = needsApplicability
     ? block ? `本机交付检查受阻（${block}）`
       : dirty ? '工作树有未提交的产品改动，验审回执待重新核验'
+      : conflictingVerifyTarget ? '验单的显式目标与记录的目标不一致，待核验'
+      : missingPRTarget ? '关联 PR 的目标基线待核验'
+      : unresolvedTarget ? '无法核验目标基线及其祖先关系'
       : !Object.keys(app).length ? '本机验审适用性待复核' : null
     : null
+  const gaps = applicabilityGap ? [applicabilityGap, ...(!aggregatePresent ? checkGaps.checks : [])]
+    : deliveryGaps(checkGaps, receipt, excerpts.independentVerification,
+      receiptStatus === 'pass' && crossReview === 'pass', app.cross_review_errors)
+  if (reviewTargetPending && conflictingReviewTarget && !unresolvedTarget) {
+    gaps.push('终审回执的显式目标与记录的目标不一致，待核验')
+  }
   const decisions: Decision[] = []
   for (const name of files.filter((name) => name.endsWith('.tsv'))) {
     const document = await readFile(root, join(audit, name))
@@ -829,10 +884,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
     ...excerpts,
     explore, reviewRestartRequired, ...await readWatchPrReceipt(root, audit),
     verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
-    verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus,
-    deliveryGaps: applicabilityGap ? [applicabilityGap, ...(!aggregatePresent ? checkGaps.checks : [])]
-      : deliveryGaps(checkGaps, receipt, excerpts.independentVerification,
-        receiptStatus === 'pass' && crossReview === 'pass', app.cross_review_errors),
+    verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus, reviewTargetStatus,
+    deliveryGaps: gaps,
     baselineRefs,
     blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
     reportRef: head && latestCurrent && latestReportFile && (latestCurrent.head === head || crossReview === 'pass')

@@ -498,7 +498,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const head = first?.head ?? null
           const options = checkout && root !== mainRoot && sources.readApplicability
             ? { mainHead, gitFingerprint, commonGit: checkout.common, signal,
-              readApplicability: sources.readApplicability, requiresDispatch: tree.managed } : undefined
+              readApplicability: sources.readApplicability, requiresDispatch: tree.managed,
+              linkedPR: prNumber(tree.linkedPR) !== null } : undefined
           const evidence = checkout && root && current() ? await readTreeEvidence(root, key, head, metrics, options) : null
           return { tree, key, root, main, checkout, first, head, evidence }
         }))
@@ -627,6 +628,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             slice.verifyReusedFrom = evidence.verifyReusedFrom
             slice.reviewReusedFrom = evidence.reviewReusedFrom
             slice.baselineStatus = evidence.baselineStatus
+            if (evidence.reviewTargetStatus) slice.reviewTargetStatus = evidence.reviewTargetStatus
             slice.deliveryGaps = evidence.deliveryGaps
             slice.implicitDecisions = evidence.implicitDecisions
             slice.notCovered = evidence.notCovered

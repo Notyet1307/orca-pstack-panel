@@ -56,6 +56,7 @@ export type EvidenceSummary = {
   verifyReusedFrom: string | null
   reviewReusedFrom: string | null
   baselineStatus: 'remote_unverified' | 'base_behind' | 'baseline_stale' | null
+  reviewTargetStatus?: 'stale' | 'pending'
   deliveryGaps: string[]
   implicitDecisions: string[]
   notCovered: string[]
