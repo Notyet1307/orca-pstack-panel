@@ -947,10 +947,18 @@ test('project alerts and notifications use the same facts across run and project
       JSON.stringify({ generation: 1, pr_ref: `demo/alpha#${30 + i}`, worktree: paths[i], armed_at: at, ...fields }))
     const mail = (sequence: number, tag: string, pr = ref, body = `HEAD: ${head} · B 交接正文`, run = runB) => ({
       sequence, run_id: run, created_at: at + sequence * 1000, type: 'handoff',
-      from_handle: 'orca_session_id:abc00001-0000-0000-0000-000000000001', to_handle: `run:${runB}`,
+      from_handle: 'orca_session_id:abc00001-0000-0000-0000-000000000001', to_handle: `run:${run}`,
       subject: `[${tag}] ${pr}`, body
     })
     let messages: ReturnType<typeof mail>[] = []
+    let otherMessages: ReturnType<typeof mail>[] = []
+    let sharedOwner = false
+    let taskOnlyOwner = false
+    let missingB = false
+    let workersUnavailable = false
+    let additionalGateRun: string | null = null
+    let additionalGateOpen = false
+    let focused = main
     let inboxFailure = false
     let listFailure = false
     let partial = false
@@ -972,7 +980,7 @@ test('project alerts and notifications use the same facts across run and project
     const host = mockHost({ capabilities, results: {
       'project.list': { projects: repos, truncated: false },
       'workspace.list': { workspaces: [main, other, ...spaces], truncated: false },
-      'workspace.readContext': context(main.id), 'statusBar.update': { ok: true },
+      'workspace.readContext': () => context(focused.id), 'statusBar.update': { ok: true },
       'settings.get': () => ({ settings: { notifyOnAlert: enabled } })
     } })
     const worker = await mountWorker({
@@ -987,21 +995,29 @@ test('project alerts and notifications use the same facts across run and project
           return { ...reply([{ ...cliWorktree(main), isMainWorktree: true }, trees[0], independent]), truncated: partial }
         }
         if (query.kind === 'runs') return { runs: runIds.map((id, i) => ({ id, created_at: at - i })) }
-        if (query.kind === 'workers') return { scope: { source: 'all' }, page: { total: runIds.length },
-          workers: runIds.map((runId, i) => {
-            const id = runId === runB ? trees[0].id : cliWorktree(main).id
+        if (query.kind === 'workers') {
+          if (workersUnavailable) throw new Error('workers unavailable')
+          const workers = runIds.map((runId, i) => {
+            const ownsTree = (runId === runB && !taskOnlyOwner) || (sharedOwner && runId === 'run_c') || runId === additionalGateRun
+            const id = ownsTree ? trees[0].id : cliWorktree(main).id
             return { runId, taskId: `task_${i}`, dispatchId: `ctx_alert_${i}`, dispatchStatus: i ? 'released' : 'active',
               resource: { worktreeId: id }, projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } } }
-          }) }
+          })
+          if (query.id) return { scope: { source: 'flag', run: query.id }, page: { total: 1 },
+            workers: workers.filter(({ runId }) => runId === query.id) }
+          return { scope: { source: 'all' }, page: { total: workers.length },
+            workers: missingB ? workers.filter(({ runId }) => runId !== runB) : workers }
+        }
         if (query.kind === 'run') return { run: { id: query.id, created_at: at - runIds.indexOf(query.id) } }
-        if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === runB
-          ? [{ id: 'task_4', worktreeId: trees[0].id, title: 'B 实现' }] : [] }
-        if (query.kind === 'gates') return { runId: query.id, gates: query.id === runB && gate1Open
-          ? [{ task_id: 'task_4', status: 'pending', question: '[L3] Gate 1 等待确认' }] : [] }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === runB || query.id === additionalGateRun
+          ? [{ id: `task_${runIds.indexOf(query.id)}`, worktreeId: trees[0].id, title: '实现' }] : [] }
+        if (query.kind === 'gates') return { runId: query.id, gates: (query.id === runB && gate1Open) ||
+          (query.id === additionalGateRun && additionalGateOpen)
+          ? [{ task_id: `task_${runIds.indexOf(query.id)}`, status: 'pending', question: '[L3] Gate 1 等待确认' }] : [] }
         if (query.kind === 'worker') return {}
         inboxReads.push(query.id)
         if (query.id === runB && inboxFailure) throw new Error('inbox unavailable')
-        return { messages: query.id === runB ? messages : [] }
+        return { messages: query.id === runB ? messages : query.id === 'run_c' ? otherMessages : [] }
       } }) },
       deactivate: () => stopWorker?.()
     }, { host })
@@ -1127,7 +1143,6 @@ test('project alerts and notifications use the same facts across run and project
       assert.match(status(), /待 Gate 0 · 已熔断/)
       assert.equal(notices().length, 4)
 
-      // Keep B in the bounded run history while the project's total becomes unknown.
       runIds.push(...Array.from({ length: 23 }, (_, i) => `run_older_${i}`))
       const capped = await refresh()
       assert.equal(capped.runCount, 28)
@@ -1139,6 +1154,111 @@ test('project alerts and notifications use the same facts across run and project
         assert.match(status(), open ? /待 Gate ≥1/ : /待 Gate 未知/)
         assert.equal(notices().length, noticesExpected)
       }
+
+      gate1Open = false
+      await circuits(false)
+      await receipt(0, { status: 'armed' })
+      messages = [mail(1, 'ready')]
+      const bCi = (snapshot: Snapshot) => snapshot.slices.find(({ pr }) => pr === 30)?.ci?.status
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'a legacy watch has no run binding in capped history')
+      assert.equal(notices().length, 6)
+      await receipt(0, { status: 'armed', notify_target: `run:${runB}` })
+      assert.equal(bCi(await refresh()), 'ready')
+      assert.equal(notices().length, 7)
+      runIds.splice(4, 1)
+      runIds.push(runB)
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'a known owner is outside the run detail limit')
+      runIds.pop()
+      runIds.splice(4, 0, runB)
+      assert.equal(bCi(await refresh()), 'ready')
+      assert.equal(notices().length, 7, 'the recovered alert is unchanged')
+
+      runIds.splice(5)
+      sharedOwner = true
+      await receipt(0, { status: 'armed' })
+      assert.equal(bCi(await refresh()), 'ready')
+      missingB = true
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'membership is incomplete')
+      assert.match(status(), /待 Gate 未知/)
+      missingB = false
+      assert.equal(bCi(await refresh()), 'ready')
+      assert.equal(notices().length, 7)
+      otherMessages = [mail(2, 'ready', ref, `HEAD: ${head}`, 'run_c')]
+      messages.push(mail(3, 'ci-blocked'))
+      assert.equal(bCi(await refresh()), 'unconfirmed')
+      missingB = true
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'the remaining older handoff cannot undo a block')
+      assert.equal(notices().length, 7)
+      missingB = false
+      assert.equal(bCi(await refresh()), 'unconfirmed')
+      gate1Open = true
+      assert.ok((await refresh()).externalAlerts.some(({ kind }) => kind === 'gate1'))
+      assert.equal(notices().length, 8)
+      missingB = true
+      assert.ok(!(await refresh()).externalAlerts.some(({ kind }) => kind === 'gate1'))
+      missingB = false
+      assert.ok((await refresh()).externalAlerts.some(({ kind }) => kind === 'gate1'))
+      assert.equal(notices().length, 8)
+
+      await worker.request('swarm.select', { key: null }, caller)
+      gate1Open = false
+      await receipt(0, { status: 'closed' })
+      await refresh()
+      await writeFile(join(bravo, 'AGENTS.md'), '# Ordinary project')
+      focused = other
+      assert.equal((await refresh()).availability, 'non-pstack')
+      await receipt(0, { status: 'armed', head_sha: head })
+      focused = main
+      assert.equal(bCi(await refresh()), 'ready')
+      assert.equal(notices().length, 8, 'switching back from a regular project is silent')
+      await receipt(1, { status: 'armed', head_sha: head })
+      await refresh()
+      assert.equal(notices().length, 9, 'a subsequent addition still notifies')
+
+      enabled = false
+      taskOnlyOwner = true
+      await receipt(0, { status: 'armed' })
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'B owns the task and has a newer blocked handoff')
+      runIds.splice(4, 1)
+      runIds.push(...Array.from({ length: 23 }, (_, i) => `run_older_${i}`), runB)
+      assert.equal(bCi(await refresh()), 'unconfirmed', 'B task ownership is outside the run detail limit')
+      await receipt(0, { status: 'armed', notify_target: 'run:run_c' })
+      assert.equal(bCi(await refresh()), 'ready', 'the explicit run binding confirms the current HEAD')
+
+      runIds.splice(4, runIds.length - 4, runB)
+      enabled = true
+      await receipt(0, { status: 'closed' })
+      await receipt(1, { status: 'closed' })
+      await refresh()
+      assert.match(status(), /待 Gate 0 ·/)
+      const beforeNewRun = notices().length
+      additionalGateRun = 'run_new'
+      additionalGateOpen = true
+      runIds.push(additionalGateRun)
+      const withNewRun = await refresh()
+      assert.match(status(), /待 Gate 1 ·/)
+      assert.equal(notices().length, beforeNewRun + 1, 'new run on an existing tree after confirmed zero')
+      await selectRun(withNewRun.runs.at(-1)!.id)
+      await selectRun(null)
+      assert.equal(notices().length, beforeNewRun + 1)
+      additionalGateOpen = false
+      await refresh()
+      additionalGateOpen = true
+      await refresh()
+      assert.equal(notices().length, beforeNewRun + 2)
+
+      additionalGateOpen = false
+      await refresh()
+      workersUnavailable = true
+      await refresh()
+      assert.match(status(), /待 Gate 未知/)
+      additionalGateRun = 'run_unknown'
+      additionalGateOpen = true
+      runIds.push(additionalGateRun)
+      workersUnavailable = false
+      await refresh()
+      assert.match(status(), /待 Gate 1 ·/)
+      assert.equal(notices().length, beforeNewRun + 2, 'first observation after missing run evidence is silent')
     } finally {
       await worker.deactivate()
     }

@@ -46,6 +46,7 @@ export type RunObservation = {
   members: MemberObservation[]
   taskWorkspaces: Set<string>
   waitingGate1: { workspace: string; task: string; explicitL3: boolean; question?: string }[]
+  tasksKnown?: boolean
   gatesKnown?: boolean
   exclusive: boolean
 }
@@ -55,6 +56,7 @@ export type Orchestration = {
   members: MemberObservation[]
   runs: RunObservation[]
   runCount: number
+  membersKnown?: boolean
 }
 
 export function agentState(value: unknown): AgentState {
@@ -226,9 +228,12 @@ export async function readOrchestration(
     grouped.set(member.run, members)
   }
   const ids = ordered([...new Set([...listed.keys(), ...grouped.keys()])].filter((id) => grouped.has(id)))
-  const result: Orchestration = { state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length }
+  const runListKnown = Array.isArray(runPage?.runs) && !runPage.nextCursor
+  const result: Orchestration = {
+    state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length, membersKnown: state === 'available' && runListKnown
+  }
   const orderUnknown = ids.length > MAX_RUNS && ids.some((id) => timestamp(listed.get(id)?.created_at) === null)
-  let incomplete = !Array.isArray(runPage?.runs) || Boolean(runPage.nextCursor) || orderUnknown
+  let incomplete = !runListKnown || orderUnknown
   result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
     const members = grouped.get(id) ?? []
     const others = foreign.get(id) ?? []
@@ -277,8 +282,8 @@ export async function readOrchestration(
           ? 'main' : taskRole(task && taskTitle(task))
       }
     }
-    const gateInputsKnown = gates?.runId === id && Array.isArray(gates.gates) && gateRows.every(belongsToRun) &&
-      taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun)
+    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun)
+    const gateInputsKnown = tasksKnown && gates?.runId === id && Array.isArray(gates.gates) && gateRows.every(belongsToRun)
     if (found.id !== id || !gateInputsKnown) incomplete = true
     const waitingGate1: RunObservation['waitingGate1'] = []
     for (const gate of gateRows) {
@@ -295,7 +300,8 @@ export async function readOrchestration(
       }
     }
     return {
-      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, gatesKnown: complete && gateInputsKnown, at: timestamp(metadata?.created_at),
+      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, tasksKnown, gatesKnown: complete && gateInputsKnown,
+      at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator, foreignHandles
     }
