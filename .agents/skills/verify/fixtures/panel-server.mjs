@@ -366,6 +366,24 @@ switch (scenario) {
       Object.assign(snapshot.slices[2], { label:'验证失败树', verify:'fail', stage:2 })
     } else if (target === 'unbound') {
       Object.assign(snapshot.board[1], { sliceKey:null, member:null, taskId:null, dispatchId:null })
+    } else if (['question-gate', 'question-only', 'escalation-invalid', 'escalation-invalid-extra'].includes(target)) {
+      const escalation = target.startsWith('escalation')
+      const tree = { ...passed, label:'同树验审证据' }
+      const question = snapshot.board[1]
+      snapshot.slices = [mainSlice, tree]
+      snapshot.board = [{ ...question, type:escalation ? 'escalation' : 'question',
+        body:escalation ? '依赖未满足，暂时无法继续。' : '是否按既定范围放行？' }]
+      noAlert()
+      if (escalation) {
+        Object.assign(tree, { stage:3, crossReview:'invalid', receiptHead:null,
+          report:{ verdict:'invalid', independent:false, decisions:false, gaps:false } })
+      } else if (target === 'question-gate') {
+        snapshot.alerts.push({ slice:tree.key, kind:'gate2' })
+      }
+      if (target === 'escalation-invalid-extra') {
+        snapshot.slices.push({ ...passed, key:'extra-tree', label:'另一棵待放行树' })
+        snapshot.alerts.push({ slice:'extra-tree', kind:'gate2' })
+      }
     } else if (target === 'invalid-review') {
       noAlert()
       Object.assign(failed, { ...ordinary, label:'损坏报告树', stage:3, verify:'pass', crossReview:'invalid',

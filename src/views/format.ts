@@ -54,8 +54,9 @@ export function resolveFocusedSlice(snapshot: Snapshot, inspectorSliceKey: strin
   ) {
     return situation.slice
   }
-  if (situation.nextPending?.kind === 'slice') {
-    const nextPending = slices.find((s) => s.key === situation.nextPending?.key)
+  const next = situation.otherPending[0]
+  if (next?.kind === 'slice') {
+    const nextPending = slices.find((s) => s.key === next.key)
     if (nextPending && (!hasChildSlice || !isReadOnlyMainSlice(nextPending))) {
       return nextPending
     }
@@ -1765,9 +1766,8 @@ export type PrimarySituation = {
   sourceLine: string | null
   slice: Slice | null
   target: PendingTarget | null
-  nextPending: PendingTarget | null
+  otherPending: PendingTarget[]
   postId: string | null
-  otherCount: number
   externalAlertCount: number
 }
 
@@ -1836,7 +1836,7 @@ export function resolveSituationTargetSlice(snapshot: Snapshot, situation: Prima
   return strictOwnership ? null : preferNonMainSlice(slices)
 }
 
-type SituationPresentation = Omit<PrimarySituation, 'target' | 'nextPending' | 'otherCount' | 'externalAlertCount'>
+type SituationPresentation = Omit<PrimarySituation, 'target' | 'otherPending' | 'externalAlertCount'>
 
 type SituationAction = { priority: number; target: PendingTarget } &
   ({ candidate: PendingCandidate } | { presentation: SituationPresentation })
@@ -1996,8 +1996,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   if (first && !isRetiredRun) {
     const pendingMeta = {
       target: first.target,
-      nextPending: pending[1]?.target ?? null,
-      otherCount: pending.length - 1,
+      otherPending: pending.slice(1).map(({ target }) => target),
       externalAlertCount
     }
     if ('presentation' in first) return { ...first.presentation, ...pendingMeta }
@@ -2194,9 +2193,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       body,
       sourceLine,
       slice: primarySlice,
-      target: null, nextPending: null,
+      target: null, otherPending: [],
       postId: latestPost?.id ?? null,
-      otherCount: 0,
       externalAlertCount
     }
   }
@@ -2215,9 +2213,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
         ? `运行时间 ${formatClock(selectedRun.at, now)}`
         : null,
       slice: primarySlice,
-      target: null, nextPending: null,
+      target: null, otherPending: [],
       postId: latestPost?.id ?? null,
-      otherCount: 0,
       externalAlertCount
     }
   }
@@ -2232,8 +2229,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     return {
       kind: 'waiting', tone: 'neutral', title: `${label} · ${waiting?.title ?? slice?.label}`,
       body: waiting ? waiting.summary || label : nextStepSuggestion(waitingCi!, snapshot),
-      sourceLine: at === null ? null : formatClock(at, now), slice, target: null, nextPending: null,
-      postId: null, otherCount: 0, externalAlertCount
+      sourceLine: at === null ? null : formatClock(at, now), slice, target: null, otherPending: [],
+      postId: null, externalAlertCount
     }
   }
   const pendingVerification = groups.filter((g) => g.pendingVerify)
@@ -2263,9 +2260,8 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     body: idleBody,
     sourceLine: null,
     slice: primarySlice,
-    target: null, nextPending: null,
+    target: null, otherPending: [],
     postId: posts[0]?.id ?? null,
-    otherCount: 0,
     externalAlertCount
   }
 }

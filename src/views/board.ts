@@ -94,10 +94,20 @@ export function openSituationTarget(ctx: SwarmViewContext, target: PendingTarget
   }
 }
 
-export function renderNextPendingButton(ctx: SwarmViewContext, situation: PrimarySituation, focusedSliceKey?: string) {
-  const target = situation.nextPending
-  if (!target || (target.kind === 'slice' && target.key === focusedSliceKey)) return null
-  const button = element('button', `另有 ${situation.otherCount} 项待处理 →`, 'sb-inline-link')
+export function situationActions(snapshot: Snapshot, situation: PrimarySituation) {
+  const slice = resolveSituationTargetSlice(snapshot, situation)
+  const sliceTarget = slice ? { kind: 'slice' as const, key: slice.key } : null
+  const primary = situation.target ?? sliceTarget
+  const alreadyOpensSlice = [primary, situation.otherPending[0]].some(
+    (target) => target?.kind === 'slice' && target.key === slice?.key
+  )
+  return { slice, primary, evidence: alreadyOpensSlice ? null : sliceTarget }
+}
+
+export function renderNextPendingButton(ctx: SwarmViewContext, pending: readonly PendingTarget[]) {
+  const target = pending[0]
+  if (!target) return null
+  const button = element('button', `另有 ${pending.length} 项待处理 →`, 'sb-inline-link')
   button.type = 'button'
   button.dataset.action = 'next-pending'
   button.addEventListener('click', () => openSituationTarget(ctx, target, button))
@@ -243,8 +253,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     ? (filteredTask.members.map((id) => rosterByKey.get(id)).find((item) =>
         item && ctx.snapshot.slices.some((slice) => slice.key === item.slice))?.slice ?? null)
     : null
-  const targetSlice = resolveSituationTargetSlice(ctx.snapshot, situation)
-  const target = targetSlice ? { kind: 'slice' as const, key: targetSlice.key } : situation.target
+  const { primary, evidence } = situationActions(ctx.snapshot, situation)
 
   const nextSig = JSON.stringify({
     showTaskBanner,
@@ -265,9 +274,10 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     body: situation.body,
     sourceLine: situation.sourceLine,
     sliceKey: situation.slice?.key ?? null,
-    target,
-    nextPending: situation.nextPending,
-    otherCount: situation.otherCount,
+    primary,
+    evidence,
+    nextPending: situation.otherPending[0],
+    otherCount: situation.otherPending.length,
     extCount: situation.externalAlertCount
   })
   if (mount.situationSig === nextSig && mount.situationHost.childNodes.length > 0) return
@@ -329,7 +339,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     appendSourceTokens(source, situation.sourceLine)
     metaRow.append(source)
   }
-  const moreBtn = renderNextPendingButton(ctx, situation)
+  const moreBtn = renderNextPendingButton(ctx, situation.otherPending)
   if (moreBtn) metaRow.append(moreBtn)
   if (situation.externalAlertCount > 0) {
     const extBtn = element('button', `其他工作树 ${situation.externalAlertCount} 项提醒`, 'sb-inline-link')
@@ -343,13 +353,20 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   if (metaRow.childNodes.length > 0) main.append(metaRow)
 
   const actions = element('div', undefined, 'canvas-situation-actions')
-  const inspectBtn = element('button', target ? situationActionLabel(target) : '核对证据', 'primary-btn')
+  const inspectBtn = element('button', primary ? situationActionLabel(primary) : '核对证据', 'primary-btn')
   inspectBtn.type = 'button'
   inspectBtn.dataset.action = 'card-inspect-evidence'
-  inspectBtn.disabled = target === null
+  inspectBtn.disabled = primary === null
   inspectBtn.addEventListener('click', () => {
-    if (target) openSituationTarget(ctx, target, inspectBtn)
+    if (primary) openSituationTarget(ctx, primary, inspectBtn)
   })
+  if (evidence) {
+    const evidenceBtn = element('button', '核对证据', 'toolbar-btn')
+    evidenceBtn.type = 'button'
+    evidenceBtn.dataset.action = 'card-source-evidence'
+    evidenceBtn.addEventListener('click', () => openSituationTarget(ctx, evidence, evidenceBtn))
+    actions.append(evidenceBtn)
+  }
   actions.append(inspectBtn)
 
   card.append(main, actions)

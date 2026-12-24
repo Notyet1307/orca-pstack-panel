@@ -2,7 +2,7 @@ import { element } from '../frame.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { RosterMember, Slice, SwarmTask } from '../protocol.ts'
-import { openSituationTarget, renderNextPendingButton, situationActionLabel } from './board.ts'
+import { openSituationTarget, renderNextPendingButton, situationActionLabel, situationActions } from './board.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
@@ -32,7 +32,6 @@ import {
   resolveFocusedSlice,
   resolveReviewBadgePalette,
   resolveReviewDescPalette,
-  resolveSituationTargetSlice,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   reviewBadgeTone,
@@ -346,7 +345,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
     host.append(card)
   }
 
-  const moreBtn = renderNextPendingButton(ctx, situation, slice?.key)
+  const moreBtn = renderNextPendingButton(ctx, situation.otherPending.filter(
+    (target) => target.kind !== 'slice' || target.key !== slice?.key
+  ))
   if (moreBtn) host.append(moreBtn)
 
   const ext = renderExternalAlertsBox(ctx)
@@ -880,6 +881,8 @@ type StripState = {
   sig: string
   btn: HTMLButtonElement
   target: PendingTarget | null
+  evidenceBtn: HTMLButtonElement
+  evidence: PendingTarget | null
   moreBtn: HTMLButtonElement
   nextPending: PendingTarget | null
   badgeEl: HTMLSpanElement
@@ -903,8 +906,7 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   stripEl.hidden = false
   const situation = pickPrimarySituation(ctx.snapshot)
   const pill = headerStatus(ctx.snapshot)
-  const slice = resolveSituationTargetSlice(ctx.snapshot, situation)
-  const target = slice ? { kind: 'slice' as const, key: slice.key } : situation.target
+  const { slice, primary: target, evidence } = situationActions(ctx.snapshot, situation)
   const worktreeLabel = slice?.label ??
     (ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun)?.label : null) ??
     '当前运行'
@@ -917,8 +919,9 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
 
   const stripBadgePalette = situation.kind === 'circuit' ? 'circuit' : pill.tone
   const badge: StatusBadgeOptions = { label: pill.text, palette: stripBadgePalette, tone: pill.tone }
-  const moreLabel = situation.nextPending ? `另有 ${situation.otherCount} 项待处理 →` : ''
-  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, stripBadgePalette, worktreeLabel, situation.body, actionLabel, moreLabel])
+  const nextPending = situation.otherPending[0] ?? null
+  const moreLabel = nextPending ? `另有 ${situation.otherPending.length} 项待处理 →` : ''
+  const nextSig = JSON.stringify([situation.tone, pill.text, pill.tone, stripBadgePalette, worktreeLabel, situation.body, actionLabel, moreLabel, Boolean(evidence)])
   let state = stripStates.get(stripEl)
   if (!state || !stripEl.contains(state.btn)) {
     const left = element('div', undefined, 'strip-main')
@@ -934,7 +937,10 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     const moreBtn = element('button', moreLabel, 'sb-inline-link strip-more-btn')
     moreBtn.type = 'button'
     moreBtn.dataset.action = 'strip-next-pending'
-    state = { sig: '', btn, target, moreBtn, nextPending: situation.nextPending, badgeEl, treeEl, factEl }
+    const evidenceBtn = element('button', '核对证据', 'sb-inline-link strip-more-btn')
+    evidenceBtn.type = 'button'
+    evidenceBtn.dataset.action = 'strip-source-evidence'
+    state = { sig: '', btn, target, evidenceBtn, evidence, moreBtn, nextPending, badgeEl, treeEl, factEl }
     const ref = state
     btn.addEventListener('click', () => {
       if (ref.target) openSituationTarget(ctx, ref.target, btn)
@@ -943,12 +949,16 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     moreBtn.addEventListener('click', () => {
       if (ref.nextPending) openSituationTarget(ctx, ref.nextPending, moreBtn)
     })
-    stripEl.replaceChildren(left, moreBtn, btn)
+    evidenceBtn.addEventListener('click', () => {
+      if (ref.evidence) openSituationTarget(ctx, ref.evidence, evidenceBtn)
+    })
+    stripEl.replaceChildren(left, moreBtn, evidenceBtn, btn)
     stripStates.set(stripEl, state)
   }
 
   state.target = target
-  state.nextPending = situation.nextPending
+  state.nextPending = nextPending
+  state.evidence = evidence
   if (state.sig === nextSig) return
   state.sig = nextSig
 
@@ -961,4 +971,5 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   state.btn.disabled = false
   state.moreBtn.textContent = moreLabel
   state.moreBtn.hidden = !moreLabel
+  state.evidenceBtn.hidden = !evidence
 }

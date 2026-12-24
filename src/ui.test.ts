@@ -569,7 +569,7 @@ test('pickPrimarySituation follows pending priority and counts secondary items',
   }, now)
   assert.equal(all.kind, 'circuit')
   assert.equal(all.tone, 'danger')
-  assert.equal(all.otherCount, 5)
+  assert.equal(all.otherPending.length, 5)
   assert.equal(all.externalAlertCount, 1)
 
   assert.equal(pickPrimarySituation({ ...base, slices: [gate2, gate1, stale, verifyFail, reviewFail] }, now).kind, 'review-fail')
@@ -589,8 +589,8 @@ test('pickPrimarySituation follows pending priority and counts secondary items',
     slices: [idleMain, circuit, verifyFail]
   }, now)
   assert.equal(orderedPending.kind, 'circuit')
-  assert.equal(orderedPending.otherCount, 1)
-  assert.deepEqual(orderedPending.nextPending, { kind: 'slice', key: 's-ver' })
+  assert.equal(orderedPending.otherPending.length, 1)
+  assert.deepEqual(orderedPending.otherPending[0], { kind: 'slice', key: 's-ver' })
 
   const blockedRun = pickPrimarySituation({
     ...base,
@@ -1896,9 +1896,12 @@ test('situation strip never attributes an unowned failed task to another visible
     ctx.snapshot = ownedBlockedSnapshot
     renderSituationStrip(ctx, strip as unknown as HTMLElement)
     assert.match(strip.textContent, /web/)
-    assert.equal(stripBtn.textContent, '核对证据')
+    assert.equal(stripBtn.textContent, '查看派工')
     stripBtn.click()
-    assert.equal(defaultOpened, 1)
+    assert.equal(defaultOpened, 2)
+    const evidence = redlineNodes(strip).find((node) => node.dataset.action === 'strip-source-evidence')!
+    assert.equal(evidence.hidden, false)
+    evidence.click()
     assert.deepEqual(inspectedSlices, ['s-web'])
   })
 })
@@ -5279,11 +5282,47 @@ test('primary situation counts questions alongside worktree blockers and indepen
   })
   assert.deepEqual([mixed, independentMembers].map((snapshot) => {
     const situation = pickPrimarySituation(snapshot)
-    return [situation.kind, situation.otherCount]
+    return [situation.kind, situation.otherPending.length]
   }), [['circuit', 1], ['blocked', 1]])
-  assert.deepEqual(pickPrimarySituation(mixed).nextPending, { kind: 'post', key: question.id })
-  assert.deepEqual(pickPrimarySituation(independentMembers).nextPending, { kind: 'member', key: 'second' })
+  assert.deepEqual(pickPrimarySituation(mixed).otherPending[0], { kind: 'post', key: question.id })
+  assert.deepEqual(pickPrimarySituation(independentMembers).otherPending[0], { kind: 'member', key: 'second' })
 })
+
+test('same-tree interventions and pending evidence have distinct controls on both surfaces', () => withStubDocument(() => {
+  const gate = { ...redlineSlice, verify: 'pass', crossReview: 'pass', stage: 5 } satisfies Slice
+  const broken = { ...gate, crossReview: 'invalid', stage: 3 } satisfies Slice
+  const other = { ...gate, key: 'other-tree', label: '另一棵待放行树' }
+  for (const [slice, type] of [[gate, 'question'], [broken, 'escalation']] as const) {
+    const post = redlinePost('source-post', type, '独立消息正文', 2, { sliceKey: slice.key, taskId: null })
+    const snapshot = redlineSnapshot({
+      slices: [slice, other], board: [post],
+      alerts: [{ kind: 'gate2', slice: other.key }, ...(type === 'question' ? [{ kind: 'gate2' as const, slice: slice.key }] : [])]
+    })
+    const destinations: string[] = []
+    const ctx = makeStubCtx(snapshot, {
+      ui: initialUiState('board'), inspectorSliceKey: slice.key,
+      async openPostDetail(source) { destinations.push(`post:${source.id}`) },
+      inspectSliceEvidence(key) { destinations.push(`slice:${key}`) }
+    })
+    const strip = new StubDomNode('section')
+    renderSituationStrip(ctx, strip as unknown as HTMLElement)
+    renderBoard(ctx)
+    for (const [surface, primary, more] of [
+      [strip, 'strip-inspect-evidence', 'strip-next-pending'],
+      [ctx.contentEl, 'card-inspect-evidence', 'next-pending']
+    ] as const) {
+      redlineNodes(surface).find((node) => node.dataset.action === primary)!.click()
+      redlineNodes(surface).find((node) => node.dataset.action === more)!.click()
+      assert.deepEqual(destinations.splice(0), [`post:${post.id}`, `slice:${slice.key}`], type)
+    }
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    const next = redlineNodes(inspector).find((node) => node.dataset.action === 'next-pending')!
+    assert.match(next.textContent, /另有 1 项/)
+    next.click()
+    assert.deepEqual(destinations, [`slice:${other.key}`])
+  }
+}))
 
 test('situation deduplicates task and member signals while independent questions keep exact targets', () => {
   const ask = redlinePost('ask-first', 'question', '是否保留？', 1)
@@ -5292,34 +5331,34 @@ test('situation deduplicates task and member signals while independent questions
   for (const state of ['running', 'blocked']) {
     const snapshot = redlineSnapshot({ roster: [worker], tasks: [redlineTask('task', state)], board: [ask] })
     assert.deepEqual(pickPrimarySituation(snapshot).target, { kind: 'post', key: ask.id })
-    assert.equal(pickPrimarySituation(snapshot).otherCount, 0, state)
+    assert.equal(pickPrimarySituation(snapshot).otherPending.length, 0, state)
     const two = pickPrimarySituation({ ...snapshot, board: [ask, second] })
     assert.equal(two.postId, second.id)
-    assert.equal(two.otherCount, 1)
-    assert.deepEqual(two.nextPending, { kind: 'post', key: ask.id })
+    assert.equal(two.otherPending.length, 1)
+    assert.deepEqual(two.otherPending[0], { kind: 'post', key: ask.id })
   }
 
   const circuit = { ...redlineSlice, circuitOpen: true }
   const sameTree = redlineSnapshot({ slices: [circuit], roster: [worker], tasks: [redlineTask('task', 'running')], board: [ask] })
-  assert.deepEqual(pickPrimarySituation(sameTree).nextPending, { kind: 'post', key: ask.id })
-  assert.equal(pickPrimarySituation(sameTree).otherCount, 1)
+  assert.deepEqual(pickPrimarySituation(sameTree).otherPending[0], { kind: 'post', key: ask.id })
+  assert.equal(pickPrimarySituation(sameTree).otherPending.length, 1)
   const parallel = redlineSnapshot({ slices: [circuit], roster: [worker, { ...worker, key: 'worker-2' }],
     tasks: [
       redlineTask('task', 'blocked', { completedAt: redlineTime + 3_000 }),
       redlineTask('task-2', 'blocked', { members: ['worker-2'], at: redlineTime + 1_000, completedAt: redlineTime + 4_000 })
     ] })
-  assert.equal(pickPrimarySituation(parallel).otherCount, 2)
-  assert.deepEqual(pickPrimarySituation(parallel).nextPending, { kind: 'task', key: 'task' })
+  assert.equal(pickPrimarySituation(parallel).otherPending.length, 2)
+  assert.deepEqual(pickPrimarySituation(parallel).otherPending[0], { kind: 'task', key: 'task' })
 
   const unbound = { ...ask, taskId: null, dispatchId: null, member: null }
   const reply = redlinePost('reply-unbound', 'reply', '可以保留', 2, {
     ...redlineToWorker, taskId: null, dispatchId: null, recipient: null
   })
   const noTree = redlineSnapshot({ slices: [circuit], roster: [], board: [unbound] })
-  assert.deepEqual(pickPrimarySituation(noTree).nextPending, { kind: 'post', key: unbound.id })
+  assert.deepEqual(pickPrimarySituation(noTree).otherPending[0], { kind: 'post', key: unbound.id })
   assert.equal(pickPrimarySituation({
     ...noTree, board: [unbound, reply], threads: [{ id: 'answered', subject: '确认', posts: [unbound.id, reply.id] }]
-  }).otherCount, 0)
+  }).otherPending.length, 0)
 })
 
 test('situation keeps live standalone worktrees in the overview and excludes archived attempts', () => {
@@ -5334,7 +5373,7 @@ test('situation keeps live standalone worktrees in the overview and excludes arc
       slices: [{ ...slice, runScope: 'current' }],
       externalAlerts: [{ kind, slice: 'external', label: '其他运行', reason: 'other-run' }] })
     assert.equal(archived.kind, 'retired')
-    assert.equal(archived.otherCount, 0)
+    assert.equal(archived.otherPending.length, 0)
     assert.equal(archived.externalAlertCount, 1)
   }
 
@@ -5360,7 +5399,7 @@ test('situation keeps live standalone worktrees in the overview and excludes arc
   })
   const situation = pickPrimarySituation(snapshot)
   assert.equal(situation.postId, current.id)
-  assert.equal(situation.otherCount, 0)
+  assert.equal(situation.otherPending.length, 0)
 })
 
 test('current blockers outrank newer development while old evidence keeps its applicability', () => {

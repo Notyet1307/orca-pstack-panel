@@ -49,7 +49,6 @@ async function assertNoOverflow(label) {
 
 const log = { journeys: [] }
 
-// Use the visible entry point at each width.
 const pendingJourneys = []
 for (const [prefix, width, params] of [
   ['', 240, '&pending-target=unbound'],
@@ -128,6 +127,57 @@ ensure(observedReview.firstHandoff === 'slice:slice' && observedReview.dispatch 
   `invalid review order and dispatch: ${JSON.stringify(observedReview)}`)
 log.journeys.push({ name: 'pending-order', pendingJourneys, member: 'second', task: 'unbound-task',
   worktree: '验证失败树', observedReview })
+
+const pairedPending = []
+for (const [prefix, width] of [['', 280], ['canvas', 1440]]) {
+  const primary = width === 280 ? '[data-action="strip-inspect-evidence"]'
+    : '[data-action="card-inspect-evidence"]'
+  const more = width === 280 ? '[data-action="strip-next-pending"]'
+    : '.canvas-situation-card [data-action="next-pending"]'
+  for (const [variant, message] of [
+    ['question-gate', '是否按既定范围放行？'],
+    ['escalation-invalid', '依赖未满足，暂时无法继续。']
+  ]) {
+    await navigate(URL + prefix + '?scenario=pending-order&pending-target=' + variant)
+    const scale = await viewport(width, 900)
+    await page.click('#tab-board')
+    await has(primary, '查看交接')
+    await has(more, '另有 1 项待处理')
+    await page.click(primary)
+    await has('.post-detail-dialog[open]', message)
+    const body = await page.evaluate(() => document.querySelector('.post-detail-body').textContent)
+    await page.click('.post-detail-dialog button')
+    await page.waitForFunction((selector) => document.activeElement.matches(selector), primary)
+    await page.click(more)
+    await has('.inspector-evidence-card', '同树验审证据')
+    await has('.inspector-evidence-card', variant === 'escalation-invalid' ? '证据不一致' : '独立终审')
+    const evidence = await page.evaluate(() => document.querySelector('.inspector-evidence-card').innerText)
+    await capture('pending-' + variant + '-' + width, width, 900, scale)
+    if (width === 280) {
+      await page.click('.drawer-close-btn')
+      await page.waitForFunction((selector) => document.activeElement.matches(selector), more)
+    }
+    pairedPending.push({ width, variant, body, evidence })
+  }
+}
+
+await navigate(URL + 'canvas?scenario=pending-order&pending-target=escalation-invalid-extra')
+await viewport(1440, 900)
+await page.click('#tab-board')
+await has('#inspector [data-action="next-pending"]', '另有 1 项待处理')
+await page.click('#inspector [data-action="next-pending"]')
+await has('.inspector-evidence-card', '另一棵待放行树')
+
+await navigate(URL + '?scenario=pending-order&pending-target=question-only')
+await viewport(280, 900)
+await page.click('#tab-board')
+await has('[data-action="strip-inspect-evidence"]', '查看交接')
+await page.click('[data-action="strip-source-evidence"]')
+await has('.inspector-evidence-card', '同树验审证据')
+await page.click('.drawer-close-btn')
+await page.waitForFunction(() => document.activeElement.dataset.action === 'strip-source-evidence')
+log.journeys.push({ name: 'pending-same-worktree', pairedPending, inspectorNext: '另一棵待放行树',
+  retainedEvidence: '同树验审证据' })
 
 // 1. Single-task tall-narrow sidebar (340 x 1380): verifying -> review transition + direct route preview
 for (const theme of ['light', 'dark']) {
