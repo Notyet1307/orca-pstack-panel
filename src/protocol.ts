@@ -158,6 +158,8 @@ export type BoardPost = {
   round: number | null; sliceKey: string | null; head: string | null
   tamperKind: string | null; unlock: CircuitReset | null
   attribution?: ReviewAttribution | null
+  questionState?: 'open' | 'answered' | 'historical'
+  taskOmitted?: true
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -170,7 +172,12 @@ export type SwarmView = {
   runs: SwarmRunSummary[]
   runCount: number
   selectedRun: string | null
-  inboxScope: { loadedRuns: number; totalRuns: number; truncated: boolean }
+  taskScope: { limit: number; total: number | null; readFailures: number } | null
+  inboxScope: {
+    loadedRuns: number; totalRuns: number; truncated: boolean; totalKnown?: false
+    failedRuns?: number; limitedRuns?: number; postsLimited?: true
+  }
+  workerDetailFailures?: number
   goal: string | null
   tasks: SwarmTask[]
   threads: SwarmThread[]
@@ -258,7 +265,7 @@ export function timestamp(value: unknown): number | null {
 
 export function emptySwarm(): SwarmView {
   return {
-    runs: [], runCount: 0, selectedRun: null, inboxScope: { loadedRuns: 0, totalRuns: 0, truncated: false },
+    runs: [], runCount: 0, selectedRun: null, taskScope: null, inboxScope: { loadedRuns: 0, totalRuns: 0, truncated: false },
     goal: null, tasks: [], threads: [], board: [], roster: [],
     graph: { nodes: [], edges: [], posts: [], spanMs: 0 }
   }

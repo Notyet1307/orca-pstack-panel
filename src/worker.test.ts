@@ -566,6 +566,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
     })
     let inboxReads = 0
     let inboxAvailable = true
+    let inboxFailure = false
     const worker = await mountWorker({
       default: (api) => {
         stopWorker = activateWorker(api, {
@@ -594,6 +595,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
             if (query.kind === 'gates') return { runId: run, gates: [] }
             if (query.kind === 'tasks') return { runId: run, tasks: [reviewTask] }
             inboxReads += 1
+            if (inboxFailure) throw new Error('temporary inbox failure')
             return {
               messages: inboxAvailable ? [{
                 sequence: 1, created_at: now + 500, from_handle: 'structworker_review', to_handle: `run:${run}`,
@@ -667,13 +669,22 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       await assert.rejects(worker.request('swarm.post.detail', { revision: all.revision, postId: post.id, runId: run } as never, caller))
       const clock = Date.now
       try {
-        inboxAvailable = false
+        inboxFailure = true
         Date.now = () => clock() + 21_000
+        const failed = await Promise.all([requestDetail(), requestDetail()])
+        assert.ok(failed.every((item) => !item.available))
+        assert.equal(inboxReads, reads + 1)
+        inboxFailure = false
+        assert.equal((await requestDetail()).available, true, 'temporary failure must not cache an empty inbox')
+        assert.equal(inboxReads, reads + 2)
+
+        inboxAvailable = false
+        Date.now = () => clock() + 42_000
         const results = await Promise.all([requestDetail(), requestDetail()])
         for (const item of results) assert.deepEqual(item, { available: false, body: null, truncated: false })
-        assert.equal(inboxReads, reads + 1)
+        assert.equal(inboxReads, reads + 3)
         assert.equal((await requestDetail()).available, false)
-        assert.equal(inboxReads, reads + 1)
+        assert.equal(inboxReads, reads + 3)
       } finally { Date.now = clock }
 
       const open = { revision: all.revision, key: slice.key }
@@ -2156,6 +2167,98 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
     child, mainId: cliWorktree(main).id, runId, at, contextPath, home, host, archivedId: `${repo.id}::${join(home, 'archived-review')}` }
 }
 
+test('all runs shares eight worker reads, retries missing details, and fences the previous project', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repos = [project('coverage-a', alpha, '甲'), project('coverage-b', bravo, '乙')]
+    const spaces = repos.map((repo) => workspace(`identity:${repo.id}`, repo))
+    const trees = spaces.map((ws) => ({ ...cliWorktree(ws), isMainWorktree: true }))
+    const runs = ['run_latest', 'run_second', 'run_third', 'run_foreign']
+    const calls: CliQuery[] = []
+    let failLatest = false
+    let failSecond = true
+    const at = Date.now() - 10_000
+    const rows = runs.flatMap((runId, runIndex) => Array.from({ length: runIndex === 0 ? 10 : 1 }, (_, i) => {
+      const dispatchId = `ctx_${runIndex}_${i}`
+      const taskId = `task_${runIndex}_${i}`
+      const worktreeId = trees[Number(runIndex === 3)].id
+      return {
+        runId, dispatchId, taskId, dispatchStatus: 'dispatched', agentTerminalHandle: `tty_${dispatchId}`,
+        resource: { worktreeId }, projection: { dispatchId, runId, taskId,
+          host: { id: local }, workspace: { id: worktreeId }, stage: { activity: 'working' } }
+      }
+    }))
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: repos, truncated: false },
+      'workspace.list': { workspaces: spaces, truncated: false },
+      'workspace.readContext': context(spaces[0].id),
+      'agents.list': { agents: [] }, 'statusBar.update': { ok: true }
+    } })
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => { stop = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        calls.push(query)
+        if (query.kind === 'trees') return reply(trees.filter((tree) => tree.path === query.projectPath))
+        if (query.kind === 'runs') return { runs: runs.map((id, i) => ({ id, created_at: at - i })) }
+        if (query.kind === 'workers') return { scope: { source: 'all' }, workers: rows }
+        if (query.kind === 'worker') {
+          if ((failLatest && query.dispatch === 'ctx_0_0') || (failSecond && query.dispatch === 'ctx_1_0')) throw new Error('temporary')
+          const row = rows.find(({ dispatchId }) => dispatchId === query.dispatch)!
+          const { dispatchId, runId, taskId, resource, agentTerminalHandle, projection } = row
+          return {
+            dispatch: { id: dispatchId, runId: runId === runs[2] ? runs[3] : runId, taskId }, projection,
+            worker: { dispatchId, worktreeId: resource.worktreeId, agentTerminalHandle,
+              startOptions: { launch: { effective: { agent: 'codex', model: `fixture-model-${runs.indexOf(runId)}` } } } }, terminalResource: resource
+          }
+        }
+        if (query.kind === 'run') return { run: { id: query.id, created_at: at - runs.indexOf(query.id) } }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: rows.filter(({ runId }) => runId === query.id)
+          .map(({ taskId, dispatchId }) => ({ id: taskId, dispatch_id: dispatchId, status: 'running' })) }
+        if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        return { messages: [] }
+      } }) },
+      deactivate: () => stop?.()
+    }, { host })
+    const refresh = () => worker.request('swarm.refresh', undefined, caller)
+    const selectRun = (runId: string | null) => worker.request('swarm.selectRun', { runId }, caller)
+    const details = () => calls.splice(0).flatMap((query) => query.kind === 'worker' ? [query.dispatch] : [])
+    try {
+      failLatest = true
+      const first: Snapshot = await refresh()
+      assert.deepEqual(details(), rows.slice(0, 8).map(({ dispatchId }) => dispatchId))
+      failLatest = false
+      const retried: Snapshot = await selectRun(first.runs[0].id)
+      assert.deepEqual(details(), ['ctx_0_0'])
+      assert.ok(retried.roster.some(({ model }) => model === 'fixture-model-0'))
+
+      await selectRun(null)
+      details()
+      const cold: Snapshot = await refresh()
+      const coldReads = details()
+      assert.equal(cold.selectedRun, null)
+      assert.equal(cold.workerDetailFailures, 1)
+      assert.equal(coldReads.length, 8)
+      assert.deepEqual(coldReads.slice(0, 3), ['ctx_0_0', 'ctx_1_0', 'ctx_2_0'])
+      assert.ok(cold.roster.some(({ model }) => model === 'fixture-model-0'))
+      assert.ok(!cold.roster.some(({ model }) => model === 'fixture-model-2'), 'wrong-run detail must remain rejected')
+      failSecond = false
+      const recovered: Snapshot = await selectRun(null)
+      assert.deepEqual(details(), ['ctx_1_0'])
+      assert.equal(recovered.workerDetailFailures, undefined)
+      assert.ok(recovered.roster.some(({ model }) => model === 'fixture-model-1'))
+      await selectRun(null)
+      assert.deepEqual(details(), [])
+      await selectRun(first.runs[0].id)
+      assert.deepEqual(details(), ['ctx_0_6', 'ctx_0_7'], 'selected run reuses six cached worker reads')
+
+      const switched: Snapshot = await worker.request('swarm.select', { key: first.projects[1].key }, caller)
+      assert.deepEqual(details(), ['ctx_3_0'])
+      assert.deepEqual(switched.roster.map(({ model }) => model), ['fixture-model-3'])
+      await assert.rejects(selectRun(first.runs[0].id))
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
 test('startup distinguishes an idle, unavailable, dispatched and locally active child worktree', () => startupFixture(async (f) => {
   let snapshot = await f.refresh()
   let child = f.slice(snapshot)
@@ -2282,6 +2385,7 @@ test('only the current holder can jump to a reused terminal, even beyond eight w
       Object.assign(old.task, task)
       return old
     })]
+    for (const { row } of newer) f.state.detailOptions.set(row.dispatchId, {})
     f.state.extraMail = previous.map(({ message }) => ({ ...message, sequence: 100 + message.sequence }))
     const selected = await f.refresh()
     assert.equal(f.state.detailReads.length, 8)
@@ -2301,7 +2405,7 @@ test('only the current holder can jump to a reused terminal, even beyond eight w
         }
       }
     }
-    assert.equal(f.state.detailReads.length, 8)
+    assert.deepEqual(f.state.detailReads.slice(8), [owner.row.dispatchId], 'only the missing detail is retried')
   }))
 
 test('selected runs use whole Orca model records and isolate retries and terminal replacement', () => startupFixture(async (f) => {
@@ -2325,6 +2429,8 @@ test('selected runs use whole Orca model records and isolate retries and termina
     agent: 'antigravity', launch: { requested: { agent: 'antigravity', model: 'gemini-4-neon-xhigh' },
       effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } }
   })
+  f.state.detailOptions.set(old.row.dispatchId, {})
+  f.state.detailOptions.set(unrelated.row.dispatchId, {})
   f.state.completionSettings.set(old.row.dispatchId, {
     runtime: { model: 'google-ai-ultra/gemini-4-carbon' },
     configured: { model: 'google-ai-ultra/gemini-4-neon', effort: 'max' }
@@ -2368,7 +2474,7 @@ test('selected runs use whole Orca model records and isolate retries and termina
   expectRuntime()
   snapshot = await f.selectRun(selected)
   expectRuntime()
-  assert.equal(f.state.detailReads.length, 3)
+  assert.equal(f.state.detailReads.length, 4)
   const other = await f.selectRun(snapshot.runs.find(({ id }) => id !== selected)!.id)
   assert.ok(other.roster.every(({ model }) => model !== 'gpt-6.2-sol'))
   snapshot = await f.selectRun(null)
