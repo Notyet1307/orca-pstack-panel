@@ -494,7 +494,11 @@ export function resolveEffectiveTaskState(
   slices?: readonly Slice[]
 ): TaskStateBadge {
   const base = taskStateBadge(task)
+  if (task.detail?.history === 'archived' && taskOutcome(task) !== 'passed' && base.kind !== 'cancelled') {
+    return { label: '已归档·未完成', tone: 'neutral', kind: 'archived-failed' }
+  }
   if (base.kind !== 'blocked') return base
+  if (task.detail?.history === 'superseded') return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const memberKeys = currentTaskMemberKeys(task)

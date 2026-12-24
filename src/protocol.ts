@@ -135,6 +135,7 @@ export type SwarmTask = {
     gateQuestion: string | null
     canPreviewReview: boolean
     recentPosts: string[]
+    history?: 'superseded' | 'archived'
   }
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'

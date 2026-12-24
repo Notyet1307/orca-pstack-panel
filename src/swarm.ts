@@ -557,11 +557,12 @@ function pendingQuestions(posts: Post[], tasks: ReadonlyMap<string, TaskCandidat
 }
 
 function taskPriority(task: TaskCandidate, prior: ReadonlySet<string>, awaitingReply: ReadonlySet<string | null>): number {
-  if (task.archived || task.handedOff) return 0
+  if (task.archived || task.handedOff) return -1
   if (awaitingReply.has(task.id)) return 3
   if (task.delivery?.slice.ci?.status === 'ready') return 2
   const kind = taskStateKind(task)
-  if (prior.has(task.id) || kind === 'cancelled') return 0
+  if (prior.has(task.id)) return -1
+  if (kind === 'cancelled') return 0
   if (task.gate || kind === 'blocked') return 2
   if (taskOutcome(task) !== 'active') return 0
   return kind !== 'unknown' || (task.current && !task.current.settled) ||
@@ -624,7 +625,7 @@ export function swarmView(
   }
 
   const posts: Post[] = []
-  const candidates: { run: RunObservation; task: TaskCandidate; rank: number }[] = []
+  const candidates: { run: RunObservation; task: TaskCandidate; rank: number; history?: 'superseded' | 'archived' }[] = []
   const postsByRun = new Map<RunObservation, Post[]>()
   const reportedByMember = new Map<MemberObservation, ModelEvidence>()
   for (const run of visible) {
@@ -639,7 +640,11 @@ export function swarmView(
     postsByRun.set(run, runPosts)
     posts.push(...runPosts)
     const awaitingReply = new Set(runPosts.filter((post) => post.questionState === 'open').map((post) => post.taskId))
-    for (const task of tasks) candidates.push({ run, task, rank: taskPriority(task, prior, awaitingReply) })
+    for (const task of tasks) {
+      const rank = taskPriority(task, prior, awaitingReply)
+      const history = rank < 0 ? task.archived ? 'archived' : 'superseded' : undefined
+      candidates.push({ run, task, rank, history })
+    }
     for (const [member, evidence] of models) {
       const entry = roster.get(rosterKey(key, member))
       if (entry) Object.assign(entry, memberModel(mergeModelEvidence(entry.modelEvidence ?? {}, evidence)))
@@ -651,7 +656,7 @@ export function swarmView(
   const taskTotalKnown = readFailures === 0 && (selectedRun || (orchestration.membersKnown !== false && runs.length === totalRuns))
   view.taskScope = { limit: MAX_TASKS, total: taskTotalKnown ? candidates.length : null, readFailures }
   const retained = new Set([...candidates].sort((a, b) => b.rank - a.rank).slice(0, MAX_TASKS))
-  view.tasks = candidates.filter((row) => retained.has(row)).map(({ run, task }) => {
+  view.tasks = candidates.filter((row) => retained.has(row)).map(({ run, task, history }) => {
     const { input, current, delivery, id, state, at, completedAt, members } = task
     const actors = actorsFor(run)
     const role = (value: string) => {
@@ -688,7 +693,8 @@ export function swarmView(
       detail: {
         sliceKey: delivery?.slice.key ?? null, attemptMember, goal: redact(action || title, 384, role),
         report: report?.body || null, gateQuestion: redact(task.gate, 384, role) || null,
-        canPreviewReview: Boolean(author), recentPosts: current ? related.slice(0, 3).map((post) => post.id) : []
+        canPreviewReview: Boolean(author), recentPosts: current ? related.slice(0, 3).map((post) => post.id) : [],
+        ...(history && { history })
       }
     }
   })

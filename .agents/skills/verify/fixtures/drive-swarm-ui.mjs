@@ -2009,6 +2009,11 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     await navigate(`${entry}?scenario=${scenario}`)
     const scale = await setViewport(width, 760)
     await page.waitForFunction(() => document.querySelector('#run-coverage')?.textContent.includes('48 / 49'))
+    await page.waitForFunction(() => {
+      const range = document.querySelector('#run-coverage')
+      const rect = range.getBoundingClientRect()
+      return !range.hidden && rect.top >= 0 && rect.bottom <= innerHeight
+    })
     await page.click('#tab-board')
     if (scenario === 'task-overflow') await page.click('button:text-is("全部 1 条")')
     await page.waitForFunction(() => [...document.querySelectorAll('.board-post')]
@@ -2024,6 +2029,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
     await page.waitForFunction(() => document.querySelector('.post-detail-dialog[open] pre')?.textContent.endsWith('正文尾部标记。'))
     await page.click('.post-detail-dialog button:text-is("关闭")')
+    await page.evaluate(() => document.querySelector('#run-coverage').scrollIntoView({ block: 'nearest' }))
     await assertCleanLayout(`${surface}-${scenario}`)
     await capture(`${surface}-${scenario}`, width, 760, scale)
     if (scenario === 'task-coverage') {

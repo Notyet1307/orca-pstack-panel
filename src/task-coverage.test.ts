@@ -7,11 +7,11 @@ import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource } from './swarm.ts'
 import { emptySnapshot } from './protocol.ts'
-import { openInterventions } from './views/format.ts'
+import { openInterventions, resolveEffectiveTaskState } from './views/format.ts'
 
 const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 
-async function project(fixture: ReturnType<typeof taskCoverage>, selected: string | null) {
+async function project(fixture: ReturnType<typeof taskCoverage>, selected: string | null, archived = false) {
   const { cli, workspace } = fixture
   const signal = new AbortController().signal
   const source = await readOrchestration(cli, fixture.project, signal)
@@ -20,7 +20,7 @@ async function project(fixture: ReturnType<typeof taskCoverage>, selected: strin
     inbox.set(id, (await readInbox(cli, id, signal))!)
   }
   const details = new Map<string, InboxPostSource>()
-  const view = swarmView(source, selected, new Map([[workspace, { path: null, label: '当前工作树', jump: null }]]),
+  const view = swarmView(source, selected, archived ? new Map() : new Map([[workspace, { path: null, label: '当前工作树', jump: null }]]),
     parseMetrics(null), inbox, key, true, details)
   return { view, details }
 }
@@ -117,6 +117,27 @@ test('history and answered questions stay closed when their tasks are omitted', 
   assert.deepEqual(view.taskScope, { limit: 48, total: 52, readFailures: 0 })
   const boardIds = new Set(view.board.map(({ id }) => id))
   assert.ok(view.tasks.every((task) => task.detail?.recentPosts.every((id) => boardIds.has(id))))
+})
+
+test('a completed replacement outranks its old failure, and archival stays visible as history', async () => {
+  const fixture = taskCoverage()
+  const prior = { ...fixture.input.olderTasks[0], title: '旧失败', status: 'failed',
+    created_at: fixture.at - 100, completed_at: fixture.at + 10 }
+  const latest = { ...fixture.active, id: 'task_replacement', run_id: fixture.older, title: '最近完成',
+    dispatch_id: 'ctx_replacement', status: 'succeeded', created_at: fixture.at + 20, completed_at: fixture.at + 40 }
+  fixture.workers[1].dispatchStatus = 'failed'
+  fixture.workers.push({ ...fixture.workers[1], dispatchId: latest.dispatch_id, taskId: latest.id,
+    agentTerminalHandle: 'tty_replacement', dispatchStatus: 'completed' })
+  fixture.input.olderTasks = [prior, latest]
+  fixture.input.tasks = fixture.history.slice(0, 47).map((task) => ({ ...task, status: 'running' }))
+  const all = (await project(fixture, null)).view
+  assert.ok(all.tasks.some(({ title }) => title === '最近完成'))
+  assert.ok(!all.tasks.some(({ title }) => title === '旧失败'))
+
+  const archived = (await project(fixture, fixture.older, true)).view
+  const old = archived.tasks.find(({ title }) => title === '旧失败')!
+  assert.equal(resolveEffectiveTaskState(old, [old], archived.roster).kind, 'archived-failed')
+  assert.equal(archived.board[0]?.questionState, 'historical')
 })
 
 test('task and inbox coverage expose incomplete sources without a precise task total', async () => {
