@@ -11,7 +11,7 @@ import type { BoardPost, ModelEvidence, ModelSettings, Role, RosterMember, RunSc
 import { publicLabel, redact, redactText } from './redaction.ts'
 import { routeAuthor } from './route-query.ts'
 import type { RouteAuthor } from './routes.ts'
-import { partitionTaskAttemptChains, resolveTaskChildSliceKey, taskStateKind } from './task-attempts.ts'
+import { partitionTaskAttemptChains, resolveTaskChildSliceKey, sequentialPriorTasks, taskStateKind } from './task-attempts.ts'
 import type { AttemptTask } from './task-attempts.ts'
 
 export type WorktreeView = {
@@ -396,7 +396,7 @@ function actualAuthor(tier: RouteAuthor['tier'], launch: ModelEvidence | undefin
 
 type TaskCandidate = AttemptTask & {
   input: Record<string, unknown>
-  detail: { attemptMember: string | null }
+  detail: { attemptMember: string | null; runId: string }
   current?: MemberObservation
   archived: boolean
   handedOff: boolean
@@ -467,7 +467,7 @@ function taskCandidates(run: RunObservation, byId: ReadonlyMap<string, Record<st
       state: publicLabel(input.status, 'unknown'), at: timestamp(input.created_at), completedAt: timestamp(input.completed_at),
       members: assigned.map((member) => rosterKey(key, member)),
       dependsOn: deps(input.deps).filter((dep) => dep !== task && byId.has(dep)).map((dep) => taskKey(key, run.id, dep)),
-      detail: { attemptMember: memberKey }
+      detail: { attemptMember: memberKey, runId: key(run.id) }
     }
   })
 }
@@ -493,11 +493,10 @@ function priorAttempts(tasks: TaskCandidate[], roster: Map<string, RosterMember>
     group.push(task)
     groups.set(slice, group)
   }
-  const seeds = [...groups.values()].filter((group) => group.length > 1 &&
-    group.some((task) => taskStateKind(task) === 'blocked')).flat()
-  if (!seeds.length || seeds.length > MAX_TASKS) return prior
+  const relevant = [...groups.values()].filter((group) => group.length > 1 &&
+    group.some((task) => taskStateKind(task) === 'blocked'))
+  if (!relevant.length) return prior
 
-  // A dependency component includes tasks outside the worktree that can prove attempts are distinct.
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const dependents = new Map<string, string[]>()
   for (const task of tasks) for (const dep of task.dependsOn) {
@@ -505,19 +504,32 @@ function priorAttempts(tasks: TaskCandidate[], roster: Map<string, RosterMember>
     list.push(task.id)
     dependents.set(dep, list)
   }
-  const reachable = new Set(seeds.map(({ id }) => id))
-  for (const id of reachable) {
-    const add = (ids: readonly string[]) => {
-      for (const neighbor of ids) {
-        reachable.add(neighbor)
-        if (reachable.size > MAX_TASKS) return false
+  for (const group of relevant) {
+    if (group.length > MAX_TASKS) {
+      if (!group.some((task) => task.dependsOn.length || dependents.has(task.id))) {
+        for (const task of sequentialPriorTasks(group)) prior.add(task.id)
       }
-      return true
+      continue
     }
-    if (!add(byId.get(id)?.dependsOn ?? []) || !add(dependents.get(id) ?? [])) return prior
+    const ids = new Set(group.map(({ id }) => id))
+    const reachable = new Set(ids)
+    // Dependencies on other worktrees can prove that two attempts are separate.
+    for (const id of reachable) {
+      for (const neighbors of [byId.get(id)?.dependsOn ?? [], dependents.get(id) ?? []]) {
+        for (const neighbor of neighbors) {
+          reachable.add(neighbor)
+          if (reachable.size > MAX_TASKS) break
+        }
+        if (reachable.size > MAX_TASKS) break
+      }
+      if (reachable.size > MAX_TASKS) break
+    }
+    if (reachable.size > MAX_TASKS) continue
+    const nearby = [...reachable].map((id) => byId.get(id)!)
+    const nearbyRoster = nearby.flatMap(({ detail }) => roster.get(detail.attemptMember ?? '') ?? [])
+    const inferred = partitionTaskAttemptChains(nearby, nearbyRoster, slices).priorTaskIds
+    for (const id of inferred) if (ids.has(id)) prior.add(id)
   }
-  const nearby = tasks.filter(({ id }) => reachable.has(id))
-  for (const id of partitionTaskAttemptChains(nearby, [...roster.values()], slices).priorTaskIds) prior.add(id)
   return prior
 }
 
@@ -534,37 +546,56 @@ function pendingQuestions(posts: Post[], tasks: ReadonlyMap<string, TaskCandidat
           roster.get(post.member)?.state !== 'done')) open.push(post)
       continue
     }
-    const reply = /^reply$/i.test(post.type)
+    const compatible = (question: Post) => !(post.taskId && question.taskId && post.taskId !== question.taskId) &&
+      !(post.dispatchId && question.dispatchId && post.dispatchId !== question.dispatchId)
+    if (/^reply$/i.test(post.type)) {
+      const addressed = (question: Post) => compatible(question) && post.endpoints?.[1] === question.endpoints?.[0]
+      const thread = idOrNull(post.row?.thread_id)
+      const exact = thread ? open.findLastIndex((question) => addressed(question) && idOrNull(question.row?.thread_id) === thread) : -1
+      const match = exact >= 0 ? exact : open.findLastIndex((question) => addressed(question) &&
+        (!thread || !idOrNull(question.row?.thread_id)) &&
+        (post.endpoints?.[0] === question.endpoints?.[1] || (post.from === '@main' && question.to === '@main')))
+      if (match >= 0) {
+        open[match].questionState = 'answered'
+        open.splice(match, 1)
+      }
+      continue
+    }
     const finished = /^worker_done$/i.test(post.type) && post.outcome?.toLowerCase() === 'succeeded'
     const handoff = /^handoff$/i.test(post.type) && !/^\s*\[ci-blocked\]/i.test(post.subject) &&
       !/^\s*\[ci-blocked\]/i.test(post.body)
-    if (!reply && !finished && !handoff) continue
+    if (!post.member || (!finished && !handoff)) continue
     for (let i = open.length - 1; i >= 0; i--) {
       const question = open[i]
-      if ((post.taskId && question.taskId && post.taskId !== question.taskId) ||
-          (post.dispatchId && question.dispatchId && post.dispatchId !== question.dispatchId)) continue
-      if (reply ? post.thread === question.thread && post.endpoints?.[1] === question.endpoints?.[0]
-        : post.member && post.member === question.member && (finished || /^escalation$/i.test(question.type))) {
+      if (post.member === question.member && compatible(question) && (finished || /^escalation$/i.test(question.type))) {
         open.splice(i, 1)
-        if (reply) {
-          question.questionState = 'answered'
-          break
-        }
       }
     }
   }
   for (const post of open) post.questionState = 'open'
 }
 
+function deliveryPriority(slice: Slice | undefined): number {
+  if (!slice || slice.explore || slice.ci?.status === 'closed') return 0
+  if (slice.circuitOpen) return 4
+  if (slice.crossReview === 'fail' || slice.crossReview === 'invalid' ||
+      slice.verify === 'fail' || slice.verify === 'invalid' || slice.mergeRestriction ||
+      slice.ci?.status === 'unconfirmed' || slice.ci?.status === 'restricted') return 3
+  if (slice.ci?.status === 'ready' || slice.verify === 'stale' || slice.crossReview === 'stale' ||
+      slice.reviewRestartRequired || slice.deliveryGaps.length) return 2
+  return slice.verify === 'pending' || slice.crossReview === 'pending' || slice.ci?.status === 'waiting' ? 1 : 0
+}
+
 function taskPriority(task: TaskCandidate, prior: ReadonlySet<string>, awaitingReply: ReadonlySet<string | null>): number {
   if (task.archived || task.handedOff) return -1
+  const delivery = deliveryPriority(task.delivery?.slice)
+  if (delivery >= 2) return delivery
   if (awaitingReply.has(task.id)) return 3
-  if (task.delivery?.slice.ci?.status === 'ready') return 2
   const kind = taskStateKind(task)
   if (prior.has(task.id)) return -1
   if (kind === 'cancelled') return 0
   if (task.gate || kind === 'blocked') return 2
-  if (taskOutcome(task) !== 'active') return 0
+  if (taskOutcome(task) !== 'active') return delivery
   return kind !== 'unknown' || (task.current && !task.current.settled) ||
     /^(dispatched|circuit_unlock|circuit_ack)$/i.test(task.state) ? 1 : 0
 }
@@ -625,15 +656,20 @@ export function swarmView(
   }
 
   const posts: Post[] = []
-  const candidates: { run: RunObservation; task: TaskCandidate; rank: number; history?: 'superseded' | 'archived' }[] = []
+  const candidates: {
+    run: RunObservation; task: TaskCandidate; rank: number; history: NonNullable<SwarmTask['detail']>['history']
+  }[] = []
   const postsByRun = new Map<RunObservation, Post[]>()
   const reportedByMember = new Map<MemberObservation, ModelEvidence>()
-  for (const run of visible) {
+  const projections = visible.map((run) => {
     const owned = ownedTasks(run)
     const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, !!selectedRun, key)
+    return { run, owned, tasks }
+  })
+  const prior = priorAttempts(projections.flatMap(({ tasks }) => tasks), roster, pullRequests?.slices)
+  for (const { run, owned, tasks } of projections) {
     const byId = new Map(tasks.map((task) => [task.id, task]))
     const retired = completeInventory && !run.members.some((member) => trees.has(member.workspace)) && tasks.every((task) => task.archived)
-    const prior = priorAttempts(tasks, roster, pullRequests?.slices)
     const { posts: runPosts, models, reportedModels } = inboxPosts(run, inbox.get(run.id) ?? [], new Set(owned.keys()),
       trees, key, pullRequests, workerEvidence)
     pendingQuestions(runPosts, byId, prior, roster, retired, key)
@@ -642,7 +678,8 @@ export function swarmView(
     const awaitingReply = new Set(runPosts.filter((post) => post.questionState === 'open').map((post) => post.taskId))
     for (const task of tasks) {
       const rank = taskPriority(task, prior, awaitingReply)
-      const history = rank < 0 ? task.archived ? 'archived' : 'superseded' : undefined
+      const history = rank < 0 ? task.archived ? 'archived' : 'superseded' :
+        taskStateKind(task) === 'blocked' ? 'unlinked' : undefined
       candidates.push({ run, task, rank, history })
     }
     for (const [member, evidence] of models) {
@@ -691,7 +728,7 @@ export function swarmView(
       members: attemptMember ? [attemptMember, ...members.filter((id) => id !== attemptMember)].slice(0, 4) : members.slice(0, 4),
       dependsOn: task.dependsOn, at, completedAt,
       detail: {
-        sliceKey: delivery?.slice.key ?? null, attemptMember, goal: redact(action || title, 384, role),
+        sliceKey: delivery?.slice.key ?? null, attemptMember, runId: task.detail.runId, goal: redact(action || title, 384, role),
         report: report?.body || null, gateQuestion: redact(task.gate, 384, role) || null,
         canPreviewReview: Boolean(author), recentPosts: current ? related.slice(0, 3).map((post) => post.id) : [],
         ...(history && { history })

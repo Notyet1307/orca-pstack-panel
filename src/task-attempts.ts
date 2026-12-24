@@ -2,7 +2,7 @@ import { taskOutcome } from './protocol.ts'
 import type { RosterMember, Slice, SwarmTask } from './protocol.ts'
 
 export type AttemptTask = Pick<SwarmTask, 'id' | 'state' | 'at' | 'completedAt' | 'dependsOn' | 'members'> & {
-  detail?: Pick<NonNullable<SwarmTask['detail']>, 'attemptMember'>
+  detail?: Pick<NonNullable<SwarmTask['detail']>, 'attemptMember' | 'runId' | 'history'>
 }
 
 export type TaskStateKind =
@@ -165,22 +165,35 @@ function isSequentialAttemptOrder(
   return currIndex > prevIndex
 }
 
-function canFoldAttempt(
-  chain: readonly AttemptTask[],
-  curr: AttemptTask,
-  dag: TaskDagContext,
-  originalOrder: ReadonlyMap<string, number>
-): boolean {
-  const prev = chain.at(-1)!
-  if (prev.id === curr.id) return false
-  if (taskOutcome(prev) === 'active') return false
-  const prevKind = taskStateKind(prev)
-  const currKind = taskStateKind(curr)
-  if (prevKind === 'blocked' && currKind === 'cancelled') return false
-  if (!isSequentialAttemptOrder(prev, curr, originalOrder.get(prev.id) ?? 0, originalOrder.get(curr.id) ?? 0)) {
-    return false
+function followsAttempt(prev: AttemptTask, curr: AttemptTask, originalOrder: ReadonlyMap<string, number>): boolean {
+  if (prev.id === curr.id || prev.detail?.history === 'unlinked' || taskOutcome(prev) === 'active') return false
+  if (taskStateKind(prev) === 'blocked' && taskStateKind(curr) === 'cancelled') return false
+  const prevRun = prev.detail?.runId
+  const currRun = curr.detail?.runId
+  if (prevRun && currRun && prevRun !== currRun) {
+    return prev.completedAt !== null && curr.at !== null && curr.at > prev.completedAt
   }
-  return chain.every((memberTask) => !areStructurallyDistinctInDag(memberTask, curr, dag))
+  return isSequentialAttemptOrder(prev, curr, originalOrder.get(prev.id) ?? 0, originalOrder.get(curr.id) ?? 0)
+}
+
+function chronological<T extends AttemptTask>(tasks: readonly T[], originalOrder: ReadonlyMap<string, number>): T[] {
+  return [...tasks].sort((a, b) =>
+    (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+    (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
+    (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
+  )
+}
+
+// With no dependency edges or overlapping attempts, folding needs only the previous task.
+export function sequentialPriorTasks<T extends AttemptTask>(tasks: readonly T[]): T[] {
+  const order = new Map(tasks.map((task, index) => [task.id, index]))
+  const sorted = chronological(tasks, order)
+  for (let i = 1; i < sorted.length; i++) {
+    const previous = sorted[i - 1]
+    const next = sorted[i]
+    if (previous.completedAt === null || next.at === null || !followsAttempt(previous, next, order)) return []
+  }
+  return sorted.slice(0, -1)
 }
 
 type RawTaskChain<T extends AttemptTask> = {
@@ -221,12 +234,7 @@ export function partitionTaskAttemptChains<T extends AttemptTask>(
   }
 
   for (const [sliceKey, sliceTasks] of tasksBySlice) {
-    const sorted = [...sliceTasks].sort(
-      (a, b) =>
-        (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
-    )
+    const sorted = chronological(sliceTasks, originalOrder)
     const chains: T[][] = []
     for (const curr of sorted) {
       let targetChain: T[] | null = null
@@ -234,7 +242,8 @@ export function partitionTaskAttemptChains<T extends AttemptTask>(
       for (let i = chains.length - 1; i >= 0; i -= 1) {
         const candidate = chains[i]!
         const tail = candidate.at(-1)!
-        if (!canFoldAttempt(candidate, curr, dag, originalOrder)) continue
+        if (!followsAttempt(tail, curr, originalOrder) ||
+            candidate.some((attempt) => areStructurallyDistinctInDag(attempt, curr, dag))) continue
         if (taskStateKind(tail) === 'blocked') {
           targetChain = candidate
           break

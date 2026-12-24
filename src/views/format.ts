@@ -466,6 +466,7 @@ export function currentTaskDispatch(snapshot: Snapshot, task: SwarmTask): string
 }
 
 export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost, task: SwarmTask): boolean {
+  if (post.taskOmitted) return true
   const detail = task.detail
   if (!detail) return false
   if (post.sliceKey !== null && post.sliceKey !== detail.sliceKey) return true
@@ -584,8 +585,9 @@ export function resolvePostActionPill(
   if (/^(question|ask)$/i.test(post.type)) {
     if (post.questionState === 'historical') return { label: '历史提问', palette: 'neutral' }
     if (post.questionState === 'answered') return { label: '提问·已答', palette: 'neutral' }
-    const isOpen = post.questionState === 'open' || (context?.openQuestionIds ? context.openQuestionIds.has(post.id) : true)
-    return isOpen ? { label: '待回复', palette: 'warn' } : { label: '提问·已答', palette: 'neutral' }
+    const isOpen = context?.openQuestionIds?.has(post.id) ?? true
+    if (isOpen) return { label: '待回复', palette: 'warn' }
+    return { label: post.questionState === 'open' ? '历史提问' : '提问·已答', palette: 'neutral' }
   }
   if (/^(escalation)$/i.test(post.type)) {
     if (post.questionState === 'historical') return { label: '受阻记录', palette: 'neutral' }
@@ -1888,7 +1890,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       : (workingChildSlice ?? fallbackChildSlice ?? resolveSliceForMember(workingMembers[0]) ?? null)
     const latestPost = posts.find((post) => activeTask ? post.taskId === activeTask.id
       : primarySlice && (post.sliceKey === primarySlice.key ||
-        (post.member && rosterByKey.get(post.member)?.slice === primarySlice.key))) ?? null
+        (!post.taskOmitted && post.member && rosterByKey.get(post.member)?.slice === primarySlice.key))) ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`
       : runningTasks.length > 0
@@ -2158,6 +2160,14 @@ export function buildBoardThreads(
   const effectiveTaskKind = new Map(
     snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
   )
+  const isCurrentQuestion = (post: BoardPost) => {
+    const task = post.taskId ? taskById.get(post.taskId) : undefined
+    if (!task) return true
+    const kind = effectiveTaskKind.get(task.id)
+    return !priorTaskIds.has(task.id) && taskOutcome(task) !== 'passed' &&
+      kind !== 'superseded' && kind !== 'archived-failed' && kind !== 'cancelled' &&
+      (post.questionState !== undefined || !postConflictsWithTaskAttempt(snapshot, post, task))
+  }
   const postSourceThreadId = new Map<string, string>()
   for (const thread of snapshot.threads) {
     for (const postId of thread.posts) {
@@ -2204,7 +2214,8 @@ export function buildBoardThreads(
     const nodes: BoardThreadNode[] = []
     if (key.startsWith('singleton:')) {
       const single = group.visiblePosts[0]!
-      const openQuestionIds = (single.questionState === 'open' || (single.questionState === undefined && interventionPost(single)))
+      const openQuestionIds = isCurrentQuestion(single) &&
+        (single.questionState === 'open' || (single.questionState === undefined && interventionPost(single)))
         ? [single.id]
         : []
       nodes.push({ post: single, depth: 0, parentId: null })
@@ -2326,27 +2337,17 @@ export function buildBoardThreads(
       }
     }
 
-    const inferredOpenIds = openQuestions
-      .filter((q) => {
-        const tKind = q.parent.taskId ? effectiveTaskKind.get(q.parent.taskId) : undefined
-        if (tKind === 'superseded' || tKind === 'cancelled' || tKind === 'archived-failed') return false
-        if (/^escalation$/i.test(q.parent.type)) {
-          if (tKind === 'reported') return false
-          const resolvedByDone = fullSorted.some((p) =>
-            p.kind === 'inbox' &&
-            /^worker_done$/i.test(p.type) &&
-            p.outcome?.trim().toLowerCase() === 'succeeded' &&
-            p.at > q.parent.at &&
-            (q.parent.taskId ? p.taskId === q.parent.taskId :
-              q.parent.dispatchId ? p.dispatchId === q.parent.dispatchId : q.parent.member !== null && p.member === q.parent.member)
-          )
-          if (resolvedByDone) return false
-        }
-        return true
-      })
-      .filter((q) => q.parent.questionState === undefined)
-      .map((q) => q.parent.id)
-    const openQuestionIds = [...inferredOpenIds, ...fullSorted.filter((post) => post.questionState === 'open').map((post) => post.id)]
+    const inferredOpenIds = openQuestions.flatMap(({ parent }) => {
+      if (parent.questionState !== undefined || !isCurrentQuestion(parent)) return []
+      if (/^escalation$/i.test(parent.type) && fullSorted.some((post) =>
+        isSuccessfulWorkReport(post) && post.at > parent.at &&
+        (parent.taskId ? post.taskId === parent.taskId :
+          parent.dispatchId ? post.dispatchId === parent.dispatchId : parent.member !== null && post.member === parent.member)
+      )) return []
+      return [parent.id]
+    })
+    const openQuestionIds = [...inferredOpenIds,
+      ...fullSorted.filter((post) => post.questionState === 'open' && isCurrentQuestion(post)).map((post) => post.id)]
 
     const isSupersededPost = (post: BoardPost): boolean =>
       Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
@@ -2445,7 +2446,6 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   const roster = normalizedRoster(snapshot)
   const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]))
   const members = new Map(roster.map((member) => [member.key, member]))
-  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
   const interventions = buildBoardThreads(snapshot, snapshot.board, roster).flatMap((thread) => {
@@ -2455,8 +2455,6 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
       const sliceKey = task?.detail ? task.detail.sliceKey : thread.sliceKey
       const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
       if (sliceKey && !slice && snapshot.slices.some((other) => other.key === sliceKey)) return []
-      if (post.questionState === undefined && task && (postConflictsWithTaskAttempt(snapshot, post, task) || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
-          ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired && post.questionState !== 'open') return []
       const ciBlocked = ciBlockedPost(post)

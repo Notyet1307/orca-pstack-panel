@@ -130,12 +130,13 @@ export type SwarmTask = {
   detail?: {
     sliceKey: string | null
     attemptMember: string | null
+    runId?: string
     goal: string
     report: string | null
     gateQuestion: string | null
     canPreviewReview: boolean
     recentPosts: string[]
-    history?: 'superseded' | 'archived'
+    history?: 'superseded' | 'archived' | 'unlinked'
   }
 }
 export type TaskOutcome = 'failed' | 'passed' | 'active'

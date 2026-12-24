@@ -6,8 +6,11 @@ import { taskCoverage } from './fixtures/task-coverage.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource } from './swarm.ts'
-import { emptySnapshot } from './protocol.ts'
-import { openInterventions, resolveEffectiveTaskState } from './views/format.ts'
+import { emptyEvidence, emptySnapshot } from './protocol.ts'
+import { buildBoardThreads, openInterventions, resolveEffectiveTaskState } from './views/format.ts'
+import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
+import type { Slice } from './protocol.ts'
+import type { WorktreeView } from './swarm.ts'
 
 const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 
@@ -104,7 +107,8 @@ test('history and answered questions stay closed when their tasks are omitted', 
   fixture.input.tasks = [...fixture.history, fixture.active]
   const [ask] = fixture.input.mail
   fixture.input.mail = [
-    ask, { ...ask, sequence: 2, created_at: fixture.at + 1, from_handle: ask.to_handle, to_handle: ask.from_handle, type: 'reply' },
+    { ...ask, thread_id: 'thread_ask' },
+    { ...ask, sequence: 2, created_at: fixture.at + 1, from_handle: ask.to_handle, to_handle: ask.from_handle, type: 'reply' },
     ...Array.from({ length: 42 }, (_, i) => ({
       ...ask, sequence: i + 3, created_at: fixture.at + i + 2, subject: '更新', type: 'message'
     }))
@@ -177,4 +181,140 @@ test('a unique current retry wins regardless of the order of two older records',
   assert.equal((await project(fixture, fixture.newest)).view.tasks.length, 0, 'conflicting worktree')
   fixture.input.tasks = [current, { ...current, title: '另一个当前记录' }]
   assert.equal((await project(fixture, fixture.newest)).view.tasks.length, 0, 'ambiguous current task')
+})
+
+function deliverySlice(workspace: string, details: Partial<Slice> = {}): Slice {
+  return {
+    ...emptyEvidence(), key: key(workspace), label: '已核验工作树', main: false, head: 'abcdef12', tier: 'L2', stage: 1,
+    implementation: 1, review: null, failures: 0, failuresLowerBound: null, lastRound: null,
+    receiptHead: null, verifyHead: null, unlocksUsed: null, unlockLimit: 2, runScope: 'current',
+    verify: 'unknown', crossReview: 'unknown', decisions: 0, report: null, unlockable: false, ...details
+  }
+}
+
+async function withDelivery(fixture: ReturnType<typeof taskCoverage>, run: string | null, ownerRun: string,
+  ownerTask: string, ownerDispatch: string, slice: Slice) {
+  const signal = new AbortController().signal
+  const source = await readOrchestration(fixture.cli, fixture.project, signal)
+  const inbox = new Map(await Promise.all((run ? [run] : [fixture.newest, fixture.older])
+    .map(async (id) => [id, await readInbox(fixture.cli, id, signal)] as const)))
+  const details = new Map<string, InboxPostSource>()
+  const tree: WorktreeView = { path: null, label: slice.label, jump: null, runScope: 'current',
+    delivery: { dispatch: { run: ownerRun, task: ownerTask, dispatch: ownerDispatch }, slice, reviewUnstarted: false } }
+  const view = swarmView(source, run, new Map([[fixture.workspace, tree]]), parseMetrics(null), inbox, key, true, details)
+  return { snapshot: { ...emptySnapshot(), ...view, availability: 'ready' as const, slices: [slice] }, details }
+}
+
+test('showing or omitting a historical card cannot turn its report into current delivery evidence', async () => {
+  const fixture = taskCoverage()
+  const { at, active, history, input, newest, workspace, workers } = fixture
+  const replaced = { ...active, status: 'succeeded', completed_at: at - 2_000, created_at: at - 3_000 }
+  const current = { ...active, id: 'task_live', title: '当前派工', dispatch_id: 'ctx_live', created_at: at - 1_000 }
+  workers[0].dispatchStatus = 'completed'
+  workers.push({ ...workers[0], dispatchStatus: 'dispatched', taskId: current.id, dispatchId: current.dispatch_id,
+    agentTerminalHandle: 'tty_live' })
+  const [raw] = input.mail
+  input.mail = [{ ...raw, type: 'worker_done', created_at: at - 2_000, payload: { ...raw.payload, outcome: 'succeeded' } }]
+  const slice = deliverySlice(workspace)
+  for (const size of [46, 47, 48]) {
+    input.tasks = [current, ...history.slice(0, size).map((task) => ({ ...task, status: 'running' })), replaced]
+    const { snapshot, details } = await withDelivery(fixture, newest, newest, current.id, current.dispatch_id, slice)
+    const [post] = snapshot.board
+    assert.equal(post.taskOmitted, size >= 47 ? true : undefined)
+    assert.ok(details.has(post.id), 'the historical report can still be expanded')
+    assert.ok(!buildCausalChain(snapshot, slice, snapshot.roster).some((event) => event.post?.id === post.id))
+    assert.equal(buildProgressLedger(snapshot).active.find((row) => row.slice.key === slice.key)?.hasReportedEvidence, false)
+  }
+
+  input.tasks = [current]
+  input.mail = [{ ...input.mail[0], from_handle: 'tty_live', created_at: at, payload: {
+    taskId: current.id, dispatchId: current.dispatch_id, outcome: 'succeeded'
+  } }]
+  const { snapshot } = await withDelivery(fixture, newest, newest, current.id, current.dispatch_id, slice)
+  assert.ok(buildCausalChain(snapshot, slice, snapshot.roster).some((event) => event.post?.id === snapshot.board[0].id))
+  assert.equal(buildProgressLedger(snapshot).active.find((row) => row.slice.key === slice.key)?.hasReportedEvidence, true)
+})
+
+test('a stopped or waiting delivery retains its exact current card ahead of completed history', async () => {
+  const fixture = taskCoverage()
+  const { active, history, input, newest, older, workspace } = fixture
+  input.tasks = [...history, { ...active, status: 'succeeded' }]
+  input.olderTasks = [{ ...input.olderTasks[0], status: 'succeeded' }]
+  input.mail = input.olderMail = []
+  for (const [check, proof] of Object.entries({
+    circuit: { circuitOpen: true }, returned: { crossReview: 'fail' }, damaged: { crossReview: 'invalid' },
+    verification: { verify: 'fail' }, gate: { ci: { status: 'ready', at: null, armedAt: null } },
+    merge: { mergeRestriction: 'BLOCKED' }, waiting: { verify: 'pending' }
+  } satisfies Record<string, Partial<Slice>>)) {
+    const slice = deliverySlice(workspace, proof)
+    const selected = await withDelivery(fixture, newest, newest, active.id, active.dispatch_id, slice)
+    const all = await withDelivery(fixture, null, older, active.id, 'ctx_old', slice)
+    assert.equal(selected.snapshot.tasks.length, 48)
+    assert.ok(selected.snapshot.tasks.some((task) => task.id === key(`task:${newest}:${active.id}`) &&
+      task.detail?.sliceKey === slice.key), check)
+    assert.equal(all.snapshot.tasks.length, 48)
+    assert.ok(all.snapshot.tasks.some((task) => task.id === key(`task:${older}:${active.id}`) &&
+      task.detail?.sliceKey === slice.key), check)
+  }
+  const unbound = await withDelivery(fixture, newest, newest, active.id, 'ctx_wrong', deliverySlice(workspace, { circuitOpen: true }))
+  assert.ok(!unbound.snapshot.tasks.some((task) => task.title === active.title))
+})
+
+test('retry inference tolerates long unrelated history and requires ordered child attempts', async () => {
+  for (const mode of ['unrelated', 'sequential', 'cross-run', 'overlap', 'dependency', 'dependency-outside-cards', 'cancelled', 'main'] as const) {
+    const fixture = taskCoverage()
+    const { at, active, input, newest, older, workspace, workers } = fixture
+    const prior = { ...active, title: '旧失败', status: 'failed', created_at: at - 4_000, completed_at: at - 2_000 }
+    const moved = mode === 'cross-run' || mode === 'overlap'
+    const next = { ...active, id: 'task_successor', title: '后续尝试', dispatch_id: 'ctx_successor',
+      run_id: moved ? older : newest, status: mode === 'cancelled' ? 'cancelled' : 'running',
+      created_at: at - (mode === 'overlap' ? 3_000 : 1_000),
+      deps: mode === 'dependency' ? [prior.id] : mode === 'dependency-outside-cards' ? ['task_bridge'] : [] }
+    workers.splice(1)
+    workers[0].dispatchStatus = 'failed'
+    if (mode === 'main') Object.assign(workers[0].projection, { role: 'coordinator' })
+    workers.push({ ...workers[0], runId: next.run_id, dispatchId: next.dispatch_id, taskId: next.id,
+      agentTerminalHandle: 'tty_successor', dispatchStatus: mode === 'cancelled' ? 'cancelled' : 'dispatched' })
+    input.olderTasks = moved ? [next] : []
+    input.olderMail = []
+    input.tasks = moved ? [prior] : [prior, next]
+    if (mode === 'dependency-outside-cards') {
+      input.tasks.push(...fixture.history.slice(0, 46), { ...active, id: 'task_bridge',
+        worktreeId: 'demo::/fixture/unrelated', status: 'succeeded', deps: [prior.id] })
+    }
+    if (mode === 'unrelated' || mode === 'sequential') {
+      const historyWorkspace = mode === 'unrelated' ? 'demo::/fixture/unrelated' : workspace
+      for (let i = 0; i < 80; i++) {
+        const row = { ...active, id: `task_past_${i}`, dispatch_id: `ctx_past_${i}`, worktreeId: historyWorkspace,
+          status: mode === 'unrelated' && i === 0 ? 'failed' : 'succeeded', title: `历史 ${i}`,
+          created_at: at - 30_000 + i * 100, completed_at: at - 29_950 + i * 100 }
+        workers.push({ ...workers[0], taskId: row.id, dispatchId: row.dispatch_id, agentTerminalHandle: `tty_past_${i}`,
+          dispatchStatus: row.status, resource: { worktreeId: historyWorkspace }, projection: {
+            ...workers[0].projection, workspace: { id: historyWorkspace }
+          } })
+        input.tasks.unshift(row)
+      }
+    }
+    const source = await readOrchestration(fixture.cli, fixture.project, new AbortController().signal)
+    const tree: WorktreeView = { path: null, label: '工作树', jump: null }
+    const view = swarmView(source, moved ? null : newest,
+      new Map([[workspace, tree], ['demo::/fixture/unrelated', tree]]), parseMetrics(null),
+      new Map([[newest, input.mail]]), key, true)
+    const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+    const [question] = view.board
+    const superseded = mode === 'unrelated' || mode === 'sequential' || mode === 'cross-run'
+    assert.equal(question.questionState, superseded ? 'historical' : 'open', mode)
+    if (mode !== 'main') assert.equal(openInterventions(snapshot).length, superseded ? 0 : 1, mode)
+    if (mode === 'dependency-outside-cards') {
+      assert.ok(!view.tasks.some(({ id }) => id === key(`task:${newest}:task_bridge`)))
+      assert.deepEqual(view.tasks.find(({ title }) => title === next.title)?.dependsOn, [])
+    }
+    if (superseded && question.taskId) {
+      const old = view.tasks.find(({ id }) => id === question.taskId)!
+      assert.equal(resolveEffectiveTaskState(old, [old], view.roster).kind, 'superseded', mode)
+      question.questionState = 'open'
+      const threads = buildBoardThreads(snapshot, snapshot.board, snapshot.roster)
+      assert.ok(!threads.some((thread) => thread.openQuestionIds.includes(question.id)), mode)
+    }
+  }
 })
