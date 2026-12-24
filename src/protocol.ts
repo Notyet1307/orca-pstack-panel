@@ -122,7 +122,7 @@ export type Member = {
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
 export type Decision = { slice: string; at: number; phase: string; decision: string; why: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
-export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' }
+export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' | 'unassigned-worktree' }
 export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]

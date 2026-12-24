@@ -893,7 +893,10 @@ switch (scenario) {
     snapshot.at = nowTs
     snapshot.goal = '多任务并发交付：待处理优先分层与紧凑进展视图验收'
     snapshot.slices = [{ ...mainSlice }, qSlice, ciOldSlice, implSlice, revSlice, ciWaitSlice, doneSlice, archSlice]
-    snapshot.externalAlerts = [{ slice:'slice-ext', kind:'gate2', label:'issue-39-ext', reason:'other-run' }]
+    snapshot.externalAlerts = [
+      { slice:'slice-ext', kind:'gate2', label:'issue-39-ext', reason:'other-run' },
+      { slice:'slice-independent', kind:'circuit', label:'独立验收工作树', reason:'unassigned-worktree' }
+    ]
     snapshot.roster = [
       { key:'m-q', slice:'slice-q', label:'issue-35-ask', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'waiting', since:nowTs - 20 * 60_000, retired:false, jump:'terminal' },
       { key:'m-impl-1', slice:'slice-impl', label:'issue-35-ui', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 40 * 60_000, retired:true, jump:null },

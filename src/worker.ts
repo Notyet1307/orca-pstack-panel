@@ -6,13 +6,13 @@ import { CANVAS_PATH, ensureCanvasPointer } from './canvas.ts'
 import { createApplicabilityReader, createRouteReader } from './kit.ts'
 import type { ReadApplicability, ReadRoutes } from './kit.ts'
 import { boundReportPath, commits, healthStatus, parseMetrics, readEvidence, safeLabel } from './evidence.ts'
-import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, isPstackProject, json, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
+import { attachWatchers, CACHE, canonicalDirectory, gitCheckout, gitHash, HOME, ignoreReposPath, INBOX_LIMIT, isPstackProject, json, readCli, readFile, readHead, readIgnoredProjects, VERIFY_RUNS, within } from './local.ts'
 import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { memberModel, modelSettings } from './model-evidence.ts'
 import { agentState, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
 import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
-import type { Alert, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
+import type { Alert, AlertKind, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
 import type { RouteAuthor } from './routes.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
@@ -27,6 +27,16 @@ type ReportTarget = { root: string; primary: string; projectId: string; workspac
 type Inventory = { id: string; workspaceId: string; identity: string | null; path: string; head: string | null;
   displayName: unknown; isMainWorktree: boolean; managed: boolean; botManaged: boolean;
   active: boolean; coordinator: boolean; comment: unknown; linkedPR: unknown; inReview: boolean }
+type AlertCoverage = { gate1: boolean; gate2: boolean; circuit: boolean }
+type TreeAlertFacts = { gate1Runs: string[]; gate2: boolean; circuit: boolean }
+type ProjectAlerts = {
+  active: Alert[]; covered: AlertCoverage; bySlice: ReadonlyMap<string, TreeAlertFacts>; inventoryComplete: boolean
+  gatesKnown: ReadonlySet<string>; allGatesKnown: boolean
+}
+type TreeAlertBaseline = { gate1Runs: ReadonlySet<string> } & Partial<Record<Exclude<AlertKind, 'gate1'>, boolean>>
+type AlertBaseline = {
+  bySlice: Map<string, TreeAlertBaseline>; inventoryComplete: boolean; gatesObserved: ReadonlySet<string>; allGatesKnown: boolean
+}
 type Sources = {
   cli: ReadCli
   home: string
@@ -137,25 +147,73 @@ function limitExcerpts(snapshot: Snapshot) {
   }
 }
 
-function summary(data: Snapshot) {
+function summary(data: Snapshot, risks?: ProjectAlerts) {
   if (data.availability === 'non-pstack') {
     return { id: 'pstack', text: 'Pstack · 非工作流项目', tone: 'neutral' as const, tooltip: '当前项目未启用 pstack 工作流' }
   }
-  const gates = data.alerts.filter((alert) => alert.kind !== 'circuit').length
-  const circuit = data.alerts.some((alert) => alert.kind === 'circuit')
-  const complete = data.availability === 'ready' && data.orchestration === 'available' &&
-    !data.inventoryTruncated && data.runs.length === data.runCount
-  const slices = data.slices.filter((slice) => !data.selectedRun || slice.runScope === 'current')
-  const unconfirmed = slices.filter((slice) => slice.ci?.status === 'unconfirmed').length
-  const circuitSlices = slices.length ? slices : data.slices
-  const circuitKnown = data.availability === 'ready' && !data.inventoryTruncated && data.metrics === 'available' &&
-    circuitSlices.length > 0 && circuitSlices.every((slice) => slice.failures !== null)
+  const gates = risks?.active.filter((alert) => alert.kind !== 'circuit').length ?? 0
+  const circuit = risks?.active.some((alert) => alert.kind === 'circuit')
+  const complete = risks?.covered.gate1 && risks.covered.gate2
+  const unconfirmed = data.slices.filter((slice) => slice.ci?.status === 'unconfirmed').length
+  const circuitKnown = risks?.covered.circuit && data.slices.length > 0
   const health = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' }[data.health]
   return {
     id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? '已熔断' : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}${unconfirmed ? ` · ${CI_UNCONFIRMED_LABEL} ${unconfirmed}` : ''}`,
     tone: circuit || data.health === 'fail' ? 'danger' as const : gates > 0 || unconfirmed > 0 ? 'warning' as const : 'neutral' as const,
     tooltip: `${data.projects.find((project) => project.key === data.project)?.label ?? '无聚焦项目'} · 本机健康 · 点击开合右侧栏，活动栏可选 Pstack Swarm`
   }
+}
+
+function observeAlerts(risks: ProjectAlerts, previous: AlertBaseline | undefined, sameProject: boolean) {
+  const bySlice: AlertBaseline['bySlice'] = risks.inventoryComplete ? new Map() : new Map(previous?.bySlice)
+  let notify = false
+  for (const [slice, facts] of risks.bySlice) {
+    const prior = previous?.bySlice.get(slice)
+    const gate1Runs = new Set(facts.gate1Runs)
+    if (!risks.allGatesKnown) {
+      for (const run of prior?.gate1Runs ?? []) if (!risks.gatesKnown.has(run)) gate1Runs.add(run)
+    }
+    if (sameProject && !prior?.gate1Runs.size && facts.gate1Runs.some((run) =>
+      prior ? previous?.allGatesKnown || previous?.gatesObserved.has(run) : previous?.inventoryComplete)) notify = true
+    bySlice.set(slice, {
+      gate1Runs, gate2: facts.gate2 ? false : prior?.gate2, circuit: facts.circuit ? false : prior?.circuit
+    })
+  }
+  for (const alert of risks.active) {
+    if (alert.kind === 'gate1') continue
+    const prior = previous?.bySlice.get(alert.slice)
+    if (sameProject && (prior ? prior[alert.kind] === false : previous?.inventoryComplete)) notify = true
+    bySlice.get(alert.slice)![alert.kind] = true
+  }
+  const gatesObserved = risks.allGatesKnown ? risks.gatesKnown : new Set([...previous?.gatesObserved ?? [], ...risks.gatesKnown])
+  return {
+    baseline: { bySlice, inventoryComplete: risks.inventoryComplete, gatesObserved, allGatesKnown: risks.allGatesKnown },
+    notify
+  }
+}
+
+function watchHandoffRuns(
+  source: Orchestration, workspace: string, dispatch: DispatchIdentity | null | undefined, notifyTarget: unknown
+) {
+  const { runs, runCount } = source
+  const target = typeof notifyTarget === 'string' && notifyTarget ? notifyTarget : null
+  if (!target && dispatch === undefined) return null
+  const pinned = target?.startsWith('run:') ? target.slice(4) : target === null ? dispatch?.run : null
+  const scopeKnown = (run: RunObservation) => run.exclusive && run.tasksKnown && run.detailKnown
+  if (pinned) {
+    const run = runs.find(({ id }) => id === pinned)
+    return run && scopeKnown(run) ? [run] : null
+  }
+  if (!source.membersKnown || runs.length !== runCount) return null
+  if (target) {
+    if (!runs.every(scopeKnown)) return null
+    const matches = runs.filter((run) => run.coordinator === target)
+    return matches.length === 1 ? matches : null
+  }
+  if (!runs.every((run) => run.tasksKnown)) return null
+  const owners = runs.filter((run) => run.taskWorkspaces.has(workspace) || run.members.some((m) => m.workspace === workspace))
+  const candidates = owners.length ? owners : runs
+  return candidates.every(scopeKnown) ? candidates : null
 }
 
 function worktreeScope(
@@ -217,7 +275,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
   let canvasOpen = 0
   let serial = 0
   let alertsFor: string | null = null
-  let previousAlerts = new Set<string>()
+  const alertBaselines = new Map<string, AlertBaseline>()
   let storageWrite = Promise.resolve()
   let selections = 0
   let unlockTargets = new Map<string, UnlockTarget>()
@@ -280,7 +338,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     refresh: () => schedule(true)
   })
 
-  function publish(next: Snapshot) {
+  function publish(next: Snapshot, risks?: ProjectAlerts) {
     if (stopping) return
     const pending = pendingCanvasIntent
     const sameScope = next.availability === 'ready' && next.project === snapshot.project &&
@@ -290,7 +348,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       pending.expiresAt > Date.now() && canvasTargetsPresent(snapshot, pending.intent)
       ? { ...pending, revision: snapshot.revision } : null
     orca.panels.post('swarm.snapshot', snapshot)
-    const item = summary(snapshot)
+    const item = summary(snapshot, risks)
     const fingerprint = JSON.stringify(item)
     if (fingerprint !== status) {
       status = fingerprint
@@ -316,8 +374,6 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     inboxReloads.clear()
     postSources.clear()
     reportTargets.clear()
-    alertsFor = null
-    previousAlerts.clear()
     memberCache = null
     agentRetries.clear()
     agentCache.clear()
@@ -330,7 +386,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const [projectData, workspaceData, context, healthFile, metricsFile, ignored] = await Promise.all([
       orca.host.call('project.list', {}, { signal }).catch(() => null),
       orca.host.call('workspace.list', {}, { signal }).catch(() => null),
-      orca.host.call('workspace.readContext', {}, { signal }).catch(() => null),
+      orca.host.call('workspace.readContext', {}, { signal }).catch(() => undefined),
       readFile(homeDir, healthPath),
       readFile(homeDir, metricsPath, 2 * 1024 * 1024, true),
       readIgnoredProjects(homeDir)
@@ -359,7 +415,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       projects: [...projects].map(([key, row], i) => ({ key, label: safeLabel(row.name, `项目 ${i + 1}`) })),
       project: project ? opaque(project.id) : null, pinned: pin ? opaque(pin) : null,
       at: Date.now(), health: healthStatus(json(healthFile?.text), Date.now()),
-      availability: !projectData || !workspaceData || !ignored || (pin && !project) || (candidate && !mainRoot) ? 'unavailable'
+      availability: !projectData || !workspaceData || !ignored || (!pin && context === undefined) ||
+        (pin && !project) || (candidate && !mainRoot) ? 'unavailable'
         : project ? 'ready' : candidate ? 'non-pstack' : 'no-project'
     }
     if (project?.id !== selectedId) {
@@ -385,6 +442,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const nextPostSources = new Map<string, InboxPostSource>()
     const reviewAuthors = new Map<string, RouteAuthor>()
     const nextWorkspaceIds = new Set<string>()
+    let projectAlerts: ProjectAlerts | undefined
     if (project && mainRoot && next.availability === 'ready') {
       const checkAdmission = async () => {
         const admitted = await stillAdmitted(mainRoot)
@@ -474,11 +532,29 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const visibleRun = selected === null ? undefined : orchestration.runs.find((run) => run.id === selected) ??
           orchestration.runs.find((run) => run.members.some((member) => member.state !== 'done')) ?? orchestration.runs[0]
         const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
+        const completeRuns = orchestration.state === 'available' && orchestration.runs.length === orchestration.runCount
+        const loadedRuns = new Set(inboxRuns)
+        const watches = checkouts.map(({ tree, main, head, evidence }) => {
+          const pr = prNumber(tree.linkedPR)
+          if (!head || pr === null || !tree.inReview || evidence?.explore) return null
+          const receipt = evidence?.watchPrReceipt ?? null
+          const inputs = [receipt, tree.comment, pr, prRepository, head] as const
+          const state = watchPrReadiness(...inputs)
+          if (!state.needsHandoff) return { state }
+          const owners = checkouts.filter(({ tree }) => prNumber(tree.linkedPR) === pr)
+          const children = owners.filter(({ main }) => !main)
+          const unique = main ? children.length === 0 && owners.length === 1 : children.length === 1
+          const candidates = unique
+            ? watchHandoffRuns(orchestration, tree.id, evidence?.dispatch, receipt?.notify_target) : []
+          if (!candidates) return { state }
+          for (const run of candidates) loadedRuns.add(run)
+          return { inputs, candidates }
+        })
         const selectedDetails = visibleRun && !memberCache?.queried.has(visibleRun)
           ? readWorkerEvidence(sources.cli, visibleRun, signal) : undefined
-        const loadingInbox = Promise.all(inboxRuns.map(async ({ id }) => {
+        const loadingInbox = Promise.all([...loadedRuns].map(async ({ id }) => {
           const cached = inboxCache.get(id)
-          if (reuseMembers && cached && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
+          if (reuseMembers && cached?.rows && Date.now() - cached.at < ORCHESTRATION_INTERVAL) return [id, cached.rows] as const
           const rows = await readInbox(sources.cli, id, signal)
           if (current()) inboxCache.set(id, { at: Date.now(), rows })
           return [id, rows] as const
@@ -489,11 +565,21 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           memberCache.queried.add(visibleRun)
           for (const [member, detail] of details) memberCache.details.set(member, detail)
         }
-        const inbox = new Map(inboxRows.flatMap(([id, rows]) => rows ? [[id, rows] as const] : []))
-        const handoffs = inboxRuns.flatMap((run) => (inbox.get(run.id) ?? []).flatMap((row) => {
-          const handoff = watchPrHandoff(run, row, prRepository)
-          return handoff ? [handoff] : []
+        const readRows = new Map(inboxRows)
+        const inbox = new Map(inboxRuns.flatMap(({ id }) => {
+          const rows = readRows.get(id)
+          return rows ? [[id, rows] as const] : []
         }))
+        const watchInboxes = new Map([...loadedRuns].map((run) => {
+          const rows = readRows.get(run.id)
+          if (!rows) return [run, undefined] as const
+          const handoffs = rows.flatMap((row) => {
+            const handoff = watchPrHandoff(run, row, prRepository)
+            return handoff ? [handoff] : []
+          })
+          return [run, { handoffs, capped: rows.length === INBOX_LIMIT }] as const
+        }))
+        const knownGates = new Set(orchestration.runs.filter((run) => run.gatesKnown).map((run) => run.id))
 
         const rows = await Promise.all(checkouts.map(async ({ tree, key, root, main, checkout, first, head, evidence }, index) => {
           const last = checkout ? await readHead(checkout) : null
@@ -502,16 +588,21 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const membersOfTree = orchestration.members.filter((member) => member.workspace === tree.id)
           const runScope = worktreeScope(tree.id, membersOfTree, orchestration.runs, main ? null : dispatch, visibleRun)
           const observed = visibleRun && runScope === 'current' ? membersOfTree.filter((member) => member.run === visibleRun.id) : membersOfTree
-          const gateRuns = visibleRun && runScope === 'current' ? [visibleRun] : orchestration.runs
-          const gates = gateRuns.flatMap((run) => dispatch?.run && dispatch.run !== run.id ? []
+          const projectGates = orchestration.runs.flatMap((run) => dispatch?.run && dispatch.run !== run.id ? []
             : run.waitingGate1.filter((gate) => gate.workspace === tree.id &&
-              (!dispatch?.task || dispatch.task === gate.task)))
+              (!dispatch?.task || dispatch.task === gate.task)).map((gate) => ({ run, gate })))
+          const gates = projectGates.filter(({ run }) => !visibleRun || runScope !== 'current' || run === visibleRun).map(({ gate }) => gate)
           const explore = evidence?.explore ?? false
           const tier = evidence?.tier ?? (gates.some((gate) => gate.explicitL3) ? 'L3' : null)
           const gate1 = !explore && tier === 'L3' && gates.length > 0
+          const gate1Runs = explore ? [] : projectGates.filter(({ gate }) =>
+            evidence?.tier ? evidence.tier === 'L3' : gate.explicitL3).map(({ run }) => run.id)
           const linked = prNumber(tree.linkedPR)
-          const readiness = consistent && tree.inReview && !explore && linked !== null
-            ? watchPrReadiness(evidence?.watchPrReceipt ?? null, tree.comment, linked, prRepository, head, handoffs) : null
+          const watch = watches[index]
+          const readiness = !consistent || !watch ? null : watch.state ??
+            watchPrReadiness(...watch.inputs, watch.candidates.map((run) => watchInboxes.get(run)))
+          const gate2Covered = !tree.inReview || linked === null || explore ||
+            (readiness !== null && !readiness.needsHandoff && evidence?.watchPrReceiptKnown === true && prRepository !== null)
           const ready = readiness?.status === 'ready'
           const slice: Slice = {
             ...emptyEvidence(),
@@ -565,7 +656,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             }
           }
           const alerts: Alert[] = []
-          if (gate1) alerts.push({ slice: key, kind: 'gate1' })
+          if (gate1Runs.length) alerts.push({ slice: key, kind: 'gate1' })
           if (slice.circuitOpen) alerts.push({ slice: key, kind: 'circuit' })
           if (ready) alerts.push({ slice: key, kind: 'gate2' })
 
@@ -686,7 +777,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             rosterJumps.set(id, { workspaceId: workspace, terminalId: attachedTerminals.get(id) })
           }
           return {
-            id: tree.id, treeView, rosterJumps, slice, members, timeline, alerts,
+            id: tree.id, treeView, rosterJumps, slice, members, timeline, alerts, gate1,
+            facts: { gate1Runs, gate2: gate2Covered, circuit: metrics.state === 'available' && slice.failures !== null },
             decisions: evidence?.decisions ?? [], targets: rowTargets, latestReview: consistent ? evidence?.latestReview : null
           }
         }))
@@ -694,6 +786,18 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         if (sources.readApplicability && mainCheckout && (await readHead(mainCheckout)).head !== mainHead) {
           if (current()) schedule(false)
           return
+        }
+        projectAlerts = {
+          active: rows.flatMap(({ alerts }) => alerts),
+          bySlice: new Map(rows.map(({ slice, facts }) => [slice.key, facts])),
+          inventoryComplete: !list.partial,
+          gatesKnown: knownGates,
+          allGatesKnown: completeRuns,
+          covered: {
+            gate1: !list.partial && completeRuns,
+            gate2: !list.partial && rows.every(({ facts }) => facts.gate2),
+            circuit: !list.partial && rows.every(({ facts }) => facts.circuit)
+          }
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
@@ -714,13 +818,17 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
           next.slices.push(row.slice)
           targets.push(...row.targets)
-          if (visibleRun && row.slice.runScope !== 'current') {
-            if (row.slice.runScope === 'other' || row.slice.runScope === 'shared') {
-              const reason: ExternalAlert['reason'] = row.slice.runScope === 'other' ? 'other-run' : 'shared-worktree'
-              next.externalAlerts.push(...row.alerts.map((alert) => ({ ...alert, label: row.slice.label, reason })))
+          const scope = row.slice.runScope
+          for (const alert of row.alerts) {
+            if (!visibleRun || (scope === 'current' && (alert.kind !== 'gate1' || row.gate1))) {
+              next.alerts.push(alert)
+            } else {
+              const reason: ExternalAlert['reason'] = scope === 'project' ? 'unassigned-worktree'
+                : scope === 'shared' ? 'shared-worktree' : 'other-run'
+              next.externalAlerts.push({ ...alert, label: row.slice.label, reason })
             }
-          } else {
-            next.alerts.push(...row.alerts)
+          }
+          if (!visibleRun || scope === 'current') {
             next.timeline.push(...row.timeline)
             next.decisions.push(...row.decisions)
           }
@@ -768,6 +876,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       }
     }
     if (!current()) return
+    const alertUpdate = project && projectAlerts
+      ? observeAlerts(projectAlerts, alertBaselines.get(project.id), alertsFor === project.id) : null
+    const settings = alertUpdate?.notify ? await orca.settings.get().catch(() => ({})) : null
+    if (!current()) return
     const nextWatch = new AbortController()
     await sources.watch(targets, () => schedule(false), nextWatch.signal)
     if (!current()) {
@@ -782,16 +894,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     postSources = nextPostSources
     workspaceIds = nextWorkspaceIds
     routeContext = mainRoot && next.availability === 'ready' ? { root: mainRoot, authors: reviewAuthors } : null
-    publish(next)
-    const alerts = new Set(next.alerts.map(({ kind, slice }) => `${slice}:${kind}`))
-    const notify = alertsFor === selectedId && [...alerts].some((alert) => !previousAlerts.has(alert))
-    previousAlerts = alerts
-    alertsFor = selectedId
-    if (notify) {
-      const settings = await orca.settings.get().catch(() => ({}))
-      if (current() && asRecord(settings).notifyOnAlert === true) {
-        await orca.host.call('notifications.show', { title: 'Pstack Swarm', body: '当前项目有新的关卡或熔断记录。' }).catch(() => {})
-      }
+    if (project && alertUpdate) {
+      alertBaselines.set(project.id, alertUpdate.baseline)
+      alertsFor = project.id
+    } else if ((project && alertsFor !== project.id) || next.availability === 'non-pstack' || next.availability === 'no-project') {
+      alertsFor = null
+    }
+    publish(next, projectAlerts)
+    if (alertUpdate?.notify && asRecord(settings).notifyOnAlert === true) {
+      await orca.host.call('notifications.show', { title: 'Pstack Swarm', body: '当前项目有新的关卡或熔断记录。' }).catch(() => {})
     }
   }
 
@@ -1048,6 +1159,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         selections -= 1
       }
       if (stopping) return snapshot
+      if (nextPin && nextPin !== selectedId) alertsFor = null
       pin = nextPin
       reset()
       return reload()

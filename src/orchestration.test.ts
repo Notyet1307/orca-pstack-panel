@@ -111,7 +111,8 @@ test('unbound watch receipts require a current SHA in the latest status handoff'
     from_handle: 'orca_session_id:abc00001-0000-0000-0000-000000000001', to_handle: `run:${run}`, type: 'handoff',
     sequence, created_at: at, subject: `[${tag}] ${repo}#${pr}`, body
   }, repo)!
-  const read = (...messages: ReturnType<typeof message>[]) => watchPrReadiness(receipt, comment, 30, repo, head, messages)
+  const inbox = (...handoffs: ReturnType<typeof message>[]) => ({ handoffs, capped: false })
+  const read = (...messages: ReturnType<typeof message>[]) => watchPrReadiness(receipt, comment, 30, repo, head, [inbox(...messages)])
   const green = message('提交： `ABCDEF01`')
   assert.equal(read(green).status, 'ready')
   assert.equal(read(message(`Verified ${head}`)).status, 'ready')
@@ -123,8 +124,19 @@ test('unbound watch receipts require a current SHA in the latest status handoff'
   assert.equal(read(green, message('No CI', 2, 'ready-no-ci')).status, 'ready')
   assert.equal(read(green, message('timed out', 2, 'watch-timeout')).status, 'unconfirmed')
   assert.equal(read(green, message('blocked', 2, 'ci-blocked')).status, 'unconfirmed')
-  assert.equal(watchPrReadiness({ ...receipt, status: 'cancelled' }, comment, 30, repo, head, [green]).status, 'unconfirmed')
-  assert.equal(watchPrReadiness({ ...receipt, head_sha: 'f'.repeat(40) }, comment, 30, repo, head, [green]).status, 'unconfirmed')
+  assert.equal(watchPrReadiness({ ...receipt, status: 'cancelled' }, comment, 30, repo, head, [inbox(green)]).status, 'unconfirmed')
+  assert.equal(watchPrReadiness({ ...receipt, head_sha: 'f'.repeat(40) }, comment, 30, repo, head, [inbox(green)]).status, 'unconfirmed')
+
+  const acrossRuns = (handoffs: ReturnType<typeof message>[]) =>
+    watchPrReadiness(receipt, comment, 30, repo, head, [inbox(green), { handoffs, capped: true }])
+  for (const incomplete of [[], [message('HEAD abcdef0', 2, 'ready', 31)], [message('No CI', 2, 'ready-no-ci')]]) {
+    assert.equal(acrossRuns(incomplete).status, 'unconfirmed')
+    assert.equal(acrossRuns(incomplete).needsHandoff, true)
+  }
+  const blocked = acrossRuns([message('blocked', 2, 'ci-blocked')])
+  assert.equal(blocked.status, 'unconfirmed')
+  assert.equal(blocked.needsHandoff, undefined)
+  assert.equal(acrossRuns([message('HEAD abcdef0', 3)]).status, 'ready')
 })
 
 test('worker stage fallback preserves explicit activity and maps startup, queue and blocked states', async () => {

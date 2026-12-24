@@ -1746,7 +1746,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       { key: 'passed', text: '已通过 / 已交卷1', pressed: 'false' }
     ]) &&
       layeredWide.mainIndicator === 'main 主控在线' &&
-      layeredWide.externalBtn === '! 外部提醒 1' &&
+      layeredWide.externalBtn === '! 外部提醒 2' &&
       layeredWide.tierCountBubbles === 0 &&
       layeredWide.pendingCount === 3 && layeredWide.activeCount === 3 && layeredWide.passedCount === 1 &&
       layeredWide.focusCount === 1 && layeredWide.unbound &&
@@ -1788,7 +1788,8 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   if (theme === 'light') {
     await page.click('.progress-external-btn', { label: 'expand external alerts panel from baseline indicator' })
     const extPanelText = await page.evaluate(() => document.querySelector('.progress-external-panel')?.textContent ?? '')
-    assert(extPanelText.includes('issue-39-ext') && extPanelText.includes('不属于本运行'),
+    assert(extPanelText.includes('issue-39-ext') && extPanelText.includes('不属于本运行') &&
+      extPanelText.includes('独立验收工作树') && extPanelText.includes('已熔断（未关联运行）'),
       `external alerts panel failed to expand: ${extPanelText}`)
     await page.click('[data-action="close-external-alerts"]', { label: 'collapse external alerts panel' })
     assert(await page.evaluate(() => !document.querySelector('.progress-external-panel')), 'external alerts panel should collapse')
@@ -1898,16 +1899,26 @@ for (const theme of ['light', 'dark', 'light-warm']) {
 
   await navigate(`${URL}?scenario=layered&theme=${theme}`)
   const scale280 = await setViewport(280, 760)
-  await page.waitForSelector('.progress-summary-bar')
-  if (await page.evaluate(() => document.querySelector('.delivery-queue-body')?.hidden)) {
-    await page.click('[data-action="toggle-queue-collapse"]', { label: 'expand the sidebar task queue' })
-  }
-  await page.waitForSelector('.progress-row-active')
+  await page.waitForSelector('.delivery-queue-compact-bar')
+  const sidebarQueue = await page.evaluate(() => {
+    const toggle = document.querySelector('[data-action="toggle-queue-collapse"]')
+    if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click()
+    const body = document.querySelector('.delivery-queue-body')
+    return { hidden: body?.hidden, active: body?.querySelectorAll('.progress-row-active').length }
+  })
+  assert(sidebarQueue.hidden === false && sidebarQueue.active === 3, `sidebar queue did not expand: ${JSON.stringify(sidebarQueue)}`)
   await assertSummaryBarContrast(`sidebar-layered-280-${theme}`)
   await assertCleanLayout(`sidebar-layered-280-${theme}`)
   await capture(`sidebar-layered-280-${theme}`, 280, 760, scale280)
 
   if (theme === 'light') {
+    await page.click('#tab-members', { label: 'open sidebar members and worktrees' })
+    await page.click('.external-alerts-section [data-action="toggle-external-alerts"]', { label: 'open sidebar external alerts' })
+    const rows = await page.evaluate(() => [...document.querySelectorAll('.external-alert-row')].map((row) => row.textContent))
+    assert(rows.some((text) => text.includes('issue-39-ext') && text.includes('不属于本运行')) &&
+      rows.some((text) => text.includes('独立验收工作树') && text.includes('未关联运行')),
+      `sidebar external alert origins missing: ${JSON.stringify(rows)}`)
+    await page.click('#tab-progress', { label: 'return to sidebar delivery progress' })
     await page.evaluate(() => {
       document.querySelector('.focus-task-card')?.scrollIntoView({ block: 'start' })
     })

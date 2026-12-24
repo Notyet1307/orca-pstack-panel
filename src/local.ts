@@ -17,6 +17,8 @@ export function cliEnvironment(home = HOME) {
   return { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }
 }
 
+export const INBOX_LIMIT = 200
+
 export type CliQuery =
   | { kind: 'trees'; projectPath: string }
   | { kind: 'runs' }
@@ -46,7 +48,7 @@ export function cliArguments(query: CliQuery): string[] {
   if (query.kind === 'run') return ['orchestration', 'run-show', '--id', query.id, '--full', ...local]
   if (query.kind === 'gates') return ['orchestration', 'gate-list', '--run', query.id, '--full', ...local]
   if (query.kind === 'tasks') return ['orchestration', 'task-list', '--run', query.id, '--full', ...local]
-  return ['orchestration', 'inbox', '--run', query.id, '--limit', '200', '--full', ...local]
+  return ['orchestration', 'inbox', '--run', query.id, '--limit', String(INBOX_LIMIT), '--full', ...local]
 
 }
 
