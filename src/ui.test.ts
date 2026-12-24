@@ -6372,11 +6372,16 @@ test('PR watch scope stays separate from locally verified commits in progress an
   const head = 'bbbbbbbb'.repeat(5)
   const previous = 'aaaaaaaa'.repeat(5)
   const at = redlineTime + 10_000
-  const render = (watched: string | null, merged = false, commitAt = redlineTime) => {
+  const render = (watched: string | null, merged = false, commitAt = redlineTime,
+    checksAt: string | null = new Date(at).toISOString(), override: Partial<Slice> = {}) => {
     const ci = watchPrReadiness({ pr_ref: 'demo/repo#74', generation: 1, head_sha: watched, armed_at: at,
-      status: merged ? 'closed' : 'armed', pr_state: merged ? 'MERGED' : 'OPEN' }, null, 74, 'demo/repo', head)
+      ...(merged
+        ? { status: 'already_settled', reason: 'pr_merged', checked_at: checksAt }
+        : { status: 'armed' }) }, null, 74, 'demo/repo', head)
     const slice = mkSlice({ stage: 4, head: head.slice(0, 8), pr: 74, ci,
-      verify: 'pass', verifyHead: head.slice(0, 8), crossReview: 'pass', receiptHead: head.slice(0, 8) })
+      verify: merged && commitAt > at ? 'fail' : 'pass', verifyHead: head.slice(0, 8),
+      crossReview: merged && commitAt > at ? 'fail' : 'pass', receiptHead: head.slice(0, 8),
+      ...(merged && commitAt > at && { circuitOpen: true, failures: 3 }), ...override })
     return renderDeliveryEvidence(redlineSnapshot({ slices: [slice], roster: [],
       timeline: [{ slice: slice.key, kind: 'commit', at: commitAt, head: slice.head, round: null }] }))
   }
@@ -6394,10 +6399,36 @@ test('PR watch scope stays separate from locally verified commits in progress an
   assert.equal(current.entry.waitingSince, at)
   assert.match(current.tree, /正在监听 bbbbbbbb/)
   assert.match(current.inspector, /等待当前提交的 CI/)
-  const merged = render(previous, true)
+  const merged = render(head, true)
+  const outOfScope = [
+    render(previous, true, at + 1), render(head, true, at + 1), render(head, true, at + 1, 'unknown'),
+    render(head, true, at + 1, null), render(null, true, at + 1), render(head.slice(0, 8), true, at + 1),
+    render(head, true, at + 1, new Date(Date.now() + 30_000).toISOString())
+  ]
+  assert.deepEqual([merged.entry.result, merged.entry.lane, merged.entry.ended,
+    outOfScope.map(({ entry }) => [entry.result, entry.lane, entry.ended])],
+    ['merged', 'passed', true, outOfScope.map(() => [null, 'pending', false])])
   assert.match(merged.hero, /PR #74 已合并/)
-  assert.match(merged.inspector, /PR 已合并/)
-  assert.doesNotMatch(merged.hero + merged.tree + merged.inspector, /(?:当前提交|bbbbbbbb) 已合[并入]|已推送/)
+  assert.doesNotMatch(merged.hero + merged.tree + merged.inspector, /尚未确认是否包含当前提交|Gate 2/)
+  const verified = render(previous, true)
+  assert.deepEqual([verified.entry.result, verified.entry.ended], ['verified', false])
+  assert.match(verified.hero, /本地验证与跨家族终审均通过，当前提交的合并范围待确认/)
+  assert.match(verified.tree, /历史 PR 已合并/)
+  assert.doesNotMatch(verified.hero, /尚无合并记录/)
+  assert.equal(render(head, true, redlineTime, '2026').entry.result, 'verified')
+  const dirty = render(previous, true, redlineTime, undefined, {
+    verify: 'invalid', crossReview: 'unknown', reviewRestartRequired: true,
+    deliveryGaps: ['工作树有未提交的产品改动，验审回执待重新核验']
+  })
+  assert.equal(dirty.entry.ended, false)
+  assert.match(dirty.hero, /开发中.*有未提交改动/)
+  assert.match(dirty.inspector, /尚未确认是否包含当前提交/)
+  for (const view of outOfScope) {
+    assert.match(view.hero, /熔断/)
+    assert.match(view.inspector, /熔断/)
+    assert.match(view.tree, /PR 已合并，尚未确认是否包含当前提交/)
+    assert.doesNotMatch(view.hero + view.tree + view.inspector, /已完成|已验审|可合并/)
+  }
 })
 
 test('Editing during verification changes applicability, never the recorded check outcome', () => withAuditFixture(async (root) => {

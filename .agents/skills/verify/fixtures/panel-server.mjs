@@ -7,7 +7,7 @@ import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
 import { routeResponse } from '../../../../src/fixtures/routes.ts'
 import { parseRoutes } from '../../../../src/route-query.ts'
-import { readOrchestration, readWorkerEvidence } from '../../../../src/orchestration.ts'
+import { readOrchestration, readWorkerEvidence, watchPrReadiness } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
@@ -180,6 +180,14 @@ async function entry(name) {
 const [panel, canvas, checkGaps, coverageFixtures, modelViews] = await Promise.all([
   entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures()
 ])
+const watchedHead = 'af1249ee'.repeat(5)
+const newHead = 'd8e6a510'.repeat(5)
+const mergeReceipt = {
+  pr_ref: 'demo/panel#47', generation: 1, status: 'already_settled', reason: 'pr_merged',
+  head_sha: watchedHead, checked_at: new Date(Date.now() - 30 * 60_000).toISOString(),
+  ci_settled: false, required_checks_passed: false, merge_ready: false
+}
+const mergedCi = (head) => JSON.stringify(watchPrReadiness(mergeReceipt, null, 47, 'demo/panel', head))
 const script = String.raw`
 window.__pstackVerifyNonce = ${JSON.stringify(nonce)}
 const __clockParam = Number(new URL(location).searchParams.get('clock'))
@@ -468,14 +476,15 @@ switch (scenario) {
     window.advanceToReview = () => window.advanceDelivery('review-1')
     break
   }
-  case 'single-ended': {
+  case 'single-ended':
+  case 'historical-pr-merge': {
     noAlert()
     const nowTs = Date.now()
     const endRound = { round:1, head:'af1249ee', status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 34 * 60_000 }
     const endSlice = {
-      ...passed, key:'slice-end', label:'time-display', head:'af1249ee', pr:47, tier:'L2', stage:5, runScope:'current',
+      ...passed, key:'slice-end', label:'time-display', head:'af1249ee', pr:47, tier:'L2', stage:4, runScope:'current',
       verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound,
-      ci:{ status:'closed', at:nowTs - 30 * 60_000, armedAt:null, merged:true }
+      ci:${mergedCi(watchedHead)}
     }
     const endTask = {
       id:'t-end', title:'简化交接记录的时间显示', summary:'完成侧栏中交接消息的时间格式调整。', state:'completed',
@@ -516,9 +525,23 @@ switch (scenario) {
       { slice:'slice-end', at:nowTs - 42 * 60_000, kind:'verify-pass', head:'af1249ee', round:null },
       { slice:'slice-end', at:nowTs - 34 * 60_000, kind:'review-pass', head:'af1249ee', round:1 }
     ]
+    if (scenario === 'historical-pr-merge') {
+      const head = '${newHead.slice(0, 8)}'
+      Object.assign(endSlice, {
+        head, ci:${mergedCi(newHead)}, verify:'fail', crossReview:'fail', verifyHead:head, receiptHead:null,
+        failures:3, circuitOpen:true, lastRound:{ round:3, head, status:'REJECTED', verdict:'FAIL', at:nowTs - 60_000 },
+        verifyChecks:[{ name:'doctor', status:'FAIL', exitCode:1, durationMs:10, head }],
+        blockingFindings:['当前提交的验证和终审未通过。']
+      })
+      snapshot.runs[0].retired = false
+      snapshot.tasks = [{ ...endTask, state:'running', completedAt:null, detail:{ ...endTask.detail, report:null } }]
+      snapshot.board = []
+      snapshot.timeline.push({ slice:'slice-end', at:nowTs - 20 * 60_000, kind:'commit', head, round:null })
+      snapshot.alerts = [{ slice:'slice-end', kind:'circuit' }]
+    }
     window.showEndedOutcome = (mode) => {
       if (mode === 'merged') {
-        Object.assign(endSlice, { verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound, ci:{ status:'closed', at:nowTs - 30 * 60_000, armedAt:null, merged:true } })
+        Object.assign(endSlice, { verify:'pass', crossReview:'pass', verifyHead:'af1249ee', receiptHead:'af1249ee', lastRound:endRound, ci:${mergedCi(watchedHead)} })
         snapshot.tasks = [structuredClone(endTask)]
         snapshot.board = [structuredClone(endPost)]
       } else if (mode === 'passed') {

@@ -741,6 +741,31 @@ await has(focusCard, 'PR 已合并')
 const merged = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
 ensure(merged.includes('PR 已合并') && !/待合并|Gate 2|已关闭或合并/.test(merged), `merged guidance: ${merged}`)
 await capture('merged-1440-light', 1440, 900, wide)
+
+for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) {
+  await navigate(URL + prefix + '?scenario=historical-pr-merge&theme=light')
+  const scale = await viewport(width, height)
+  await has(focusCard, '已熔断')
+  const ci = '.focus-task-card .tree-rail[data-stage-phase="ci"]'
+  await has(ci, '历史 PR 已合并')
+  await page.click(ci + ' .tree-rail-bar')
+  const state = await page.evaluate(() => {
+    const card = document.querySelector('.focus-task-card')
+    return {
+      lane: card?.dataset.progressTier,
+      card: card?.innerText ?? '',
+      inspector: document.querySelector('#inspector')?.innerText ?? ''
+    }
+  })
+  ensure(state.lane === 'pending' && /3\s*\/\s*3/.test(state.card) &&
+    state.card.includes('尚未确认是否包含当前提交') &&
+    !/已完成|已验审|可合并|Gate 2/.test(state.card) &&
+    (!prefix || (state.inspector.includes('尚未确认是否包含当前提交') && state.inspector.includes('已熔断'))),
+    `historical PR merge ${width}: ${JSON.stringify(state)}`)
+  await capture(`historical-pr-merge-${width}`, width, height, scale)
+  log.journeys.push({ name: `historical-pr-merge-${width}`, ...state })
+}
+
 await navigate(URL + 'canvas?scenario=task-details&theme=dark')
 await has(focusCard, '是否保留旧版回调字段？')
 const decision = await page.evaluate(() => document.querySelector('#inspector')?.innerText)

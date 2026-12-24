@@ -15,6 +15,7 @@ import {
   formatSliceStageSummary,
   formatUnlockQuota,
   headerStatus,
+  historicalPrMerge,
   iconSvg,
   isReadOnlyMainSlice,
   earlyCircuitReason,
@@ -320,6 +321,8 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
       })
     }
 
+    const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
+    if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
     renderDetailRow(dl, '下一步', (dd) => {
       dd.textContent = focus.nextStep
     })
@@ -718,6 +721,8 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     })
   }
 
+  const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
+  if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
   renderDetailRow(dl, '下一步', (dd) => {
     dd.textContent = nextStep
   })

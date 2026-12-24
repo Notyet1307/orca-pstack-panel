@@ -466,9 +466,17 @@ export function watchPrReadiness(
     ? timestamp(row.armed_at) : null
   const waiting = { status: 'waiting', at: checkedAt ?? (current ? armedAt : null), armedAt, mergeRestriction: null } as const
   if (closed) {
-    const merged = valid && repo !== null && (row.pr_state === 'merged' || row.pr_state === 'MERGED' ||
-      row.reason === 'pr_merged' || row.reason === 'PR_MERGED')
-    return { ...waiting, status: 'closed', ...(merged && { merged: true }) }
+    const reason = typeof row.reason === 'string' ? row.reason.toLowerCase() : null
+    const prState = typeof row.pr_state === 'string' ? row.pr_state.toLowerCase() : null
+    const merged = valid && repo !== null && (status === 'already_settled' || status === 'closed') &&
+      reason !== 'pr_closed' && prState !== 'closed' && (prState === 'merged' || reason === 'pr_merged')
+    const checked = row.checked_at
+    const preciseTime = typeof checked === 'number' ? Number.isSafeInteger(checked)
+      : typeof checked === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(checked)
+    const observedAt = merged && current && gitHash(head) && preciseTime ? timestamp(checked) : null
+    return { ...waiting, status: 'closed', ...(merged && {
+      merged: true, at: observedAt !== null && observedAt <= Date.now() ? observedAt : null
+    }) }
   }
   const commentReady = readyPr(comment, linked, repo)
   if (valid && repo !== null && commentReady && (status === 'armed' || (status === 'cancelled' && armedAt !== null))) {

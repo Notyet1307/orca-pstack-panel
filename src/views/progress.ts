@@ -30,6 +30,7 @@ import {
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isSuccessfulWorkReport,
+  prMergeCoversHead,
   newestBoard,
   nextStepSuggestion,
   openInterventions,
@@ -796,7 +797,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     let tier: ProgressTier
     if (isRetiredRun) {
       tier = 'archived'
-    } else if (slice.ci?.merged) {
+    } else if (prMergeCoversHead(slice, snapshot)) {
       tier = 'passed'
     } else if (needsIntervention) {
       tier = 'pending'
@@ -822,7 +823,8 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const activeJumpMember = members.find((m) => !m.retired && m.jump === 'terminal') ??
       members.find((m) => !m.retired && m.jump === 'workspace') ??
       null
-    const latestAt = Math.max(chain.find((c) => c.at !== null)?.at ?? -1, slice.lastRound?.at ?? -1, slice.ci?.at ?? -1,
+    const ciAt = slice.ci?.status === 'closed' ? null : slice.ci?.at
+    const latestAt = Math.max(chain.find((c) => c.at !== null)?.at ?? -1, slice.lastRound?.at ?? -1, ciAt ?? -1,
       intervention?.post.at ?? -1, ...tasks.map((task) => task.completedAt ?? -1))
     const waitingSince = intervention?.tone === 'warn' ? intervention.post.at
       : tier === 'active' ? stageWaitingSince(slice, sliceEvents, snapshot) : null

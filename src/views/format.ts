@@ -1691,7 +1691,8 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
   if (hasBlockingDeliveryGap(slice)) {
     return { label: '有交付缺口', tone: 'warn', done: Math.max(3, slice.stage ?? 3), total }
   }
-  if (slice.ci?.merged) return { label: 'PR 已合并', tone: 'pass', done: total, total }
+  if (prMergeCoversHead(slice, snapshot)) return { label: 'PR 已合并', tone: 'pass', done: total, total }
+  if (slice.ci?.merged) return { label: 'PR 合并范围待核对', tone: 'warn', done: 4, total }
   if (slice.stage === 5) return { label: '待 Gate 2', tone: 'warn', done: 5, total }
   if (slice.stage === 4) return { label: slice.ci?.status === 'closed' ? 'PR 已关闭或合并' : CI_WAITING_LABEL, tone: 'idle', done: 4, total }
   if (slice.stage === 3) {
@@ -1789,7 +1790,7 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
-    } else if (gate2Alerts.has(slice.key) && !slice.ci?.merged) {
+    } else if (gate2Alerts.has(slice.key) && slice.ci?.status !== 'closed') {
       out.push({ priority: 7, kind: 'gate2', slice })
     } else if (hasBlockingDeliveryGap(slice)) {
       out.push({ priority: 8, kind: 'delivery-gap', slice })
@@ -2982,16 +2983,23 @@ const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
 const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 
 export function isCiBoundToHead(slice: Slice, snapshot?: Snapshot): boolean {
-  // watchPrReadiness keeps armedAt for older PR watches; only at is scoped to HEAD.
+  // Only at is scoped to HEAD. For a merge it records when Kit checked the PR.
   const at = slice.ci?.at
   return !!slice.head && at != null && !snapshot?.timeline.some((event) =>
     event.slice === slice.key && event.kind === 'commit' && event.at !== null && event.at > at)
 }
 
+export function prMergeCoversHead(slice: Slice, snapshot?: Snapshot): boolean {
+  return slice.ci?.merged === true && isCiBoundToHead(slice, snapshot)
+}
+
+export function historicalPrMerge(slice: Slice, snapshot?: Snapshot): string | null {
+  return slice.ci?.merged && !prMergeCoversHead(slice, snapshot)
+    ? 'PR 已合并，尚未确认是否包含当前提交。' : null
+}
+
 export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
-  if (slice.ci?.merged) return isCiBoundToHead(slice, snapshot)
-    ? 'PR 已合并，保留本次验证与终审记录供回溯。'
-    : 'PR 已合并，尚未确认是否包含当前提交。'
+  if (prMergeCoversHead(slice, snapshot)) return 'PR 已合并，保留本次验证与终审记录供回溯。'
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.detail
   if (slice.explore) return `${EXPLORE_LABEL}。请记录探索结果与验证发现。`
@@ -3061,6 +3069,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (slice.ci?.status === 'waiting') return isCiBoundToHead(slice, snapshot)
     ? '等待当前提交的 CI 检查完成。'
     : '请核对 PR 监听回执是否对应当前提交。'
+  if (slice.ci?.merged) return '请核对当前提交关联的 PR 与交付证据。'
   if (slice.stage === 5) {
     if (isSliceVerifiedPass(slice) && slice.baselineStatus === 'remote_unverified') {
       return '放行前联网确认远端基线并复核交付门禁。'
@@ -3213,7 +3222,9 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
 }
 
 export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): string {
-  if (slice.ci?.merged) return 'PR 已合并'
+  if (prMergeCoversHead(slice, snapshot)) return 'PR 已合并'
+  const historicalMergeStatus = slice.ci?.merged ? sliceStatus(slice, snapshot) : null
+  if (historicalMergeStatus?.tone === 'blocked') return historicalMergeStatus.label
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   if (mail && sliceStatus(slice, snapshot).tone !== 'blocked') return mail.label
   if (slice.explore) return EXPLORE_LABEL
@@ -3225,6 +3236,7 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
   const isLightweight = slice.tier === 'L1' || slice.tier === 'L2'
   if (hasBlockingDeliveryGap(slice)) return '有交付缺口'
   if (slice.ci?.status === 'waiting') return CI_WAITING_LABEL
+  if (historicalMergeStatus) return historicalMergeStatus.label
   if (slice.ci?.status === 'closed') return 'PR 已关闭或合并'
   if (resolveSliceReviewJudgment(slice).kind === 'in-progress') return '终审中'
   if (isRunningVerification(slice)) return '验证中'
