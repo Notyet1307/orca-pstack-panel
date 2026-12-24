@@ -229,6 +229,7 @@ function inboxBelongsToSlice(
 ) {
   if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
   if (post.dispatchId !== null && reviewDispatches?.has(post.dispatchId)) return true
+  if (post.taskOmitted) return post.sliceKey === slice.key
   if (post.taskId !== null) {
     const task = tasks.find((candidate) => candidate.id === post.taskId)
     if (task) return !postConflictsWithTaskAttempt(snapshot, post, task)

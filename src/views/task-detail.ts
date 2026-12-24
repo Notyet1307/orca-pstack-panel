@@ -795,13 +795,15 @@ function buildRecentProgressEvents(
     const post = posts.get(id)
     return post && task && post.taskId === task.id && !postConflictsWithTaskAttempt(snapshot, post, task) ? [post] : []
   })
-  if (intervention && !sourcePosts.some((post) => post.id === intervention.post.id)) sourcePosts.push(intervention.post)
+  if (intervention && (!task || !intervention.post.taskOmitted) &&
+      !sourcePosts.some((post) => post.id === intervention.post.id)) sourcePosts.push(intervention.post)
 
   const decisionHeadline = entry.guidance.decisionHeadline
   const events: RecentProgressEvent[] = progress?.chain.flatMap((node) => {
     if (task && node.kind === 'task' && node.id !== `task:${task.id}`) return []
     if (task && task.at !== null && node.at !== null && node.at < task.at) return []
-    if (task && node.post?.kind === 'inbox' && node.post.taskId !== null && node.post.taskId !== task.id) return []
+    if (task && node.post?.kind === 'inbox' &&
+        (node.post.taskOmitted || (node.post.taskId !== null && node.post.taskId !== task.id))) return []
     if (node.kind === 'verify' && node.title === '历史验证记录' && !node.detail) return []
     let label = node.title
     let detail = node.kind === 'task' && task?.detail ? null : node.blockingExcerpt ?? node.detail ?? node.meta

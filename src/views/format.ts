@@ -2,6 +2,11 @@ import { element } from '../frame.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, STAGES, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ExternalAlert, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import { currentTaskMemberKeys, partitionTaskAttemptChains, resolveTaskChildSliceKey, taskStateKind } from '../task-attempts.ts'
+import type { TaskStateKind } from '../task-attempts.ts'
+
+export { currentTaskMemberKeys } from '../task-attempts.ts'
+export type { TaskStateKind } from '../task-attempts.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -428,27 +433,21 @@ export function assessmentTone(assessment: Assessment): SemanticTone {
   return 'neutral'
 }
 
-export type TaskStateKind =
-  | 'pending'
-  | 'waiting'
-  | 'active'
-  | 'reported'
-  | 'blocked'
-  | 'superseded'
-  | 'archived-failed'
-  | 'cancelled'
-  | 'unknown'
 export type TaskStateBadge = { label: string; tone: SemanticTone; kind: TaskStateKind }
 
+const taskBadges = {
+  pending: { label: '待开始', tone: 'neutral' },
+  waiting: { label: '等待中', tone: 'neutral' },
+  active: { label: '进行中', tone: 'active' },
+  reported: { label: '已交卷', tone: 'neutral' },
+  blocked: { label: '受阻', tone: 'danger' },
+  cancelled: { label: '已放弃', tone: 'neutral' },
+  unknown: { label: '状态未知', tone: 'neutral' }
+} as const
+
 export function taskStateBadge(task: Pick<SwarmTask, 'state' | 'completedAt'>): TaskStateBadge {
-  const state = task.state.trim().toLowerCase()
-  if (/^(pending|queued)$/.test(state)) return { label: '待开始', tone: 'neutral', kind: 'pending' }
-  if (/^waiting$/.test(state)) return { label: '等待中', tone: 'neutral', kind: 'waiting' }
-  if (/^(running|working|in_progress|started|open)$/.test(state)) return { label: '进行中', tone: 'active', kind: 'active' }
-  if (/^(done|completed|complete|succeeded)$/.test(state)) return { label: '已交卷', tone: 'neutral', kind: 'reported' }
-  if (/^(failed|fail|blocked|rejected|error|timed_out|timeout)$/.test(state)) return { label: '受阻', tone: 'danger', kind: 'blocked' }
-  if (/^(cancelled|canceled|abandoned)$/.test(state)) return { label: '已放弃', tone: 'neutral', kind: 'cancelled' }
-  return { label: '状态未知', tone: 'neutral', kind: 'unknown' }
+  const kind = taskStateKind(task)
+  return { ...taskBadges[kind], kind }
 }
 
 export function resolveTaskBadgePalette(badge: TaskStateBadge): BadgePalette {
@@ -456,20 +455,6 @@ export function resolveTaskBadgePalette(badge: TaskStateBadge): BadgePalette {
   if (badge.kind === 'active') return 'active'
   if (badge.kind === 'blocked') return 'danger'
   return 'neutral'
-}
-
-function taskStartTime(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
-  return task.at ?? task.completedAt
-}
-
-function taskEndTime(task: Pick<SwarmTask, 'at' | 'completedAt'>): number | null {
-  return task.completedAt ?? task.at
-}
-
-export function currentTaskMemberKeys(task: SwarmTask): readonly string[] {
-  const key = task.detail?.attemptMember
-  // Only legacy snapshots lack this field. Null explicitly rules out every historical attempt.
-  return key === undefined ? task.members : key === null ? [] : [key]
 }
 
 export function currentTaskDispatch(snapshot: Snapshot, task: SwarmTask): string | null {
@@ -481,6 +466,7 @@ export function currentTaskDispatch(snapshot: Snapshot, task: SwarmTask): string
 }
 
 export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost, task: SwarmTask): boolean {
+  if (post.taskOmitted) return true
   const detail = task.detail
   if (!detail) return false
   if (post.sliceKey !== null && post.sliceKey !== detail.sliceKey) return true
@@ -490,228 +476,6 @@ export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost
   if (!post.dispatchId) return false
   const currentDispatch = currentTaskDispatch(snapshot, task)
   return Boolean(currentDispatch && post.dispatchId !== currentDispatch)
-}
-
-function resolveTaskChildSliceKey(
-  task: SwarmTask,
-  rosterByKey: ReadonlyMap<string, RosterMember>,
-  sliceByKey?: ReadonlyMap<string, Slice>
-): string | null {
-  for (const memberId of currentTaskMemberKeys(task)) {
-    const member = rosterByKey.get(memberId)
-    if (!member || !member.slice || member.role === 'main') continue
-    if (sliceByKey?.get(member.slice)?.main) continue
-    return member.slice
-  }
-  return null
-}
-
-type TaskDagContext = {
-  validDepsById: Map<string, string[]>
-  dependentsById: Map<string, Set<string>>
-  ancestorsById: Map<string, Set<string>>
-  descendantsById: Map<string, Set<string>>
-}
-
-function buildTaskDagContext(tasks: readonly SwarmTask[]): TaskDagContext {
-  const taskById = new Map(tasks.map((t) => [t.id, t]))
-  const validDepsById = new Map<string, string[]>()
-  const dependentsById = new Map<string, Set<string>>()
-
-  for (const task of tasks) {
-    const seen = new Set<string>()
-    const deps: string[] = []
-    for (const depId of task.dependsOn) {
-      if (depId !== task.id && taskById.has(depId) && !seen.has(depId)) {
-        seen.add(depId)
-        deps.push(depId)
-        let set = dependentsById.get(depId)
-        if (!set) {
-          set = new Set()
-          dependentsById.set(depId, set)
-        }
-        set.add(task.id)
-      }
-    }
-    validDepsById.set(task.id, deps)
-  }
-
-  const ancestorsById = new Map<string, Set<string>>()
-  const descendantsById = new Map<string, Set<string>>()
-
-  for (const task of tasks) {
-    const ancestors = new Set<string>()
-    const ancestorQueue = [...(validDepsById.get(task.id) ?? [])]
-    while (ancestorQueue.length > 0) {
-      const id = ancestorQueue.shift()!
-      if (id === task.id || ancestors.has(id)) continue
-      ancestors.add(id)
-      for (const nextId of validDepsById.get(id) ?? []) {
-        if (!ancestors.has(nextId)) ancestorQueue.push(nextId)
-      }
-    }
-    ancestorsById.set(task.id, ancestors)
-
-    const descendants = new Set<string>()
-    const descendantQueue = [...(dependentsById.get(task.id) ?? [])]
-    while (descendantQueue.length > 0) {
-      const id = descendantQueue.shift()!
-      if (id === task.id || descendants.has(id)) continue
-      descendants.add(id)
-      for (const nextId of dependentsById.get(id) ?? []) {
-        if (!descendants.has(nextId)) descendantQueue.push(nextId)
-      }
-    }
-    descendantsById.set(task.id, descendants)
-  }
-
-  return { validDepsById, dependentsById, ancestorsById, descendantsById }
-}
-
-function areStructurallyDistinctInDag(
-  prev: SwarmTask,
-  curr: SwarmTask,
-  dag: TaskDagContext
-): boolean {
-  const prevAncestors = dag.ancestorsById.get(prev.id)
-  const currAncestors = dag.ancestorsById.get(curr.id)
-  if (currAncestors?.has(prev.id) || prevAncestors?.has(curr.id)) return true
-
-  const prevDescendants = dag.descendantsById.get(prev.id)
-  const currDescendants = dag.descendantsById.get(curr.id)
-  if (prevDescendants && currDescendants && prevDescendants.size > 0 && currDescendants.size > 0) {
-    for (const downstreamId of prevDescendants) {
-      if (currDescendants.has(downstreamId)) return true
-    }
-  }
-
-  const currDeps = dag.validDepsById.get(curr.id) ?? []
-  if (currDeps.some((depId) => !prevAncestors?.has(depId))) return true
-
-  if (taskStateBadge(prev).kind === 'reported') {
-    const prevHasDependents = (dag.dependentsById.get(prev.id)?.size ?? 0) > 0
-    const prevHasDeps = (dag.validDepsById.get(prev.id)?.length ?? 0) > 0
-    if (prevHasDependents || prevHasDeps || currDeps.length > 0) return true
-  }
-
-  return false
-}
-
-function isSequentialAttemptOrder(
-  prev: SwarmTask,
-  curr: SwarmTask,
-  prevIndex: number,
-  currIndex: number
-): boolean {
-  const prevStart = taskStartTime(prev)
-  const prevEnd = taskEndTime(prev)
-  const currStart = taskStartTime(curr)
-  if (prevEnd !== null && currStart !== null) {
-    if (currStart < prevEnd) return false
-    if (currStart > prevEnd) return true
-    if (prevStart !== null && currStart > prevStart) return true
-    return currIndex > prevIndex
-  }
-  if (prevStart !== null && currStart !== null && currStart < prevStart) return false
-  return currIndex > prevIndex
-}
-
-function canFoldAttempt(
-  chain: readonly SwarmTask[],
-  curr: SwarmTask,
-  dag: TaskDagContext,
-  originalOrder: ReadonlyMap<string, number>
-): boolean {
-  const prev = chain.at(-1)!
-  if (prev.id === curr.id) return false
-  if (taskOutcome(prev) === 'active') return false
-  const prevKind = taskStateBadge(prev).kind
-  const currKind = taskStateBadge(curr).kind
-  if (prevKind === 'blocked' && currKind === 'cancelled') return false
-  if (!isSequentialAttemptOrder(prev, curr, originalOrder.get(prev.id) ?? 0, originalOrder.get(curr.id) ?? 0)) {
-    return false
-  }
-  return chain.every((memberTask) => !areStructurallyDistinctInDag(memberTask, curr, dag))
-}
-
-type RawTaskChain = {
-  key: string
-  sliceKey: string | null
-  tasks: SwarmTask[]
-  firstIndex: number
-}
-
-function partitionTaskAttemptChains(
-  tasks: readonly SwarmTask[],
-  roster: readonly RosterMember[],
-  slices?: readonly Slice[]
-): { chains: RawTaskChain[]; priorTaskIds: Set<string> } {
-  if (!tasks.length) return { chains: [], priorTaskIds: new Set() }
-  const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const sliceByKey = slices ? new Map(slices.map((s) => [s.key, s])) : undefined
-  const dag = buildTaskDagContext(tasks)
-  const originalOrder = new Map(tasks.map((t, idx) => [t.id, idx]))
-
-  const tasksBySlice = new Map<string, SwarmTask[]>()
-  const rawChains: RawTaskChain[] = []
-
-  for (const task of tasks) {
-    const sliceKey = resolveTaskChildSliceKey(task, rosterByKey, sliceByKey)
-    if (!sliceKey) {
-      rawChains.push({
-        key: `task:${task.id}`,
-        sliceKey: null,
-        tasks: [task],
-        firstIndex: originalOrder.get(task.id) ?? 0
-      })
-      continue
-    }
-    const list = tasksBySlice.get(sliceKey)
-    if (list) list.push(task)
-    else tasksBySlice.set(sliceKey, [task])
-  }
-
-  for (const [sliceKey, sliceTasks] of tasksBySlice) {
-    const sorted = [...sliceTasks].sort(
-      (a, b) =>
-        (a.at ?? a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.at ?? b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (a.completedAt ?? Number.MAX_SAFE_INTEGER) - (b.completedAt ?? Number.MAX_SAFE_INTEGER) ||
-        (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0)
-    )
-    const chains: SwarmTask[][] = []
-    for (const curr of sorted) {
-      let targetChain: SwarmTask[] | null = null
-      let fallbackChain: SwarmTask[] | null = null
-      for (let i = chains.length - 1; i >= 0; i -= 1) {
-        const candidate = chains[i]!
-        const tail = candidate.at(-1)!
-        if (!canFoldAttempt(candidate, curr, dag, originalOrder)) continue
-        if (taskStateBadge(tail).kind === 'blocked') {
-          targetChain = candidate
-          break
-        }
-        if (!fallbackChain) fallbackChain = candidate
-      }
-      const chosen = targetChain ?? fallbackChain
-      if (chosen) chosen.push(curr)
-      else chains.push([curr])
-    }
-    for (const chain of chains) {
-      const key = chains.length === 1 ? `slice:${sliceKey}` : `slice:${sliceKey}:${chain[0]!.id}`
-      const firstIndex = Math.min(...chain.map((t) => originalOrder.get(t.id) ?? 0))
-      rawChains.push({ key, sliceKey, tasks: chain, firstIndex })
-    }
-  }
-
-  rawChains.sort((a, b) => a.firstIndex - b.firstIndex)
-  const priorTaskIds = new Set<string>()
-  for (const chain of rawChains) {
-    for (let i = 0; i < chain.tasks.length - 1; i += 1) {
-      const attempt = chain.tasks[i]!
-      if (taskOutcome(attempt) !== 'active') priorTaskIds.add(attempt.id)
-    }
-  }
-  return { chains: rawChains, priorTaskIds }
 }
 
 function areAllTaskMembersWaiting(
@@ -731,7 +495,11 @@ export function resolveEffectiveTaskState(
   slices?: readonly Slice[]
 ): TaskStateBadge {
   const base = taskStateBadge(task)
+  if (task.detail?.history === 'archived' && taskOutcome(task) !== 'passed' && base.kind !== 'cancelled') {
+    return { label: '已归档·未完成', tone: 'neutral', kind: 'archived-failed' }
+  }
   if (base.kind !== 'blocked') return base
+  if (task.detail?.history === 'superseded') return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
 
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const memberKeys = currentTaskMemberKeys(task)
@@ -815,10 +583,15 @@ export function resolvePostActionPill(
     return { label: '交棒', palette: 'neutral' }
   }
   if (/^(question|ask)$/i.test(post.type)) {
-    const isOpen = context?.openQuestionIds ? context.openQuestionIds.has(post.id) : true
-    return isOpen ? { label: '待回复', palette: 'warn' } : { label: '提问·已答', palette: 'neutral' }
+    if (post.questionState === 'historical') return { label: '历史提问', palette: 'neutral' }
+    if (post.questionState === 'answered') return { label: '提问·已答', palette: 'neutral' }
+    const isOpen = context?.openQuestionIds?.has(post.id) ?? true
+    if (isOpen) return { label: '待回复', palette: 'warn' }
+    return { label: post.questionState === 'open' ? '历史提问' : '提问·已答', palette: 'neutral' }
   }
   if (/^(escalation)$/i.test(post.type)) {
+    if (post.questionState === 'historical') return { label: '受阻记录', palette: 'neutral' }
+    if (post.questionState === 'answered') return { label: '受阻上报·已回复', palette: 'neutral' }
     if (!context) return { label: '受阻上报', palette: 'danger' }
     const openInThread = context.openQuestionIds ? context.openQuestionIds.has(post.id) : false
     const taskActivelyBlocked = Boolean(post.taskId && context.activeBlockedTaskIds?.has(post.taskId))
@@ -2117,7 +1890,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
       : (workingChildSlice ?? fallbackChildSlice ?? resolveSliceForMember(workingMembers[0]) ?? null)
     const latestPost = posts.find((post) => activeTask ? post.taskId === activeTask.id
       : primarySlice && (post.sliceKey === primarySlice.key ||
-        (post.member && rosterByKey.get(post.member)?.slice === primarySlice.key))) ?? null
+        (!post.taskOmitted && post.member && rosterByKey.get(post.member)?.slice === primarySlice.key))) ?? null
     const countLabel = workingMembers.length > 0
       ? `${workingMembers.length} 人工作中`
       : runningTasks.length > 0
@@ -2260,6 +2033,7 @@ function resolveChildSliceKey(
     const slice = sliceByKey.get(post.sliceKey)
     if (!slice || !isReadOnlyMainSlice(slice)) return post.sliceKey
   }
+  if (post.taskOmitted) return null
   const isChildSlice = (key: string | null | undefined): key is string => {
     if (!key) return false
     const slice = sliceByKey.get(key)
@@ -2386,6 +2160,14 @@ export function buildBoardThreads(
   const effectiveTaskKind = new Map(
     snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
   )
+  const isCurrentQuestion = (post: BoardPost) => {
+    const task = post.taskId ? taskById.get(post.taskId) : undefined
+    if (!task) return true
+    const kind = effectiveTaskKind.get(task.id)
+    return !priorTaskIds.has(task.id) && taskOutcome(task) !== 'passed' &&
+      kind !== 'superseded' && kind !== 'archived-failed' && kind !== 'cancelled' &&
+      (post.questionState !== undefined || !postConflictsWithTaskAttempt(snapshot, post, task))
+  }
   const postSourceThreadId = new Map<string, string>()
   for (const thread of snapshot.threads) {
     for (const postId of thread.posts) {
@@ -2432,7 +2214,8 @@ export function buildBoardThreads(
     const nodes: BoardThreadNode[] = []
     if (key.startsWith('singleton:')) {
       const single = group.visiblePosts[0]!
-      const openQuestionIds = interventionPost(single)
+      const openQuestionIds = isCurrentQuestion(single) &&
+        (single.questionState === 'open' || (single.questionState === undefined && interventionPost(single)))
         ? [single.id]
         : []
       nodes.push({ post: single, depth: 0, parentId: null })
@@ -2554,25 +2337,17 @@ export function buildBoardThreads(
       }
     }
 
-    const openQuestionIds = openQuestions
-      .filter((q) => {
-        const tKind = q.parent.taskId ? effectiveTaskKind.get(q.parent.taskId) : undefined
-        if (tKind === 'superseded' || tKind === 'cancelled' || tKind === 'archived-failed') return false
-        if (/^escalation$/i.test(q.parent.type)) {
-          if (tKind === 'reported') return false
-          const resolvedByDone = fullSorted.some((p) =>
-            p.kind === 'inbox' &&
-            /^worker_done$/i.test(p.type) &&
-            p.outcome?.trim().toLowerCase() === 'succeeded' &&
-            p.at > q.parent.at &&
-            (q.parent.taskId ? p.taskId === q.parent.taskId :
-              q.parent.dispatchId ? p.dispatchId === q.parent.dispatchId : q.parent.member !== null && p.member === q.parent.member)
-          )
-          if (resolvedByDone) return false
-        }
-        return true
-      })
-      .map((q) => q.parent.id)
+    const inferredOpenIds = openQuestions.flatMap(({ parent }) => {
+      if (parent.questionState !== undefined || !isCurrentQuestion(parent)) return []
+      if (/^escalation$/i.test(parent.type) && fullSorted.some((post) =>
+        isSuccessfulWorkReport(post) && post.at > parent.at &&
+        (parent.taskId ? post.taskId === parent.taskId :
+          parent.dispatchId ? post.dispatchId === parent.dispatchId : parent.member !== null && post.member === parent.member)
+      )) return []
+      return [parent.id]
+    })
+    const openQuestionIds = [...inferredOpenIds,
+      ...fullSorted.filter((post) => post.questionState === 'open' && isCurrentQuestion(post)).map((post) => post.id)]
 
     const isSupersededPost = (post: BoardPost): boolean =>
       Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
@@ -2671,7 +2446,6 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   const roster = normalizedRoster(snapshot)
   const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]))
   const members = new Map(roster.map((member) => [member.key, member]))
-  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
   const interventions = buildBoardThreads(snapshot, snapshot.board, roster).flatMap((thread) => {
@@ -2681,10 +2455,8 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
       const sliceKey = task?.detail ? task.detail.sliceKey : thread.sliceKey
       const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
       if (sliceKey && !slice && snapshot.slices.some((other) => other.key === sliceKey)) return []
-      if (task && (postConflictsWithTaskAttempt(snapshot, post, task) || priorTaskIds.has(task.id) || taskOutcome(task) === 'passed' ||
-          ['cancelled', 'archived-failed'].includes(resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind))) return []
       const sender = post.member ? members.get(post.member) : null
-      if (!task && sender?.retired) return []
+      if (!task && sender?.retired && post.questionState !== 'open') return []
       const ciBlocked = ciBlockedPost(post)
       if (ciBlocked && slice?.ci?.status === 'ready') return []
       const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
@@ -3221,6 +2993,10 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||
     snapshot.inboxScope.truncated ||
+    snapshot.inboxScope.postsLimited ||
+    snapshot.inboxScope.limitedRuns ||
+    snapshot.taskScope?.readFailures ||
+    snapshot.workerDetailFailures ||
     snapshot.inventoryTruncated
   if (!incomplete) return null
 
@@ -3234,7 +3010,16 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
         : snapshot.metrics !== 'available'
           ? `指标${SOURCE_LABELS[snapshot.metrics]}`
           : null,
-    snapshot.inboxScope.truncated ? `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息` : null
+    snapshot.taskScope?.readFailures ? `${snapshot.taskScope.readFailures} 次运行任务读取不全` : null,
+    snapshot.inboxScope.truncated
+      ? snapshot.inboxScope.totalKnown === false
+        ? `已载入 ${snapshot.inboxScope.loadedRuns} 次运行消息，覆盖范围未确认`
+        : `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息`
+      : null,
+    snapshot.inboxScope.failedRuns ? `${snapshot.inboxScope.failedRuns} 次运行消息读取失败` : null,
+    snapshot.inboxScope.limitedRuns ? `${snapshot.inboxScope.limitedRuns} 次运行消息触及读取上限` : null,
+    snapshot.inboxScope.postsLimited ? '部分消息超出展示上限' : null,
+    snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
   ].filter(Boolean)
 
   if (compact) {

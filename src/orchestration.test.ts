@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { cliArguments, cliEnvironment } from './local.ts'
 import type { CliQuery } from './local.ts'
-import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness } from './orchestration.ts'
+import { githubRepository, projectWorkspace, readOrchestration, readWorkerEvidence, readyPr, watchPrReadiness, workerDetailTargets } from './orchestration.ts'
 import { readInbox, rosterKey, swarmView, watchPrHandoff } from './swarm.ts'
 import type { InboxPostSource } from './swarm.ts'
 import { parseMetrics } from './evidence.ts'
@@ -373,7 +373,7 @@ test('dispatch requests retain their own CLI when Orca reports a different execu
     }
     const context = useContext ? new Map([[main, [{ ...original, run, task: retry.taskId, dispatch: retry.dispatchId }]]]) : undefined
     const data = await readOrchestration(cli, project, signal, context)
-    const details = await readWorkerEvidence(cli, data.runs[0], signal)
+    const details = await readWorkerEvidence(cli, workerDetailTargets([data.runs[0]]), signal)
     const inbox = await readInbox(cli, run, signal)
     const view = swarmView(data, run, new Map(), parseMetrics(null), new Map([[run, inbox!]]),
       key, true, undefined, undefined, details)
@@ -493,7 +493,7 @@ async function historyView(input: History, selected: string | null, fillers = 0,
   }
   const data = await readOrchestration(cli, project, signal)
   const visible = selected ? data.runs.filter(({ id }) => id === selected) : data.runs.slice(0, 4)
-  const details = selected ? await readWorkerEvidence(cli, visible[0], signal) : undefined
+  const details = selected ? await readWorkerEvidence(cli, workerDetailTargets([visible[0]]), signal) : undefined
   const inbox = new Map(await Promise.all(visible.map(async ({ id }) => [id, (await readInbox(cli, id, signal))!] as const)))
   const view = swarmView(data, selected, new Map(), parseMetrics(null), inbox, key, true, undefined, undefined, details)
   const entry = (dispatch: string) => view.roster.find(({ key: id }) => id === rosterKey(key,
@@ -684,7 +684,7 @@ test('worker details are bounded and require the same local dispatch, task, work
       worker: { dispatchId, worktreeId: main, agentTerminalHandle: row.agentTerminalHandle,
         startOptions: { agent: 'codex', runtime: { model: 'gpt-6.2-sol', effort: 'ultra', source: 'admitted' } } }
     }
-  }, observed.runs[0], signal)
+  }, workerDetailTargets([observed.runs[0]]), signal)
   assert.deepEqual(calls, [...rows.slice(0, 7), rows[19]].map(({ dispatchId }) => dispatchId))
   assert.equal([...result.values()].filter((detail) => detail === null).length, 6)
   assert.deepEqual([...result].flatMap(([member, value]) => value ? [[member.dispatch, value.settings.runtime]] : []), [

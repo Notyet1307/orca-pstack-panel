@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
+import { taskCoverage } from '../../../../src/fixtures/task-coverage.ts'
+import { redactText } from '../../../../src/redaction.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
 import { routeResponse } from '../../../../src/fixtures/routes.ts'
 import { parseRoutes } from '../../../../src/route-query.ts'
-import { readOrchestration, readWorkerEvidence, watchPrReadiness } from '../../../../src/orchestration.ts'
+import { readOrchestration, readWorkerEvidence, watchPrReadiness, workerDetailTargets } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
@@ -88,6 +90,33 @@ async function runCoverageFixtures() {
   })))
 }
 
+async function taskCoverageFixtures() {
+  const fixture = taskCoverage()
+  const { newest, older, input, active, history, cli, workspace, project } = fixture
+  const signal = new AbortController().signal
+  const metrics = parseMetrics({ text: '', partial: false })
+  const trees = new Map([[workspace, { path: null, label: '当前工作树', jump: null }]])
+  const key = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
+  const details = {}
+  async function projectView(selected) {
+    const source = await readOrchestration(cli, project, signal)
+    const reads = await Promise.all((selected ? [selected] : [newest, older]).map(async (id) => [id, await readInbox(cli, id, signal)]))
+    const postSources = new Map()
+    const view = swarmView(source, selected, trees, metrics, new Map(reads), key, true, postSources)
+    for (const [id, evidence] of postSources) {
+      details[id] = redactText(evidence.body, 8192, evidence.role).text
+    }
+    return view
+  }
+  input.tasks = [...history, active]
+  const all = await projectView(null)
+  const recent = await projectView(newest)
+  const old = await projectView(older)
+  input.tasks = [...history.map((task) => ({ ...task, status: 'running' })), { ...active, status: 'succeeded' }]
+  const overflow = await projectView(newest)
+  return { recent, overflow, details, views: { all, [key(newest)]: recent, [key(older)]: old } }
+}
+
 async function modelFixtures() {
   const live = 'run_live_models'
   const history = 'run_retired_models'
@@ -161,7 +190,7 @@ async function modelFixtures() {
       verified_at: at - 500, reason: '隔离复核完成' }
   ].map((row) => JSON.stringify(row)).join('\n') })
   const views = await Promise.all(source.runs.map(async (run) => {
-    const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, run, signal)])
+    const [inbox, evidence] = await Promise.all([readInbox(cli, run.id, signal), readWorkerEvidence(cli, workerDetailTargets([run]), signal)])
     return [key(run.id), swarmView(source, run.id, trees, metrics, new Map([[run.id, inbox]]),
       key, true, undefined, undefined, evidence)]
   }))
@@ -177,8 +206,8 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps, coverageFixtures, modelViews] = await Promise.all([
-  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures()
+const [panel, canvas, checkGaps, coverageFixtures, modelViews, taskViews] = await Promise.all([
+  entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures(), taskCoverageFixtures()
 ])
 const watchedHead = 'af1249ee'.repeat(5)
 const newHead = 'd8e6a510'.repeat(5)
@@ -303,6 +332,7 @@ const snapshot = {
 const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
+const taskViews = ${JSON.stringify(taskViews)}
 const checkEvidence = ${JSON.stringify(checkGaps)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
 const actualRoutes = ${JSON.stringify(parseRoutes(routeResponse({cli:'antigravity', model:'gemini-4-carbon-high', tier:'L3'}),
@@ -643,6 +673,13 @@ switch (scenario) {
       why:'禁止通过裁切、缩小字号或隐藏功能消除横向溢出',
       result:'通过'
     }))
+    break
+  }
+  case 'task-coverage':
+  case 'task-overflow': {
+    Object.assign(snapshot, structuredClone(scenario === 'task-overflow' ? taskViews.overflow : taskViews.recent), {
+      slices: [], members: [], alerts: [], externalAlerts: [], timeline: [], decisions: []
+    })
     break
   }
   case 'task-details': {
@@ -1201,6 +1238,10 @@ window.orca = { plugin: {
     }
     if (name === 'swarm.post.detail') {
       window.proof.details += 1
+      if ((scenario === 'task-coverage' || scenario === 'task-overflow') && data.revision === snapshot.revision &&
+          snapshot.board.some(({ id }) => id === data.postId) && taskViews.details[data.postId]) {
+        return { available:true, body:taskViews.details[data.postId], truncated:false }
+      }
       return window.postDetailAvailable && data.revision === snapshot.revision && data.postId === 'p-2'
         ? { available:true, body:fullPost, truncated:false }
         : { available:false, body:null, truncated:false }
@@ -1219,6 +1260,13 @@ window.orca = { plugin: {
       return result
     }
     if (name === 'swarm.selectRun') {
+      if (scenario === 'task-coverage') {
+        Object.assign(snapshot, structuredClone(taskViews.views[data.runId ?? 'all']))
+        snapshot.revision += 1
+        const result = structuredClone(snapshot)
+        listeners.get('swarm.snapshot')(result)
+        return result
+      }
       if (scenario === 'model-evidence' && modelViews.views[data.runId]) {
         Object.assign(snapshot, structuredClone(modelViews.views[data.runId]))
         snapshot.slices[1].runScope = data.runId === modelViews.retired ? 'other' : 'current'
