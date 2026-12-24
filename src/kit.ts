@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import { lstat, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { cliEnvironment, gitHash, json } from './local.ts'
+import { cliEnvironment, gitHash, gitRef, json } from './local.ts'
 import { asRecord } from './protocol.ts'
 import { parseRoutes } from './route-query.ts'
 import type { RouteAuthor, Routes } from './routes.ts'
@@ -37,6 +37,7 @@ type Request = {
   fingerprint: string
   hasVerify: boolean
   hasReview: boolean
+  baseRef?: string
 }
 type Row = Record<string, unknown> & { delivery_block?: string }
 export type ReadApplicability = ((request: Request, signal: AbortSignal) => Promise<Row | null>) & {
@@ -137,9 +138,10 @@ export function createApplicabilityReader(home: string, execute: KitProcess = ex
   }
 
   function check(executable: string, request: Request, signal: AbortSignal) {
-    const { root, head, hasVerify, hasReview } = request
+    const { root, head, hasVerify, hasReview, baseRef } = request
     const audit = join(root, '.audit')
     const args = ['pr-check', '--repo', root, '--head', head]
+    if (baseRef) args.push('--base', baseRef)
     if (hasVerify) args.push('--frozen-manifest', join(audit, 'verify-receipt.json'))
     if (hasReview) args.push('--cross-review-receipt', join(audit, 'cross-review-receipt.json'))
     args.push('--require-manifest', '--require-pass', '--require-cross-review')
@@ -165,8 +167,9 @@ export function createApplicabilityReader(home: string, execute: KitProcess = ex
   }
 
   const read: ReadApplicability = async (request, signal) => {
-    const { root, head, mainHead, fingerprint } = request
+    const { root, head, mainHead, fingerprint, baseRef } = request
     if (signal.aborted || !isAbsolute(root) || !gitHash(head) || !gitHash(mainHead)) return null
+    if (baseRef !== undefined && (!baseRef.startsWith('refs/heads/') || !gitRef(baseRef))) return null
     const executable = await trustedKit(home)
     if (!executable || signal.aborted) {
       cache.delete(root)
@@ -179,7 +182,7 @@ export function createApplicabilityReader(home: string, execute: KitProcess = ex
       return { schema_version: 1, product_head: head, worktree_dirty: true, verify: 'diagnostic_dirty', cross_review: 'diagnostic_dirty' }
     }
     // Only a fresh empty product status can reach this cache.
-    const key = JSON.stringify([head, mainHead, fingerprint])
+    const key = JSON.stringify([head, mainHead, fingerprint, baseRef, request.hasVerify, request.hasReview])
     const cached = cache.get(root)
     if (cached?.key === key && cached.expiresAt > Date.now()) return cached.value
     const value = check(executable, request, signal).catch(() => null).then((result) => {
