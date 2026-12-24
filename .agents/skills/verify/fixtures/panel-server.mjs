@@ -477,6 +477,7 @@ switch (scenario) {
     break
   }
   case 'single-ended':
+  case 'post-merge-base-behind':
   case 'historical-pr-merge': {
     noAlert()
     const nowTs = Date.now()
@@ -499,7 +500,7 @@ switch (scenario) {
       body:'已完成侧栏交接消息时间格式调整并附独立终审回执。', from:'@implementer', to:'@main', member:'m-end-impl', recipient:'m-main', taskId:'t-end', dispatchId:'d-end', outcome:'succeeded'
     }
     snapshot.at = nowTs
-    snapshot.runs = [{ id:'retired', label:'简化交接记录的时间显示', at:nowTs - 60 * 60_000, retired:true }]
+    snapshot.runs = [{ id:'retired', label:'简化交接记录的时间显示', at:nowTs - 60 * 60_000, retired:scenario === 'single-ended' }]
     snapshot.selectedRun = 'retired'
     snapshot.goal = '简化交接记录的时间显示'
     snapshot.slices = [{ ...mainSlice }, endSlice]
@@ -525,7 +526,9 @@ switch (scenario) {
       { slice:'slice-end', at:nowTs - 42 * 60_000, kind:'verify-pass', head:'af1249ee', round:null },
       { slice:'slice-end', at:nowTs - 34 * 60_000, kind:'review-pass', head:'af1249ee', round:1 }
     ]
-    if (scenario === 'historical-pr-merge') {
+    if (scenario === 'post-merge-base-behind') {
+      Object.assign(endSlice, { baselineStatus:'base_behind', verify:'stale', crossReview:'stale' })
+    } else if (scenario === 'historical-pr-merge') {
       const head = '${newHead.slice(0, 8)}'
       Object.assign(endSlice, {
         head, ci:${mergedCi(newHead)}, verify:'fail', crossReview:'fail', verifyHead:head, receiptHead:null,
@@ -533,7 +536,6 @@ switch (scenario) {
         verifyChecks:[{ name:'doctor', status:'FAIL', exitCode:1, durationMs:10, head }],
         blockingFindings:['当前提交的验证和终审未通过。']
       })
-      snapshot.runs[0].retired = false
       snapshot.tasks = [{ ...endTask, state:'running', completedAt:null, detail:{ ...endTask.detail, report:null } }]
       snapshot.board = []
       snapshot.timeline.push({ slice:'slice-end', at:nowTs - 20 * 60_000, kind:'commit', head, round:null })

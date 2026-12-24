@@ -743,6 +743,18 @@ ensure(merged.includes('PR 已合并') && !/待合并|Gate 2|已关闭或合并/
 await capture('merged-1440-light', 1440, 900, wide)
 
 for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) {
+  await navigate(URL + prefix + '?scenario=post-merge-base-behind&theme=light')
+  const completedScale = await viewport(width, height)
+  await has(focusCard, 'PR 已合并')
+  await has('#live-pill', '空闲')
+  await page.click('#tab-board')
+  await has('#situation-strip', '1 项派工均已完成')
+  if (prefix === 'canvas') {
+    await has('.inspector-task-row', 'PR 已合并')
+    await has('.inspector-count', '1 / 1 完成')
+  }
+  await capture(`post-merge-base-behind-${width}`, width, height, completedScale)
+
   await navigate(URL + prefix + '?scenario=historical-pr-merge&theme=light')
   const scale = await viewport(width, height)
   await has(focusCard, '已熔断')

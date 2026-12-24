@@ -1676,7 +1676,7 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
     const label = circuit ? '已熔断' : invalidEvidence ? '证据不一致' : '受阻'
     return { label, tone: 'blocked', done: Math.min(total - 1, Math.max(0, slice.stage ?? 0)), total }
   }
-  if (isCurrentDeliveryMerged(slice, snapshot)) return { label: 'PR 已合并', tone: 'pass', done: total, total }
+  if (isCurrentDeliveryMerged(slice, snapshot)) return { label: PR_MERGED_LABEL, tone: 'pass', done: total, total }
   if (slice.ci?.status === 'unconfirmed') return { label: CI_UNCONFIRMED_LABEL, tone: 'warn', done: 4, total }
   if (isRunningVerification(slice) && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale') {
     return { label: '验证中', tone: 'active', done: 2, total }
@@ -1790,7 +1790,7 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
     } else if (slice.mergeRestriction) {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
     } else if (!dirtyDev && (slice.verify === 'stale' || judgment.pendingKind === 'stale-head') &&
-        !hasSliceLiveRunEvidence(snapshot, slice)) {
+        !isCurrentDeliveryMerged(slice, snapshot) && !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
     } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
       out.push({ priority: 5, kind: 'gate1', slice })
@@ -2773,8 +2773,9 @@ function resolveAuthoritativeTrack(
     if (ownedSlice.ci?.status === 'unconfirmed') {
       return { label: CI_UNCONFIRMED_LABEL, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
+    const merged = isCurrentDeliveryMerged(ownedSlice, snapshot)
     const live = hasSliceLiveRunEvidence(snapshot, ownedSlice)
-    if (!live && (ownedSlice.verify === 'stale' || judgment.kind === 'stale')) {
+    if (!merged && !live && (ownedSlice.verify === 'stale' || judgment.kind === 'stale')) {
       return { label: sliceStatus(ownedSlice, snapshot).label, palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
     if ((!live && ownedSlice.reviewRestartRequired) || ownedSlice.mergeRestriction) {
@@ -2798,8 +2799,14 @@ function resolveAuthoritativeTrack(
     if (hasBlockingDeliveryGap(ownedSlice)) {
       return { label: '有交付缺口', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
-    if (snapshot.alerts.some((alert) => alert.slice === ownedSlice.key && (alert.kind === 'gate1' || alert.kind === 'gate2'))) {
-      return { label: formatSliceStageSummary(ownedSlice, snapshot), palette: 'warn', tone: 'warn', source: 'authoritative' }
+    if (snapshot.alerts.some((alert) => alert.slice === ownedSlice.key &&
+        (alert.kind === 'gate1' || (alert.kind === 'gate2' && !merged)))) {
+      return { label: merged ? '待 Gate 1' : formatSliceStageSummary(ownedSlice, snapshot),
+        palette: 'warn', tone: 'warn', source: 'authoritative' }
+    }
+    if (merged) {
+      if (latestKind !== 'reported') return null
+      return { label: PR_MERGED_LABEL, palette: 'pass', tone: 'pass', source: 'authoritative' }
     }
     if (ownedSlice.ci?.status === 'waiting') {
       return { label: CI_WAITING_LABEL, palette: 'active', tone: 'active', source: 'authoritative' }
@@ -2983,6 +2990,7 @@ export {
 export type { KeyHandoffPlan } from './key-handoffs.ts'
 
 const EXPLORE_LABEL = '探索模式 · 不参与正式交付'
+const PR_MERGED_LABEL = 'PR 已合并'
 const MERGE_RESTRICTION_LABEL = 'CI 通过 · 合并受限'
 const RESTART_REVIEW_GUIDANCE = '原终审轮次已失效，请按当前授权重新发起独立终审。'
 

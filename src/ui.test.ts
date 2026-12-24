@@ -77,7 +77,7 @@ import { createPostDetailOpener } from './views/app.ts'
 import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
-import { renderSourceNotice } from './views/format.ts'
+import { buildPendingCandidates, renderSourceNotice } from './views/format.ts'
 import {
   attachSlidingGlassLens,
   createGlassButtonGroup,
@@ -6444,6 +6444,56 @@ test('PR watch scope stays separate from locally verified commits in progress an
     assert.doesNotMatch(view.hero + view.tree + view.inspector, /已完成|已验审|可合并/)
   }
 })
+
+test('PR watch scope keeps a merged dispatch complete after main advances', () => withAuditFixture(async (root) => {
+  const head = 'a'.repeat(40)
+  const receipt = { pr_ref: 'demo/repo#74', generation: 1, status: 'already_settled', reason: 'pr_merged',
+    head_sha: head, checked_at: new Date(redlineTime).toISOString() }
+  await writeFile(join(root, '.audit/watch-pr-receipt.json'), JSON.stringify(receipt))
+  await writeFile(join(root, '.audit/verify-receipt.json'), JSON.stringify({
+    generator: 'orca-kit verify', product_head: head, verified_at: redlineTime - 2000, status: 'PASS',
+    checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+  }))
+  await writeFile(join(root, '.audit/cross-review-receipt.json'), JSON.stringify({
+    review_id: '123456abcdef', head, tier: 'L3', verdict: 'PASS', verified_at: redlineTime - 1000
+  }))
+  const evidence = await readEvidence(root, 'child', head, parseMetrics({ text: '', partial: false }), {
+    mainHead: 'b'.repeat(40), signal: new AbortController().signal,
+    readApplicability: async () => ({ schema_version: 1, product_head: head, ancestor_status: 'base_behind',
+      verify: 'baseline_stale', cross_review: 'baseline_stale', worktree_dirty: false })
+  })
+  const watch = (row: typeof evidence.watchPrReceipt) => watchPrReadiness(row, null, 74, 'demo/repo', head)
+  const slice = mkSlice({ ...evidence, key: 'child', head: head.slice(0, 8), tier: 'L3', stage: 4, pr: 74,
+    ci: watch(evidence.watchPrReceipt), decisions: 0 })
+  const snapshot = redlineSnapshot({ slices: [slice], tasks: [redlineTask('task', 'completed')] })
+  assert.deepEqual([slice.baselineStatus, slice.verify, slice.crossReview], ['base_behind', 'stale', 'stale'])
+  assert.equal(renderDeliveryEvidence(snapshot).entry.result, 'merged')
+  const groups = buildDispatchGroups(snapshot)
+  assert.equal(formatDispatchHeaderCounter(groups), '1 / 1 完成')
+  assert.deepEqual([groups[0]!.badge.label, groups[0]!.badge.palette], ['PR 已合并', 'pass'])
+  assert.deepEqual(buildPendingCandidates(snapshot), [])
+  assert.equal(pickPrimarySituation(snapshot).title, '全部完成')
+  assert.deepEqual(headerStatus(snapshot), { text: '空闲', tone: 'neutral' })
+
+  const controls: Snapshot[] = [
+    { ...snapshot, slices: [{ ...slice, ci: watch({ ...receipt, reason: 'pr_closed' }) }] },
+    { ...snapshot, slices: [{ ...slice, ci: watch({ ...receipt, head_sha: 'c'.repeat(40) }) }] },
+    { ...snapshot, timeline: [{ slice: slice.key, kind: 'commit', at: redlineTime + 1, head: slice.head, round: null }] }
+  ]
+  for (const uncovered of controls) {
+    assert.equal(formatDispatchHeaderCounter(buildDispatchGroups(uncovered)), '0 / 1 完成 · 1 需处理')
+    assert.equal(pickPrimarySituation(uncovered).kind, 'stale-head')
+    assert.equal(headerStatus(uncovered).text, '待确认')
+  }
+  const gated: Snapshot = { ...snapshot, alerts: [{ slice: slice.key, kind: 'gate1' }] }
+  assert.equal(pickPrimarySituation(gated).kind, 'gate1')
+  assert.equal(buildDispatchGroups(gated)[0]!.badge.label, '待 Gate 1')
+  const waiting = { ...snapshot, tasks: [redlineTask('task', 'waiting')] }
+  assert.equal(buildDispatchGroups(waiting)[0]!.badge.label, '等待中')
+  const blocked = { ...snapshot, tasks: [redlineTask('task', 'blocked')] }
+  assert.equal(headerStatus(blocked).text, '受阻')
+  assert.equal(buildDispatchGroups(blocked)[0]!.badge.palette, 'danger')
+}))
 
 test('The existing evidence inspector refreshes historical PR records without a stage change', () => withStubDocument(() => {
   const head = 'bbbbbbbb'.repeat(5)
