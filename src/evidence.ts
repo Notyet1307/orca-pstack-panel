@@ -842,7 +842,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     hasReviewHistory: hasActive || !!receiptFile || files.some((file) => file.startsWith('cross-review-pre-')) ||
       events.some((event) => event.effect !== 'reset'),
     tier: contextTier ?? latestCurrent?.tier ?? latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
-    dispatch: scopedContext?.current ?? null,
+    dispatch: scopedContext?.current,
     dispatchHistory: scopedContext?.history ?? [],
     issueRef: scopedContext?.issue,
     failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? tailStreak?.circuitOpen ?? false,

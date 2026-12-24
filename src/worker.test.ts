@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { MockHost } from 'orca/testing'
 import type { PanelRequestContext } from 'orca/worker'
 import { activateWorker } from './worker.ts'
 import { readEvidence } from './evidence.ts'
@@ -919,6 +920,12 @@ test('run history coverage is project-wide and independent of orchestration read
     }
   }))
 
+function lastStatus(host: MockHost) {
+  const { text, tone } = asRecord(host.callsOf('statusBar.update').at(-1))
+  assert.ok(typeof text === 'string')
+  return { text, tone }
+}
+
 test('project alerts and notifications use the same facts across run and project selections', () =>
   fixture(async (home, alpha, bravo) => {
     const repos = [project('github:demo/alpha', alpha, '甲'), project('github:demo/bravo', bravo, '乙')]
@@ -980,7 +987,8 @@ test('project alerts and notifications use the same facts across run and project
     const host = mockHost({ capabilities, results: {
       'project.list': { projects: repos, truncated: false },
       'workspace.list': { workspaces: [main, other, ...spaces], truncated: false },
-      'workspace.readContext': () => context(focused.id), 'statusBar.update': { ok: true },
+      'workspace.readContext': () => context(focused.id), 'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }, 'notifications.show': { ok: true },
       'settings.get': () => ({ settings: { notifyOnAlert: enabled } })
     } })
     const worker = await mountWorker({
@@ -1025,7 +1033,7 @@ test('project alerts and notifications use the same facts across run and project
       const refresh = (): Promise<Snapshot> => worker.request('swarm.refresh', undefined, caller)
       const selectRun = (runId: string | null): Promise<Snapshot> => worker.request('swarm.selectRun', { runId }, caller)
       const selectProject = (key: string): Promise<Snapshot> => worker.request('swarm.select', { key }, caller)
-      const status = () => host.callsOf('statusBar.update').at(-1).text
+      const status = () => lastStatus(host).text
       const notices = () => host.callsOf('notifications.show')
       const auto = await refresh()
       const [a, , , , b] = auto.runs
@@ -1042,7 +1050,7 @@ test('project alerts and notifications use the same facts across run and project
       assert.deepEqual(scoped.alerts, [])
       assert.deepEqual(scoped.externalAlerts.map(({ reason, kind }) => [reason, kind]), [['other-run', 'gate2'], ['unassigned-worktree', 'gate2']])
       assert.ok(scoped.timeline.every(({ slice }) => slice === scoped.slices[0].key))
-      assert.doesNotMatch(JSON.stringify(scoped), /B 交接正文/)
+      assert.ok(!JSON.stringify(scoped).includes('B 交接正文'))
       assert.deepEqual(notices(), [{ title: 'Pstack Swarm', body: '当前项目有新的关卡或熔断记录。' }])
       const updates = host.callsOf('statusBar.update').length
       const selected = await selectRun(b.id)
@@ -1050,7 +1058,7 @@ test('project alerts and notifications use the same facts across run and project
       assert.match(post.body, /B 交接正文/)
       const all = await selectRun(null)
       assert.equal(all.inboxScope.loadedRuns, 4)
-      assert.doesNotMatch(JSON.stringify(all.board), /B 交接正文/)
+      assert.ok(!JSON.stringify(all.board).includes('B 交接正文'))
       assert.equal(all.alerts.length, 2)
       const backToA = await selectRun(a.id)
       assert.equal((await worker.request('swarm.post.detail', { revision: backToA.revision, postId: post.id }, caller)).available, false)
@@ -1259,6 +1267,112 @@ test('project alerts and notifications use the same facts across run and project
       await refresh()
       assert.match(status(), /待 Gate 1 ·/)
       assert.equal(notices().length, beforeNewRun + 2, 'first observation after missing run evidence is silent')
+      assert.deepEqual(host.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('project alerts check coordinator uniqueness and each candidate inbox before accepting a handoff', () =>
+  fixture(async (home, alpha) => {
+    const repo = project('github:demo/alpha', alpha, '甲')
+    const main = workspace('identity:main', repo)
+    const tree = { ...cliWorktree(main), isMainWorktree: true, linkedPR: 30, workspaceStatus: 'in-review',
+      comment: '[ready] demo/alpha#30 CI green; awaiting Gate 2' }
+    const audit = join(alpha, '.audit')
+    await mkdir(audit)
+    const at = Date.now() - 300_000
+    const watch = (fields: object) => writeFile(join(audit, 'watch-pr-receipt.json'), JSON.stringify({
+      generation: 1, pr_ref: 'demo/alpha#30', status: 'armed', armed_at: at, ...fields
+    }))
+    const coordinator = 'term_shared'
+    const runs = ['run_a', 'run_b']
+    const handoff = (run: string, sequence: number, tag: string, to = `run:${run}`) => ({
+      sequence, run_id: run, created_at: at + sequence * 1000, type: 'handoff', from_handle: 'watcher',
+      to_handle: to, subject: `[${tag}] demo/alpha#30`, body: `HEAD: ${head}`
+    })
+    let coordinatorA = coordinator
+    let missingDetail = ''
+    let inboxA = [handoff('run_a', 2, 'ci-blocked', coordinator)]
+    let inboxB = [handoff('run_b', 1, 'ready', coordinator)]
+    const host = mockHost({ capabilities, settings: { notifyOnAlert: true }, results: {
+      'project.list': { projects: [repo], truncated: false }, 'workspace.list': { workspaces: [main], truncated: false },
+      'workspace.readContext': context(main.id), 'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }, 'notifications.show': { ok: true }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        if (query.kind === 'trees') return reply([tree])
+        if (query.kind === 'workers') return { scope: { source: 'all' }, workers: runs.map((runId, i) => ({
+          runId, taskId: `task_${i}`, dispatchId: `ctx_${i}`, resource: { worktreeId: tree.id },
+          projection: { host: { id: local }, workspace: { id: tree.id } }
+        })) }
+        if (query.kind === 'runs') return { runs: runs.map((id) => ({ id })) }
+        if (query.kind === 'run') {
+          if (query.id === missingDetail) throw new Error('run-show unavailable')
+          return { run: { id: query.id, coordinator_handle: query.id === 'run_a' ? coordinatorA : coordinator } }
+        }
+        if (query.kind === 'tasks') return { runId: query.id, tasks: [] }
+        if (query.kind === 'gates') return { runId: query.id, gates: [] }
+        if (query.kind === 'inbox') return { messages: query.id === 'run_a' ? inboxA : inboxB }
+        return {}
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const check = async (status: 'ready' | 'unconfirmed', gates: string, notices: number) => {
+        const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+        assert.equal(snapshot.slices[0].ci?.status, status)
+        assert.equal(lastStatus(host).text.split(' · ')[0], `待 Gate ${gates}`)
+        assert.equal(host.callsOf('notifications.show').length, notices)
+      }
+      await check('unconfirmed', '0', 0)
+      await watch({ notify_target: coordinator })
+      await check('unconfirmed', '未知', 0)
+      missingDetail = 'run_a'
+      await check('unconfirmed', '未知', 0)
+      coordinatorA = 'term_a'
+      missingDetail = ''
+      await check('ready', '1', 1)
+
+      await watch({})
+      const dispatch = join(audit, 'dispatch-context.json')
+      const assignment = JSON.stringify({ run_id: 'run_b', task_id: 'task_1', dispatch_id: 'ctx_1' })
+      await writeFile(dispatch, assignment)
+      inboxA = [handoff('run_a', 2, 'ci-blocked')]
+      await check('ready', '1', 1)
+      missingDetail = 'run_b'
+      await check('unconfirmed', '未知', 1)
+      missingDetail = ''
+      await check('ready', '1', 1)
+      await writeFile(dispatch, '{')
+      await check('unconfirmed', '未知', 1)
+      await writeFile(dispatch, assignment)
+      await check('ready', '1', 1)
+
+      await rm(dispatch)
+      inboxB = [handoff('run_b', 1, 'ready')]
+      const noise = Array.from({ length: 200 }, (_, i) => ({ ...handoff('run_a', i + 3, 'info'), type: 'message' }))
+      inboxA = noise
+      await check('unconfirmed', '未知', 1)
+      inboxA = []
+      await check('ready', '1', 1)
+      inboxA = [handoff('run_a', 2, 'watch-timeout')]
+      await check('unconfirmed', '0', 1)
+      inboxA = noise
+      await check('unconfirmed', '未知', 1)
+      const updates = host.callsOf('statusBar.update').length
+      const all: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
+      assert.deepEqual(all.alerts, [])
+      assert.equal(host.callsOf('statusBar.update').length, updates)
+      assert.equal(host.callsOf('notifications.show').length, 1)
+      await watch({ notify_target: 'run:run_b' })
+      missingDetail = 'run_a'
+      await check('ready', '≥1', 2)
+      await watch({ head_sha: head })
+      missingDetail = 'run_b'
+      await check('ready', '≥1', 2)
+      assert.deepEqual(host.refusals, [])
     } finally {
       await worker.deactivate()
     }
@@ -1340,7 +1454,7 @@ test('automatic Run selection, explicit all mode and scoped alerts survive a tru
       assert.equal(auto.availability, 'ready')
       assert.equal(auto.inventoryTruncated, true)
       assert.equal(auto.orchestration, 'available')
-      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate ≥4/)
+      assert.match(lastStatus(host).text, /待 Gate ≥4/)
       assert.deepEqual(auto.runs.map(({ label }) => label), ['Run 1', 'Run 2', 'Run 3', 'Run 4', 'Run 5', 'Run 6'])
       assert.equal(auto.selectedRun, auto.runs[1].id)
       assert.deepEqual(queriedInboxes, [ids[1]])
@@ -1728,7 +1842,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       assert.equal(slice.ci?.status, 'unconfirmed', label)
       assert.equal(slice.ci.at, null, label)
       assert.match(formatSliceStageSummary(slice), /CI 曾就绪，待核实/, label)
-      const status = host.callsOf('statusBar.update').at(-1)
+      const status = lastStatus(host)
       assert.match(status.text, new RegExp(`待 Gate ${coverage}.*CI 曾就绪，待核实`), label)
       assert.equal(status.tone, 'warning', label)
     }

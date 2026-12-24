@@ -192,23 +192,28 @@ function observeAlerts(risks: ProjectAlerts, previous: AlertBaseline | undefined
   }
 }
 
-function watchHandoffRuns(source: Orchestration, owners: ReadonlySet<string>, ownersKnown: boolean,
-  dispatchRun: string | null, notifyTarget: unknown
+function watchHandoffRuns(
+  source: Orchestration, workspace: string, dispatch: DispatchIdentity | null | undefined, notifyTarget: unknown
 ) {
   const { runs, runCount } = source
   const target = typeof notifyTarget === 'string' && notifyTarget ? notifyTarget : null
-  const pinned = target?.startsWith('run:') ? target.slice(4) : target === null ? dispatchRun : null
+  if (!target && dispatch === undefined) return null
+  const pinned = target?.startsWith('run:') ? target.slice(4) : target === null ? dispatch?.run : null
+  const scopeKnown = (run: RunObservation) => run.exclusive && run.tasksKnown && run.detailKnown
   if (pinned) {
     const run = runs.find(({ id }) => id === pinned)
-    return run ? [run] : null
+    return run && scopeKnown(run) ? [run] : null
   }
-  if (!ownersKnown || runs.length !== runCount) return null
+  if (!source.membersKnown || runs.length !== runCount) return null
   if (target) {
-    if (runs.some((run) => !run.exclusive)) return null
+    if (!runs.every(scopeKnown)) return null
     const matches = runs.filter((run) => run.coordinator === target)
     return matches.length === 1 ? matches : null
   }
-  return owners.size ? runs.filter(({ id }) => owners.has(id)) : runs
+  if (!runs.every((run) => run.tasksKnown)) return null
+  const owners = runs.filter((run) => run.taskWorkspaces.has(workspace) || run.members.some((m) => m.workspace === workspace))
+  const candidates = owners.length ? owners : runs
+  return candidates.every(scopeKnown) ? candidates : null
 }
 
 function worktreeScope(
@@ -528,29 +533,22 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           orchestration.runs.find((run) => run.members.some((member) => member.state !== 'done')) ?? orchestration.runs[0]
         const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
         const completeRuns = orchestration.state === 'available' && orchestration.runs.length === orchestration.runCount
-        const ownersKnown = orchestration.membersKnown === true && orchestration.runs.every((run) => run.tasksKnown)
-        const ownerIds = checkouts.map(({ tree }) => new Set([
-          ...orchestration.members.filter((member) => member.workspace === tree.id).map((member) => member.run),
-          ...orchestration.runs.filter((run) => run.taskWorkspaces.has(tree.id)).map((run) => run.id)
-        ]))
         const loadedRuns = new Set(inboxRuns)
-        const watches = checkouts.map(({ tree, main, head, evidence }, index) => {
+        const watches = checkouts.map(({ tree, main, head, evidence }) => {
           const pr = prNumber(tree.linkedPR)
           if (!head || pr === null || !tree.inReview || evidence?.explore) return null
           const receipt = evidence?.watchPrReceipt ?? null
           const inputs = [receipt, tree.comment, pr, prRepository, head] as const
           const state = watchPrReadiness(...inputs)
-          if (!state.needsHandoff) return { state, covered: true }
+          if (!state.needsHandoff) return { state }
           const owners = checkouts.filter(({ tree }) => prNumber(tree.linkedPR) === pr)
           const children = owners.filter(({ main }) => !main)
-          if (main ? children.length !== 0 || owners.length !== 1 : children.length !== 1) {
-            return { state, covered: true }
-          }
-          const candidates = watchHandoffRuns(orchestration, ownerIds[index], ownersKnown,
-            evidence?.dispatch?.run ?? null, receipt?.notify_target)
-          if (!candidates?.every((run) => run.exclusive && run.tasksKnown)) return { state, covered: false }
+          const unique = main ? children.length === 0 && owners.length === 1 : children.length === 1
+          const candidates = unique
+            ? watchHandoffRuns(orchestration, tree.id, evidence?.dispatch, receipt?.notify_target) : []
+          if (!candidates) return { state }
           for (const run of candidates) loadedRuns.add(run)
-          return { state, inputs, candidates, covered: true }
+          return { inputs, candidates }
         })
         const selectedDetails = visibleRun && !memberCache?.queried.has(visibleRun)
           ? readWorkerEvidence(sources.cli, visibleRun, signal) : undefined
@@ -572,10 +570,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const rows = readRows.get(id)
           return rows ? [[id, rows] as const] : []
         }))
-        const handoffs = new Map([...loadedRuns].map((run) => [run, (readRows.get(run.id) ?? []).flatMap((row) => {
-          const handoff = watchPrHandoff(run, row, prRepository)
-          return handoff ? [handoff] : []
-        })] as const))
+        const watchInboxes = new Map([...loadedRuns].map((run) => {
+          const rows = readRows.get(run.id)
+          if (!rows) return [run, undefined] as const
+          const handoffs = rows.flatMap((row) => {
+            const handoff = watchPrHandoff(run, row, prRepository)
+            return handoff ? [handoff] : []
+          })
+          return [run, { handoffs, capped: rows.length === INBOX_LIMIT }] as const
+        }))
         const knownGates = new Set(orchestration.runs.filter((run) => run.gatesKnown).map((run) => run.id))
 
         const rows = await Promise.all(checkouts.map(async ({ tree, key, root, main, checkout, first, head, evidence }, index) => {
@@ -596,14 +599,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             evidence?.tier ? evidence.tier === 'L3' : gate.explicitL3).map(({ run }) => run.id)
           const linked = prNumber(tree.linkedPR)
           const watch = watches[index]
-          const handoffsCovered = !watch || watch.covered && (!watch.candidates ||
-            watch.candidates.every(({ id }) => readRows.get(id) != null))
-          const readiness = !consistent || !watch ? null : watch.inputs && handoffsCovered
-            ? watchPrReadiness(...watch.inputs, watch.candidates.flatMap((run) => handoffs.get(run) ?? [])) : watch.state
-          const handoffWindowKnown = !watch?.candidates?.some(({ id }) => readRows.get(id)?.length === INBOX_LIMIT) ||
-            readiness?.status === 'ready' || (watch.candidates.length === 1 && readiness?.handoffObserved)
+          const readiness = !consistent || !watch ? null : watch.state ??
+            watchPrReadiness(...watch.inputs, watch.candidates.map((run) => watchInboxes.get(run)))
           const gate2Covered = !tree.inReview || linked === null || explore ||
-            (consistent && evidence?.watchPrReceiptKnown === true && prRepository !== null && handoffsCovered && handoffWindowKnown === true)
+            (readiness !== null && !readiness.needsHandoff && evidence?.watchPrReceiptKnown === true && prRepository !== null)
           const ready = readiness?.status === 'ready'
           const slice: Slice = {
             ...emptyEvidence(),

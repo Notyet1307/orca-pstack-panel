@@ -23,3 +23,4 @@
 | 接手只引用一次并可查看原文，复审区分当前动作和发起时间 | `drive-routes.mjs` · delivery-rework、delivery-review-2 |
 | 窄屏抽屉隔离背景焦点，全宽不锁左栏 | `drive-routes.mjs` · drawer-focus |
 | 项目状态栏与通知共用项目告警，通知在单项证据可靠时比较 | `src/worker.test.ts` · project alerts and notifications |
+| 旧式 PR 交接须确认运行归属和各候选收件箱的最新状态，证据缺失不算解除 | `src/worker.test.ts` · project alerts check coordinator uniqueness |
