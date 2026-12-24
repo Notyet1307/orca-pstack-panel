@@ -100,14 +100,35 @@ test('a bare home leaves the following prose and separately written relative pat
     ['See', '/Users/alice', 'then check src/evidence.ts'],
     ['See', '/Users/alice', 'and check docs/guide.md.'],
     ['See', '/Users/alice', 'and check ~/notes/summary.md'],
+    ['Compare', '/Users/alice', 'with ./'],
     ['目录', '/Users/alice', '见 ../src/file.ts'],
     ['路径', '/Users/alice', '下的 src/evidence.ts 有变更'],
     ['Blocked in', '/home/sample', 'when scripts/unit/run.sh exited'],
     ['Check', String.raw`C:\Users\sample`, String.raw`with ..\src\format.ts`],
     ['目录', '/Users/alice', '下存在 读/写 冲突'],
+    ['目录', '/Users/alice', '下 读/写 冲突'],
     ['目录', '/home/sample', '中出现 输入/输出 不一致']
   ]) {
     assert.equal(redact(`${lead} ${home} ${suffix}`, 384), `${lead} [本机路径] ${suffix}`)
+  }
+})
+
+test('tab-separated columns end a bare home path', () => {
+  for (const suffix of ['读/写', 'src/evidence.ts\tfailed', 'branch\tfix/redaction']) {
+    assert.equal(redact(`cwd\t/Users/alice\t${suffix}`, 384), `cwd\t[本机路径]\t${suffix}`)
+  }
+})
+
+test('source references retain their line numbers, separators and notes', () => {
+  for (const reference of [
+    'src/evidence.ts:42', 'src/evidence.ts:42:5', 'src/evidence.ts, src/swarm.ts',
+    'src/evidence.ts:42、src/swarm.ts:7', 'src/evidence.ts (line 42)',
+    'src/evidence.ts（第 42 行）', 'src/evidence.ts,'
+  ]) {
+    for (const [lead, tail] of [['Blocked in', 'because'], ['路径', '下的']]) {
+      const suffix = `${tail} ${reference} ${lead === '路径' ? '有变更' : 'failed'}`
+      assert.equal(redact(`${lead} /Users/alice ${suffix}`, 384), `${lead} [本机路径] ${suffix}`)
+    }
   }
 })
 

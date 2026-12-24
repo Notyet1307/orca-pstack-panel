@@ -5,16 +5,18 @@ const SESSION_SECRET = /["']?\b(?:ORCA_AGENT_SESSION_(?:TOOL|SPAWN)_TOKEN|ORCA_S
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi
 const PATH_DELIMITERS = String.raw`\s"'\x60<>()\[\]{},;|，。；、（）【】「」『』《》：！？`
 const HOME_WORD = String.raw`[^/\\=:${PATH_DELIMITERS}]+`
-const HOME_SPACE = String.raw`[\t\p{Zs}]+`
+const HOME_SPACE = String.raw`\p{Zs}+`
 const NEXT_WORD = HOME_SPACE + HOME_WORD
-const PROJECT_FILE = String.raw`${HOME_SPACE}(?:src|lib|scripts?|tests?|docs?)[/\\](?:${HOME_WORD}[/\\])*${HOME_WORD}\.[\p{L}\d]+\.?(?=$|[:${PATH_DELIMITERS}])`
+const PROJECT_FILE = String.raw`(?:src|lib|scripts?|tests?|docs?)[/\\](?:${HOME_WORD}[/\\])*${HOME_WORD}\.[\p{L}\d]+(?::\d+(?::\d+)?)?\.?(?=$|[:${PATH_DELIMITERS}])`
+const PROJECT_FILE_LIST = String.raw`${PROJECT_FILE}(?:\p{Zs}*[,，、]\p{Zs}*${PROJECT_FILE})*`
+const PARENTHETICAL = String.raw`(?:\p{Zs}*(?:\([^()\t\r\n]*\)|（[^（）\t\r\n]*）))?`
 const HAN_SLASH_WORD = String.raw`\p{Script=Han}+(?:/\p{Script=Han}+)+`
 // A relative path marker is an explicit boundary. An unmarked project file or
 // Han slash compound also needs surrounding prose to distinguish it from a name.
 const HOME_PROSE = [
-  String.raw`(?:${NEXT_WORD})*${HOME_SPACE}(?:\.{1,2}|~)[/\\]${HOME_WORD}`,
-  String.raw`${NEXT_WORD}(?:(?:${NEXT_WORD})+${PROJECT_FILE}|${PROJECT_FILE}${HOME_SPACE}\p{L})`,
-  String.raw`${HOME_SPACE}[下中内里]\p{Script=Han}+${HOME_SPACE}${HAN_SLASH_WORD}${HOME_SPACE}\p{Script=Han}`
+  String.raw`(?:${NEXT_WORD})*${HOME_SPACE}(?:\.{1,2}|~)[/\\]`,
+  String.raw`${NEXT_WORD}(?:(?:${NEXT_WORD})+${HOME_SPACE}${PROJECT_FILE}|${HOME_SPACE}${PROJECT_FILE_LIST}${PARENTHETICAL}[,，、:：;；]?${HOME_SPACE}\p{L})`,
+  String.raw`${HOME_SPACE}[下中内里]\p{Script=Han}*${HOME_SPACE}${HAN_SLASH_WORD}${HOME_SPACE}\p{Script=Han}`
 ].join('|')
 const HOME_PATH = new RegExp(
   String.raw`(?<![A-Z\d_./~\\-])(?:/(?:Users|home)/|[A-Z]:[\\/]Users[\\/])${HOME_WORD}(?:(?=${HOME_PROSE})|(?:${NEXT_WORD})*[/\\])`,
