@@ -14,8 +14,10 @@ import {
   formatSliceStageSummary,
   hasBlockingDeliveryGap,
   hasSliceLiveRunEvidence,
+  historicalPrMerge,
   iconSvg,
   isCiBoundToHead,
+  isCurrentDeliveryMerged,
   isDirtyWorktreeInProgress,
   isLiveOpenStartedReview,
   isRunningVerification,
@@ -34,6 +36,7 @@ import {
   sliceReviewHistory,
   StatusBadgeKind,
   statusGlyphForPalette,
+  verificationBaselineNote,
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
@@ -219,7 +222,7 @@ export function filterDeliveryEntries(entries: DeliveryEntries, filter: Progress
 
 function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, 'result'>): DeliveryResult | null {
   const { slice, progress, task, ended } = entry
-  if (slice?.ci?.merged) return 'merged'
+  if (slice && isCurrentDeliveryMerged(slice, snapshot)) return 'merged'
   if (slice && isSliceVerifiedPass(slice)) return 'verified'
   const failed = task && taskOutcome(task) === 'failed'
   const reported = task
@@ -243,11 +246,12 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     if (task) usedTaskIds.add(task.id)
     const intervention = item.intervention ??
       (task ? interventions.find((entry) => entry.task?.id === task.id) ?? null : null)
+    const merged = isCurrentDeliveryMerged(item.slice, snapshot)
     const promotedPending = Boolean(task?.detail?.gateQuestion) &&
-      item.tier !== 'archived' && item.tier !== 'pending' && !item.slice.ci?.merged
+      item.tier !== 'archived' && item.tier !== 'pending' && !merged
     const lane: ProgressTier = promotedPending ? 'pending' : item.tier
     const tone: SemanticTone = promotedPending && item.tone !== 'danger' ? 'warn' : item.tone
-    const ended = isRetiredRun || lane === 'archived' || Boolean(item.slice.ci?.merged)
+    const ended = isRetiredRun || lane === 'archived' || merged
     const title = taskHeading(task?.title) || item.slice.label
     return {
       id: task?.detail ? task.id : `slice:${item.slice.key}`,
@@ -450,10 +454,11 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
   const gateQuestion = detail?.gateQuestion?.trim() || null
   const isCiBlocked = intervention?.label === 'CI 受阻'
 
-  if (slice?.ci?.merged || entry.ended) {
+  if (entry.ended) {
+    const merged = entry.result === 'merged'
     return {
-      owner: slice?.ci?.merged ? '已完成' : '历史记录',
-      action: slice?.ci?.merged ? nextStepSuggestion(slice, snapshot) : buildDeliveryConclusion(entry)?.replace(/^.+? · /, '') || '历史运行已结束。',
+      owner: merged ? '已完成' : '历史记录',
+      action: merged && slice ? nextStepSuggestion(slice, snapshot) : buildDeliveryConclusion(entry)?.replace(/^.+? · /, '') || '历史运行已结束。',
       isWaitingOnHuman: false,
       decisionHeadline: null,
       decisionKind: null
@@ -673,16 +678,21 @@ export function describeMemberProvenance(member: RosterMember): ProvenanceRow[] 
   return rows
 }
 
+function verifiedDeliveryConclusion(slice: Slice | null): string {
+  if (slice?.ci?.merged) return '本地验证与跨家族终审均通过，当前提交的合并范围待确认'
+  return slice?.ci?.status === 'ready'
+    ? '本地验证、跨家族终审与 CI 均通过，尚无合并记录'
+    : '本地验证与跨家族终审均通过，尚无合并记录'
+}
+
 function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
   const { slice, ended, result } = entry
   if (slice?.explore) return null
   if (!ended && entry.lane !== 'passed') return null
   if (result === 'merged') return '已合并 · PR 已合并入目标分支'
-  if (result === 'verified') {
-    if (slice?.ci?.status === 'ready') return '已通过 · 本地验证、跨家族终审与 CI 均通过，尚无合并记录'
-    return '已通过 · 本地验证与跨家族终审均通过，尚无合并记录'
-  }
+  if (result === 'verified') return `已通过 · ${verifiedDeliveryConclusion(slice)}`
   if (result === 'reported') {
+    if (slice?.ci?.merged) return '任务回报 · 执行者已交卷，当前提交的合并范围待确认'
     return ended
       ? '任务回报 · 执行者已交卷，运行已结束且未见合并记录'
       : '任务回报 · 执行者已交卷，尚无双验或合并记录'
@@ -1328,7 +1338,7 @@ export function buildExecutionTree(
     const runCount = vRows.filter((r) => r.tone === 'running').length
     const missCount = vRows.filter((r) => r.applicability === 'missing' || r.applicability === 'stale').length
     let verifyResult: string
-    if (dirtyDev) {
+    if (dirtyDev || (slice.verify === 'stale' && entry.result === 'merged')) {
       verifyResult = verifyBadgeLabel(slice, snapshot)
     } else if (slice.verify === 'pass' && !baselineBad) {
       if (slice.verifyReusedFrom) verifyResult = `复用 · ${slice.verifyReusedFrom}`
@@ -1359,20 +1369,15 @@ export function buildExecutionTree(
     } else {
       verifyResult = '未验证'
     }
-    const baselineNotes: Record<NonNullable<Slice['baselineStatus']>, string> = {
-      remote_unverified: '本地基线已核对（远端待联网确认）。',
-      base_behind: '候选提交落后于目标基线，需同步后重新验审。',
-      baseline_stale: '回执冻结基线已变化，需重新验审。'
-    }
+    const baselineNote = verificationBaselineNote(slice, snapshot)
+    const previousReceipt = !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
     const verifyNoteParts = dirtyDev
       ? [`${slice.verifyHead} 的验单不适用于未提交改动。`]
       : [
           slice.verifyReusedFrom ? `同树复用 · 来自 ${slice.verifyReusedFrom}` : null,
           slice.verify === 'pass' && slice.head && !slice.verifyReusedFrom ? `结果适用于 ${slice.head}` : null,
-          !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
-            ? `总验单对应 ${slice.verifyHead}，当前提交待取得适用验单。`
-            : null,
-          slice.baselineStatus ? baselineNotes[slice.baselineStatus] : null,
+          previousReceipt ? `总验单对应 ${slice.verifyHead}${entry.result === 'merged' ? '' : '，当前提交待取得适用验单'}。` : null,
+          baselineNote ? `${baselineNote}。` : null,
           slice.verify === 'fail' && slice.deliveryGaps.some((g) => /^(?:缺失检查|过期检查)\s*·/.test(g.trim()))
             ? slice.deliveryGaps.filter((g) => /^(?:缺失检查|过期检查)\s*·/.test(g.trim())).join(' · ')
             : null,
@@ -1539,14 +1544,17 @@ export function buildExecutionTree(
     let ciMark: TreeMarkKind = 'dim'
     let ciResult = 'PR 已关联'
     let ciNote: string | null = null
-    if (slice.ci?.merged) {
+    const mergeHistory = historicalPrMerge(slice, snapshot)
+    if (entry.result === 'merged') {
       ciMark = 'pass'
       ciResult = '已合并'
       ciNote = `${prLabel} 已合入目标分支。`
     } else if (dirtyDev) {
       ciMark = 'dim'
-      ciResult = '待新提交后更新'
-      ciNote = '当前工作树有未提交改动，待提交验证并推送后同步更新 PR 检查。'
+      ciResult = mergeHistory ? '历史 PR 已合并' : '待新提交后更新'
+      ciNote = mergeHistory
+        ? '提交改动后重新验证并核对关联 PR。'
+        : '当前工作树有未提交改动，待提交验证并推送后同步更新 PR 检查。'
     } else if (isCiBlocked) {
       ciMark = 'fail'
       ciResult = 'CI 受阻'
@@ -1579,8 +1587,8 @@ export function buildExecutionTree(
       }
     } else if (slice.ci?.status === 'closed') {
       ciMark = 'dim'
-      ciResult = progress?.hasPr ? 'PR 已关联' : 'PR 已关闭或合并'
-      ciNote = '关联 PR 已关闭，尚无合并入主分支的记录。'
+      ciResult = mergeHistory ? '历史 PR 已合并' : progress?.hasPr ? 'PR 已关联' : 'PR 已关闭或合并'
+      ciNote = mergeHistory ? null : '关联 PR 已关闭，尚无合并入主分支的记录。'
     } else {
       ciMark = 'dim'
       ciResult = 'PR 已关联'
@@ -1594,7 +1602,7 @@ export function buildExecutionTree(
       result: ciResult,
       defaultOpen: ciMark === 'fail' || ciMark === 'wait' || ciMark === 'run',
       twigs: [],
-      note: ciNote,
+      note: [ciNote, mergeHistory].filter(Boolean).join(' ') || null,
       verifiedChip: null,
       reportAction: false,
       postAction: isCiBlocked ? entry.intervention?.post ?? null : null
@@ -1622,7 +1630,7 @@ export function buildExecutionTree(
 
 export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   const { slice, guidance } = entry
-  const review = slice ? resolveSliceReviewJudgment(slice) : null
+  const review = slice ? resolveSliceReviewJudgment(slice, snapshot) : null
   const stageScope = [snapshot.stream, snapshot.project, snapshot.selectedRun, entry.id]
   const resolvedPriorBlocking = review?.kind === 'pass' && slice?.head && slice.lastRound?.head === slice.head &&
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
@@ -1845,16 +1853,14 @@ function buildNormalCallout(
         tone: 'pass',
         headline: pr ? `${pr} 已合并入目标分支` : 'PR 已合并入目标分支',
         body: rawReport && rawReport !== entry.title ? rawReport : null,
-        sub: isCiBoundToHead(slice, snapshot) ? null : '尚未确认是否包含当前提交。',
+        sub: null,
         reportPost
       }
     }
     if (entry.result === 'verified') {
       return {
         tone: 'pass',
-        headline: slice?.ci?.status === 'ready'
-          ? '本地验证、跨家族终审与 CI 均通过，尚无合并记录'
-          : '本地验证与跨家族终审均通过，尚无合并记录',
+        headline: verifiedDeliveryConclusion(slice),
         body: rawReport && rawReport !== entry.title ? rawReport : null,
         sub: null,
         reportPost
@@ -1863,7 +1869,7 @@ function buildNormalCallout(
     if (entry.result === 'reported') {
       return {
         tone: 'neutral',
-        headline: '执行者已交卷，尚无适用的验审或合并记录',
+        headline: slice?.ci?.merged ? '执行者已交卷，当前提交的合并范围待确认' : '执行者已交卷，尚无适用的验审或合并记录',
         body: rawReport && rawReport !== entry.title ? rawReport : null,
         sub: null,
         reportPost

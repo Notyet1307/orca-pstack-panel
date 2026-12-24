@@ -397,7 +397,7 @@ function renderWorktreeCard(
   const card = element('section', undefined, 'surface-card worktree-card tree-child-card')
   card.dataset.sliceKey = slice.key
 
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const sliceEvents = ctx.snapshot.timeline.filter((ev) => ev.slice === slice.key)
   const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')

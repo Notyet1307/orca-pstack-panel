@@ -1408,10 +1408,55 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expectUnconfirmed('new HEAD with residual ready comment')
     await writeFile(join(checkout, 'HEAD'), head)
     for (const reason of ['pr_closed', 'pr_merged']) {
-      await write({ reason })
+      await write({ reason, checked_at: new Date(checkedAt).toISOString(),
+        ci_settled: false, required_checks_passed: false, merge_ready: false })
       const ci = (await expect(4, reason)).ci
       assert.equal(ci?.status, 'closed')
       assert.equal(Boolean(ci?.merged), reason === 'pr_merged')
+      assert.equal(ci?.at, reason === 'pr_merged' ? checkedAt : null)
+    }
+    const { snapshot: mergedSnapshot, slice: mergedSlice } = await read()
+    assert.equal(buildProgressLedger(mergedSnapshot).passed[0]?.slice.key, mergedSlice.key)
+    assert.equal(formatSliceStageSummary(mergedSlice, mergedSnapshot), 'PR 已合并')
+    const changedHead = head.slice(0, 8) + 'b'.repeat(32)
+    await writeFile(join(checkout, 'HEAD'), changedHead)
+    await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
+      generator: 'orca-kit verify', product_head: changedHead, verified_at: new Date().toISOString(),
+      status: 'FAIL', checks: [{ name: 'doctor', status: 'FAIL', exit_code: 1 }]
+    }))
+    const staleMerge = await read()
+    assert.equal(staleMerge.slice.ci?.merged, true)
+    assert.equal(staleMerge.slice.ci?.at, null)
+    assert.equal(staleMerge.slice.verify, 'fail')
+    assert.equal(buildProgressLedger(staleMerge.snapshot).pending[0]?.slice.key, staleMerge.slice.key)
+    const cache = join(home, '.cache/orca-pstack-kit')
+    await mkdir(cache, { recursive: true })
+    const metrics = [1, 2, 3].map((round) => ({
+      repo: root, tier: 'L3', head: changedHead, review_id: String(round).padStart(12, '0'),
+      status: 'REJECTED', verdict: 'FAIL', verified_at: checkedAt + round * 1000
+    }))
+    const latest = metrics[2]!
+    const reviewSuffix = changedHead.slice(0, 12) + '-' + latest.review_id
+    const reportPath = join(audit, 'cross-review-report-' + reviewSuffix + '.md')
+    await writeFile(join(cache, 'review-metrics.jsonl'), metrics.map((metric) => JSON.stringify(metric)).join('\n'))
+    await writeFile(join(audit, 'cross-review-pre-' + reviewSuffix + '.json'), JSON.stringify({
+      ...latest, state: 'REJECTED', created_at: checkedAt + 2000, report_path: reportPath,
+      author_agent: 'codex', reviewer_agent: 'antigravity'
+    }))
+    await writeFile(reportPath, 'CROSS_REVIEW_VERDICT: FAIL\n')
+    const circuit = await read()
+    assert.deepEqual([circuit.slice.verify, circuit.slice.crossReview, circuit.slice.failures, circuit.slice.circuitOpen],
+      ['fail', 'fail', 3, true])
+    assert.deepEqual(circuit.alerts, ['circuit'])
+    assert.equal(formatSliceStageSummary(circuit.slice, circuit.snapshot), '已熔断')
+    assert.equal(buildProgressLedger(circuit.snapshot).pending[0]?.slice.key, circuit.slice.key)
+    await rm(join(cache, 'review-metrics.jsonl'))
+    await rm(join(audit, 'verify-receipt.json'))
+    await writeFile(join(checkout, 'HEAD'), head)
+    for (const fields of [{ pr_ref: 'another/alpha#30' }, { pr_ref: 'demo/alpha#31' },
+      { generation: 0 }, { generation: 1.5 }, { status: 'cancelled' }]) {
+      await write({ reason: 'pr_merged', ...fields })
+      assert.equal((await expect(4, JSON.stringify(fields))).ci?.merged, undefined)
     }
     await write({ pr_ref: 'another/alpha#30' })
     comment = '[ready] another/alpha#30 CI green; awaiting Gate 2'

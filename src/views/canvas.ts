@@ -15,6 +15,7 @@ import {
   formatSliceStageSummary,
   formatUnlockQuota,
   headerStatus,
+  historicalPrMerge,
   iconSvg,
   isReadOnlyMainSlice,
   earlyCircuitReason,
@@ -264,7 +265,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
     if (!unmapped) host.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
   } else {
     const card = element('div', undefined, 'inspector-card')
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
 
     const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
       ? 'blocked'
@@ -320,6 +321,8 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
       })
     }
 
+    const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
+    if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
     renderDetailRow(dl, '下一步', (dd) => {
       dd.textContent = focus.nextStep
     })
@@ -571,7 +574,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const history = sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   const slices = pickerSlices(ctx)
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const vTone = readOnly ? null : verifyBadgeTone(slice, ctx.snapshot)
   const rTone = readOnly ? null : reviewBadgeTone(slice, ctx.snapshot)
@@ -588,6 +591,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const latestDecisions = [...decisionRows].sort((a, b) => b.at - a.at).slice(0, 5)
   const decisionTotal = Math.max(slice.decisions, decisionRows.length)
   const prLabel = formatSlicePr(slice)
+  const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
   const nextSig = JSON.stringify({
     key: slice.key,
     label: slice.label,
@@ -644,6 +648,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     decisions: latestDecisions.map(formatDecision),
     decisionTotal,
     nextStep,
+    mergeHistory,
     sliceKeys: slices.map((s) => [s.key, s.label]),
     canOpenCanvas: ctx.canOpenCanvas,
     availability: ctx.snapshot.availability
@@ -718,6 +723,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     })
   }
 
+  if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
   renderDetailRow(dl, '下一步', (dd) => {
     dd.textContent = nextStep
   })
