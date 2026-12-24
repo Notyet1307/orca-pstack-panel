@@ -498,7 +498,15 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       dispatch: { ok: true, result: { dispatchId, taskId, runId: run, workspace: branchTree.id } }
     })
     await writeFile(prePath, pre)
-    await writeFile(reportPath, '## BLOCKING\n- 核对 /private/fixture/path ghp_example。\nCROSS_REVIEW_VERDICT: FAIL\n')
+    const finding = '路径 /Users/alice 下的 src/evidence.ts（第 42 行）有变更。'
+    const safeFinding = '路径 [本机路径] 下的 src/evidence.ts（第 42 行）有变更。'
+    await writeFile(reportPath, [
+      '## BLOCKING',
+      '- 核对 /private/fixture/path ghp_example ya29.fixture-evidence。',
+      '- Blocked in /Users/alice because src/evidence.ts:42 failed.',
+      '- ' + finding,
+      'CROSS_REVIEW_VERDICT: FAIL'
+    ].join('\n'))
     await writeFile(join(cache, 'review-metrics.jsonl'), `${JSON.stringify({
       ...meta, verified_at: now, status: 'STARTED', verdict: 'PENDING'
     })}\n`)
@@ -520,8 +528,13 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       'statusBar.update': { ok: true }
     } })
 
+    const subjectLead = 'Review ' + 'x'.repeat(115) + ' '
+    const subject = subjectLead + 'ORCA_AGENT_SESSION_SPAWN_TOKEN="fixture spawn value" done'
     const fullBody = [
       'Checking diff.',
+      'Blocked in /Users/alice because src/evidence.ts:42 failed (ya29.fixture-inbox).',
+      'ORCA_AGENT_SESSION_SPAWN_TOKEN: "fixture body value" removed.',
+      finding,
       '- 中文交接很长。'.repeat(80),
       '- 核对 /Users/fixture/repo /private/fixture/data /tmp/fixture /var/fixture /Volumes/fixture /opt/fixture ghp_fixture',
       '<script>fixture text</script>',
@@ -583,7 +596,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
             return {
               messages: inboxAvailable ? [{
                 sequence: 1, created_at: now + 500, from_handle: 'structworker_review', to_handle: `run:${run}`,
-                type: 'message', subject: 'Review note', body: fullBody, payload: { taskId, dispatchId }
+                type: 'message', subject, body: fullBody, payload: { taskId, dispatchId }
               }, {
                 sequence: 2, created_at: now + 250, from_handle: 'structworker_review', to_handle: `run:${run}`,
                 type: 'message', subject: longSubject, body: '', payload: { taskId, dispatchId }
@@ -624,8 +637,15 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       assert.equal(slice.implementation, null)
       const post = all.board.find((row) => row.kind === 'inbox')!
       assert.equal(post.truncated, true)
+      assert.equal(post.subject, subjectLead + '[已脱敏] done')
       assert.equal(slice.reviewMessageId, post.id)
-      assert.deepEqual(slice.blockingFindings, ['核对 [本机路径] [已脱敏]。'])
+      assert.deepEqual(slice.blockingFindings, [
+        '核对 [本机路径] [已脱敏] [已脱敏]。',
+        'Blocked in [本机路径] because src/evidence.ts:42 failed.',
+        safeFinding
+      ])
+      const safeExcerpt = `Blocked in [本机路径] because src/evidence.ts:42 failed ([已脱敏]).\n[已脱敏] removed.\n${safeFinding}`
+      assert.ok(post.body.includes(safeExcerpt))
       assert.ok(!JSON.stringify(all).includes(reportPath))
       const requestDetail = (revision = all.revision, postId = post.id) =>
         worker.request('swarm.post.detail', { revision, postId }, caller)
@@ -634,7 +654,7 @@ test('pre-receipt verified reviewer without metric dispatch_id keeps reviewer ro
       assert.equal(detail.available, true)
       assert.equal(detail.truncated, true)
       assert.ok(detail.body && Buffer.byteLength(detail.body) <= 8192)
-      assert.match(detail.body!, /Checking diff\.\n- 中文/)
+      assert.ok(detail.body!.startsWith(`Checking diff.\n${safeExcerpt}\n- 中文`))
       assert.match(detail.body!, /<script>fixture text<\/script>\n@reviewer/)
       assert.ok(!/\/(?:Users|private|tmp|var|Volumes|opt)\/|ghp_|structworker_/.test(detail.body!))
       const subjectPost = all.board.find((row) => row.sequence === 2)!
