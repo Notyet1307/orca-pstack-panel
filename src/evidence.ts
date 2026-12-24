@@ -556,9 +556,13 @@ async function readWatchPrReceipt(root: string, audit: string) {
   }
 }
 
-function sameVerifyBaseline(run: Record<string, unknown>, app: Record<string, unknown>) {
-  return typeof run.target_branch === 'string' && run.target_branch === app.target_branch &&
-    ['product_tree', 'base_commit', 'base_tree'].every((key) => gitHash(run[key]) && run[key] === app[key])
+const baselineKeys = ['product_tree', 'base_commit', 'base_tree'] as const
+
+function sameVerifyBaseline(run: Record<string, unknown>, app: Record<string, unknown>, baseRef?: string) {
+  const target = run.target_branch
+  const matchingLocalTarget = baseRef && app.target_branch === baseRef && dispatchedLocalRef(baseRef, target) === baseRef
+  return typeof target === 'string' && (target === app.target_branch || matchingLocalTarget) &&
+    baselineKeys.every((key) => gitHash(run[key]) && run[key] === app[key])
 }
 
 type EvidenceOptions = {
@@ -571,15 +575,23 @@ type EvidenceOptions = {
   commonGit?: string
 }
 
-function explicitLocalBase(dispatchBase: unknown, receipt: Record<string, unknown>) {
-  const explicit = receipt.explicit_base_ref
-  if (diagnostic(receipt) || typeof explicit !== 'string' || explicit !== receipt.target_branch) return undefined
-  const ref = explicit.startsWith('refs/') ? explicit : `refs/heads/${explicit}`
+function dispatchedLocalRef(dispatchBase: unknown, target: unknown) {
+  if (typeof target !== 'string') return undefined
+  const ref = target.startsWith('refs/') ? target : `refs/heads/${target}`
   if (!ref.startsWith('refs/heads/') || !gitRef(ref)) return undefined
   const branch = ref.slice('refs/heads/'.length)
   if (gitHash(branch) || branch === 'HEAD') return undefined
   // A short name with a slash may also name a remote-tracking ref.
   return dispatchBase === ref || (dispatchBase === branch && !branch.includes('/')) ? ref : undefined
+}
+
+function runningLocalBase(dispatchBase: unknown, runs: Record<string, unknown>[], head: string | null) {
+  const current = runs.filter((run) => run.product_head === head)
+  const relevant = current.length ? current : runs
+  const base = dispatchedLocalRef(dispatchBase, relevant[0]?.target_branch)
+  return base && relevant.every((run) =>
+    dispatchedLocalRef(dispatchBase, run.target_branch) === base && baselineKeys.every((key) => gitHash(run[key])))
+    ? base : undefined
 }
 
 function conflictingExplicitTarget({ explicit_base_ref: explicit, target_branch: target }: Record<string, unknown>) {
@@ -616,13 +628,16 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const verificationReceipt = json(verifyFile?.text)
   const receipt = json(receiptFile?.text)
   const aggregatePresent = !!verifyFile || await activePresent(audit, verifyPath)
-  const runs = aggregatePresent ? [] : (await readVerifyRuns(root)).filter((run) =>
-    gitHash(run.product_head) && !diagnostic(run))
+  const readRuns = async () => (await readVerifyRuns(root)).filter((run) => gitHash(run.product_head) && !diagnostic(run))
+  const runs = aggregatePresent ? [] : await readRuns()
   const verifyDigest = fileDigest(verifyFile)
   const baseEvidence = verificationReceipt.generator === 'orca-kit verify' ? verificationReceipt
     : !aggregatePresent && !runs.length && receipt.verdict === 'PASS' && receipt.tree_unchanged === true &&
       receipt.verify_receipt_sha256 == null ? receipt : null
-  const localBase = baseEvidence ? explicitLocalBase(context?.data.base_branch, baseEvidence) : undefined
+  const dispatchBase = context?.data.base_branch
+  const declaredBase = baseEvidence && !diagnostic(baseEvidence) && baseEvidence.explicit_base_ref === baseEvidence.target_branch
+    ? dispatchedLocalRef(dispatchBase, baseEvidence.explicit_base_ref) : undefined
+  const localBase = declaredBase ?? runningLocalBase(dispatchBase, runs, head)
   const baseRef = options?.linkedPR ? undefined : localBase
   const conflictingVerifyTarget = conflictingExplicitTarget(verificationReceipt)
   const conflictingReviewTarget = conflictingExplicitTarget(receipt)
@@ -654,14 +669,15 @@ export async function readEvidence(root: string, slice: string, head: string | n
     const result = await options.readApplicability({
       root, head, mainHead: options.mainHead, fingerprint, hasVerify: !!verifyFile, hasReview: !!receiptFile, baseRef
     }, options.signal).catch(() => null)
-    const [afterVerify, afterReview, afterActive, afterContext] = await Promise.all([
-      readFile(root, verifyPath), readFile(root, receiptPath), readFile(root, activePath), readDispatchContext(root)
+    const [afterVerify, afterReview, afterActive, afterContext, afterRuns] = await Promise.all([
+      readFile(root, verifyPath), readFile(root, receiptPath), readFile(root, activePath), readDispatchContext(root),
+      runs.length ? readRuns() : runs
     ])
     activeFile = afterActive
     hasActive = !!activeFile || await activePresent(audit, activePath)
     const contextChanged = !afterContext || fileDigest(afterContext.file) !== fileDigest(context.file)
     changed = contextChanged || fileDigest(afterVerify) !== verifyDigest || fileDigest(afterReview) !== fileDigest(receiptFile) ||
-      fileDigest(afterActive) !== fileDigest(initialActive)
+      fileDigest(afterActive) !== fileDigest(initialActive) || JSON.stringify(afterRuns) !== JSON.stringify(runs)
     if (contextChanged) scopedContext = afterContext
     block = dispatchBlock(afterContext)
     if (result?.schema_version === 1) {
@@ -682,7 +698,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
   const reviewBaselineStale = !unresolvedTarget && app.cross_review === 'baseline_stale'
   const runningChecks = head && !changed ? runs.filter((run) =>
     run.product_head === head || (!block && !dirty && !unresolvedTarget &&
-      ancestor !== 'base_behind' && sameVerifyBaseline(run, app))) : []
+      ancestor !== 'base_behind' && sameVerifyBaseline(run, app, baseRef))) : []
   const checks = verifyChecks(aggregatePresent ? verificationReceipt : { product_head: head, checks: runningChecks.map((run) =>
     ({ ...run, product_head: head })) })
   const bindingState = (kind: 'verify' | 'cross_review') => {

@@ -99,12 +99,15 @@ export async function explicitBaseFixtures(output) {
       mainHead: local, commonGit: join(root, '.git'), readApplicability, requiresDispatch: true,
       signal: new AbortController().signal, ...options
     })
-    await writeJson(activePath, { head, review_id, report_path, state: 'RUNNING', started_at: manifest.verified_at })
+    const activity = { head, review_id, report_path, started_at: manifest.verified_at }
+    const settle = (state) => writeJson(activePath, { ...activity, state })
+    await settle('RUNNING')
     const activeGate = gate(false, '--base', 'main')
     const active = await read()
-    await rm(activePath)
-    await writeFile(report_path, `INDEPENDENT_VERIFICATION: ${declaration}\nCROSS_REVIEW_VERDICT: PASS\n`)
+    const report = `INDEPENDENT_VERIFICATION: ${declaration}\nCROSS_REVIEW_VERDICT: PASS\n`
+    await writeFile(report_path, report)
     await writeJson(reviewPath, review)
+    await settle('VERIFIED')
     const implicitGate = gate(true)
     const explicitGate = gate(true, '--base', 'main')
     const complete = await read()
@@ -181,8 +184,39 @@ export async function explicitBaseFixtures(output) {
     const behind = await expect('candidate falls behind a divergent local target', ['stale', 'stale'])
     assert.equal(behind.baselineStatus, 'base_behind')
     git('update-ref', 'refs/heads/main', local)
+
+    const driveRun = join(audit, 'verify-runs/drive.json')
+    const capturedRun = join(audit, 'fixture-live-drive.json')
+    run(kit, ['verify', '--check-name', 'drive', '--base', 'main', '--', '/bin/cp', driveRun, capturedRun], [0, 1])
+    const runningBytes = await readFile(capturedRun, 'utf8')
+    assert.equal(JSON.parse(runningBytes).status, 'RUNNING')
+    await rm(verifyPath)
+    await writeFile(driveRun, runningBytes)
+    const runningCheck = async (candidate, label) => {
+      const evidence = await read(candidate)
+      assert.equal(evidence.baselineStatus, null, label)
+      assert.equal(evidence.verify, 'pending', label)
+      assert.deepEqual(evidence.verifyChecks.map(({ name, status, head }) => [name, status, head]),
+        [['drive', 'RUNNING', candidate.slice(0, 8)]], label)
+      assert.equal(calls.at(-1).base, 'refs/heads/main', label)
+      return evidence
+    }
+    const running = await runningCheck(head, 'live verification with a settled review receipt')
+    await rm(reviewPath)
+    await writeFile(report_path, 'CROSS_REVIEW_VERDICT: FAIL\n')
+    await settle('REJECTED')
+    const rejected = await runningCheck(head, 'live verification with a rejected review')
+    await writeFile(report_path, report)
+    await writeJson(reviewPath, review)
+    await settle('VERIFIED')
     git('commit', '--allow-empty', '-qm', 'same product tree')
     const sameTree = git('rev-parse', 'HEAD')
+    const runningReused = await runningCheck(sameTree, 'live verification on a reused product tree')
+    git('update-ref', 'refs/heads/main', localAdvance)
+    assert.equal((await read(sameTree)).verifyChecks.length, 0, 'a running check cannot be reused after its target advances')
+    git('update-ref', 'refs/heads/main', local)
+    await rm(driveRun)
+    await writeFile(verifyPath, verification)
     const reused = await expect('same-tree reuse', ['pass', 'pass'], sameTree)
     assert.equal(reused.verifyReusedFrom, head.slice(0, 8))
     assert.equal(reused.reviewReusedFrom, head.slice(0, 8))
@@ -214,6 +248,8 @@ export async function explicitBaseFixtures(output) {
     await writeFile(remoteReport, await readFile(report_path))
     await writeJson(join(audit, 'cross-review-pre-' + remoteSuffix + '.json'), remotePre)
     await writeJson(reviewPath, { ...review, ...remotePre, verified_at: remoteManifest.verified_at })
+    await writeJson(activePath, { head: prHead, review_id: remoteRound, report_path: remoteReport,
+      state: 'VERIFIED', started_at: remoteManifest.verified_at })
     const remoteProof = await expect('explicit remote with a shadowing local branch', ['pass', 'pass'], prHead)
     assert.equal(calls.at(-1).result.applicability.base_commit, tracked)
     assert.equal(calls.at(-1).result.applicability.target_branch, 'refs/remotes/origin/main')
@@ -224,7 +260,8 @@ export async function explicitBaseFixtures(output) {
       ['unresolved', head, unresolved], ['changed', changed, stale], ['remote', prHead, remoteProof],
       ['advanced', head, advanced], ['behind', head, behind],
       ['missing-pr', head, missingPR], ['conflicting-review', head, conflictingReview],
-      ['standalone-review', head, standalone]
+      ['standalone-review', head, standalone], ['running', head, running],
+      ['running-rejected', head, rejected], ['running-reused', sameTree, runningReused]
     ].map(([label, candidate, evidence]) => {
       const { verify, crossReview, verifyChecks, verifySummary, verifyHead, receiptHead, lastRound, baselineStatus,
         reviewTargetStatus, deliveryGaps, timeline } = evidence

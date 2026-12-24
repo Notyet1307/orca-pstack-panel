@@ -849,9 +849,13 @@ switch (scenario) {
   case 'explicit-base-remote':
   case 'explicit-base-missing-pr':
   case 'explicit-base-standalone-review':
+  case 'explicit-base-running':
+  case 'explicit-base-running-rejected':
+  case 'explicit-base-running-reused':
   case 'explicit-base-conflicting-review': {
     const { timeline, ...evidence } = explicitBaseEvidence[scenario]
-    snapshot.slices = [{ ...passed, ...ordinary, stage:3, tier:'L2', pr:null, ...evidence }]
+    const stage = scenario.startsWith('explicit-base-running') ? 2 : 3
+    snapshot.slices = [{ ...passed, ...ordinary, stage, tier:'L2', pr:null, ...evidence }]
     snapshot.timeline = timeline
     snapshot.board = []
     noAlert()

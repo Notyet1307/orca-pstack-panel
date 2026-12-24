@@ -62,6 +62,15 @@ for (const [scenario, label] of [
   assert(drawer.includes(label) && (scenario === 'changed' || !drawer.includes('旧 HEAD')), scenario + ' drawer: ' + drawer)
   explicitBaseProof[scenario] = { ...explicitBaseProof[scenario], drawer }
 }
+for (const scenario of ['running', 'running-rejected', 'running-reused']) {
+  await load('explicit-base-' + scenario, true)
+  const selector = '.progress-card[data-slice-key="slice-a"] .delivery-tree [data-stage-phase="verification"]'
+  await page.waitForSelector(selector + '.is-run')
+  const verification = await text(selector)
+  assert(verification.includes('drive 运行中') && !verification.includes('目标基线'),
+    scenario + ' live check: ' + verification)
+  explicitBaseProof[scenario] = { verification }
+}
 await writeFile(OUTPUT + '/explicit-base-rendering.json', JSON.stringify(explicitBaseProof, null, 2) + '\n')
 
 await load('quota')

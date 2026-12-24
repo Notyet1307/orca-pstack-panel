@@ -1015,13 +1015,19 @@ test('dispatch is available before receipts and only matching live runs surface 
   assert.ok(!evidence.timeline.some(({ kind }) => kind === 'verify-pass'))
 
   const baseline = { product_tree: '1'.repeat(40), base_commit: '2'.repeat(40), base_tree: '3'.repeat(40), target_branch: 'refs/heads/main' }
-  await writeFile(join(runs, 'drive.json'), JSON.stringify({ ...drive, ...baseline, product_head: previous }))
-  const sameTree = (base_commit: string) => readEvidence(root, 'tree', head, metrics, {
+  await writeFile(context, JSON.stringify({ tier: 'L3', base_branch: 'main', required_checks: ['drive'] }))
+  await rm(join(runs, 'unit.json'))
+  await writeFile(join(runs, 'drive.json'), JSON.stringify({ ...drive, ...baseline, product_head: previous, target_branch: 'main' }))
+  const sameTree = (base_commit: string, target_branch = baseline.target_branch) => readEvidence(root, 'tree', head, metrics, {
     mainHead: head, signal: new AbortController().signal,
-    readApplicability: async () => ({ schema_version: 1, product_head: head, ...baseline, base_commit })
+    readApplicability: async ({ baseRef }) => {
+      assert.equal(baseRef, 'refs/heads/main')
+      return { schema_version: 1, product_head: head, ...baseline, base_commit, target_branch }
+    }
   })
   assert.equal((await sameTree(baseline.base_commit)).verify, 'pending')
   assert.equal((await sameTree(previous)).verify, 'unknown')
+  assert.equal((await sameTree(baseline.base_commit, 'refs/remotes/origin/main')).verify, 'unknown')
 
   const external = join(root, 'external.json')
   await writeFile(external, JSON.stringify({ ...drive, name: 'hardlink' }))
