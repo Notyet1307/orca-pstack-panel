@@ -7,7 +7,7 @@ import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource } from './swarm.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import { buildBoardThreads, openInterventions, resolveEffectiveTaskState } from './views/format.ts'
+import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
@@ -204,6 +204,79 @@ async function withDelivery(fixture: ReturnType<typeof taskCoverage>, run: strin
   const view = swarmView(source, run, new Map([[fixture.workspace, tree]]), parseMetrics(null), inbox, key, true, details)
   return { snapshot: { ...emptySnapshot(), ...view, availability: 'ready' as const, slices: [slice] }, details }
 }
+
+test('projected inbox keeps standalone posts flat and omitted failures below current work', async () => {
+  const fixture = taskCoverage()
+  const { at, active, history, input, newest, workers } = fixture
+  const liveWorkspace = 'demo::/fixture/live'
+  const blockedWorkspace = 'demo::/fixture/blocked'
+  const inboxWorkspace = 'demo::/fixture/inbox'
+  const liveSlice = deliverySlice(liveWorkspace)
+  const blockedSlice = deliverySlice(blockedWorkspace)
+  const mainSlice = deliverySlice(inboxWorkspace, { label: 'main', main: true, stage: null, tier: null })
+  const live = { id: 'task_live', dispatch_id: 'ctx_live', worktreeId: liveWorkspace, status: 'running', title: '实时开发' }
+  const blocked = { id: 'task_blocked', dispatch_id: 'ctx_now_blocked', worktreeId: blockedWorkspace, status: 'blocked', title: '当前受阻' }
+  for (const [task, terminal, workspace, activity] of [
+    [live, 'tty_live', liveWorkspace, 'working'],
+    [blocked, 'tty_now_blocked', blockedWorkspace, 'blocked'],
+    [{ id: '', dispatch_id: 'ctx_inbox' }, 'tty_inbox', inboxWorkspace, 'working']
+  ] as const) {
+    const projection = { ...workers[0].projection, workspace: { id: workspace }, stage: { activity } }
+    workers.push({ ...workers[0], taskId: task.id, dispatchId: task.dispatch_id, agentTerminalHandle: terminal,
+      resource: { worktreeId: workspace }, projection })
+  }
+  workers[0].dispatchStatus = 'failed'
+  input.tasks = [
+    { ...live, run_id: newest }, { ...blocked, run_id: newest },
+    ...history.slice(0, 46).map((task) => ({ ...task, status: 'blocked' })),
+    { ...active, status: 'failed' }
+  ]
+  const mail = (sequence: number, type: string, subject: string, extra: Record<string, unknown> = {}) => ({
+    id: `post-${sequence}`, run_id: newest, created_at: at + sequence, sequence,
+    type, subject, body: subject, from_handle: 'tty_inbox', to_handle: `run:${newest}`, payload: {}, ...extra
+  })
+  const omitted = { from_handle: 'tty_new', payload: { taskId: active.id, outcome: 'failed' } }
+  const posts = [
+    mail(1, 'worker_done', '独立旧失败', { ...omitted, thread_id: 'old-alone' }),
+    mail(2, 'worker_done', '旧线程失败', { ...omitted, thread_id: 'old-pair' }),
+    mail(3, 'handoff', '旧线程记录', { ...omitted, thread_id: 'old-pair' }),
+    mail(4, 'handoff', '[ready] owner/repo#99 CI passed', { from_handle: 'watch-bot' }),
+    mail(5, 'question', '已回答的提问', { thread_id: 'qa' }),
+    mail(6, 'reply', '回答', { thread_id: 'qa', from_handle: `run:${newest}`, to_handle: 'tty_inbox' }),
+    mail(7, 'question', '仍待回复的独立问题'),
+    mail(8, 'handoff', '实时开发中', {
+      from_handle: 'tty_live', payload: { taskId: live.id, dispatchId: live.dispatch_id }
+    }),
+    mail(9, 'escalation', '当前任务确实受阻', {
+      from_handle: 'tty_now_blocked', payload: { taskId: blocked.id, dispatchId: blocked.dispatch_id }
+    })
+  ]
+  const source = await readOrchestration(fixture.cli, fixture.project, new AbortController().signal)
+  const trees = new Map([liveWorkspace, blockedWorkspace, inboxWorkspace].map((workspace) => [
+    workspace, { path: null, label: workspace, jump: null, runScope: 'current' as const }
+  ] as const))
+  const view = swarmView(source, newest, trees, parseMetrics(null), new Map([[newest, posts]]), key, true, undefined,
+    { repository: 'owner/repo', slices: [liveSlice, blockedSlice] })
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const, slices: [liveSlice, blockedSlice, mainSlice] }
+  const threads = buildBoardThreads(snapshot, snapshot.board, snapshot.roster)
+  const threadOf = (sequence: number) => threads.find((thread) =>
+    thread.nodes.some(({ post }) => post.sequence === sequence))!
+  const plan = buildKeyHandoffPlan(snapshot)
+  const priority = (sequence: number) => plan.priorityByThreadKey.get(threadOf(sequence).key)
+
+  assert.deepEqual(snapshot.board.filter((post) => post.taskOmitted).map((post) => post.sequence), [3, 2, 1])
+  assert.deepEqual([1, 4, 7].map((sequence) => {
+    const thread = threadOf(sequence)
+    return [thread.key.startsWith('singleton:'), thread.hasSyntheticTrunk, thread.nodes[0]?.depth]
+  }), [[true, false, 0], [true, false, 0], [true, false, 0]])
+  assert.equal(threadOf(5), threadOf(6))
+  assert.equal(threadOf(6).nodes[1]?.parentId, threadOf(5).nodes[0]?.post.id)
+  const filtered = buildBoardThreads(snapshot, [threadOf(5).nodes[0]!.post], snapshot.roster)
+  assert.deepEqual(filtered.map(({ key, openQuestionIds }) => [key, openQuestionIds]), [[threadOf(5).key, []]])
+  assert.deepEqual(openInterventions(snapshot).map(({ post }) => post.sequence), [9, 7])
+  assert.equal(threadOf(2), threadOf(3))
+  assert.deepEqual([priority(9), priority(7), priority(8), priority(2)], [0, 0, 1, 2])
+})
 
 test('showing or omitting a historical card cannot turn its report into current delivery evidence', async () => {
   const fixture = taskCoverage()

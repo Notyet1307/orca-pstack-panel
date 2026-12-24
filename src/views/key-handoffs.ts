@@ -94,7 +94,7 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
   const isPriorPost = (p: BoardPost): boolean => Boolean(p.taskId && priorTaskIds.has(p.taskId))
 
   const hasCurrentAttemptBlocker = nodes.some(({ post }) => {
-    if (post.kind !== 'inbox' || isPriorPost(post)) return false
+    if (post.kind !== 'inbox' || post.taskOmitted || isPriorPost(post)) return false
     const tKind = post.taskId ? effectiveTaskKind.get(post.taskId) : undefined
     if (tKind === 'superseded' || tKind === 'archived-failed' || tKind === 'reported' || tKind === 'cancelled') {
       return false

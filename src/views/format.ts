@@ -2246,8 +2246,11 @@ export function buildBoardThreads(
   }
 
   const threads: BoardThread[] = []
-  for (const [key, group] of groups) {
+  for (const [groupKey, group] of groups) {
     if (!group.visiblePosts.length) continue
+    const key = groupKey.startsWith('thread:') && group.fullPosts.length === 1
+      ? `singleton:${group.fullPosts[0]!.id}`
+      : groupKey
     const fullSorted = [...group.fullPosts].sort(
       (a, b) =>
         a.at - b.at ||
