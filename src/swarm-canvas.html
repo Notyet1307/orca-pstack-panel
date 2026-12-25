@@ -28,15 +28,16 @@
         </div>
         <div class="canvas-title-row">
           <h1 id="swarm-title">协作画布</h1>
-          <span id="live-pill" class="status-pill is-neutral"><span class="status-dot"></span><span>空闲</span></span>
+          <div class="title-status-pills">
+            <span id="live-pill" class="status-pill is-neutral"><span class="status-dot"></span><span>空闲</span></span>
+            <button id="source-pill" type="button" class="source-coverage-pill" aria-expanded="false" aria-controls="lg-popover" hidden></button>
+          </div>
         </div>
       </header>
       <div id="source-notice" class="canvas-source-notice" role="status" hidden></div>
-      <div id="run-coverage" class="canvas-source-notice" role="status" hidden></div>
       <nav class="swarm-tabs" role="tablist" aria-label="视图切换">
-        <button role="tab" type="button" id="tab-progress" data-tab="progress" aria-selected="true" aria-controls="content">交付进展 <span id="count-progress" class="tab-count"></span></button>
-        <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">交接记录 <span id="count-board" class="tab-count"></span></button>
-        <button role="tab" type="button" id="tab-members" data-tab="members" aria-selected="false" aria-controls="content" tabindex="-1">成员与工作树 <span id="count-members" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-progress" data-tab="progress" aria-selected="true" aria-controls="content">项目总览 <span id="count-progress" class="tab-count"></span></button>
+        <button role="tab" type="button" id="tab-board" data-tab="board" aria-selected="false" aria-controls="content" tabindex="-1">交接与审计 <span id="count-board" class="tab-count"></span></button>
       </nav>
       <div id="feedback" role="status" class="muted" hidden></div>
       <div id="situation-strip" class="situation-strip" hidden></div>
@@ -46,6 +47,9 @@
         <aside id="inspector" class="canvas-inspector" aria-label="检查栏"></aside>
       </div>
     </div>
+  </div>
+  <div id="lg-popover" class="morph-shell" role="tooltip" hidden>
+    <div class="morph-content"></div>
   </div>
   <dialog id="unlock-dialog" aria-labelledby="unlock-heading" aria-describedby="unlock-risk">
     <h2 id="unlock-heading">确认解除熔断</h2>

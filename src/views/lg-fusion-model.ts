@@ -387,6 +387,16 @@ function rootCause(
 
   const finished = facts?.finished ?? entryIsFinished(snapshot, entry)
   if (!finished && slice?.stage === 5 && facts && !slice.explore && !facts.gate2Ready) {
+    if (facts.review.kind === 'in-progress') {
+      const summary = facts.review.round !== null
+        ? `R${facts.review.round} · 终审中`
+        : formatSliceStageSummary(slice, snapshot)
+      return {
+        kind: 'normal', requiresHuman: false, post: null,
+        summary: summary.includes('终审中') ? summary : '终审中',
+        nextStageHint: '等待独立终审完成并核对结果。'
+      }
+    }
     return {
       kind: 'normal', requiresHuman: false, post: null,
       summary: facts.localVerified ? '当前提交的 CI 就绪状态待核对' : '当前提交的验审结果待核对',
@@ -541,8 +551,9 @@ export type HeaderSourceModel = {
   } | null
 }
 
-function coverage(loaded: number, total: number | null): SourceCoverage {
-  return { loaded, total, label: total === null ? `${loaded} 项已载入` : `${loaded}/${total}` }
+function coverage(loaded: number, total: number | null | undefined): SourceCoverage {
+  const known = typeof total === 'number' && Number.isFinite(total) ? total : null
+  return { loaded, total: known, label: known === null ? `${loaded} 项已载入` : `${loaded}/${known}` }
 }
 
 export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
@@ -556,14 +567,17 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
 
   const mains = attachedMainMembers(snapshot)
   const mainLabel = mains.length ? '主控在线' : '主控会话未附着'
-  const runCoverage = coverage(snapshot.runs.length, snapshot.runCount)
+  const runTotal = typeof snapshot.runCount === 'number' && Number.isFinite(snapshot.runCount)
+    ? snapshot.runCount
+    : snapshot.runs.length
+  const runCoverage = coverage(snapshot.runs.length, runTotal)
   const taskCoverage = coverage(snapshot.tasks.length, snapshot.taskScope?.total ?? null)
   const { inboxScope, taskScope } = snapshot
   const warnings = [
     snapshot.orchestration !== 'available' ? '编排来源覆盖不全' : null,
     snapshot.metrics !== 'available' ? '指标来源覆盖不全' : null,
     snapshot.inventoryTruncated ? '工作树清单已截断' : null,
-    runCoverage.loaded < snapshot.runCount ? '运行列表已截断' : null,
+    runCoverage.loaded < runTotal ? '运行列表已截断' : null,
     taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
     taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
     taskScope?.readFailures ? `${taskScope.readFailures} 次运行任务读取不全` : null,
@@ -659,20 +673,30 @@ export type InspectorScope = {
   sliceKey: string | null
 }
 export type InspectorHeadComparison = { rejectedHead: string | null; currentHead: string | null; dirtyWorktree: boolean }
-export type OnDemandInspectorState = { scope: InspectorScope | null } & (
+type InspectorReturnState = Readonly<{ scope: InspectorScope | null } & (
   | { open: false; kind: null }
+  | { open: true; kind: 'default' }
   | { open: true; kind: 'evidence' }
   | { open: true; kind: 'source'; headComparison: InspectorHeadComparison | null }
-  | { open: true; kind: 'routes'; previewTaskId: string | null }
-)
+)>
+export type OnDemandInspectorState = InspectorReturnState | Readonly<{
+  scope: InspectorScope | null
+  open: true
+  kind: 'routes'
+  previewTaskId: string | null
+  returnTo: InspectorReturnState
+}>
 export type OnDemandInspectorAction =
   | { type: 'sync-context'; scope: InspectorScope }
+  | { type: 'open-default'; drawerViewport: boolean }
+  | { type: 'sync-viewport'; drawerViewport: boolean }
   | { type: 'open-evidence' }
   | { type: 'open-source'; headComparison?: InspectorHeadComparison }
   | { type: 'open-routes'; previewTaskId?: string }
+  | { type: 'close-routes' }
   | { type: 'close' }
 
-export function initialOnDemandInspectorState(scope: InspectorScope | null = null): OnDemandInspectorState {
+export function initialOnDemandInspectorState(scope: InspectorScope | null = null): InspectorReturnState {
   return { open: false, kind: null, scope }
 }
 
@@ -681,21 +705,46 @@ export function reduceOnDemandInspector(
 ): OnDemandInspectorState {
   const { scope } = state
   switch (action.type) {
+    case 'open-default':
+    case 'sync-viewport': {
+      const next = action.type === 'open-default' ? { scope, open: true, kind: 'default' } as const : state
+      if (action.drawerViewport || scope?.tab !== 'board') return next
+      if (next.kind === 'default') return initialOnDemandInspectorState(scope)
+      if (next.kind === 'routes' && next.returnTo.kind === 'default') {
+        return { ...next, returnTo: initialOnDemandInspectorState(scope) }
+      }
+      return next
+    }
     case 'open-evidence':
       return { scope, open: true, kind: 'evidence' }
     case 'open-source':
       return { scope, open: true, kind: 'source', headComparison: action.headComparison ?? null }
     case 'open-routes':
-      return { scope, open: true, kind: 'routes', previewTaskId: action.previewTaskId ?? null }
+      return {
+        scope, open: true, kind: 'routes', previewTaskId: action.previewTaskId ?? null,
+        returnTo: state.kind === 'routes' ? state.returnTo : state
+      }
+    case 'close-routes':
+      return state.kind === 'routes' ? state.returnTo : state
     case 'close':
       return initialOnDemandInspectorState(scope)
     case 'sync-context': {
       const next = action.scope
       if (scope?.projectKey !== next.projectKey || scope.runId !== next.runId) return initialOnDemandInspectorState(next)
-      if (scope.tab === next.tab && scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
-      if (state.kind === 'routes') return { ...state, scope: next }
+      if (scope.tab === next.tab) {
+        if (scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
+        if (next.tab === 'board' && state.kind === 'default') return { ...state, scope: next }
+      }
+      if (state.kind === 'routes') return { ...state, scope: next, returnTo: initialOnDemandInspectorState(next) }
       return initialOnDemandInspectorState(next)
     }
+  }
+}
+
+export function deriveInspectorVisibility(state: OnDemandInspectorState, tab: PrimaryTab, drawerViewport: boolean) {
+  return {
+    drawerOpen: drawerViewport && state.open,
+    inlineOpen: !drawerViewport && (tab === 'board' || state.open)
   }
 }
 

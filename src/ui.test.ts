@@ -84,7 +84,9 @@ import {
   enhanceGlassSearchField
 } from './views/glass.ts'
 import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handoffs.ts'
+import { deriveInspectorVisibility, initialOnDemandInspectorState, reduceOnDemandInspector } from './views/lg-fusion-model.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
+import { createNoopPopoverController } from './views/popover.ts'
 import { renderProgress } from './views/progress.ts'
 import { createRoutesController } from './views/routes.ts'
 import {
@@ -145,7 +147,7 @@ test('AGENTS.md requires the dispatch and verification commands and forbids bare
 })
 
 test('exhaustive BFS proves tab switching and unlock dialog lock invariants', () => {
-  const tabs: TabId[] = ['progress', 'board', 'members']
+  const tabs: TabId[] = ['progress', 'board']
   const start = initialUiState('progress')
   const queue: UiState[] = [start]
   const seen = new Set<string>([JSON.stringify(start)])
@@ -179,7 +181,7 @@ test('exhaustive BFS proves tab switching and unlock dialog lock invariants', ()
       }
     }
   }
-  assert.equal(seen.size, 9, `Expected all 3 tabs x 3 dialog states reachable, got ${seen.size}`)
+  assert.equal(seen.size, 6, `Expected all 2 tabs x 3 dialog states reachable, got ${seen.size}`)
 })
 
 test('blast-radius safety: runtime UI modules contain zero innerHTML/eval sinks or external URLs', async () => {
@@ -1072,7 +1074,17 @@ test('renderStatusBadge updates the same badge and ties the pulse to its palette
   assert.equal(node.childNodes.length, 0)
 }))
 
-function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = {}): SwarmViewContext {
+type StubViewContext = Omit<SwarmViewContext, 'inspectorState'> & {
+  inspectorState: SwarmViewContext['inspectorState']
+}
+
+function openedInspector(kind: 'default' | 'evidence' | 'routes') {
+  return reduceOnDemandInspector(initialOnDemandInspectorState(), kind === 'default'
+    ? { type: 'open-default', drawerViewport: false }
+    : { type: `open-${kind}` })
+}
+
+function makeStubCtx(snapshot: Snapshot, overrides: Partial<StubViewContext> = {}): StubViewContext {
   const content = new StubDomNode('main')
   return {
     surface: 'panel',
@@ -1081,14 +1093,17 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     ui: initialUiState('progress'),
     contentEl: content as unknown as HTMLElement,
     unlock: {
-      offer: () => new StubDomNode('button', '申请解除熔断') as unknown as HTMLButtonElement
+      offer: () => new StubDomNode('button', '申请解锁') as unknown as HTMLButtonElement
     } as unknown as SwarmViewContext['unlock'],
+    popover: createNoopPopoverController(),
     retiredExpanded: false,
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
+    worktreesFoldOpen: null,
     queueCollapsed: false,
     progressFilter: 'all',
     taskSelection: { scope: '', choice: 'auto' },
+    inspectedStage: null,
     stageToggleOverrides: new Map(),
     boardFiltersOpen: false,
     boardHandoffMode: 'all',
@@ -1097,14 +1112,14 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     boardMemberFilter: null,
     boardTaskFilter: null,
     boardKindFilter: 'all',
-    inspectorMode: 'default',
-    inspectorPinned: false,
+    inspectorState: initialOnDemandInspectorState(),
+    get inspectorDrawerOpen() {
+      return deriveInspectorVisibility(this.inspectorState, this.ui.tab, this.isDrawerViewport()).drawerOpen
+    },
     inspectorSliceKey: null,
-    inspectorDrawerOpen: false,
-    drawerReturnFocus: null,
-    routesTaskId: null,
-    routesReturnState: null,
-    routesReturnFocus: null,
+    sourcePost: null,
+    sourcePostDetail: null,
+    sourcePostLoading: false,
     expandedSlices: new Set(),
     expandedPosts: new Set(),
     expandedProgressChains: new Set(),
@@ -1122,8 +1137,14 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
     },
     renderInspector() {},
     inspectSliceEvidence() {},
-    openInspectorDefault() {},
-    closeInspectorDrawer() {},
+    openInspectorDefault() {
+      this.inspectorState = reduceOnDemandInspector(this.inspectorState, {
+        type: 'open-default', drawerViewport: this.isDrawerViewport()
+      })
+      this.renderInspector()
+    },
+    closeInspector() {},
+    openWorktreesFold() {},
     syncSourceNotice() {},
     async openCanvas() {},
     async openReport() {},
@@ -1136,13 +1157,13 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<SwarmViewContext> = 
 
 function renderSidebarViews(snapshot: Snapshot, evidenceSliceKey: string) {
   return withStubDocument(() => {
-    const boardCtx = makeStubCtx(snapshot, { boardHandoffMode: 'all' })
+    const boardCtx = makeStubCtx(snapshot, { ui: initialUiState('board'), boardHandoffMode: 'all' })
     renderBoard(boardCtx)
     const defaultInspector = new StubDomNode('aside')
     renderCanvasInspector(boardCtx, defaultInspector as unknown as HTMLElement, null, null)
 
     const evidenceCtx = makeStubCtx(snapshot, {
-      inspectorMode: 'evidence',
+      inspectorState: openedInspector('evidence'),
       inspectorSliceKey: evidenceSliceKey
     })
     const evidenceInspector = new StubDomNode('aside')
@@ -1601,7 +1622,7 @@ test('canvas format helpers hide Gate 1/2 for L1/L2, fallback unknown engines, s
   assert.equal(passHistory[0].head, '90a43bc1')
 })
 
-test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workbench and responsive @container tiers', async () => {
+test('panel.html, swarm-canvas.html, and panel.css enforce unified 2-tab workbench and responsive @container tiers', async () => {
   const dir = new URL('.', import.meta.url).pathname
   const panelHtml = await readFile(join(dir, 'panel.html'), 'utf8')
   const canvasHtml = await readFile(join(dir, 'swarm-canvas.html'), 'utf8')
@@ -1609,9 +1630,12 @@ test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workben
 
   for (const [name, html] of [['panel.html', panelHtml], ['swarm-canvas.html', canvasHtml]] as const) {
     const tabs = [...html.matchAll(/role="tab"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
-    assert.deepEqual(tabs, ['progress', 'board', 'members'], `${name} must declare 3 unified tabs`)
+    assert.deepEqual(tabs, ['progress', 'board'], `${name} must declare 2 primary tabs`)
     assert.ok(html.includes('id="tab-progress" data-tab="progress" aria-selected="true"'), `${name} default tab must be progress`)
     assert.ok(html.includes('id="count-progress"'), `${name} must declare #count-progress`)
+    assert.ok(html.includes('id="source-pill"'), `${name} must declare compact #source-pill`)
+    assert.ok(html.includes('id="lg-popover"'), `${name} must declare #lg-popover floating shell`)
+    assert.ok(!html.includes('id="tab-members"') && !html.includes('id="run-coverage"'), `${name} must not declare removed #tab-members or #run-coverage`)
     assert.ok(!html.includes('id="tab-overview"') && !html.includes('id="tab-graph"'), `${name} must not declare removed overview/graph tabs`)
     assert.ok(!html.includes('id="brand-bee"'), `${name} must not declare removed pixel bee brand`)
     assert.ok(
@@ -1628,7 +1652,7 @@ test('panel.html, swarm-canvas.html, and panel.css enforce unified 3-tab workben
   assert.ok(css.includes('max-width: 1440px'))
   assert.ok(css.includes('container-type: inline-size'))
   assert.ok(css.includes('minmax(640px, 1fr) 360px'))
-  assert.ok(css.includes('@container canvas-shell (max-width: 1179px)'))
+  assert.ok(css.includes('@container canvas-shell (min-width: 960px) and (max-width: 1179px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 959px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 719px)'))
   assert.ok(css.includes('@container canvas-shell (max-width: 520px)'))
@@ -1680,13 +1704,12 @@ test('canvas inspector restricts focus and evidence strictly to visibleSlices of
       surface: 'canvas',
       canOpenCanvas: false,
       boardHandoffMode: 'key',
-      inspectorMode: 'evidence',
+      inspectorState: openedInspector('evidence'),
       inspectorSliceKey: 's-other'
     })
 
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
-    assert.equal(ctx.inspectorMode, 'default')
-    assert.equal(ctx.inspectorSliceKey, null)
+    assert.equal(ctx.inspectorState.kind, 'evidence')
     assert.match(inspector.textContent, /当前运行暂无可核对工作树/)
     assert.doesNotMatch(inspector.textContent, /申请解锁|先核对未通过原因/)
 
@@ -1720,7 +1743,7 @@ test('worktree folded commit summary shows newest commit hash when timeline is d
     const ctx = makeStubCtx(snapshot, {
       surface: 'canvas',
       canOpenCanvas: false,
-      ui: initialUiState(0, 'members'),
+      ui: initialUiState('progress'),
       contentEl: host as unknown as HTMLElement,
       boardHandoffMode: 'key',
       expandedSlices: new Set(['s-1'])
@@ -1833,7 +1856,7 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     }, {
       canOpenCanvas: true,
       unlock: { offer: () => null } as unknown as SwarmViewContext['unlock'],
-      inspectorMode: 'evidence',
+      inspectorState: openedInspector('evidence'),
       inspectorSliceKey: 's-clean'
     })
     renderCanvasInspector(evCtx, evInspector as unknown as HTMLElement, null, null)
@@ -2122,11 +2145,11 @@ test('read-only main never steals focus, historical fail rounds omit bogus excer
     assert.doesNotMatch(sit.body, /main 当前处于活跃阶段/)
     withStubDocument(() => {
       const insp = new StubDomNode('aside')
-      renderCanvasInspector(makeStubCtx(snap), insp as unknown as HTMLElement, null, null)
+      renderCanvasInspector(makeStubCtx(snap, { inspectorState: openedInspector('default') }), insp as unknown as HTMLElement, null, null)
       assert.match(insp.textContent, /issue-12-child/)
       if (snap.selectedRun === null) {
         const manualInsp = new StubDomNode('aside')
-        renderCanvasInspector(makeStubCtx(snap, { inspectorSliceKey: 's-main' }), manualInsp as unknown as HTMLElement, null, null)
+        renderCanvasInspector(makeStubCtx(snap, { inspectorState: openedInspector('default'), inspectorSliceKey: 's-main' }), manualInsp as unknown as HTMLElement, null, null)
         assert.match(manualInsp.textContent, /只读协调/)
       }
     })
@@ -2325,7 +2348,7 @@ test('searching main coordinator keywords preserves online antigravity attachmen
 
   try {
     await withStubDocumentAsync(async () => {
-      const ctx = makeStubCtx(onlineSnap, { ui: initialUiState('members') })
+      const ctx = makeStubCtx(onlineSnap, { ui: initialUiState('progress') })
       renderMembers(ctx)
 
       for (const query of ['主控', '只读协调', 'ea9317a0']) {
@@ -2367,7 +2390,7 @@ test('searching main coordinator keywords preserves online antigravity attachmen
 
       const unattachedSnap: Snapshot = { ...onlineSnap, members: [] }
       for (const query of ['', '主控']) {
-        const unattachedCtx = makeStubCtx(unattachedSnap, { ui: initialUiState('members'), memberQuery: query })
+        const unattachedCtx = makeStubCtx(unattachedSnap, { ui: initialUiState('progress'), memberQuery: query })
         renderMembers(unattachedCtx)
         const unattachedRoot = walk(unattachedCtx.contentEl as unknown as StubDomNode)
           .find((n) => n.dataset.treeRole === 'main-root')
@@ -2899,7 +2922,7 @@ test('working and blocked members keep role-specific .role-chip classes while .m
   withStubDocument(() => {
     const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
     const hasClass = (node: StubDomNode, cls: string) => node.className.split(/\s+/).includes(cls)
-    const membersCtx = makeStubCtx(snap, { ui: initialUiState('members') })
+    const membersCtx = makeStubCtx(snap, { ui: initialUiState('progress') })
     renderMembers(membersCtx)
     const memberRoleChips = walk(membersCtx.contentEl as unknown as StubDomNode).filter((n) => hasClass(n, 'role-chip'))
     assert.ok(memberRoleChips.length >= 4)
@@ -4040,7 +4063,7 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
   withStubDocument(() => {
     const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
     const inspectorNoQ = new StubDomNode('aside')
-    renderCanvasInspector(makeStubCtx(waitingBaseSnap), inspectorNoQ as unknown as HTMLElement, null, null)
+    renderCanvasInspector(makeStubCtx(waitingBaseSnap, { ui: initialUiState('board') }), inspectorNoQ as unknown as HTMLElement, null, null)
     assert.equal(walk(inspectorNoQ).filter((n) => n.className.includes('live-pulse-dot')).length, 0, 'waiting task without question must not pulse')
 
     const boardCtx = makeStubCtx(waitingWithQSnap, {
@@ -4350,7 +4373,7 @@ test('round-3 review regressions: lossless companion compaction preserves answer
   withStubDocument(() => {
     const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
     const mountedInspector = new StubDomNode('aside')
-    const evCtx = makeStubCtx(evWorkingSnap, { inspectorMode: 'evidence', inspectorSliceKey: 's-ev-live' })
+    const evCtx = makeStubCtx(evWorkingSnap, { inspectorState: openedInspector('evidence'), inspectorSliceKey: 's-ev-live' })
     const readStagePill = (el: StubDomNode): [string | undefined, boolean, boolean] => {
       const titleRow = walk(el).find((n) => n.className.includes('inspector-slice-title-row'))!
       const dot = walk(titleRow).find((n) => n.className.includes('thread-dot'))!
@@ -4733,7 +4756,7 @@ test('redline invariant (b) each rendered row has at most one colored status bad
   checkRows(board.contentEl, 'Board', ['post-head'])
 
   for (const slice of slices) {
-    const ctx = makeStubCtx({ ...snapshot, slices: [slice] }, { ui: initialUiState('board'), inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+    const ctx = makeStubCtx({ ...snapshot, slices: [slice] }, { ui: initialUiState('board'), inspectorState: openedInspector('evidence'), inspectorSliceKey: slice.key })
     const inspector = new StubDomNode('aside')
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     checkRows(inspector, `Evidence inspector for ${slice.label}`, ['inspector-slice-title-row'])
@@ -4789,7 +4812,7 @@ test('redline invariant (c) idle, static and waiting views show zero live motion
     renderMembers(members)
     assertStill(members.contentEl, `${label} Members`)
     const inspector = new StubDomNode('aside')
-    renderCanvasInspector(makeStubCtx(snapshot), inspector as unknown as HTMLElement, null, null)
+    renderCanvasInspector(makeStubCtx(snapshot, { ui: initialUiState('board') }), inspector as unknown as HTMLElement, null, null)
     assertStill(inspector, `${label} inspector`)
     const strip = new StubDomNode('div')
     renderSituationStrip(makeStubCtx(snapshot), strip as unknown as HTMLElement)
@@ -4805,7 +4828,7 @@ test('redline invariant (c) idle, static and waiting views show zero live motion
   }
 
   const mounted = new StubDomNode('aside')
-  const ctx = makeStubCtx(working, { inspectorMode: 'evidence', inspectorSliceKey: redlineSlice.key })
+  const ctx = makeStubCtx(working, { inspectorState: openedInspector('evidence'), inspectorSliceKey: redlineSlice.key })
   renderCanvasInspector(ctx, mounted as unknown as HTMLElement, null, null)
   assert.ok(redlineNodes(mounted).some((node) => redlineHasClass(node, 'live-pulse-dot')), 'working evidence must pulse')
   for (const [label, snapshot] of [['waiting', waiting], ['waiting with question', waitingWithQuestion], ['done', done]] as const) {
@@ -4929,7 +4952,7 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
     ...redlineSlice, tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass', head: 'aaaa2222',
     verifyChecks: [{ name: 'doctor', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 42 }]
   }
-  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }), { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }), { inspectorState: openedInspector('evidence'), inspectorSliceKey: slice.key })
   const mounted = new StubDomNode('aside')
   const inspector = mounted as unknown as HTMLElement
   renderCanvasInspector(ctx, inspector, null, null)
@@ -5007,7 +5030,7 @@ test('verification gaps stay visible while the completed check remains PASS', ()
   const snapshot = redlineSnapshot({
     slices: [slice], timeline: [{ slice: slice.key, head, kind: 'verify-fail', at: redlineTime, round: null }]
   })
-  const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence'), inspectorSliceKey: slice.key })
   const inspector = new StubDomNode('aside')
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
   for (const gap of slice.deliveryGaps) assert.ok(inspector.textContent.includes(gap))
@@ -5151,7 +5174,7 @@ test('reported PR with passing checks and restricted merge stays visible as a wa
   const ledger = buildProgressLedger(snapshot)
   assert.equal(ledger.pending[0]?.tone, 'warn')
   assert.equal(ledger.passed.length, 0)
-  const ctx = makeStubCtx(snapshot, { inspectorMode: 'evidence', inspectorSliceKey: slice.key })
+  const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence'), inspectorSliceKey: slice.key })
   renderProgress(ctx)
   const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
   assert.match(row?.textContent ?? '', /合并受限.*BLOCKED/)
@@ -5221,7 +5244,7 @@ test('unanswered mail is actionable across dispatch, home, progress and both ins
           const inspector = new StubDomNode('aside')
           const evidenceCtx = makeStubCtx(snapshot, {
             ui: initialUiState('board'),
-            inspectorMode: mode,
+            inspectorState: openedInspector(mode),
             inspectorSliceKey: mapped ? redlineSlice.key : null
           })
           renderCanvasInspector(evidenceCtx, inspector as unknown as HTMLElement, null, null)
@@ -5475,7 +5498,7 @@ test('CI states populate the four ledger sections with the same labels as home a
     tasks: [redlineTask('task', 'succeeded')] }
   assert.deepEqual(headerStatus(unconfirmedOnly), { text: 'CI 曾就绪，待核实', tone: 'warn' })
   assert.equal(buildDispatchGroups(unconfirmedOnly)[0]?.badge.label, 'CI 曾就绪，待核实')
-  const ctx = makeStubCtx(unconfirmedOnly, { inspectorSliceKey: unconfirmed.key, inspectorMode: 'evidence' })
+  const ctx = makeStubCtx(unconfirmedOnly, { inspectorSliceKey: unconfirmed.key, inspectorState: openedInspector('evidence') })
   const inspector = new StubDomNode('aside')
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
   assert.match(inspector.textContent, /CI 曾就绪，待核实/)
@@ -5573,7 +5596,7 @@ test('unstarted checks use neutral evidence labels across progress, inspectors a
     for (const head of [slice.head, null]) {
       const inspector = new StubDomNode('aside')
       const ctx = makeStubCtx({ ...snapshot, slices: [{ ...slice, head }] }, {
-        ui: initialUiState('board'), inspectorMode, inspectorSliceKey: slice.key
+        ui: initialUiState('board'), inspectorState: openedInspector(inspectorMode), inspectorSliceKey: slice.key
       })
       renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
       const labels = redlineNodes(inspector).filter((node) => node.dataset.palette === 'neutral').map((node) => node.textContent)
@@ -5952,13 +5975,22 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
       renderActiveTab() {
         renderProgress(this)
         this.renderInspector()
+      },
+      inspectSliceEvidence(sliceKey) {
+        if (sliceKey) this.inspectorSliceKey = sliceKey
+        this.inspectorState = reduceOnDemandInspector(this.inspectorState, { type: 'open-evidence' })
+        this.renderInspector()
       }
     })
     ctx.renderActiveTab()
 
     assert.equal(strip.hidden, true, 'progress tab with items must hide #situation-strip')
-    assert.match(inspector.textContent, /← 返回派工列表/, 'wide progress tab defaults right inspector to evidence detail')
-    assert.match(inspector.textContent, /wt-blocked/, 'wide progress tab defaults to primary pending slice')
+    assert.equal(inspector.hidden, true, 'wide progress tab defaults right inspector closed (2-column layout)')
+
+    ctx.inspectSliceEvidence('s-blocked')
+    assert.equal(inspector.hidden, false, 'clicking 核对证据 opens third-column evidence detail')
+    assert.match(inspector.textContent, /← 返回派工列表/, 'evidence inspector exposes dispatch list link')
+    assert.match(inspector.textContent, /wt-blocked/, 'evidence inspector reflects selected pending slice')
     assert.match(inspector.textContent, /PR #38/, 'evidence inspector displays PR #N')
 
     const progressNodes = redlineNodes(ctx.contentEl)
@@ -6009,6 +6041,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const activeMain = redlineNodes(activeRow).find((n) => n.dataset.action === 'select-progress-slice')!
     activeMain.click()
     assert.equal(ctx.progressMount?.active?.slice?.key, 's-active')
+    ctx.inspectSliceEvidence('s-active')
     assert.match(inspector.textContent, /wt-rescue/)
     assert.match(inspector.textContent, /PR #41/)
     assert.ok(
@@ -6022,13 +6055,19 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const passedRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 's-done' && redlineHasClass(n, 'progress-row-passed'))!
     assert.match(passedRow.textContent, /PR #39/)
     redlineNodes(passedRow).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+    ctx.inspectSliceEvidence('s-done')
     assert.match(inspector.textContent, /wt-done/)
     assert.match(inspector.textContent, /PR #39/)
 
     const backBtn = redlineNodes(inspector).find((n) => n.dataset.action === 'inspector-back')!
     backBtn.click()
-    assert.equal(ctx.inspectorPinned, true)
+    assert.equal(ctx.inspectorState.open, true)
+    assert.equal(ctx.inspectorState.kind, 'default')
+    ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'open-routes' })
+    ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'close-routes' })
+    ctx.renderInspector()
     assert.match(inspector.textContent, /本次派工/)
+    assert.doesNotMatch(inspector.textContent, /返回派工列表/)
     assert.match(inspector.textContent, /1 次前序尝试/)
 
     const summaryBar = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'progress-summary-bar'))!
@@ -6059,7 +6098,8 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const narrowInspector = new StubDomNode('aside')
     const narrowCtx = makeStubCtx(snapshot, { isDrawerViewport: () => true })
     renderCanvasInspector(narrowCtx, narrowInspector as unknown as HTMLElement, null, null)
-    assert.match(narrowInspector.textContent, /本次派工/, 'narrow closed drawer must not auto-render evidence/unlock')
+    assert.equal(narrowInspector.hidden, true, 'narrow closed drawer stays hidden without auto-rendering evidence/unlock')
+    assert.equal(narrowInspector.textContent, '', 'narrow closed drawer renders zero background evidence/unlock content')
 
     const dagSlice = mkSlice({
       key: 's-dag', label: 'wt-dag', tier: 'L2', stage: 3, head: '12ab34cd', runScope: 'current',
@@ -6209,6 +6249,7 @@ test('Delivery Progress C: single-item focus card renders stage rail, named chec
   assert.match(retiredFocus.textContent, /当时分工/)
   assert.doesNotMatch(retiredFocus.textContent, /定位终端/)
   const inspector = new StubDomNode('aside')
+  retiredCtx.inspectorState = reduceOnDemandInspector(retiredCtx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(retiredCtx, inspector as unknown as HTMLElement, null, null)
   assert.match(inspector.textContent, /PR 已合并/)
   assert.doesNotMatch(inspector.textContent, /Gate 2|待合并|关闭或合并/)
@@ -6227,8 +6268,7 @@ test('Delivery Progress C: persistent routes controller preserves select node ac
   })
   const host = new StubDomNode('aside')
   const ctx = makeStubCtx(snap, {
-    inspectorMode: 'routes',
-    inspectorDrawerOpen: true,
+    inspectorState: openedInspector('routes'),
     isDrawerViewport: () => true
   })
 
@@ -6283,7 +6323,6 @@ test('Delivery Progress C: persistent routes controller preserves select node ac
 
   // Switching to wide viewport removes modal dialog role while keeping inspector
   ctx.isDrawerViewport = () => false
-  ctx.inspectorDrawerOpen = false
   renderCanvasInspector(ctx, host as unknown as HTMLElement, null, null, ctrl)
   assert.equal(host.attributes.role, undefined, 'wide inline inspector removes role="dialog"')
   assert.equal(host.attributes['aria-modal'], undefined, 'wide inline inspector removes aria-modal')
@@ -6417,10 +6456,12 @@ test('Closing the selected archive immediately returns both panes to the visible
   click('toggle-archived-progress')
   const row = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 'old')!
   redlineNodes(row).find((n) => n.dataset.action === 'select-progress-slice')!.click()
+  ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'open-evidence' })
+  ctx.renderInspector()
   assert.match(inspector.textContent, /历史树/)
   click('toggle-archived-progress')
   assert.match(ctx.contentEl.textContent ?? '', /排队中/)
-  assert.doesNotMatch(inspector.textContent, /当前提交|申请解除熔断|本地验证|独立终审/)
+  assert.doesNotMatch(inspector.textContent, /当前提交|申请解除熔断|申请解锁|本地验证|独立终审/)
   assert.match(inspector.textContent, /暂无可归属/)
 }))
 
@@ -6522,9 +6563,21 @@ test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=
   const inspHost = new StubDomNode('aside')
   const ctx = makeStubCtx(snap, {
     progressFilter: 'active',
+    inspectorState: openedInspector('evidence'),
     inspectorSliceKey: 's-b',
     isDrawerViewport: () => false,
-    renderInspector: () => renderCanvasInspector(ctx, inspHost as unknown as HTMLElement, null, null)
+    renderInspector: () => renderCanvasInspector(ctx, inspHost as unknown as HTMLElement, null, null),
+    inspectSliceEvidence(sliceKey) {
+      if (sliceKey) {
+        const entry = ctx.progressMount?.entries.find((item) => item.slice?.key === sliceKey)
+        if (entry) {
+          ctx.progressFilter = 'all'
+          ctx.taskSelection = { scope: progressScope(ctx.snapshot), choice: 'manual', target: entry.id }
+        }
+      }
+      ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'open-evidence' })
+      ctx.renderActiveTab()
+    }
   })
   ctx.renderActiveTab()
   const select = redlineNodes(inspHost).find((n) => redlineHasClass(n, 'inspector-slice-select'))!
@@ -6541,7 +6594,9 @@ test('Delivery Progress C: dispatch-mismatched retry task keeps detail.sliceKey=
 
 function renderDeliveryEvidence(snapshot: Snapshot) {
   return withStubDocument(() => {
-    const ctx = makeStubCtx(snapshot)
+    const ctx = makeStubCtx(snapshot, {
+      inspectorState: reduceOnDemandInspector(initialOnDemandInspectorState(), { type: 'open-evidence' })
+    })
     renderProgress(ctx)
     const inspector = new StubDomNode('aside')
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
@@ -6697,7 +6752,9 @@ test('The existing evidence inspector refreshes historical PR records without a 
     failures: 1, ci: waiting, lastRound: {
       round: 1, head: head.slice(0, 8), status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: redlineTime
     } })
-  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }))
+  const ctx = makeStubCtx(redlineSnapshot({ slices: [slice] }), {
+    inspectorState: reduceOnDemandInspector(initialOnDemandInspectorState(), { type: 'open-evidence' })
+  })
   const inspector = new StubDomNode('aside')
   const refresh = (ci: Slice['ci']) => {
     ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [{ ...slice, ci }] }
@@ -7281,6 +7338,7 @@ test('Dirty worktree during active re-dispatch shows 开发中 rather than 未�
   assert.doesNotMatch(card.textContent, /上次提交|证据不一致|回执无效|修复失败项|Kickoff Bar/)
 
   const inspector = new StubDomNode('aside')
+  ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
   assert.match(inspector.textContent, /有改动待重验/)
   assert.match(inspector.textContent, /原提交已通过（有未提交改动）/)
@@ -7299,6 +7357,68 @@ test('Dirty worktree during active re-dispatch shows 开发中 rather than 未�
     ...dirtySlice, deliveryGaps: ['工作树有未提交的产品改动，验审回执待重新核验', 'Asset hash mismatch']
   })
   assert.equal(isDirtyWorktreeInProgress(extraGapDirty, snap), false)
+}))
+
+test('LG-FUSION Slice 2: worktrees fold, 6-segment ruler, single-spin twigs, root cause, and source inspector panel', () => withStubDocument(() => {
+  const now = redlineTime + 30 * 60_000
+  const mainSlice = mkSlice({ key: 's-main', label: 'main', main: true, tier: null, stage: null, runScope: 'project' })
+  const verifySlice = mkSlice({
+    key: 's-v', label: 'wt-verify', tier: 'L2', stage: 2, head: 'ab12cd34', runScope: 'current',
+    verify: 'pending', crossReview: 'unknown',
+    verifyChecks: [
+      { name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 30, head: 'ab12cd34' },
+      { name: 'drive', status: 'RUNNING', exitCode: null, durationMs: null, head: 'ab12cd34', startedAt: now - 3 * 60_000 }
+    ]
+  })
+  const impl = redlineMember(verifySlice, 'm-impl', 'working')
+  const snap = redlineSnapshot({
+    at: now,
+    slices: [mainSlice, verifySlice],
+    roster: [impl],
+    tasks: [redlineTask('t-v', 'running', {
+      title: '验证单旋子项与工作树折叠', members: ['m-impl'], at: now - 5 * 60_000,
+      detail: { sliceKey: 's-v', attemptMember: 'm-impl', goal: '单旋', report: null, gateQuestion: null, canPreviewReview: true, recentPosts: [] }
+    })]
+  })
+  const ctx = makeStubCtx(snap)
+  renderProgress(ctx)
+  const nodes = redlineNodes(ctx.contentEl)
+
+  // Bottom #overview-worktrees-fold exists and collapses by default when deliveries are present
+  const fold = nodes.find((n) => n.id === 'overview-worktrees-fold')!
+  assert.ok(fold, 'progress view renders bottom #overview-worktrees-fold')
+  assert.equal((fold as unknown as { open: boolean }).open, false, 'worktrees fold stays closed when active deliveries exist')
+  assert.match(fold.textContent, /工作树与成员/)
+
+  // 6-segment stage ruler & ownership capsules present
+  const segs = nodes.filter((n) => redlineHasClass(n, 'lg-stage-seg'))
+  assert.equal(segs.length, 6, 'focus card renders 6 stage ruler segments')
+  assert.deepEqual(segs.map((s) => s.textContent.trim()), ['派工', '开发', '检查', '独审', 'PR/CI', '合入'])
+  assert.ok(nodes.some((n) => redlineHasClass(n, 'ownership-capsule-bar')), 'focus card renders single-row ownership capsules')
+
+  // Parent stage mark never spins; only running twig carries data-spin="true"
+  const stageMarks = nodes.filter((n) => redlineHasClass(n, 'tree-rail-bar'))
+    .flatMap((bar) => redlineNodes(bar).filter((n) => redlineHasClass(n, 'tree-mark')))
+  assert.ok(stageMarks.length > 0 && stageMarks.every((m) => m.dataset.spin !== 'true'), 'parent stage marks must never spin')
+  const twigMarks = nodes.filter((n) => redlineHasClass(n, 'tree-twig'))
+    .flatMap((twig) => redlineNodes(twig).filter((n) => redlineHasClass(n, 'tree-mark')))
+  assert.equal(twigMarks.filter((m) => m.dataset.spin === 'true').length, 1, 'only the running drive twig mark spins')
+
+  // Source inspector renders structured header, rework head comparison strip, and read-only pre body
+  const post = redlinePost('p-src', 'worker_done', '返工说明', 9, {
+    member: 'm-impl', taskId: 't-v', at: now - 60_000, body: '已按阻塞项修复并重跑检查。'
+  })
+  const sourceInspector = new StubDomNode('aside')
+  const headCmp = { rejectedHead: '1111aaaa', currentHead: 'ab12cd34', dirtyWorktree: true }
+  const srcCtx = makeStubCtx(snap, {
+    inspectorState: reduceOnDemandInspector(initialOnDemandInspectorState(), { type: 'open-source', headComparison: headCmp }),
+    sourcePost: post
+  })
+  renderCanvasInspector(srcCtx, sourceInspector as unknown as HTMLElement, null, null)
+  assert.equal(sourceInspector.hidden, false)
+  assert.match(sourceInspector.textContent, /交接消息 #9/)
+  assert.match(sourceInspector.textContent, /退回提交 1111aaaa → 当前 ab12cd34（有未提交改动）/)
+  assert.match(sourceInspector.textContent, /已按阻塞项修复并重跑检查。/)
 }))
 
 test('Attention distinguishes human decisions from unbound blocked/escalation exceptions, and narrow queue collapse + stage toggle persist across refresh', () => withStubDocument(() => {
@@ -7451,6 +7571,7 @@ test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR
   const jumpCard = redlineNodes(jumpCtx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
   assert.equal(jumpCard.dataset.sliceKey, 's-gate')
   const jumpInsp = new StubDomNode('aside')
+  jumpCtx.inspectorState = reduceOnDemandInspector(jumpCtx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(jumpCtx, jumpInsp as unknown as HTMLElement, null, null)
   assert.match(jumpInsp.textContent, /wt-gate/, 'synced inspector must also point to Gate 2 slice')
 
@@ -7471,6 +7592,7 @@ test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR
   assert.match(preCard.textContent, /原提交已通过/)
   assert.doesNotMatch(preCard.textContent, /回执无效|证据不一致|未通过/)
   const preInsp = new StubDomNode('aside')
+  preCtx.inspectorState = reduceOnDemandInspector(preCtx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(preCtx, preInsp as unknown as HTMLElement, null, null)
   assert.match(preInsp.textContent, /有改动待重验/)
   assert.match(preInsp.textContent, /原提交已通过（有未提交改动）/)

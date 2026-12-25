@@ -164,33 +164,71 @@ await load('long', true)
 await page.waitForSelector('[aria-label^="清除派工筛选"]')
 assert((await text('#content')).includes('交付进展账本与因果事件链'), 'canvas consumed sidebar task intent')
 await page.click('button:text-is("已截断 · 查看完整内容")')
-await page.waitForSelector('.post-detail-dialog[open]')
+await page.waitForSelector('.inspector-source-card .inspector-source-body')
 const detail = await page.evaluate(() => {
-  const dialog = document.querySelector('.post-detail-dialog')
-  const body = dialog.querySelector('pre').textContent
-  return { body, parsed:dialog.querySelector('script, img'), xss:Boolean(window.__xss), list:body.split('\n- ').length - 1 }
+  const card = document.querySelector('.inspector-source-card')
+  const body = card.querySelector('.inspector-source-body').textContent
+  return {
+    body,
+    hasHeader: Boolean(card.querySelector('.inspector-source-type') && card.querySelector('.inspector-source-route')),
+    parsed: card.querySelector('script, img'),
+    xss: Boolean(window.__xss),
+    list: body.split('\n- ').length - 1
+  }
 })
-assert(detail.body.includes('完整中文交接') && detail.body.includes('保留最后一项。') &&
+assert(detail.hasHeader && detail.body.includes('完整中文交接') && detail.body.includes('保留最后一项。') &&
   detail.list >= 2 && !detail.parsed && !detail.xss, 'complete Chinese text and list with inert markup')
-await page.click('.post-detail-dialog button:text-is("关闭")')
+await page.click('.inspector-source-card [data-action="inspector-close"]')
 await page.evaluate(() => { window.postDetailAvailable = false })
 await page.click('button:text-is("已截断 · 查看完整内容")')
-await page.waitForSelector('.post-detail-dialog[open]')
-assert((await text('.post-detail-dialog')).includes('仅载入已缓存片段'), 'expired inbox detail uses the cached excerpt')
+await page.waitForSelector('.inspector-source-card .inspector-source-body')
+assert((await text('.inspector-source-card')).includes('仅载入已缓存片段'), 'expired inbox detail uses the cached excerpt')
+await page.click('.inspector-source-card [data-action="inspector-close"]')
+
+await page.evaluate(() => {
+  window.postDetailAvailable = true
+  const request = window.orca.plugin.request.bind(window.orca.plugin)
+  window.orca.plugin.request = async (name, data) => {
+    const result = await request(name, data)
+    if (name !== 'swarm.post.detail') return result
+    return new Promise((resolve) => { window.releasePostDetail = () => resolve(result) })
+  }
+})
+await page.click('button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => typeof window.releasePostDetail === 'function')
+await page.evaluate(() => {
+  window.pushStatusOnlySnapshot()
+  window.releasePostDetail()
+})
+await page.waitForFunction(() => document.querySelector('.inspector-source-card')?.textContent.includes('仅载入已缓存片段'))
+assert(!(await text('.inspector-source-body')).includes('保留最后一项。'), 'late detail from a previous revision must stay out of the current source panel')
+await page.click('.inspector-source-card [data-action="inspector-close"]')
+assert(await page.evaluate(() => document.activeElement.dataset.action === 'open-post-detail'),
+  'closing source after a snapshot update restores focus to its source button')
 
 const scenarios = new Map([
   ['empty', '未聚焦本机 Git 项目'], ['non-pstack', '当前项目未启用 pstack'],
-  ['tree-only', '暂无派工'], ['active', '实现中'], ['local', '本次派工'],
-  ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '终审未通过'],
-  ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '本次派工'],
-  ['old-head', '旧 HEAD'], ['shared', '本次派工'], ['external', '其他工作树'],
-  ['partial', '数据不完整'], ['long', '本次派工'],
+  ['tree-only', '只读协调'], ['active', '实现中'], ['local', '待合并收口'],
+  ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '退回'],
+  ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '演示工作树'],
+  ['old-head', '旧 HEAD'], ['shared', 'issue-1a'], ['external', '外部提醒'],
+  ['partial', '不完整'], ['long', '演示工作树'],
   ['open-question', '待回复'], ['ci-unconfirmed', 'CI 曾就绪，待核实']
 ])
 for (const [scenario, expected] of scenarios) {
   await load(scenario)
   const body = await text('body')
   assert(body.includes(expected), scenario + ' missing ' + expected)
+  if (scenario === 'partial') {
+    assert(await page.evaluate(() => document.querySelector('#source-notice')?.hidden === true),
+      'partial scenario must keep #source-notice hidden and use compact #source-pill')
+    const pillLabel = await page.evaluate(() => document.querySelector('#source-pill')?.getAttribute('aria-label') ?? '')
+    assert(pillLabel.includes('数据不完整'), 'partial #source-pill aria-label must mention 数据不完整: ' + pillLabel)
+    await page.click('#source-pill')
+    await page.waitForSelector('#lg-popover:not([hidden])')
+    assert((await text('#lg-popover')).includes('数据不完整'), 'partial #lg-popover must display 数据不完整')
+    await page.keyboard.press('Escape')
+  }
   if (scenario === 'tree-only') {
     assert(await page.evaluate(() => document.querySelector('#situation-strip')?.hidden === false),
       'tree-only empty ledger must keep #situation-strip visible')
@@ -208,7 +246,7 @@ for (const [scenario, expected] of scenarios) {
   if (scenario === 'unknown-quota') {
     await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
-    assert(await page.evaluate(() => document.querySelector('.unlock-offer')?.disabled === true &&
+    assert(await page.evaluate(() => document.querySelector('.inspector-evidence-actions .unlock-offer')?.disabled === true &&
       document.querySelector('.inspector-evidence-card').textContent.includes('缺：阻塞项摘要')), 'unknown quota blocks unlock')
   }
 }

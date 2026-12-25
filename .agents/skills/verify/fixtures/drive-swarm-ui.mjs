@@ -9,6 +9,7 @@ async function setViewport(width, height) {
   await apply(1)
   const scale = width / await page.evaluate(() => innerWidth)
   if (Math.abs(scale - 1) > 0.01) await apply(scale)
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   return scale
 }
 
@@ -41,11 +42,35 @@ async function assertCleanLayout(label) {
     const innerOverflowX = inner ? inner.scrollWidth > inner.clientWidth + 1 : false
     const tabs = document.querySelector('.swarm-tabs')
     const tabsOverflowX = tabs ? tabs.scrollWidth > tabs.clientWidth + 1 : false
+    const ruler = document.querySelector('.lg-stage-ruler')
+    const rulerOverflowX = ruler ? ruler.scrollWidth > ruler.clientWidth + 1 : false
+    const rulerChain = rulerOverflowX
+      ? (() => {
+          const chain = []
+          let cur = ruler
+          while (cur && cur !== document.body && chain.length < 10) {
+            const cs = getComputedStyle(cur)
+            chain.push(`${cur.className || cur.tagName}:${cur.clientWidth}/${cur.scrollWidth}(${cs.display},${cs.gridTemplateColumns})`)
+            cur = cur.parentElement
+          }
+          return chain.join(' <- ')
+        })()
+      : ''
+    const insp = document.querySelector('#inspector')
+    const inspVisible = insp && !insp.hidden && getComputedStyle(insp).display !== 'none'
+    const inspOverflowX = inspVisible ? insp.scrollWidth > insp.clientWidth + 1 : false
     return {
-      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth || innerOverflowX || tabsOverflowX,
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth || innerOverflowX || tabsOverflowX || rulerOverflowX || inspOverflowX,
       tabsOverflowX,
+      rulerOverflowX,
+      inspOverflowX,
       tabsScrollWidth: tabs ? tabs.scrollWidth : 0,
       tabsClientWidth: tabs ? tabs.clientWidth : 0,
+      rulerScrollWidth: ruler ? ruler.scrollWidth : 0,
+      rulerClientWidth: ruler ? ruler.clientWidth : 0,
+      rulerChain,
+      inspScrollWidth: inspVisible ? insp.scrollWidth : 0,
+      inspClientWidth: inspVisible ? insp.clientWidth : 0,
       scrollWidth: Math.max(document.documentElement.scrollWidth, inner ? inner.scrollWidth : 0),
       clientWidth: document.documentElement.clientWidth,
       scrollHeight: document.documentElement.scrollHeight,
@@ -83,7 +108,7 @@ async function assertCleanLayout(label) {
       )
     }
   })
-  assert(!metrics.overflowX, `${label}: horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} (tabs ${metrics.tabsScrollWidth}/${metrics.tabsClientWidth})`)
+  assert(!metrics.overflowX, `${label}: horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} (tabs ${metrics.tabsScrollWidth}/${metrics.tabsClientWidth}, ruler ${metrics.rulerScrollWidth}/${metrics.rulerClientWidth}, insp ${metrics.inspScrollWidth}/${metrics.inspClientWidth}) ${metrics.rulerChain}`)
   assert(!metrics.xssFired, `${label}: XSS fired`)
   assert(metrics.injectedImg === 0 && metrics.injectedScript === 0, `${label}: raw HTML injected`)
   assert(metrics.nestedButtons === 0, `${label}: illegal nested <button> detected (${metrics.nestedButtons})`)
@@ -449,8 +474,8 @@ async function auditWarmLightTheme(label, url, width, height, captureName, isSid
   await capture(captureName, width, height, scale)
 
   let neutral = tokens.neutral
-  if ((!neutral || !neutral.isSubmitted) && isSidebar) {
-    await page.click('#tab-board', { label: 'open sidebar board tab to audit submitted dashed chip' })
+  if (!neutral || !neutral.isSubmitted) {
+    await page.click('#tab-board', { label: 'open board tab to audit submitted dashed chip' })
     await page.waitForSelector('.board-post .outcome-pill.is-submitted')
     await assertSearchPlaceholderContrast(`${label}-board`)
     neutral = await page.evaluate(() => {
@@ -484,10 +509,23 @@ for (const theme of ['light', 'dark']) {
   await navigate(`${URL}canvas?theme=${theme}`)
   const scale1440 = await setViewport(1440, 860)
   await page.waitForSelector('.progress-card')
+
+  const defaultTwoCol = await page.evaluate(() => ({
+    inspHidden: document.querySelector('#inspector')?.hidden === true,
+    closedClass: document.querySelector('#canvas-workbench')?.classList.contains('is-inspector-closed') === true,
+    queueUnlockCount: document.querySelectorAll('.delivery-queue-row .unlock-offer').length,
+    focusUnlockVisible: [...document.querySelectorAll('.focus-root-cause .unlock-offer')].some((el) => el.getBoundingClientRect().width > 0)
+  }))
+  assert(
+    defaultTwoCol.inspHidden && defaultTwoCol.closedClass &&
+      defaultTwoCol.queueUnlockCount === 0 && defaultTwoCol.focusUnlockVisible,
+    `1440px progress must default to 2-column with focus-card unlock and zero queue-row unlock (${theme}): ${JSON.stringify(defaultTwoCol)}`
+  )
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open on-demand evidence third column' })
   await page.waitForSelector('.inspector-evidence-card')
 
   const wideAudit = await page.evaluate(() => {
-    const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
+    const tabs = [...document.querySelectorAll('.swarm-tabs [role="tab"]')].map((b) => ({
       tab: b.getAttribute('data-tab'),
       selected: b.getAttribute('aria-selected')
     }))
@@ -544,10 +582,9 @@ for (const theme of ['light', 'dark']) {
   assert(
     JSON.stringify(wideAudit.tabs) === JSON.stringify([
       { tab: 'progress', selected: 'true' },
-      { tab: 'board', selected: 'false' },
-      { tab: 'members', selected: 'false' }
+      { tab: 'board', selected: 'false' }
     ]),
-    `canvas 3-tab structure mismatch (${theme}): ${JSON.stringify(wideAudit.tabs)}`
+    `canvas 2-tab structure mismatch (${theme}): ${JSON.stringify(wideAudit.tabs)}`
   )
   assert(wideAudit.tabLensPresent && wideAudit.tabLensReady && wideAudit.tabLensW > 30,
     `canvas tab sliding glass lens failed (${theme}): ${JSON.stringify(wideAudit)}`)
@@ -573,12 +610,16 @@ for (const theme of ['light', 'dark']) {
     `canvas Master-Detail Progress Ledger check failed (${theme}): ${JSON.stringify(wideAudit)}`
   )
   assert(wideAudit.inspDisplay !== 'none' && Math.abs(wideAudit.inspectorWidth - 360) <= 2,
-    `1440px inspector must be 360px visible, got ${wideAudit.inspectorWidth}px (${wideAudit.inspDisplay})`)
+    `1440px inspector must be 360px visible when opened, got ${wideAudit.inspectorWidth}px (${wideAudit.inspDisplay})`)
   assert(wideAudit.mainWidth >= 640, `1440px main column must be >= 640px, got ${wideAudit.mainWidth}px`)
   assert(wideAudit.stripDisplay === 'none', `1440px situation strip must be hidden`)
   assert(wideAudit.badEnglish.length === 0, `canvas shell English leak (${theme}): ${wideAudit.badEnglish.join(', ')}`)
 
   await page.click('.progress-row-passed[data-slice-key="slice-a"] [data-action="select-progress-slice"]', { label: 'select passed row in Master-Detail' })
+  assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === true),
+    `switching branch must auto-close stale evidence third column (${theme})`)
+  await page.click('.focus-task-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]', { label: 'open evidence for passed row' })
+  await page.waitForSelector('.inspector-evidence-card')
   const syncPassedAudit = await page.evaluate(() => ({
     passedSelected: document.querySelector('.progress-row-passed[data-slice-key="slice-a"]')?.classList.contains('is-selected') ?? false,
     pendingSelected: document.querySelector('.delivery-queue-row[data-slice-key="slice"]')?.classList.contains('is-selected') ?? false,
@@ -592,7 +633,12 @@ for (const theme of ['light', 'dark']) {
     `Master-Detail click sync to passed row failed (${theme}): ${JSON.stringify(syncPassedAudit)}`
   )
 
+  await page.evaluate(() => {
+    document.querySelector('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]')?.scrollIntoView({ block: 'center' })
+  })
   await page.click('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]', { label: 'select pending row back in Master-Detail' })
+  await page.click('.focus-task-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'reopen evidence for pending slice' })
+  await page.waitForSelector('.inspector-evidence-card')
   assert(
     await page.evaluate(() =>
       document.querySelector('.delivery-queue-row[data-slice-key="slice"]')?.classList.contains('is-selected') === true &&
@@ -680,7 +726,7 @@ for (const theme of ['light', 'dark']) {
       `2-attempt rescue inspector audit failed: ${JSON.stringify(rescueAudit)}`
     )
   }
-  await page.click('.delivery-queue-row[data-slice-key="slice"] [data-action="select-progress-slice"]', { label: 'restore Master-Detail evidence view before progress screenshot' })
+  await page.click('.focus-task-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'restore Master-Detail evidence view before progress screenshot' })
   await page.waitForSelector('.inspector-evidence-card')
   await page.click('.focus-task-card [data-action="toggle-causal-chain"]', { label: 'expand causal event chain' })
   await page.waitForSelector('.causal-chain')
@@ -700,11 +746,11 @@ for (const theme of ['light', 'dark']) {
       const btn = [...(handoffNode?.querySelectorAll('button') ?? [])].find((b) => b.textContent === '查看完整交接')
       btn?.click()
       await Promise.resolve()
-      const dialog = document.querySelector('.post-detail-dialog')
-      const text = dialog?.textContent ?? ''
-      const open = Boolean(dialog?.open)
+      const card = document.querySelector('.inspector-source-card')
+      const text = card?.textContent ?? ''
+      const open = Boolean(card && !document.querySelector('#inspector')?.hidden)
       const afterDetails = window.proof.details
-      dialog?.close()
+      card?.querySelector('[data-action="inspector-close"]')?.click()
       return { open, beforeDetails, afterDetails, text }
     })
     assert(
@@ -1082,7 +1128,10 @@ for (const theme of ['light', 'dark']) {
     await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'restore all mode' })
   }
 
-  await page.click('#tab-members', { label: 'open Members & Worktrees tab' })
+  await page.click('#tab-progress', { label: 'open Project Overview for bottom worktrees fold' })
+  await page.waitForSelector('#overview-worktrees-fold > summary')
+  const foldClosed = await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)
+  if (foldClosed) await page.click('#overview-worktrees-fold > summary', { label: 'expand overview worktrees fold' })
   await page.waitForSelector('.tree-root-card')
   await page.click('[data-action="toggle-retired"]', { label: 'expand retired members' })
   const memberChecks = await page.evaluate(() => {
@@ -1148,7 +1197,7 @@ for (const theme of ['light', 'dark']) {
   assert(linkedSlice === 'issue-1a', `worktree card should switch inspector to issue-1a, got ${linkedSlice}`)
   await assertCleanLayout(`canvas-members-1440-${theme}`)
   await capture(`canvas-members-1440-${theme}`, 1440, 860, scale1440)
-  await page.click('[data-action="inspector-back"]', { label: 'reset inspector back to default' })
+  await page.click('[data-action="inspector-close"]', { label: 'close inspector after worktree link check' })
 
   if (theme === 'light') {
     await page.click('#tab-board', { label: 'check search input focus retention under snapshot push' })
@@ -1179,6 +1228,10 @@ for (const theme of ['light', 'dark']) {
 
   await page.click('#tab-progress', { label: 'return to progress for 1024px check' })
   await setViewport(1024, 860)
+  assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === true),
+    `1024px progress tab defaults inspector closed (${theme})`)
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open 1024px evidence third column' })
+  await page.waitForSelector('.inspector-evidence-card')
   const midAudit = await page.evaluate(() => {
     const inspRect = document.querySelector('#inspector')?.getBoundingClientRect()
     return {
@@ -1236,7 +1289,9 @@ for (const theme of ['light', 'dark']) {
   )
 
   if (theme === 'light') {
-    await page.click('#tab-members', { label: 'test 840px members drawer Esc focus restore after status snapshot' })
+    await page.click('#tab-progress', { label: 'test 840px worktrees fold drawer Esc focus restore after status snapshot' })
+    const closed840 = await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)
+    if (closed840) await page.click('#overview-worktrees-fold > summary')
     await page.waitForSelector('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]')
     await page.click('.worktree-card[data-slice-key="slice-a"] [data-action="worktree-inspect-evidence"]', { label: 'open drawer from worktree card' })
     await page.evaluate(() => window.pushStatusOnlySnapshot())
@@ -1251,7 +1306,7 @@ for (const theme of ['light', 'dark']) {
     })
     assert(
       !memberFocusAfterPush.openClass && memberFocusAfterPush.focusRestored,
-      `840px members drawer focus lost after status snapshot: ${JSON.stringify(memberFocusAfterPush)}`
+      `840px worktrees fold drawer focus lost after status snapshot: ${JSON.stringify(memberFocusAfterPush)}`
     )
 
     const nonPstackCanvasNotice = await page.evaluate(() => {
@@ -1306,7 +1361,6 @@ for (const theme of ['light', 'dark']) {
       saved.revision = snapshot.revision + 1
       snapshot.revision = saved.revision
       listeners.get('swarm.snapshot')(saved)
-      document.querySelector('#tab-members')?.click()
       return { progressExtText, progressExtPanel, btnText, btnDisabled, open, taskCount, hasEmptyFocus, hasForeignUnlock, closed, restored }
     })
     assert(
@@ -1329,7 +1383,7 @@ for (const theme of ['light', 'dark']) {
   await assertCleanLayout(`sidebar-progress-280-${theme}`)
 
   const sidebarAudit = await page.evaluate(() => {
-    const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => ({
+    const tabs = [...document.querySelectorAll('.swarm-tabs [role="tab"]')].map((b) => ({
       tab: b.getAttribute('data-tab'),
       selected: b.getAttribute('aria-selected')
     }))
@@ -1338,10 +1392,11 @@ for (const theme of ['light', 'dark']) {
     const inspEl = document.querySelector('#inspector')
     const inspDisplay = inspEl ? getComputedStyle(inspEl).display : 'none'
     const openCanvasBtn = document.querySelector('#open-canvas')
-    const unlockVisibleOnHome = [...document.querySelectorAll('.unlock-offer')].some((el) => {
+    const focusUnlockVisible = [...document.querySelectorAll('.focus-root-cause .unlock-offer')].some((el) => {
       const rect = el.getBoundingClientRect()
       return rect.width > 0 && rect.height > 0
     })
+    const queueUnlockCount = document.querySelectorAll('.delivery-queue-row .unlock-offer').length
     const shellText = [
       document.querySelector('.breadcrumb-actions')?.textContent ?? '',
       document.querySelector('#live-pill')?.textContent ?? '',
@@ -1356,7 +1411,8 @@ for (const theme of ['light', 'dark']) {
       inspDisplay,
       hasOpenCanvas: Boolean(openCanvasBtn && !openCanvasBtn.disabled),
       hasHeaderActionGroup: Boolean(document.querySelector('.header-action-group.glass-btn-group')),
-      unlockVisibleOnHome,
+      focusUnlockVisible,
+      queueUnlockCount,
       progressCards: document.querySelectorAll('.progress-card').length,
       passedRows: document.querySelectorAll('.progress-row-passed').length,
       badEnglish
@@ -1365,16 +1421,16 @@ for (const theme of ['light', 'dark']) {
   assert(
     JSON.stringify(sidebarAudit.tabs) === JSON.stringify([
       { tab: 'progress', selected: 'true' },
-      { tab: 'board', selected: 'false' },
-      { tab: 'members', selected: 'false' }
+      { tab: 'board', selected: 'false' }
     ]),
-    `sidebar 3-tab structure mismatch (${theme}): ${JSON.stringify(sidebarAudit.tabs)}`
+    `sidebar 2-tab structure mismatch (${theme}): ${JSON.stringify(sidebarAudit.tabs)}`
   )
   assert(sidebarAudit.stripHidden && sidebarAudit.stripDisplay === 'none' && sidebarAudit.inspDisplay === 'none',
     `280px sidebar progress tab with items must hide duplicate situation strip and keep inspector collapsed (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.hasOpenCanvas && sidebarAudit.hasHeaderActionGroup,
     `sidebar must expose enabled #open-canvas inside .header-action-group.glass-btn-group (${theme})`)
-  assert(!sidebarAudit.unlockVisibleOnHome, `unlock button must NOT appear directly on sidebar home (${theme})`)
+  assert(sidebarAudit.focusUnlockVisible && sidebarAudit.queueUnlockCount === 0,
+    `focus card must show direct unlock while queue rows have zero unlock buttons (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.progressCards >= 1 && sidebarAudit.passedRows >= 1,
     `sidebar progress ledger check failed (${theme}): ${JSON.stringify(sidebarAudit)}`)
   assert(sidebarAudit.badEnglish.length === 0, `sidebar shell English leak (${theme}): ${sidebarAudit.badEnglish.join(', ')}`)
@@ -1427,13 +1483,12 @@ for (const theme of ['light', 'dark']) {
       await setViewport(w, 760)
       const tabFit = await page.evaluate(() => {
         const tabs = document.querySelector('.swarm-tabs')
-        const membersCount = document.querySelector('#count-members')
+        const boardCount = document.querySelector('#count-board')
         const tabsRect = tabs?.getBoundingClientRect()
-        const countRect = membersCount?.getBoundingClientRect()
+        const countRect = boardCount?.getBoundingClientRect()
         return {
           progress: document.querySelector('#count-progress')?.textContent ?? '',
-          board: document.querySelector('#count-board')?.textContent ?? '',
-          members: membersCount?.textContent ?? '',
+          board: boardCount?.textContent ?? '',
           scrollWidth: tabs?.scrollWidth ?? 0,
           clientWidth: tabs?.clientWidth ?? 0,
           rightDelta: countRect && tabsRect ? Math.round((countRect.right - tabsRect.right) * 10) / 10 : 999
@@ -1455,6 +1510,11 @@ for (const theme of ['light', 'dark']) {
   }
 
   await setViewport(1024, 760)
+  await page.evaluate(() => {
+    document.querySelector('.focus-task-card [data-action="progress-inspect-evidence"]')?.scrollIntoView({ block: 'center' })
+  })
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open 1024px sidebar evidence third column' })
+  await page.waitForSelector('.inspector-evidence-card')
   const wideSidebarCheck = await page.evaluate(() => {
     const inspEl = document.querySelector('#inspector')
     return {
@@ -1463,10 +1523,14 @@ for (const theme of ['light', 'dark']) {
     }
   })
   assert(wideSidebarCheck.inspDisplay !== 'none' && Math.abs(wideSidebarCheck.inspWidth - 320) <= 2,
-    `dragging sidebar wide to 1024px must auto-expand 2-column workbench (${theme}): ${JSON.stringify(wideSidebarCheck)}`)
+    `dragging sidebar wide to 1024px must expand on-demand 320px inspector (${theme}): ${JSON.stringify(wideSidebarCheck)}`)
   await assertCleanLayout(`sidebar-w1024-${theme}`)
+  await page.click('[data-action="inspector-close"]', { label: 'close 1024px inspector before returning to 280px' })
 
   await setViewport(280, 760)
+  await page.evaluate(() => {
+    document.querySelector('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')?.scrollIntoView({ block: 'center' })
+  })
   await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'open 280px sidebar evidence drawer from pending card' })
   await page.waitForSelector('.inspector-evidence-card')
   const sidebarDrawerAudit = await page.evaluate(() => {
@@ -1514,7 +1578,10 @@ for (const theme of ['light', 'dark']) {
   assert(!sidebarEscAudit.openClass && sidebarEscAudit.focusRestored,
     `280px sidebar drawer Esc close & focus restore failed (${theme}): ${JSON.stringify(sidebarEscAudit)}`)
 
-  await page.click('#tab-members', { label: 'open 280px sidebar Members & Worktrees tab' })
+  await page.waitForSelector('#overview-worktrees-fold > summary')
+  if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
+    await page.click('#overview-worktrees-fold > summary', { label: 'expand 280px sidebar overview worktrees fold' })
+  }
   await page.waitForSelector('.tree-root-card')
   if (theme === 'light') {
     await setViewport(240, 760)
@@ -1708,7 +1775,6 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   const scale1440 = await setViewport(1440, 1040)
   await page.waitForSelector('.progress-summary-bar')
   await page.waitForSelector('.progress-row-active')
-  await page.waitForSelector('.inspector-unbound')
 
   const layeredWide = await page.evaluate(() => {
     const filterPills = [...document.querySelectorAll('.progress-filter-pill')].map((el) => ({
@@ -1734,7 +1800,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       activeJumpCount: document.querySelectorAll('.progress-tier-active [data-action="progress-row-jump"]').length,
       activeHasTree: Boolean(document.querySelector('.progress-tier-active .delivery-tree')),
       focusCount: document.querySelectorAll('.focus-task-card').length,
-      unbound: focusCard?.dataset.postId === 'p-layered-esc' && !document.querySelector('.inspector-evidence-card, .inspector-slice-title, #inspector .unlock-offer'),
+      unbound: focusCard?.dataset.postId === 'p-layered-esc' && document.querySelector('#inspector')?.hidden === true,
       focusText: focusCard?.textContent ?? ''
     }
   })
@@ -1760,6 +1826,8 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     `layered canvas audit failed (${theme}): ${JSON.stringify(layeredWide)}`
   )
   await page.click('.delivery-queue-row[data-slice-key="slice-ci-old"] [data-action="select-progress-slice"]', { label: 'inspect ci-unconfirmed pending item in focus card' })
+  await page.click('.focus-task-card[data-slice-key="slice-ci-old"] [data-action="progress-inspect-evidence"]', { label: 'open ci-unconfirmed evidence' })
+  await page.waitForSelector('.inspector-evidence-card')
   const ciCheck = await page.evaluate(() => {
     const card = document.querySelector('.focus-task-card[data-slice-key="slice-ci-old"]')
     const tree = card?.querySelector('.delivery-tree')?.textContent ?? ''
@@ -1773,6 +1841,9 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       ciCheck.evidence.includes('issue-35-ci'),
     `layered ci-unconfirmed focus sync failed (${theme}): ${JSON.stringify(ciCheck)}`
   )
+  await page.evaluate(() => {
+    document.querySelector('.delivery-queue-row[data-slice-key="slice-q"] [data-action="select-progress-slice"]')?.scrollIntoView({ block: 'center' })
+  })
   await page.click('.delivery-queue-row[data-slice-key="slice-q"] [data-action="select-progress-slice"]', { label: 'select question item into focus card' })
   assert(
     await page.evaluate(() =>
@@ -1820,6 +1891,8 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     )
 
     await page.click('.progress-row-active[data-slice-key="slice-impl"] [data-action="select-progress-slice"]', { label: 'inspect an implementation before its checks start' })
+    await page.click('.focus-task-card[data-slice-key="slice-impl"] [data-action="progress-inspect-evidence"]', { label: 'open initial evidence card' })
+    await page.waitForSelector('.inspector-evidence-card')
     const initialEvidence = await page.evaluate(() => ({
       tree: document.querySelector('.focus-task-card[data-slice-key="slice-impl"] .focus-tree-section')?.textContent ?? '',
       hasFutureReview: Boolean(document.querySelector('.focus-task-card[data-slice-key="slice-impl"] .tree-rail[data-stage-phase="review"]')),
@@ -1853,6 +1926,9 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       `panel refresh altered task progress times or manual selection: ${JSON.stringify({ beforeRefresh, afterRefresh })}`
     )
 
+    await page.evaluate(() => {
+      document.querySelector('.progress-row-active[data-slice-key="slice-ci-wait"] [data-action="select-progress-slice"]')?.scrollIntoView({ block: 'center' })
+    })
     await page.click('.progress-row-active[data-slice-key="slice-ci-wait"] [data-action="select-progress-slice"]', { label: 'select compact active row into focus card' })
     const focusedActive = await page.evaluate(() => {
       const card = document.querySelector('.focus-task-card[data-slice-key="slice-ci-wait"]')
@@ -1912,13 +1988,16 @@ for (const theme of ['light', 'dark', 'light-warm']) {
   await capture(`sidebar-layered-280-${theme}`, 280, 760, scale280)
 
   if (theme === 'light') {
-    await page.click('#tab-members', { label: 'open sidebar members and worktrees' })
+    await page.waitForSelector('#overview-worktrees-fold > summary')
+    if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
+      await page.click('#overview-worktrees-fold > summary', { label: 'open sidebar worktrees fold' })
+    }
     await page.click('.external-alerts-section [data-action="toggle-external-alerts"]', { label: 'open sidebar external alerts' })
     const rows = await page.evaluate(() => [...document.querySelectorAll('.external-alert-row')].map((row) => row.textContent))
     assert(rows.some((text) => text.includes('issue-39-ext') && text.includes('不属于本运行')) &&
       rows.some((text) => text.includes('独立验收工作树') && text.includes('未关联运行')),
       `sidebar external alert origins missing: ${JSON.stringify(rows)}`)
-    await page.click('#tab-progress', { label: 'return to sidebar delivery progress' })
+    await page.click('#overview-worktrees-fold > summary', { label: 'collapse sidebar worktrees fold' })
     await page.evaluate(() => {
       document.querySelector('.focus-task-card')?.scrollIntoView({ block: 'start' })
     })
@@ -1956,49 +2035,63 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(surface === 'sidebar' ? URL : `${URL}canvas`)
   const scale = await setViewport(width, 760)
   await page.waitForFunction(() => document.querySelector('#run')?.value === 'active')
-  for (const [scenario, expected, warning] of [
-    ['16', '', ''],
-    ['17', '已加载最近 16 / 17 次运行', ''],
-    ['18', '已加载最近 16 / 18 次运行', ''],
-    ['fault', '', '数据不完整：编排部分可见 · 1 次运行任务读取不全'],
-    ['paged', '', '数据不完整：编排部分可见'],
-    ['missing-list', '', '数据不完整：编排部分可见'],
-    ['worker-page', '', '数据不完整：编排部分可见'],
-    ['sources', '已加载最近 16 / 18 次运行', '数据不完整：工作树清单不完整 · 指标含无效行'],
-    ['all', '已加载最近 16 / 18 次运行', '数据不完整：仅载入 4 / 18 次运行消息'],
-    ['other', '', ''],
-    ['18', '已加载最近 16 / 18 次运行', ''],
-    ['16', '', '']
+  for (const [scenario, expectedRatio, expectedLine, warning] of [
+    ['16', '16/16', '', ''],
+    ['17', '16/17', '已加载最近 16 / 17 次运行', ''],
+    ['18', '16/18', '已加载最近 16 / 18 次运行', ''],
+    ['fault', '16/18', '', '数据不完整：编排部分可见 · 1 次运行任务读取不全'],
+    ['paged', null, '', '数据不完整：编排部分可见'],
+    ['missing-list', null, '', '数据不完整：编排部分可见'],
+    ['worker-page', null, '', '数据不完整：编排部分可见'],
+    ['sources', '16/18', '已加载最近 16 / 18 次运行', '数据不完整：工作树清单不完整 · 指标含无效行'],
+    ['all', '16/18', '已加载最近 16 / 18 次运行', '数据不完整：仅载入 4 / 18 次运行消息'],
+    ['other', null, '', ''],
+    ['18', '16/18', '已加载最近 16 / 18 次运行', ''],
+    ['16', '16/16', '', '']
   ]) {
     const result = await page.evaluate((name) => {
       window.showRunHistory(name)
-      const notice = (id) => {
-        const el = document.getElementById(id)
-        return {
-          text: el.textContent,
-          hidden: el.hidden,
-          clipped: el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
-        }
+      const pill = document.getElementById('source-pill')
+      const notice = document.getElementById('source-notice')
+      return {
+        hasLegacyCoverage: Boolean(document.getElementById('run-coverage')),
+        noticeHidden: Boolean(notice?.hidden),
+        noticeText: notice?.textContent ?? '',
+        pillHidden: Boolean(pill?.hidden),
+        pillText: pill?.textContent ?? '',
+        pillRatio: pill?.querySelector('.source-pill-ratio')?.textContent ?? '',
+        pillWarn: Boolean(pill?.classList.contains('has-warning')),
+        pillAria: pill?.getAttribute('aria-label') ?? ''
       }
-      return { range: notice('run-coverage'), warning: notice('source-notice') }
     }, scenario)
     const label = `${surface}-run-history-${scenario}`
-    assert(result.range.text === expected && result.range.hidden === !expected && !result.range.clipped,
-      `${label}: unexpected run coverage ${JSON.stringify(result.range)}`)
-    assert(result.warning.text === warning && result.warning.hidden === !warning && !result.warning.clipped,
-      `${label}: unexpected source warning ${JSON.stringify(result.warning)}`)
+    assert(!result.hasLegacyCoverage && result.noticeHidden && !result.noticeText,
+      `${label}: #run-coverage must be removed and #source-notice must stay hidden in ready state: ${JSON.stringify(result)}`)
+    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === expectedRatio : /^\d+\/\d+$/.test(result.pillRatio)) && result.pillWarn === Boolean(warning || expectedLine),
+      `${label}: unexpected #source-pill state ${JSON.stringify(result)}`)
+    if (expectedLine) assert(result.pillAria.includes(expectedLine), `${label}: aria missing ${expectedLine}: ${result.pillAria}`)
+    if (warning) assert(result.pillAria.includes(warning), `${label}: aria missing ${warning}: ${result.pillAria}`)
+    if (['18', 'missing-list', 'sources', 'all'].includes(scenario)) {
+      await page.click('#source-pill')
+      await page.waitForSelector('#lg-popover:not([hidden])')
+      const popText = await page.evaluate(() => document.querySelector('#lg-popover')?.textContent ?? '')
+      if (expectedLine) assert(popText.includes(expectedLine), `${label}: popover missing ${expectedLine}: ${popText}`)
+      if (warning) assert(popText.includes(warning), `${label}: popover missing ${warning}: ${popText}`)
+      if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => document.querySelector('#lg-popover')?.hidden === true)
+    }
     if (scenario === '18') {
       await page.selectOption('#run', 'run_history_16')
       await page.waitForFunction(() => {
         const run = document.querySelector('#run')
         return run?.value === 'run_history_16' && !run.disabled
       })
-      assert(await page.evaluate(() => document.querySelector('#run-coverage').textContent) === expected,
+      assert(await page.evaluate((line) => document.querySelector('#source-pill')?.getAttribute('aria-label')?.includes(line), expectedLine),
         `${label}: run selection changed the project total`)
     }
     await assertCleanLayout(label)
     report.runCoverage.push({ surface, width, scenario, ...result })
-    if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
   }
 }
 
@@ -2008,33 +2101,36 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   for (const scenario of ['task-coverage', 'task-overflow']) {
     await navigate(`${entry}?scenario=${scenario}`)
     const scale = await setViewport(width, 760)
-    await page.waitForFunction(() => document.querySelector('#run-coverage')?.textContent.includes('48 / 49'))
+    await page.waitForFunction(() => document.querySelector('#source-pill')?.getAttribute('aria-label')?.includes('48 / 49'))
     await page.waitForFunction(() => {
-      const range = document.querySelector('#run-coverage')
-      const rect = range.getBoundingClientRect()
-      return !range.hidden && rect.top >= 0 && rect.bottom <= innerHeight
+      const pill = document.querySelector('#source-pill')
+      const rect = pill.getBoundingClientRect()
+      return !pill.hidden && document.querySelector('#source-notice')?.hidden === true && rect.top >= 0 && rect.bottom <= innerHeight
     })
     await page.click('#tab-board')
     if (scenario === 'task-overflow') await page.click('button:text-is("全部 1 条")')
     await page.waitForFunction(() => [...document.querySelectorAll('.board-post')]
       .some((post) => post.textContent.includes('当前任务提问')))
     const state = await page.evaluate(() => {
-      const range = document.querySelector('#run-coverage')
+      const pill = document.querySelector('#source-pill')
       const post = [...document.querySelectorAll('.board-post')].find((row) => row.textContent.includes('当前任务提问'))
-      return { range: range.textContent, clipped: range.scrollWidth > range.clientWidth || range.scrollHeight > range.clientHeight,
-        pending: post.textContent.includes('待回复') }
+      return {
+        aria: pill?.getAttribute('aria-label') ?? '',
+        ratio: pill?.querySelector('.source-pill-ratio')?.textContent ?? '',
+        pending: post.textContent.includes('待回复')
+      }
     })
-    assert(state.range === '当前运行任务 48 / 49（上限 48）' && !state.clipped, JSON.stringify(state))
+    assert(state.aria.includes('当前运行任务 48 / 49（上限 48）') && state.ratio.includes('48/49'), JSON.stringify(state))
     assert(state.pending === (scenario === 'task-coverage'), JSON.stringify(state))
     await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
-    await page.waitForFunction(() => document.querySelector('.post-detail-dialog[open] pre')?.textContent.endsWith('正文尾部标记。'))
-    await page.click('.post-detail-dialog button:text-is("关闭")')
-    await page.evaluate(() => document.querySelector('#run-coverage').scrollIntoView({ block: 'nearest' }))
+    await page.waitForFunction(() => document.querySelector('.inspector-source-card .inspector-source-body')?.textContent.endsWith('正文尾部标记。'))
+    await page.click('.inspector-source-card [data-action="inspector-close"]')
     await assertCleanLayout(`${surface}-${scenario}`)
     await capture(`${surface}-${scenario}`, width, 760, scale)
     if (scenario === 'task-coverage') {
       await page.selectOption('#run', '')
-      await page.waitForFunction(() => document.querySelector('#run-coverage')?.textContent === '全部运行任务 48 / 52（上限 48）' &&
+      await page.waitForFunction(() =>
+        document.querySelector('#source-pill')?.getAttribute('aria-label')?.includes('全部运行任务 48 / 52（上限 48）') &&
         document.querySelector('#run')?.disabled === false)
       await page.waitForFunction(() => [...document.querySelectorAll('.board-post')]
         .some((post) => post.textContent.includes('另一运行待答提问')))
@@ -2049,7 +2145,10 @@ report.modelHistory = []
 for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)
   const scale = await setViewport(width, 850)
-  await page.click('#tab-members', { label: 'open member model records' })
+  await page.waitForSelector('#overview-worktrees-fold > summary')
+  if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
+    await page.click('#overview-worktrees-fold > summary', { label: 'expand overview worktrees fold for model records' })
+  }
   await page.waitForSelector('.member-model-evidence')
   const live = await page.evaluate(() => document.querySelector('.members-view').textContent)
   assert(live.includes('运行记录 · codex / gpt-6.2-sol · ultra') &&
@@ -2071,6 +2170,10 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   `${surface}: request and runtime CLI attribution: ${JSON.stringify(rerouted)}`)
 
   await page.selectOption('#run', { label: '历史模型分工 · 已结束' })
+  await page.waitForSelector('#overview-worktrees-fold > summary')
+  if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
+    await page.click('#overview-worktrees-fold > summary', { label: 'expand retired run worktrees fold' })
+  }
   await page.click('[data-action="toggle-retired"]', { label: 'expand retired model records' })
   const retired = await page.evaluate(() => ({
     text: document.querySelector('.retired-list').textContent,
@@ -2108,6 +2211,437 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     `${surface}: unexpected retired handoffs: ${events}`)
 }
 
+// LG-FUSION automated geometry, anti-overlap, morph popover, stall & unavailable audits
+report.lgFusionGeometry = []
+
+async function auditLgFusionGeometry(label, width, height) {
+  const geo = await page.evaluate(() => {
+    const rectObj = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+    }
+    const intersects = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1)
+
+    // 1. Sliding glass lens encloses active tab & active ruler segment label without overlap
+    const tabsNav = document.querySelector('.swarm-tabs')
+    const tabLens = rectObj(tabsNav?.querySelector('.glass-sliding-lens'))
+    const activeTabLabel = rectObj(tabsNav?.querySelector('[role="tab"][aria-selected="true"]'))
+    const tabLensFits = Boolean(tabLens && activeTabLabel &&
+      tabLens.left <= activeTabLabel.left + 2 && tabLens.right >= activeTabLabel.right - 2)
+
+    const ruler = document.querySelector('.lg-stage-ruler')
+    const rulerLens = rectObj(ruler?.querySelector('.glass-sliding-lens'))
+    const segs = [...(ruler?.querySelectorAll('.lg-stage-seg') ?? [])]
+    const segRects = segs.map((s) => rectObj(s))
+    const selectedSeg = ruler?.querySelector('.lg-stage-seg[aria-selected="true"]')
+    const selectedLabel = rectObj(selectedSeg?.querySelector('.lg-stage-label'))
+    const rulerLensFits = Boolean(rulerLens && selectedLabel &&
+      rulerLens.left <= selectedLabel.left + 1.5 && rulerLens.right >= selectedLabel.right - 1.5 &&
+      rulerLens.top <= selectedLabel.top + 2 && rulerLens.bottom >= selectedLabel.bottom - 2)
+    let segOverlap = false
+    for (let i = 1; i < segRects.length; i += 1) {
+      if (segRects[i - 1] && segRects[i] && segRects[i - 1].right > segRects[i].left + 1.5) {
+        segOverlap = true
+      }
+    }
+
+    // 2. Unified left reading axis & single-row ownership capsules on focus card
+    const capsules = [...document.querySelectorAll('.focus-task-card .ownership-capsule')]
+      .map((el) => rectObj(el))
+      .filter((r) => r && r.width > 0)
+    const capsuleTopSpread = capsules.length >= 2
+      ? Math.round((Math.max(...capsules.map((r) => r.top)) - Math.min(...capsules.map((r) => r.top))) * 10) / 10
+      : 0
+    const axisEls = ['.focus-title', '.ownership-capsule-bar', '.lg-stage-ruler', '.focus-callout', '.delivery-tree']
+      .map((sel) => [sel, rectObj(document.querySelector(`.focus-task-card ${sel}`))])
+      .filter(([, r]) => r && r.width > 0)
+    const axisLefts = axisEls.map(([, r]) => r.left)
+    const axisSpread = axisLefts.length >= 2 ? Math.round((Math.max(...axisLefts) - Math.min(...axisLefts)) * 10) / 10 : 0
+
+    // 3. Curved-elbow tree first-line circle anchoring & twig label/status zero overlap
+    const firstLineCenterY = (el) => {
+      if (!el || !el.firstChild) return null
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const rects = range.getClientRects()
+      const first = rects[0]
+      return first ? first.top + first.height / 2 : el.getBoundingClientRect().top + 9
+    }
+    const stageMarkDrifts = [...document.querySelectorAll('.tree-rail-bar')].map((bar) => {
+      const mark = rectObj(bar.querySelector('.tree-mark'))
+      const lbl = bar.querySelector('.tree-rail-label')
+      const lineY = firstLineCenterY(lbl)
+      return mark && lineY !== null ? Math.round(Math.abs((mark.top + mark.height / 2) - lineY) * 10) / 10 : 0
+    })
+    const twigChecks = [...document.querySelectorAll('.tree-twig')].filter((tw) => tw.getBoundingClientRect().height > 0).map((tw) => {
+      const mark = rectObj(tw.querySelector('.tree-mark'))
+      const labelEl = tw.querySelector('.tree-twig-label')
+      const statusEl = tw.querySelector('.tree-twig-status')
+      const lineY = firstLineCenterY(labelEl)
+      const markDrift = mark && lineY !== null ? Math.round(Math.abs((mark.top + mark.height / 2) - lineY) * 10) / 10 : 0
+      const labelRect = rectObj(labelEl)
+      const statusRect = rectObj(statusEl)
+      const textOverlap = Boolean(labelRect && statusRect && intersects(labelRect, statusRect))
+      return { markDrift, textOverlap }
+    })
+
+    return {
+      vw: innerWidth,
+      vh: innerHeight,
+      tabLensFits,
+      rulerSegCount: segs.length,
+      rulerLensFits,
+      segOverlap,
+      axisSpread,
+      capsuleCount: capsules.length,
+      capsuleTopSpread,
+      axisLefts: Object.fromEntries(axisEls.map(([sel, r]) => [sel, Math.round(r.left * 10) / 10])),
+      maxStageMarkDrift: stageMarkDrifts.length ? Math.max(...stageMarkDrifts) : 0,
+      maxTwigMarkDrift: twigChecks.length ? Math.max(...twigChecks.map((t) => t.markDrift)) : 0,
+      twigOverlapCount: twigChecks.filter((t) => t.textOverlap).length
+    }
+  })
+  assert(geo.tabLensFits, `${label}: tab sliding lens clipped active tab: ${JSON.stringify(geo)}`)
+  assert(geo.rulerSegCount === 6 && geo.rulerLensFits && !geo.segOverlap,
+    `${label}: 6-segment ruler lens fit or overlap failed: ${JSON.stringify(geo)}`)
+  assert(geo.axisSpread <= 2.5, `${label}: focus card left reading axis drifted (${geo.axisSpread}px): ${JSON.stringify(geo.axisLefts)}`)
+  assert(geo.capsuleTopSpread <= 1.5, `${label}: ownership capsules wrapped onto multiple rows (topSpread=${geo.capsuleTopSpread}px, count=${geo.capsuleCount})`)
+  assert(geo.maxStageMarkDrift <= 6.5 && geo.maxTwigMarkDrift <= 6.5 && geo.twigOverlapCount === 0,
+    `${label}: curved-elbow tree first-line anchoring or overlap failed: ${JSON.stringify(geo)}`)
+  await assertCleanLayout(label)
+  report.lgFusionGeometry.push({ label, width, height, ...geo })
+  return geo
+}
+
+async function auditPopoverSafe(label, triggerSelector) {
+  await page.evaluate((sel) => {
+    const el = document.querySelector(sel)
+    if (el && !el.closest('.canvas-header')) el.scrollIntoView({ block: 'center' })
+  }, triggerSelector)
+  await page.click(triggerSelector)
+  await page.waitForSelector('#lg-popover:not([hidden])')
+  const pop = await page.evaluate(() => {
+    const shell = document.querySelector('#lg-popover')
+    const r = shell.getBoundingClientRect()
+    const intersects = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1)
+    const unlocks = [...document.querySelectorAll('.unlock-offer')]
+      .map((el) => el.getBoundingClientRect())
+      .filter((u) => u.width > 0 && u.height > 0)
+    const coversUnlock = unlocks.some((u) => intersects(r, u))
+    const inViewport = r.left >= 4 && r.top >= 4 && r.right <= innerWidth - 4 && r.bottom <= innerHeight - 4
+    const hasDrawerOverlap = document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') === true
+    const hasDialogOverlap = Boolean(document.querySelector('dialog[open]'))
+    return {
+      rect: { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) },
+      vw: innerWidth, vh: innerHeight, inViewport, coversUnlock, hasDrawerOverlap, hasDialogOverlap
+    }
+  })
+  assert(pop.inViewport && !pop.coversUnlock && !pop.hasDrawerOverlap && !pop.hasDialogOverlap,
+    `${label} (${triggerSelector}) popover placement/avoidance failed: ${JSON.stringify(pop)}`)
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => document.querySelector('#lg-popover')?.hidden === true)
+  return pop
+}
+
+// Matrix across 240/280/340/960/1440 and light/light-warm/dark with long wrapped Chinese+English text
+for (const [w, h, themes, useCanvas] of [
+  [240, 800, ['light', 'dark'], false],
+  [280, 800, ['light', 'dark'], false],
+  [340, 800, ['light', 'light-warm', 'dark'], false],
+  [960, 860, ['light'], true],
+  [1440, 900, ['light', 'light-warm', 'dark'], true]
+]) {
+  for (const theme of themes) {
+    await navigate(`${URL}${useCanvas ? 'canvas' : ''}?scenario=long-content&theme=${theme}`)
+    const sc = await setViewport(w, h)
+    await page.waitForSelector('.lg-stage-ruler')
+    await page.click('.tree-rail[data-stage-phase="verification"] .tree-rail-bar')
+    await page.waitForFunction(() => document.querySelector('.tree-rail[data-stage-phase="verification"]')?.dataset.stageOpen === 'true')
+    await auditLgFusionGeometry(`lg-geo-long-${w}-${theme}`, w, h)
+    await auditPopoverSafe(`lg-pop-source-${w}-${theme}`, '#source-pill')
+    await auditPopoverSafe(`lg-pop-owner-${w}-${theme}`, '.ownership-capsule[data-role="implementer"]')
+    if (w < 960) {
+      await auditPopoverSafe(`lg-pop-stage-${w}-${theme}`, '.lg-stage-seg[data-stage-key="verification"]')
+    } else if (theme === 'light' && w === 1440) {
+      // Wide click inspects another stage in place and provides 返回当前阶段
+      await page.click('.lg-stage-seg[data-stage-key="dispatch"]')
+      await page.waitForSelector('.lg-stage-inspect-bar')
+      const inspectCheck = await page.evaluate(() => ({
+        selectedKey: document.querySelector('.lg-stage-seg[aria-selected="true"]')?.dataset.stageKey ?? '',
+        currentKey: document.querySelector('.lg-stage-seg[data-current-stage="true"]')?.dataset.stageKey ?? '',
+        hasResetBtn: Boolean(document.querySelector('[data-action="reset-inspected-stage"]'))
+      }))
+      assert(inspectCheck.selectedKey === 'dispatch' && inspectCheck.currentKey !== 'dispatch' && inspectCheck.hasResetBtn,
+        `wide stage ruler in-place inspection failed: ${JSON.stringify(inspectCheck)}`)
+      // Wide stage ruler supports repeated ArrowLeft keyboard navigation without losing focus
+      await page.focus('.lg-stage-seg[data-stage-key="merge"]')
+      await page.keyboard.press('ArrowLeft')
+      await page.keyboard.press('ArrowLeft')
+      const arrowCheck = await page.evaluate(() => ({
+        focusedKey: document.activeElement?.dataset?.stageKey ?? '',
+        selectedKey: document.querySelector('.lg-stage-seg[aria-selected="true"]')?.dataset.stageKey ?? ''
+      }))
+      assert(arrowCheck.focusedKey === 'review' && arrowCheck.selectedKey === 'review',
+        `wide stage ruler repeated ArrowLeft failed: ${JSON.stringify(arrowCheck)}`)
+      await page.click('[data-action="reset-inspected-stage"]')
+      await page.waitForFunction(() => !document.querySelector('.lg-stage-inspect-bar'))
+    }
+    if (theme === 'light' || theme === 'dark') {
+      if (w === 240 || w === 280 || w === 340 || w === 1440) {
+        await capture(`lg-fusion-${w}-${theme}`, w, h, sc)
+      }
+    }
+  }
+}
+
+// Popover avoids visible .unlock-offer, dismisses on scroll, and enforces mutual exclusion with 3rd column / dialog
+await navigate(`${URL}canvas?scenario=early-circuit&theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.focus-root-cause .unlock-offer')
+await auditPopoverSafe('lg-pop-circuit-source', '#source-pill')
+await auditPopoverSafe('lg-pop-circuit-owner', '.ownership-capsule[data-role="implementer"]')
+await page.click('.ownership-capsule[data-role="implementer"]')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.evaluate(() => {
+  const inner = document.querySelector('.canvas-inner')
+  if (inner) {
+    inner.scrollTop = 48
+    inner.dispatchEvent(new Event('scroll'))
+  }
+})
+await page.waitForFunction(() => document.querySelector('#lg-popover')?.hidden === true)
+await page.evaluate(() => { const inner = document.querySelector('.canvas-inner'); if (inner) inner.scrollTop = 0 })
+await page.click('.ownership-capsule[data-role="implementer"]')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.click('.focus-root-cause .unlock-offer')
+await page.waitForSelector('#unlock-dialog[open]')
+assert(await page.evaluate(() => document.querySelector('#lg-popover')?.hidden === true),
+  'opening #unlock-dialog must close #lg-popover')
+await page.keyboard.press('Escape')
+await page.waitForFunction(() => !document.querySelector('#unlock-dialog')?.open)
+
+// 1440px multi-task overview: defaults 2-col, open-source 3rd column closes automatically on queue branch switch
+await navigate(`${URL}canvas?theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.focus-task-card')
+assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === true),
+  '1440px multi-task overview must default to 2 columns')
+await page.click('[data-action="focus-event-open"][data-post-id="p-4"]')
+await page.waitForSelector('.inspector-source-card')
+assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === false),
+  'clicking 查看原文 must open third-column source inspector')
+await page.evaluate(() => {
+  document.querySelector('.progress-row-passed[data-slice-key="slice-a"] [data-action="select-progress-slice"]')?.scrollIntoView({ block: 'center' })
+})
+await page.click('.progress-row-passed[data-slice-key="slice-a"] [data-action="select-progress-slice"]')
+await page.waitForFunction(() =>
+  document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice-a' &&
+  document.querySelector('#inspector')?.hidden === true
+)
+
+// Stall (>= 20m) renders static amber clock, 28m, disclaimer, and 定位终端
+await navigate(`${URL}?scenario=single-lifecycle&theme=light`)
+await setViewport(340, 800)
+await page.waitForSelector('.focus-task-card')
+const stallAudit = await page.evaluate(() => {
+  const stalled = structuredClone(snapshot)
+  stalled.revision += 1
+  const lastAt = Math.max(
+    ...stalled.timeline.map((e) => e.at),
+    ...stalled.roster.map((m) => m.since),
+    ...stalled.slices.flatMap((s) => s.verifyChecks.map((c) => c.startedAt ?? 0))
+  )
+  stalled.at = lastAt + 28 * 60_000
+  snapshot.revision = stalled.revision
+  listeners.get('swarm.snapshot')(stalled)
+  const card = document.querySelector('.focus-root-cause[data-cause-kind="stall"]')
+  const clock = card?.querySelector('.stall-clock-icon')
+  const infiniteAnimations = document.getAnimations()
+    .filter((a) => a.effect?.getTiming().iterations === Infinity && a.playState === 'running')
+    .map((a) => a.animationName || a.id || 'infinite')
+  return {
+    present: Boolean(card),
+    text: card?.textContent ?? '',
+    clockAnim: clock ? getComputedStyle(clock).animationName : 'missing',
+    hasLocateBtn: Boolean(card?.querySelector('[data-action="stall-locate-terminal"]')),
+    infiniteAnimations
+  }
+})
+assert(
+  stallAudit.present && stallAudit.text.includes('28m') &&
+    stallAudit.text.includes('尚无失败退出码，长耗时不等同于失败') &&
+    stallAudit.clockAnim === 'none' && stallAudit.hasLocateBtn &&
+    stallAudit.infiniteAnimations.length === 0,
+  `stall state audit failed: ${JSON.stringify(stallAudit)}`
+)
+
+// Round 1 review regression checks:
+// 1. Exclusive popover after evidence -> routes -> source-pill on 1440px canvas
+await navigate(`${URL}canvas?theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.waitForSelector('.inspector-evidence-card')
+await page.click('#routes')
+await page.waitForSelector('.routes-panel')
+await page.click('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+assert(await page.evaluate(() =>
+  document.querySelector('#lg-popover')?.hidden === false &&
+  document.querySelector('#inspector')?.hidden === true
+), 'locked popover after evidence -> routes -> source-pill must keep #inspector closed')
+await page.keyboard.press('Escape')
+
+// 2. 960px & 1024px keep 3 columns side-by-side when inspector is open
+for (const w of [960, 1024]) {
+  await setViewport(w, 900)
+  await page.evaluate(() => {
+    document.querySelector('.focus-task-card [data-action="progress-inspect-evidence"]')?.scrollIntoView({ block: 'center' })
+  })
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+  await page.waitForSelector('.inspector-evidence-card')
+  const cols = await page.evaluate(() => {
+    const q = document.querySelector('.progress-queue-column')?.getBoundingClientRect()
+    const d = document.querySelector('.progress-detail-column')?.getBoundingClientRect()
+    const i = document.querySelector('#inspector')?.getBoundingClientRect()
+    return {
+      qLeft: Math.round(q?.left ?? -1), dLeft: Math.round(d?.left ?? -1), iLeft: Math.round(i?.left ?? -1),
+      qRight: Math.round(q?.right ?? -1), dRight: Math.round(d?.right ?? -1)
+    }
+  })
+  assert(cols.qLeft >= 0 && cols.dLeft > cols.qLeft + 100 && cols.iLeft > cols.dLeft + 100 &&
+    cols.qRight <= cols.dLeft + 2 && cols.dRight <= cols.iLeft + 2,
+    `${w}px 3-column layout stacked unexpectedly: ${JSON.stringify(cols)}`)
+  await assertCleanLayout(`lg-3col-${w}-light`)
+  await page.click('[data-action="inspector-close"]')
+}
+
+// 3. Legacy { tab: 'members' } canvas intent lands on progress and opens #overview-worktrees-fold
+await page.click('#tab-board')
+await page.evaluate(() => window.orca.plugin.request('swarm.openCanvas', { tab: 'members' }))
+await page.waitForFunction(() =>
+  document.querySelector('#tab-progress')?.getAttribute('aria-selected') === 'true' &&
+  document.querySelector('#overview-worktrees-fold')?.open === true
+)
+
+// 4. Narrow 340px evidence slice-select keeps drawer open, preserves popover after close, and stays closed at 1440px
+await navigate(`${URL}canvas?theme=light`)
+await setViewport(340, 800)
+await page.waitForSelector('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.waitForSelector('.inspector-slice-select')
+await page.selectOption('.inspector-slice-select', 'slice-a')
+const narrowSwitch = await page.evaluate(() => ({
+  openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') === true,
+  modal: document.querySelector('#inspector')?.getAttribute('aria-modal') === 'true',
+  title: document.querySelector('.inspector-slice-title')?.textContent?.trim() ?? '',
+  focusInside: document.querySelector('#inspector')?.contains(document.activeElement) === true
+}))
+assert(narrowSwitch.openClass && narrowSwitch.modal && narrowSwitch.title === 'issue-1a' && narrowSwitch.focusInside,
+  `narrow 340px slice switch broke drawer state: ${JSON.stringify(narrowSwitch)}`)
+
+// 5. Reduced transparency makes narrow drawer backdrop opaque with zero backdrop-filter; normal uses 24-28px blur
+const normalBackdrop = await page.evaluate(() => {
+  const b = getComputedStyle(document.querySelector('.inspector-backdrop'))
+  const i = getComputedStyle(document.querySelector('#inspector'))
+  return { backdropBlur: b.backdropFilter, inspectorBlur: i.backdropFilter }
+})
+assert(normalBackdrop.backdropBlur.includes('24px') && normalBackdrop.inspectorBlur.includes('26px'),
+  `normal drawer glass blur mismatch: ${JSON.stringify(normalBackdrop)}`)
+await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
+const reducedBackdrop = await page.evaluate(() => {
+  const b = getComputedStyle(document.querySelector('.inspector-backdrop'))
+  return { bg: b.backgroundColor, filter: b.backdropFilter }
+})
+await page.cdp('Emulation.setEmulatedMedia', { features: [] })
+assert(reducedBackdrop.filter === 'none', `reduced-transparency backdrop must disable blur: ${JSON.stringify(reducedBackdrop)}`)
+await resolveColorRgba(reducedBackdrop.bg, 'reduced-transparency .inspector-backdrop opaque bg')
+
+await page.click('.drawer-close-btn')
+await page.focus('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.keyboard.press('Escape')
+await setViewport(1440, 900)
+assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === true),
+  'closing narrow drawer then resizing to 1440px must keep #inspector closed')
+
+// 6. Locked ownership popover refreshes live on same-run snapshot update
+await navigate(`${URL}canvas?scenario=single-lifecycle&theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.ownership-capsule[data-role="reviewer"]')
+await page.click('.ownership-capsule[data-role="reviewer"]')
+await page.waitForSelector('#lg-popover:not([hidden])')
+assert(await page.evaluate(() => document.querySelector('#lg-popover')?.textContent?.includes('预览预计终审') === true),
+  'initial reviewer popover must show preview action')
+await page.evaluate(() => window.advanceToReview())
+await page.waitForFunction(() => {
+  const pop = document.querySelector('#lg-popover')
+  return pop && !pop.hidden && pop.textContent.includes('gemini-4-neon') && !pop.textContent.includes('预览预计终审')
+})
+await page.keyboard.press('Escape')
+
+// 7. Narrow 340px source drawer retains focus when full post arrives; wide temporary #routes preserves in-flight detail
+await navigate(`${URL}canvas?scenario=long&theme=light`)
+await setViewport(340, 800)
+await page.click('#tab-board')
+await page.click('.board-mode-seg .seg-btn[data-mode="all"]')
+await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.textContent?.includes('保留最后一项。'))
+const narrowSourceFocus = await page.evaluate(() => ({
+  inside: document.querySelector('#inspector')?.contains(document.activeElement) === true,
+  tag: document.activeElement?.tagName ?? ''
+}))
+assert(narrowSourceFocus.inside && narrowSourceFocus.tag !== 'BODY',
+  `340px source drawer lost focus on full detail arrival: ${JSON.stringify(narrowSourceFocus)}`)
+await page.click('.inspector-source-topbar [data-action="inspector-close"]')
+
+await setViewport(1440, 900)
+await page.evaluate(() => {
+  const orig = window.orca.plugin.request.bind(window.orca.plugin)
+  window.__releaseDetail = null
+  window.orca.plugin.request = (name, data) => {
+    if (name === 'swarm.post.detail') {
+      return new Promise((resolve) => {
+        window.__releaseDetail = () => orig(name, data).then(resolve)
+      })
+    }
+    return orig(name, data)
+  }
+})
+await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => document.querySelector('.inspector-source-card')?.textContent?.includes('正在读取完整原文'))
+await page.click('#routes')
+await page.waitForSelector('.routes-panel')
+await page.evaluate(async () => { await window.__releaseDetail?.() })
+await page.keyboard.press('Escape')
+await page.waitForFunction(() => {
+  const card = document.querySelector('.inspector-source-card')
+  return card && card.textContent.includes('保留最后一项。') && !card.textContent.includes('正在读取完整原文')
+})
+await page.click('.inspector-source-card [data-action="inspector-close"]')
+
+// Unavailable state shows #source-notice, hides #source-pill, freezes motion & disables controls
+const unavailAudit = await page.evaluate(() => {
+  const broken = structuredClone(snapshot)
+  broken.revision += 1
+  broken.availability = 'unavailable'
+  snapshot.revision = broken.revision
+  listeners.get('swarm.snapshot')(broken)
+  return {
+    noticeVisible: document.querySelector('#source-notice')?.hidden === false,
+    noticeError: document.querySelector('#source-notice')?.classList.contains('is-error') === true,
+    pillHidden: document.querySelector('#source-pill')?.hidden === true,
+    bodyFrozen: document.body.classList.contains('is-source-frozen'),
+    routesDisabled: document.querySelector('#routes')?.disabled === true
+  }
+})
+assert(
+  unavailAudit.noticeVisible && unavailAudit.noticeError && unavailAudit.pillHidden &&
+    unavailAudit.bodyFrozen && unavailAudit.routesDisabled,
+  `unavailable source freeze audit failed: ${JSON.stringify(unavailAudit)}`
+)
+
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
-console.log(`Swarm UI passed ${report.checks.length} checks`)
+console.log(`Swarm UI passed ${report.checks.length} checks and ${report.lgFusionGeometry.length} LG-FUSION geometry audits`)

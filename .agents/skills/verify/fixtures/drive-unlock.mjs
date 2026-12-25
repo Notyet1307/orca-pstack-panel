@@ -11,15 +11,27 @@ for (const theme of ['light', 'dark']) {
   if (scale !== 1) await viewport(scale)
   await page.waitForSelector('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
   const home = await page.evaluate(() => ({
-    unlockVisibleOnHome: [...document.querySelectorAll('.unlock-offer')].some((el) => {
+    focusUnlockVisible: [...document.querySelectorAll('.focus-root-cause .unlock-offer')].some((el) => {
       const r = el.getBoundingClientRect()
       return r.width > 0 && r.height > 0
     }),
+    queueUnlockCount: document.querySelectorAll('.delivery-queue-row .unlock-offer').length,
     stripHidden: document.querySelector('#situation-strip')?.hidden === true,
     cardText: document.querySelector('.progress-card[data-slice-key="slice"]')?.textContent ?? '',
     width: innerWidth
   }))
-  assert(!home.unlockVisibleOnHome && home.stripHidden && home.cardText.includes('熔断 · 前提冲突') && home.width === 280, 'sidebar home must hide duplicate strip and route unlock via evidence drawer')
+  assert(
+    home.focusUnlockVisible && home.queueUnlockCount === 0 && home.stripHidden &&
+      home.cardText.includes('熔断 · 前提冲突') && home.width === 280,
+    'sidebar home must render focus-card unlock, zero queue-row unlock, and hide duplicate strip: ' + JSON.stringify(home)
+  )
+  // Direct confirmation unlock from focus root-cause bar
+  await page.click('.focus-root-cause .unlock-offer', { label: 'open unlock dialog directly from focus card' })
+  await page.waitForSelector('dialog[open]')
+  await page.press('#unlock-reason', 'Escape')
+  await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
+  assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape from focus-card unlock consumed no unlock')
+
   await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'open evidence drawer' })
   await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
   assert(await page.evaluate(() => document.querySelector('.inspector-evidence-card')?.textContent?.includes('存在共享前提冲突，已提前熔断') ?? false),
@@ -28,7 +40,7 @@ for (const theme of ['light', 'dark']) {
   await page.waitForSelector('dialog[open]')
   await page.selectOption('#unlock-action', 'continue')
   await page.press('#unlock-reason', 'Escape')
-  await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
+  await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 2)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape consumed no unlock')
   await page.click('.inspector-evidence-actions .unlock-offer', { label: 'reopen synthetic unlock dialog' })
   await page.waitForSelector('dialog[open]')
@@ -37,6 +49,10 @@ for (const theme of ['light', 'dark']) {
   if (action === 'continue') await page.selectOption('#unlock-action', action)
   await page.click('#unlock-check', { label: 'confirm synthetic target checkbox' })
   assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), 'blank reason must block confirmation')
+  await page.fill('#unlock-reason', '\u200B'.repeat(8))
+  assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), '8 zero-width chars must block confirmation')
+  await page.fill('#unlock-reason', '👨‍👩‍👧‍👦'.repeat(3))
+  assert(await page.evaluate(() => document.querySelector('#unlock-confirm').disabled), '3 ZWJ emoji clusters must block confirmation')
   await page.fill('#unlock-reason', '演示理由已写明验证边界')
   const dialog = await page.evaluate(() => {
     const box = document.querySelector('dialog')

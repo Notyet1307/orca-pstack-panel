@@ -3,7 +3,7 @@ import type { Member, Role, RosterMember, Snapshot } from './protocol.ts'
 export { taskOutcome } from './protocol.ts'
 export type { TaskOutcome } from './protocol.ts'
 
-export type TabId = 'progress' | 'board' | 'members'
+export type TabId = 'progress' | 'board'
 export type DialogState = 'closed' | 'open' | 'submitting'
 
 export type UiState = {

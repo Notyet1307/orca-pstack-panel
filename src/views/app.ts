@@ -1,7 +1,6 @@
 import { element, renderRuns, snapshotOrder } from '../frame.ts'
 import {
   initialUiState,
-  normalizedRoster,
   reduceUiState
 } from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
@@ -10,7 +9,7 @@ import type { BoardPost, CanvasIntent, PostDetail, Snapshot } from '../protocol.
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
-import type { SwarmViewContext } from './context.ts'
+import type { DrawerFocusTarget, SwarmViewContext } from './context.ts'
 import {
   buildDispatchGroups,
   formatClock,
@@ -18,7 +17,16 @@ import {
   renderSourceNotice
 } from './format.ts'
 import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
-import { renderMembers } from './members.ts'
+import {
+  deriveHeaderSourceModel,
+  deriveInspectorVisibility,
+  deriveRootCauseModel,
+  initialOnDemandInspectorState,
+  normalizePrimaryTab,
+  reduceOnDemandInspector
+} from './lg-fusion-model.ts'
+import type { InspectorHeadComparison, InspectorScope, OnDemandInspectorAction, OnDemandInspectorState } from './lg-fusion-model.ts'
+import { createPopoverController } from './popover.ts'
 import { buildProgressLedger, renderProgress, targetWorktree } from './progress.ts'
 import { createRoutesController } from './routes.ts'
 import { buildDeliveryEntries, isRetiredDeliveryRun, progressScope, resolveDeliverySelection } from './task-detail.ts'
@@ -118,6 +126,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const headerActionGroupEl = document.querySelector<HTMLElement>('.header-action-group')
   const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
+  const sourcePillEl = document.querySelector<HTMLButtonElement>('#source-pill')
+  const popoverShellEl = document.querySelector<HTMLElement>('#lg-popover')
   const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
   const projectSelect = document.querySelector<HTMLSelectElement>('#project')
   const runSelect = document.querySelector<HTMLSelectElement>('#run')!
@@ -125,20 +135,24 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const routesBtn = document.querySelector<HTMLButtonElement>('#routes')!
   const openCanvasBtn = document.querySelector<HTMLButtonElement>('#open-canvas')
   const sourceNoticeEl = document.querySelector<HTMLElement>('#source-notice')
-  const runCoverageEl = document.querySelector<HTMLElement>('#run-coverage')
   const feedbackEl = document.querySelector<HTMLElement>('#feedback')!
   const stripEl = document.querySelector<HTMLElement>('#situation-strip')
   const workbenchEl = document.querySelector<HTMLElement>('#canvas-workbench')
   const inspectorEl = document.querySelector<HTMLElement>('#inspector')
   const backdropEl = document.querySelector<HTMLElement>('#inspector-backdrop')
   const contentEl = document.querySelector<HTMLElement>('#content')!
-  const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+  const tabButtons = tabsNavEl
+    ? Array.from(tabsNavEl.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+    : Array.from(document.querySelectorAll<HTMLButtonElement>('.swarm-tabs [role="tab"]'))
   const progressCountEl = document.querySelector<HTMLElement>('#count-progress')
   const boardCountEl = document.querySelector<HTMLElement>('#count-board')
-  const membersCountEl = document.querySelector<HTMLElement>('#count-members')
 
   const accept = snapshotOrder()
   let pending = false
+  let sourceRequest = 0
+  let inspectorState: OnDemandInspectorState = initialOnDemandInspectorState()
+  let drawerReturnFocus: DrawerFocusTarget | null = null
+  let routesReturnFocus: DrawerFocusTarget | null = null
   const tabLens = tabsNavEl ? attachSlidingGlassLens(tabsNavEl, '[role="tab"]') : null
   const headerToolbar = headerActionGroupEl ? wireGlassToolbarNavigation(headerActionGroupEl) : null
   const syncHeaderScrolled = () => {
@@ -151,6 +165,16 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     getRevision: () => ctx.snapshot.revision,
     requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
   })
+  const popover = createPopoverController({
+    shell: popoverShellEl,
+    scrollHost: innerEl,
+    isFrozen: () => deriveHeaderSourceModel(ctx.snapshot).freezeWriteAndMotion,
+    canOpen: (locked) => {
+      if (ctx.ui.unlockDialog !== 'closed' || document.querySelector('dialog[open]')) return false
+      return !ctx.inspectorDrawerOpen && (locked || !inspectorState.open)
+    },
+    onBeforeLockedOpen: () => closeInspector(false)
+  })
   const routes = createRoutesController({
     getSnapshot: () => ctx.snapshot,
     load: (revision, taskId) => orca.plugin.request('swarm.routes', taskId ? { revision, taskId } : { revision }),
@@ -158,38 +182,95 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     onScopeInvalidated: () => closeRoutes(false)
   })
   const syncRoutesButton = () => {
+    const frozen = deriveHeaderSourceModel(ctx.snapshot).freezeWriteAndMotion
     routesBtn.hidden = ctx.snapshot.availability !== 'ready'
-    routesBtn.disabled = routesBtn.hidden || pending || ctx.ui.unlockDialog !== 'closed'
-    routesBtn.setAttribute('aria-expanded', String(!routesBtn.hidden && ctx.inspectorMode === 'routes'))
+    routesBtn.disabled = routesBtn.hidden || frozen || pending || ctx.ui.unlockDialog !== 'closed'
+    routesBtn.setAttribute('aria-expanded', String(!routesBtn.hidden && inspectorState.kind === 'routes'))
   }
   routesBtn.addEventListener('click', () => {
-    if (ctx.inspectorMode === 'routes' && !ctx.routesTaskId) closeRoutes(true)
+    if (inspectorState.kind === 'routes' && !inspectorState.previewTaskId) closeRoutes(true)
     else ctx.openRoutes(undefined, routesBtn)
   })
+  function sourceDetailLines(snapshot: Snapshot): string[] {
+    const { availability, orchestration, runs, runCount, selectedRun, tasks, taskScope } = snapshot
+    if (availability !== 'ready') return []
+    const lines: string[] = []
+    if (orchestration === 'available' && typeof runCount === 'number' && runs.length < runCount) {
+      lines.push(`已加载最近 ${runs.length} / ${runCount} 次运行`)
+    }
+    if (taskScope && tasks.length) {
+      lines.push(`${selectedRun ? '当前运行' : '全部运行'}任务 ${tasks.length}${taskScope.total === null ? ' 项，总数未知' : ` / ${taskScope.total}`}（上限 ${taskScope.limit}）`)
+    }
+    const notice = renderSourceNotice(snapshot, true)?.textContent?.trim()
+    if (notice) lines.push(notice)
+    return lines
+  }
+
+  if (sourcePillEl) {
+    popover.wireTrigger(sourcePillEl, () => {
+      const compact = deriveHeaderSourceModel(ctx.snapshot).compactPill
+      if (!compact) return null
+      const extra = sourceDetailLines(ctx.snapshot)
+      const lines = [...new Set([...extra, ...compact.popoverLines])]
+      return {
+        id: 'header-source-pill',
+        title: compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
+        subtitle: compact.mainLabel,
+        tone: compact.hasPartialWarning ? 'warn' : 'pass',
+        lines
+      }
+    }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })
+  }
 
   function setStatus(text: string) {
     feedbackEl.textContent = text
     feedbackEl.hidden = !text
   }
 
+  function currentInspectorScope(): InspectorScope {
+    const active = ctx.ui.tab === 'progress' ? ctx.progressMount?.active : undefined
+    return {
+      projectKey: ctx.snapshot.project,
+      runId: ctx.snapshot.selectedRun,
+      tab: ctx.ui.tab,
+      entryId: active?.id ?? null,
+      sliceKey: active ? active.slice?.key ?? null : ctx.inspectorSliceKey
+    }
+  }
+
+  function holdsSource(state: OnDemandInspectorState): boolean {
+    return state.kind === 'source' || (state.kind === 'routes' && state.returnTo.kind === 'source')
+  }
+
+  function updateInspector(action: OnDemandInspectorAction) {
+    const previous = inspectorState
+    inspectorState = reduceOnDemandInspector(previous, action)
+    if (previous.kind === 'routes' && inspectorState.kind !== 'routes') {
+      routes.close()
+      routesReturnFocus = null
+    }
+    if (holdsSource(previous) && !holdsSource(inspectorState)) {
+      sourceRequest += 1
+      ctx.sourcePost = null
+      ctx.sourcePostDetail = null
+      ctx.sourcePostLoading = false
+    }
+    if (previous.open && !inspectorState.open) drawerReturnFocus = null
+  }
+
+  function syncInspectorContext() {
+    updateInspector({ type: 'sync-context', scope: currentInspectorScope() })
+  }
+
   function dispatch(action: UiAction, skipRender = false) {
-    const prevTab = ctx.ui.tab
     const next = reduceUiState(ctx.ui, action)
     if (next === ctx.ui) return
     ctx.ui = next
+    if (action.type === 'switchTab') {
+      popover.close(false)
+      syncInspectorContext()
+    }
     syncRoutesButton()
-    if (action.type === 'switchTab' && prevTab === 'progress' && next.tab !== 'progress' &&
-        ctx.inspectorMode === 'default' && ctx.inspectorPinned) {
-      ctx.inspectorPinned = false
-    }
-    if (action.type === 'switchTab' && ctx.inspectorMode === 'routes') {
-      ctx.routesReturnState = {
-        mode: 'default',
-        pinned: false,
-        drawerWasOpen: false
-      }
-      if (isDrawerBreakpoint()) ctx.inspectorDrawerOpen = false
-    }
     syncTabAttributes()
     if (!skipRender) ctx.renderActiveTab()
   }
@@ -204,49 +285,75 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     tabLens?.sync()
   }
 
+  function formatCompactCoverage(
+    runCoverage: { loaded: number; total: number | null; label: string },
+    taskCoverage: { loaded: number; total: number | null; label: string }
+  ): string {
+    const runShort = runCoverage.total !== null && runCoverage.loaded < runCoverage.total
+    const taskShort = taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total
+    if (runShort && taskShort) return `${runCoverage.label}·${taskCoverage.label}`
+    if (taskShort) return taskCoverage.label
+    return runCoverage.label
+  }
+
   function syncSourceNotice() {
-    if (runCoverageEl) {
-      const { availability, orchestration, runs, runCount, selectedRun, tasks, taskScope } = ctx.snapshot
-      const runCoverage = orchestration === 'available' && runs.length < runCount
-        ? `已加载最近 ${runs.length} / ${runCount} 次运行` : ''
-      const taskCoverage = taskScope && tasks.length
-        ? `${selectedRun ? '当前运行' : '全部运行'}任务 ${tasks.length}${taskScope.total === null ? ' 项，总数未知' : ` / ${taskScope.total}`}（上限 ${taskScope.limit}）`
-        : ''
-      const coverage = availability === 'ready' ? [runCoverage, taskCoverage].filter(Boolean).join(' · ') : ''
-      if (runCoverageEl.textContent !== coverage) runCoverageEl.textContent = coverage
-      runCoverageEl.hidden = !coverage
-    }
+    const headerSource = deriveHeaderSourceModel(ctx.snapshot)
+    document.body.classList.toggle('is-source-frozen', headerSource.freezeWriteAndMotion)
+
     if (sourceNoticeEl) {
-      const compact = renderSourceNotice(ctx.snapshot, true)
-      if (!compact) {
+      if (headerSource.showUnavailableBanner && headerSource.unavailableText) {
+        sourceNoticeEl.textContent = headerSource.unavailableText
+        sourceNoticeEl.classList.add('is-error')
+        sourceNoticeEl.hidden = false
+      } else {
         sourceNoticeEl.hidden = true
         sourceNoticeEl.textContent = ''
         sourceNoticeEl.classList.remove('is-error')
-      } else {
-        sourceNoticeEl.textContent = compact.textContent
-        sourceNoticeEl.classList.toggle('is-error', ctx.snapshot.availability === 'unavailable')
-        sourceNoticeEl.hidden = false
       }
-      return
     }
-    const existingNotice = contentEl.querySelector('.data-notice')
-    const nextNotice = renderSourceNotice(ctx.snapshot)
-    if (existingNotice && !nextNotice) existingNotice.remove()
-    else if (nextNotice && !existingNotice) contentEl.prepend(nextNotice)
-    else if (nextNotice && existingNotice) existingNotice.replaceWith(nextNotice)
+
+    if (sourcePillEl) {
+      const pill = headerSource.compactPill
+      if (!pill) {
+        sourcePillEl.hidden = true
+        sourcePillEl.replaceChildren()
+        sourcePillEl.setAttribute('aria-expanded', 'false')
+        sourcePillEl.removeAttribute('aria-label')
+        if (popover.isOpen('header-source-pill')) popover.close(false)
+      } else {
+        sourcePillEl.hidden = false
+        sourcePillEl.className = `source-coverage-pill${pill.hasPartialWarning ? ' has-warning' : ''}`
+        const detailSummary = [pill.summary, ...sourceDetailLines(ctx.snapshot)].filter(Boolean).join(' · ')
+        sourcePillEl.setAttribute('aria-label', detailSummary)
+        const dot = element('span', undefined, `source-pill-dot${pill.hasPartialWarning ? ' is-warn' : pill.mainLabel === '主控在线' ? ' is-online' : ' is-idle'}`)
+        dot.setAttribute('aria-hidden', 'true')
+        const mainText = element('span', pill.mainLabel, 'source-pill-main')
+        const ratio = element('span', formatCompactCoverage(pill.runCoverage, pill.taskCoverage), 'source-pill-ratio mono')
+        const children: HTMLElement[] = [dot, mainText, ratio]
+        if (pill.hasPartialWarning) {
+          children.push(element('span', '不完整', 'source-pill-warn'))
+        }
+        sourcePillEl.replaceChildren(...children)
+      }
+    }
   }
 
   function resetMounts() {
     ctx.boardMount?.cleanup()
+    ctx.progressMount?.cleanup()
     ctx.progressMount = null
     ctx.boardMount = null
     ctx.membersMount = null
   }
 
   function renderInspector() {
+    syncInspectorContext()
+    updateInspector({ type: 'sync-viewport', drawerViewport: isDrawerBreakpoint() })
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl, routes)
     syncRoutesButton()
+    ctx.progressMount?.rulerLens?.sync(true)
+    tabLens?.sync(true)
   }
 
   function isDrawerBreakpoint(): boolean {
@@ -254,40 +361,40 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     return shellEl.clientWidth > 0 && shellEl.clientWidth < 960
   }
 
-  function captureFocusTarget(triggerEl?: HTMLElement | null) {
-    const el = triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
-    const ownerSliceKey = el && typeof el.closest === 'function'
-      ? el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null
-      : null
-    const ownerTaskId = el && typeof el.closest === 'function'
-      ? el.closest<HTMLElement>('[data-task-id]')?.dataset.taskId ?? null
-      : null
+  function captureFocusTarget(el = activeControl()): DrawerFocusTarget | null {
+    if (!el) return null
     return {
       el,
-      action: el?.dataset.action ?? null,
-      sliceKey: ownerSliceKey,
-      taskId: ownerTaskId
+      action: el.dataset.action ?? null,
+      sliceKey: el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null,
+      taskId: el.closest<HTMLElement>('[data-task-id]')?.dataset.taskId ?? null,
+      role: el.dataset.role ?? null,
+      stageKey: el.dataset.stageKey ?? null,
+      postId: el.dataset.postId ?? null,
+      popoverKey: el.dataset.popoverKey ?? null
     }
   }
 
+  function activeControl(): HTMLElement | null {
+    return document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+
   function captureDrawerFocus(triggerEl?: HTMLElement | null) {
-    ctx.drawerReturnFocus = captureFocusTarget(triggerEl)
+    const candidate = triggerEl ?? activeControl()
+    if (candidate && !inspectorEl?.contains(candidate)) drawerReturnFocus = captureFocusTarget(candidate)
+  }
+
+  function focusInspectorControl(selector = '.drawer-close-btn, .inspector-task-row') {
+    inspectorEl?.querySelector<HTMLElement>(selector)?.focus()
   }
 
   function openRoutes(taskId?: string, triggerEl?: HTMLElement | null) {
     if (pending || ctx.ui.unlockDialog !== 'closed' || ctx.snapshot.availability !== 'ready') return
     if (taskId && !ctx.snapshot.tasks.some((task) => task.id === taskId && task.detail?.canPreviewReview)) return
-    if (ctx.inspectorMode !== 'routes') {
-      ctx.routesReturnState = {
-        mode: ctx.inspectorMode,
-        pinned: ctx.inspectorPinned,
-        drawerWasOpen: ctx.inspectorDrawerOpen
-      }
-      ctx.routesReturnFocus = captureFocusTarget(triggerEl)
-    }
-    ctx.routesTaskId = taskId ?? null
-    ctx.inspectorMode = 'routes'
-    if (isDrawerBreakpoint()) ctx.inspectorDrawerOpen = true
+    popover.close(false)
+    syncInspectorContext()
+    if (inspectorState.kind !== 'routes') routesReturnFocus = captureFocusTarget(triggerEl ?? activeControl())
+    updateInspector({ type: 'open-routes', previewTaskId: taskId })
     const focusedSlice = ctx.progressMount ? ctx.progressMount.active?.slice :
       ctx.snapshot.slices.find((s) => ctx.inspectorSliceKey ? s.key === ctx.inspectorSliceKey : !s.main)
     routes.open(taskId, focusedSlice?.tier ?? null)
@@ -296,101 +403,124 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function closeRoutes(restoreFocus = true) {
-    const wasRoutes = ctx.inspectorMode === 'routes' || routes.isOpen()
-    routes.close()
-    ctx.routesTaskId = null
-    if (!wasRoutes) {
-      syncRoutesButton()
-      return
-    }
-    const prev = ctx.routesReturnState
-    const savedFocus = ctx.routesReturnFocus
-    ctx.routesReturnState = null
-    ctx.routesReturnFocus = null
-    ctx.inspectorMode = prev?.mode ?? 'default'
-    ctx.inspectorPinned = prev?.pinned ?? false
-    ctx.inspectorDrawerOpen = isDrawerBreakpoint() && Boolean(prev?.drawerWasOpen)
+    if (inspectorState.kind !== 'routes') return
+    const savedFocus = routesReturnFocus
+    updateInspector({ type: 'close-routes' })
     renderInspector()
-    if (restoreFocus) {
-      const target = resolveDrawerReturnFocus(savedFocus) ?? (!routesBtn.hidden && !routesBtn.disabled ? routesBtn : null)
-      target?.focus()
-    }
+    if (!restoreFocus) return
+    const target = resolveDrawerReturnFocus(savedFocus)
+    if (target) target.focus()
+    else if (ctx.inspectorDrawerOpen) focusInspectorControl()
+    else if (canRestoreFocus(routesBtn)) routesBtn.focus()
   }
 
   function openInspectorDefault(triggerEl?: HTMLElement | null) {
-    if (ctx.inspectorMode === 'routes') routes.close()
-    ctx.routesTaskId = null
-    ctx.routesReturnState = null
-    ctx.routesReturnFocus = null
-    const openDrawer = isDrawerBreakpoint()
-    ctx.inspectorMode = 'default'
-    ctx.inspectorPinned = !openDrawer && ctx.ui.tab === 'progress'
-    ctx.inspectorSliceKey = null
-    if (openDrawer) {
-      if (!ctx.inspectorDrawerOpen) captureDrawerFocus(triggerEl)
-      ctx.inspectorDrawerOpen = true
-    }
+    popover.close(false)
+    if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
+    if (!inspectorEl?.contains(triggerEl ?? activeControl())) ctx.inspectorSliceKey = null
+    syncInspectorContext()
+    updateInspector({ type: 'open-default', drawerViewport: isDrawerBreakpoint() })
     renderInspector()
-    if (openDrawer && inspectorEl) {
-      const target = inspectorEl.querySelector<HTMLElement>('.drawer-close-btn, .inspector-task-row')
-      target?.focus()
-    }
+    if (ctx.inspectorDrawerOpen) focusInspectorControl()
   }
 
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
-    if (ctx.inspectorMode === 'routes') routes.close()
-    ctx.routesTaskId = null
-    ctx.routesReturnState = null
-    ctx.routesReturnFocus = null
+    popover.close(false)
+    const wasSelectFocused = activeControl()?.classList.contains('inspector-slice-select')
+    if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
+    const savedFocus = drawerReturnFocus
     if (sliceKey) targetWorktree(ctx, sliceKey)
-    ctx.inspectorMode = 'evidence'
-    ctx.inspectorPinned = true
-    const openDrawer = isDrawerBreakpoint()
-    if (openDrawer) {
-      if (!ctx.inspectorDrawerOpen) captureDrawerFocus(triggerEl)
-      ctx.inspectorDrawerOpen = true
-    }
     if (ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key) renderActiveTab()
-    else renderInspector()
-    if (openDrawer && inspectorEl) {
-      const target = inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
-      target?.focus()
-    }
-  }
-
-  function resolveDrawerReturnFocus(target: SwarmViewContext['drawerReturnFocus']): HTMLElement | null {
-    if (!target) return null
-    if (target.el && target.el.isConnected) return target.el
-    if (target.taskId && target.action) {
-      const cards = document.querySelectorAll<HTMLElement>('[data-task-id]')
-      for (const card of Array.from(cards)) {
-        if (card.dataset.taskId !== target.taskId) continue
-        const btn = card.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
-        if (btn) return btn
-      }
-    }
-    if (target.sliceKey && target.action) {
-      const cards = document.querySelectorAll<HTMLElement>('[data-slice-key]')
-      for (const card of Array.from(cards)) {
-        if (card.dataset.sliceKey !== target.sliceKey) continue
-        const btn = card.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
-        if (btn) return btn
-      }
-    }
-    if (target.action && !target.taskId && !target.sliceKey) {
-      return document.querySelector<HTMLElement>(`[data-action="${target.action}"]`)
-    }
-    return null
-  }
-
-  function closeInspectorDrawer(restoreFocus = true) {
-    if (!ctx.inspectorDrawerOpen) return
-    ctx.inspectorDrawerOpen = false
+    syncInspectorContext()
+    updateInspector({ type: 'open-evidence' })
+    drawerReturnFocus = savedFocus
     renderInspector()
-    const saved = ctx.drawerReturnFocus
-    ctx.drawerReturnFocus = null
-    if (restoreFocus) {
-      resolveDrawerReturnFocus(saved)?.focus()
+    if (ctx.inspectorDrawerOpen) {
+      if (wasSelectFocused && inspectorEl?.querySelector('.inspector-slice-select')) {
+        focusInspectorControl('.inspector-slice-select')
+      } else {
+        focusInspectorControl('[data-action="inspector-back"], .drawer-close-btn')
+      }
+    }
+  }
+
+  async function openPostDetail(
+    post: BoardPost,
+    headComparison?: InspectorHeadComparison | null,
+    triggerEl?: HTMLElement | null
+  ) {
+    popover.close(false)
+    if (!inspectorEl) {
+      await postDetail.openPostDetail(post)
+      return
+    }
+    syncInspectorContext()
+    if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
+    const token = ++sourceRequest
+    ctx.sourcePost = post
+    ctx.sourcePostDetail = null
+    ctx.sourcePostLoading = post.truncated
+    updateInspector({ type: 'open-source', headComparison: headComparison ?? undefined })
+    renderInspector()
+    if (ctx.inspectorDrawerOpen) focusInspectorControl('[data-action="inspector-close"]')
+    if (post.truncated) {
+      const revision = ctx.snapshot.revision
+      const result = await orca.plugin.request('swarm.post.detail', { revision, postId: post.id }).catch(() => null)
+      if (token !== sourceRequest) return
+      ctx.sourcePostDetail = revision === ctx.snapshot.revision ? result : null
+      ctx.sourcePostLoading = false
+      if (ctx.inspectorState.kind === 'source') renderInspector()
+    }
+  }
+
+  function canRestoreFocus(control: HTMLElement | null): control is HTMLElement {
+    return Boolean(control?.isConnected && !control.closest('[inert], [hidden]') &&
+      !control.matches(':disabled') && control.getClientRects().length)
+  }
+
+  function resolveDrawerReturnFocus(target: DrawerFocusTarget | null): HTMLElement | null {
+    if (!target) return null
+    const matchesControl = (el: HTMLElement) =>
+      (el.dataset.action ?? null) === target.action &&
+      (el.dataset.role ?? null) === target.role &&
+      (el.dataset.stageKey ?? null) === target.stageKey &&
+      (el.dataset.postId ?? null) === target.postId &&
+      (el.dataset.popoverKey ?? null) === target.popoverKey &&
+      canRestoreFocus(el)
+    const matchesOwner = (el: HTMLElement) =>
+      (el.closest<HTMLElement>('[data-task-id]')?.dataset.taskId ?? null) === target.taskId &&
+      (el.closest<HTMLElement>('[data-slice-key]')?.dataset.sliceKey ?? null) === target.sliceKey
+    if (matchesControl(target.el) && matchesOwner(target.el)) return target.el
+    if (!target.action) return null
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>('[data-action]')).filter(matchesControl)
+    return candidates.find(matchesOwner) ??
+      (target.sliceKey ? candidates.find((el) => el.closest('.focus-task-card')) : null) ?? null
+  }
+
+  function closeInspector(restoreFocus = true) {
+    if (!inspectorState.open) return
+    const savedFocus = routesReturnFocus ?? drawerReturnFocus
+    updateInspector({ type: 'close' })
+    renderInspector()
+    if (restoreFocus) resolveDrawerReturnFocus(savedFocus)?.focus()
+  }
+
+  function dismissInspector() {
+    if (inspectorState.kind === 'routes') closeRoutes()
+    else closeInspector()
+  }
+
+  function openWorktreesFold(opts?: { expandExternalAlerts?: boolean; focusMemberKey?: string }) {
+    ctx.worktreesFoldOpen = true
+    if (opts?.expandExternalAlerts) ctx.externalAlertsExpanded = true
+    if (ctx.ui.tab !== 'progress') ctx.dispatch({ type: 'switchTab', tab: 'progress' })
+    else ctx.renderActiveTab()
+    const fold = contentEl.querySelector<HTMLElement>('#overview-worktrees-fold')
+    fold?.scrollIntoView?.({ block: 'nearest' })
+    if (opts?.focusMemberKey) {
+      const row = Array.from(contentEl.querySelectorAll<HTMLElement>('[data-member-key]'))
+        .find((item) => item.dataset.memberKey === opts.focusMemberKey)
+      row?.querySelector<HTMLElement>('[data-action="filter-member"]')?.focus()
     }
   }
 
@@ -418,19 +548,15 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (ctx.ui.tab === 'progress') {
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
-      ctx.membersMount = null
       renderProgress(ctx)
-    } else if (ctx.ui.tab === 'members') {
-      ctx.boardMount?.cleanup()
-      ctx.progressMount = null
-      ctx.boardMount = null
-      renderMembers(ctx)
     } else {
+      ctx.progressMount?.cleanup()
       ctx.progressMount = null
       ctx.membersMount = null
       renderBoard(ctx)
     }
     renderInspector()
+    popover.refresh()
   }
 
   function renderHeader() {
@@ -446,9 +572,20 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       }
     }
 
+    const ledger = buildProgressLedger(ctx.snapshot)
+    const allEntries = buildDeliveryEntries(ctx.snapshot, ledger, 'all').all
     const pill = headerStatus(ctx.snapshot)
-    statusPill.className = `status-pill is-${pill.tone}`
-    statusPill.dataset.tone = pill.tone
+    const activeEntries = allEntries.filter((entry) => !entry.ended && entry.lane === 'active' && entry.slice)
+    const allActiveStalled = pill.tone === 'active' &&
+      activeEntries.length > 0 &&
+      activeEntries.every((entry) =>
+        deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN).kind === 'stall'
+      )
+    const headerTone = allActiveStalled ? 'warn' : pill.tone
+    statusPill.className = `status-pill is-${headerTone}`
+    statusPill.dataset.tone = headerTone
+    if (allActiveStalled) statusPill.dataset.stalled = 'true'
+    else delete statusPill.dataset.stalled
     statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', pill.text))
 
     if (snapshotTimeEl) {
@@ -487,13 +624,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       projectSelect.disabled = pending
     }
 
-    const roster = normalizedRoster(ctx.snapshot)
-    const activeMembers = roster.filter((m) => !m.retired).length
-    const ledger = buildProgressLedger(ctx.snapshot)
-    const deliveryCount = buildDeliveryEntries(ctx.snapshot, ledger, 'all').all.length
+    const deliveryCount = allEntries.length
     if (progressCountEl) progressCountEl.textContent = deliveryCount ? String(deliveryCount) : ''
     if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
-    if (membersCountEl) membersCountEl.textContent = String(activeMembers)
     tabLens?.sync()
     headerToolbar?.sync()
   }
@@ -503,6 +636,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.unlock.update(next)
     if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
       postDetail.invalidate()
+      updateInspector({ type: 'close' })
+      popover.close(false)
     }
     if (next.project !== ctx.snapshot.project && next.availability !== 'loading') {
       ctx.expandedSlices.clear()
@@ -511,6 +646,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
+      ctx.worktreesFoldOpen = null
+      ctx.inspectedStage = null
       ctx.queueCollapsed = null
       ctx.externalAlertsExpanded = false
       ctx.stageToggleOverrides.clear()
@@ -520,22 +657,19 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardQuery = ''
       ctx.memberQuery = ''
       ctx.boardHandoffMode = 'key'
-      routes.close()
-      ctx.routesTaskId = null
-      ctx.routesReturnState = null
-      ctx.routesReturnFocus = null
-      ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = false
       ctx.inspectorSliceKey = null
-      closeInspectorDrawer(false)
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
+      ctx.progressMount?.cleanup()
       ctx.progressMount = null
+      ctx.membersMount = null
     } else if (next.selectedRun !== ctx.snapshot.selectedRun) {
       ctx.expandedProgressChains.clear()
       ctx.expandedActiveSlices.clear()
       ctx.expandedPassedSlices.clear()
       ctx.archivedProgressExpanded = false
+      ctx.worktreesFoldOpen = null
+      ctx.inspectedStage = null
       ctx.queueCollapsed = null
       ctx.externalAlertsExpanded = false
       ctx.stageToggleOverrides.clear()
@@ -543,20 +677,16 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.boardMemberFilter = null
       ctx.boardTaskFilter = null
       ctx.boardHandoffMode = 'key'
-      routes.close()
-      ctx.routesTaskId = null
-      ctx.routesReturnState = null
-      ctx.routesReturnFocus = null
-      ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = false
       ctx.inspectorSliceKey = null
-      closeInspectorDrawer(false)
       ctx.boardMount?.cleanup()
       ctx.boardMount = null
+      ctx.progressMount?.cleanup()
       ctx.progressMount = null
+      ctx.membersMount = null
     }
     if (isRetiredDeliveryRun(next) !== isRetiredDeliveryRun(ctx.snapshot)) ctx.progressFilter = 'all'
     ctx.snapshot = next
+    if (next.availability !== 'ready') updateInspector({ type: 'close' })
     if (ctx.taskSelection.choice !== 'auto' && (ctx.ui.tab !== 'progress' || next.availability !== 'ready')) {
       const scope = progressScope(next)
       const entries = next.availability === 'ready'
@@ -609,14 +739,16 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       } else if (intent.detail) {
         ctx.boardTaskFilter = null
       }
-      if (intent.tab) dispatch({ type: 'switchTab', tab: intent.tab }, true)
+      if (intent.tab) {
+        const normalized = normalizePrimaryTab(intent.tab)
+        if (normalized.expandWorktreesFold) ctx.worktreesFoldOpen = true
+        dispatch({ type: 'switchTab', tab: normalized.tab }, true)
+      }
       if (intent.detail && slice) ctx.inspectSliceEvidence(slice.key)
       else if (intent.detail === false) {
-        ctx.inspectorMode = 'default'
-        ctx.inspectorPinned = !isDrawerBreakpoint() && ctx.ui.tab === 'progress'
         if (slice) targetWorktree(ctx, slice.key)
         else ctx.inspectorSliceKey = null
-        ctx.closeInspectorDrawer(false)
+        ctx.closeInspector(false)
       }
       renderActiveTab()
     } catch {}
@@ -637,8 +769,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     redraw,
     setStatus,
     (dialogState) => {
-      if (dialogState === 'open') dispatch({ type: 'unlockOpen' }, true)
-      else if (dialogState === 'submitting') dispatch({ type: 'unlockSubmit' }, true)
+      if (dialogState === 'open') {
+        popover.close(false)
+        dispatch({ type: 'unlockOpen' }, true)
+      } else if (dialogState === 'submitting') dispatch({ type: 'unlockSubmit' }, true)
       else if (ctx.ui.unlockDialog === 'submitting') dispatch({ type: 'unlockSettled' }, true)
       else dispatch({ type: 'unlockCancel' }, true)
     }
@@ -651,12 +785,15 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ui: initialUiState(config.defaultTab),
     contentEl,
     unlock,
+    popover,
     retiredExpanded: false,
     externalAlertsExpanded: false,
     archivedProgressExpanded: false,
+    worktreesFoldOpen: null,
     queueCollapsed: null,
     progressFilter: 'all',
     taskSelection: { scope: '', choice: 'auto' },
+    inspectedStage: null,
     stageToggleOverrides: new Map<string, boolean>(),
     boardFiltersOpen: false,
     boardHandoffMode: 'key',
@@ -665,14 +802,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     boardMemberFilter: null,
     boardTaskFilter: null,
     boardKindFilter: 'all',
-    inspectorMode: 'default',
-    inspectorPinned: false,
+    get inspectorState() { return inspectorState },
+    get inspectorDrawerOpen() { return deriveInspectorVisibility(inspectorState, ctx.ui.tab, isDrawerBreakpoint()).drawerOpen },
     inspectorSliceKey: null,
-    inspectorDrawerOpen: false,
-    drawerReturnFocus: null,
-    routesTaskId: null,
-    routesReturnState: null,
-    routesReturnFocus: null,
+    sourcePost: null,
+    sourcePostDetail: null,
+    sourcePostLoading: false,
     expandedSlices: new Set<string>(),
     expandedPosts: new Set<string>(),
     expandedProgressChains: new Set<string>(),
@@ -688,13 +823,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     renderInspector,
     inspectSliceEvidence,
     openInspectorDefault,
-    closeInspectorDrawer,
+    closeInspector,
+    openWorktreesFold,
     syncSourceNotice,
     openCanvas,
     openReport,
     openRoutes,
     closeRoutes,
-    openPostDetail: postDetail.openPostDetail
+    openPostDetail
   }
 
   tabButtons.forEach((button, index) => {
@@ -710,12 +846,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     })
   })
 
-  if (backdropEl) {
-    backdropEl.addEventListener('click', () => {
-      if (ctx.inspectorMode === 'routes') closeRoutes(true)
-      else closeInspectorDrawer(true)
-    })
-  }
+  backdropEl?.addEventListener('click', dismissInspector)
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' && event.key !== 'Tab') return
@@ -724,30 +855,24 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       if (ctx.inspectorDrawerOpen && inspectorEl) wrapDrawerTab(event, inspectorEl)
       return
     }
-    if (ctx.inspectorMode === 'routes') {
-      event.preventDefault()
-      closeRoutes(true)
-    } else if (ctx.inspectorDrawerOpen) {
-      event.preventDefault()
-      closeInspectorDrawer(true)
-    }
+    if (popover.isOpen() || !inspectorState.open) return
+    event.preventDefault()
+    dismissInspector()
   })
 
-  let lastDrawerState = isDrawerBreakpoint()
+  let lastDrawerViewport = isDrawerBreakpoint()
   const syncDrawerBreakpoint = () => {
-    const nextDrawer = isDrawerBreakpoint()
-    if (nextDrawer === lastDrawerState) return
-    lastDrawerState = nextDrawer
-    if (ctx.inspectorMode === 'routes') {
-      ctx.inspectorDrawerOpen = nextDrawer
-    } else if (!nextDrawer && ctx.inspectorDrawerOpen) {
-      ctx.inspectorDrawerOpen = false
-      ctx.drawerReturnFocus = null
-    }
+    const drawerViewport = isDrawerBreakpoint()
+    if (drawerViewport === lastDrawerViewport) return
+    lastDrawerViewport = drawerViewport
+    popover.close(false)
     if (ctx.snapshot.availability !== 'ready') return
+    const focusedListClose = activeControl()?.matches('.inspector-drawer-bar .drawer-close-btn')
     renderInspector()
+    if (!drawerViewport && focusedListClose && !inspectorState.open) focusInspectorControl('.inspector-task-row')
     if (ctx.inspectorDrawerOpen && !inspectorEl?.contains(document.activeElement) && !document.querySelector('dialog[open]')) {
-      routes.focusInitial()
+      if (inspectorState.kind === 'routes') routes.focusInitial()
+      else inspectorEl?.querySelector<HTMLElement>('.drawer-close-btn, [data-action="inspector-back"]')?.focus()
     }
   }
   if (shellEl && typeof ResizeObserver !== 'undefined') {
