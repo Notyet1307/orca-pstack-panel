@@ -731,7 +731,10 @@ export function reduceOnDemandInspector(
     case 'sync-context': {
       const next = action.scope
       if (scope?.projectKey !== next.projectKey || scope.runId !== next.runId) return initialOnDemandInspectorState(next)
-      if (scope.tab === next.tab && scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
+      if (scope.tab === next.tab) {
+        if (scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
+        if (next.tab === 'board' && state.kind === 'default') return { ...state, scope: next }
+      }
       if (state.kind === 'routes') return { ...state, scope: next, returnTo: initialOnDemandInspectorState(next) }
       return initialOnDemandInspectorState(next)
     }

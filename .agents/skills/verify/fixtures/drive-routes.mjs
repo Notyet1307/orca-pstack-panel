@@ -1172,6 +1172,38 @@ await viewport(340, 800)
 await page.waitForSelector('#inspector', { state: 'hidden' })
 log.journeys.push({ name: 'default-bar-stale', widths: [1440, 340, 1440, 340] })
 
+for (const [path, surface] of [['', 'sidebar'], ['canvas', 'canvas']]) {
+  await navigate(URL + path + '?theme=light')
+  await viewport(340, 800)
+  await page.click('#tab-board')
+  const trigger = '#situation-strip [data-action="strip-inspect-evidence"]'
+  await page.click(trigger)
+  await page.click(inspectorBack)
+  const picker = '#inspector .inspector-slice-select'
+  await page.focus(picker)
+  await page.selectOption(picker, 'slice-a')
+  for (const step of ['selection', 'snapshot']) {
+    if (step === 'snapshot') await page.evaluate(() => window.pushStatusOnlySnapshot())
+    const state = await page.evaluate((selector) => {
+      const inspector = document.querySelector('#inspector')
+      const select = document.querySelector(selector)
+      return {
+        modal: !inspector.hidden && inspector.getAttribute('aria-modal') === 'true',
+        backgroundInert: document.querySelector('#content').inert,
+        selection: select?.value,
+        focused: Boolean(select && document.activeElement === select)
+      }
+    }, picker)
+    ensure(state.modal && state.backgroundInert && state.selection === 'slice-a' && state.focused,
+      `board-default-select-snapshot ${surface} after ${step}: ${JSON.stringify(state)}`)
+  }
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('#inspector', { state: 'hidden' })
+  ensure(await page.evaluate((selector) => document.activeElement.matches(selector), trigger),
+    `board-default-select-snapshot ${surface}: Escape must return focus to the trigger`)
+}
+log.journeys.push({ name: 'board-default-select-snapshot', width: 340, surfaces: ['sidebar', 'canvas'] })
+
 await navigate(URL + 'canvas?theme=light')
 await viewport(1440, 900)
 await page.click(inspectEvidence)

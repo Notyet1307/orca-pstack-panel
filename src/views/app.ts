@@ -347,6 +347,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function renderInspector() {
+    syncInspectorContext()
     updateInspector({ type: 'sync-viewport', drawerViewport: isDrawerBreakpoint() })
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl, routes)
@@ -554,7 +555,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       ctx.membersMount = null
       renderBoard(ctx)
     }
-    syncInspectorContext()
     renderInspector()
     popover.refresh()
   }

@@ -979,6 +979,19 @@ test('the board dispatch list rests inline when wide and opens a modal only on r
   assert.equal(reduceOnDemandInspector(progressList, widen), progressList)
 })
 
+test('the board dispatch drawer follows worktree selection within its current run and tab', () => {
+  const scope: InspectorScope = { projectKey: 'project', runId: 'run', tab: 'board', entryId: null, sliceKey: 'branch' }
+  const drawer = reduceOnDemandInspector(initialOnDemandInspectorState(scope), { type: 'open-default', drawerViewport: true })
+  const nextScope = { ...scope, sliceKey: 'other-branch' }
+  const selected = reduceOnDemandInspector(drawer, { type: 'sync-context', scope: nextScope })
+  assert.deepEqual(selected, { scope: nextScope, open: true, kind: 'default' })
+  assert.equal(reduceOnDemandInspector(selected, { type: 'sync-context', scope: { ...nextScope } }), selected)
+  for (const change of [{ projectKey: 'other-project' }, { runId: 'other-run' }, { tab: 'progress' }] as const) {
+    const moved = { ...nextScope, ...change }
+    assert.deepEqual(reduceOnDemandInspector(selected, { type: 'sync-context', scope: moved }), initialOnDemandInspectorState(moved))
+  }
+})
+
 test('responsive-return derives visibility at the current breakpoint and discards stale route returns', () => {
   const scope: InspectorScope = { projectKey: 'project', runId: 'run', tab: 'progress', entryId: 'task', sliceKey: 'branch' }
   const initial = initialOnDemandInspectorState(scope)

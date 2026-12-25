@@ -251,14 +251,21 @@ function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice | null): 
   return select
 }
 
+function activeControlIn(host: HTMLElement) {
+  const active = document.activeElement
+  return typeof HTMLElement !== 'undefined' && active instanceof HTMLElement && host.contains(active) ? active : null
+}
+
 function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus: InspectorFocus) {
+  const pickerHadFocus = activeControlIn(host)?.classList.contains('inspector-slice-select')
   host.replaceChildren()
   const situation = pickPrimarySituation(ctx.snapshot)
   const { slice, stagePalette } = focus
 
   const head = element('div', undefined, 'inspector-section-head')
   head.append(element('h2', '焦点工作树', 'inspector-heading'))
-  if (slice || focus.empty) head.append(renderSliceSwitcher(ctx, slice))
+  const picker = slice || focus.empty ? renderSliceSwitcher(ctx, slice) : null
+  if (picker) head.append(picker)
   host.append(head)
 
   const unmapped = !ctx.progressMount?.entries.length && !situation.slice && situation.postId &&
@@ -352,6 +359,12 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
 
   const ext = renderExternalAlertsBox(ctx)
   if (ext) host.append(ext)
+  if (pickerHadFocus) {
+    const target = picker?.tagName === 'SELECT' ? picker :
+      host.querySelector<HTMLElement>('[data-action="inspector-open-evidence"]') ??
+      host.closest('#inspector')?.querySelector<HTMLElement>('.drawer-close-btn')
+    target?.focus({ preventScroll: true })
+  }
 }
 
 function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom) {
@@ -646,14 +659,9 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     return
   }
 
-  const activeEl = typeof document !== 'undefined' &&
-    typeof HTMLElement !== 'undefined' &&
-    document.activeElement instanceof HTMLElement
-    ? document.activeElement
-    : null
-  const hadFocusInside = Boolean(activeEl && typeof inspectorEl.contains === 'function' && inspectorEl.contains(activeEl))
-  const focusedSelect = Boolean(hadFocusInside && activeEl?.classList.contains('inspector-slice-select'))
-  const focusedAction = hadFocusInside ? activeEl?.dataset.action ?? null : null
+  const activeEl = activeControlIn(inspectorEl)
+  const focusedSelect = activeEl?.classList.contains('inspector-slice-select')
+  const focusedAction = activeEl?.dataset.action
 
   state.renderedKind = 'evidence'
   state.evidenceSig = nextSig
@@ -798,7 +806,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
 
   inspectorEl.append(card)
-  if (hadFocusInside) {
+  if (activeEl) {
     const target = (focusedSelect
       ? inspectorEl.querySelector<HTMLElement>('.inspector-slice-select')
       : focusedAction
@@ -840,14 +848,9 @@ function renderSourceInspector(
   ])
   if (state.renderedKind === 'source' && state.sourceSig === nextSig && inspectorEl.childNodes.length > 0) return
 
-  const activeEl = typeof document !== 'undefined' &&
-    typeof HTMLElement !== 'undefined' &&
-    document.activeElement instanceof HTMLElement
-    ? document.activeElement
-    : null
-  const hadFocusInside = Boolean(activeEl && typeof inspectorEl.contains === 'function' && inspectorEl.contains(activeEl))
-  const focusedAction = hadFocusInside ? activeEl?.dataset.action ?? null : null
-  const focusedInTopbar = Boolean(hadFocusInside && activeEl?.closest('.inspector-source-topbar'))
+  const activeEl = activeControlIn(inspectorEl)
+  const focusedAction = activeEl?.dataset.action
+  const focusedInTopbar = activeEl?.closest('.inspector-source-topbar')
 
   state.renderedKind = 'source'
   state.sourceSig = nextSig
@@ -898,7 +901,7 @@ function renderSourceInspector(
 
   card.append(header, body, actions)
   inspectorEl.replaceChildren(topbar, card)
-  const shouldKeepDrawerFocus = hadFocusInside ||
+  const shouldKeepDrawerFocus = activeEl ||
     (ctx.inspectorDrawerOpen && !document.querySelector('dialog[open]'))
   if (shouldKeepDrawerFocus) {
     const target = (focusedInTopbar
