@@ -387,6 +387,16 @@ function rootCause(
 
   const finished = facts?.finished ?? entryIsFinished(snapshot, entry)
   if (!finished && slice?.stage === 5 && facts && !slice.explore && !facts.gate2Ready) {
+    if (facts.review.kind === 'in-progress') {
+      const summary = facts.review.round !== null
+        ? `R${facts.review.round} · 终审中`
+        : formatSliceStageSummary(slice, snapshot)
+      return {
+        kind: 'normal', requiresHuman: false, post: null,
+        summary: summary.includes('终审中') ? summary : '终审中',
+        nextStageHint: '等待独立终审完成并核对结果。'
+      }
+    }
     return {
       kind: 'normal', requiresHuman: false, post: null,
       summary: facts.localVerified ? '当前提交的 CI 就绪状态待核对' : '当前提交的验审结果待核对',
@@ -541,8 +551,9 @@ export type HeaderSourceModel = {
   } | null
 }
 
-function coverage(loaded: number, total: number | null): SourceCoverage {
-  return { loaded, total, label: total === null ? `${loaded} 项已载入` : `${loaded}/${total}` }
+function coverage(loaded: number, total: number | null | undefined): SourceCoverage {
+  const known = typeof total === 'number' && Number.isFinite(total) ? total : null
+  return { loaded, total: known, label: known === null ? `${loaded} 项已载入` : `${loaded}/${known}` }
 }
 
 export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
@@ -556,14 +567,17 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
 
   const mains = attachedMainMembers(snapshot)
   const mainLabel = mains.length ? '主控在线' : '主控会话未附着'
-  const runCoverage = coverage(snapshot.runs.length, snapshot.runCount)
+  const runTotal = typeof snapshot.runCount === 'number' && Number.isFinite(snapshot.runCount)
+    ? snapshot.runCount
+    : snapshot.runs.length
+  const runCoverage = coverage(snapshot.runs.length, runTotal)
   const taskCoverage = coverage(snapshot.tasks.length, snapshot.taskScope?.total ?? null)
   const { inboxScope, taskScope } = snapshot
   const warnings = [
     snapshot.orchestration !== 'available' ? '编排来源覆盖不全' : null,
     snapshot.metrics !== 'available' ? '指标来源覆盖不全' : null,
     snapshot.inventoryTruncated ? '工作树清单已截断' : null,
-    runCoverage.loaded < snapshot.runCount ? '运行列表已截断' : null,
+    runCoverage.loaded < runTotal ? '运行列表已截断' : null,
     taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
     taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
     taskScope?.readFailures ? `${taskScope.readFailures} 次运行任务读取不全` : null,

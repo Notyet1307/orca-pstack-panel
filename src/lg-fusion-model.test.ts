@@ -343,6 +343,22 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
   assert.match(assertKind(unverified.cause, 'normal').summary, /验审.*待核对/)
   assert.equal(unverified.ruler.currentStageIndex, 2)
   assert.equal(unverified.ruler.byKey.merge?.state, 'pending')
+
+  const reviewingR2 = inspect({
+    ...slice,
+    crossReview: 'pending',
+    lastRound: { round: 2, head: HEAD, at: NOW - MINUTE, status: 'STARTED', verdict: 'PENDING', reasonCode: null }
+  })
+  assert.equal(assertKind(reviewingR2.cause, 'normal').summary, 'R2 · 终审中')
+  assert.equal(reviewingR2.ruler.byKey.review?.state, 'running')
+  assert.equal(reviewingR2.ruler.byKey.merge?.state, 'pending')
+
+  const reviewingNoRound = inspect({
+    ...slice,
+    crossReview: 'pending',
+    lastRound: { round: null, head: HEAD, at: NOW - MINUTE, status: 'STARTED', verdict: 'PENDING', reasonCode: null }
+  })
+  assert.equal(assertKind(reviewingNoRound.cause, 'normal').summary, '终审中')
 })
 
 function rejectionPosts(round: ReviewRound) {

@@ -2,6 +2,7 @@ import { element } from './frame.ts'
 import { isUnlockAction, unlockQuotaAvailable, unlockReason } from './protocol.ts'
 import type { Slice, Snapshot, UnlockChallenge } from './protocol.ts'
 import { formatUnlockQuota, unlockFailureSummary } from './views/format.ts'
+import { isUnlockReasonVisiblyValid } from './views/lg-fusion-model.ts'
 
 export function unlockConfirmation(
   current: () => Snapshot,
@@ -22,7 +23,7 @@ export function unlockConfirmation(
   let expires: ReturnType<typeof setTimeout> | undefined
 
   function updateConfirmation() {
-    confirm.disabled = submitting || !check.checked || !unlockReason(reason.value)
+    confirm.disabled = submitting || !check.checked || !isUnlockReasonVisiblyValid(reason.value)
   }
 
   function closeConfirmation(sendCancellation: boolean) {
@@ -40,6 +41,7 @@ export function unlockConfirmation(
   }
 
   function eligible(snapshot: Snapshot, key: string) {
+    if (snapshot.availability !== 'ready') return undefined
     return snapshot.slices.find((slice) => slice.key === key && slice.circuitOpen && slice.unlockable && unlockQuotaAvailable(slice))
   }
 
@@ -50,6 +52,10 @@ export function unlockConfirmation(
     const button = element('button', '申请解锁', 'unlock-offer')
     button.type = 'button'
     button.setAttribute('aria-label', `申请解锁 ${label}`)
+    if (current().availability === 'unavailable') {
+      button.disabled = true
+      return button
+    }
     if (!quotaKnown) {
       button.disabled = true
       button.textContent = slice.unlocksUsed === null ? '额度未知 · 无法解锁' : '额度已用尽'
@@ -117,6 +123,7 @@ export function unlockConfirmation(
   })
   confirm.addEventListener('click', async (event) => {
     if (!event.isTrusted || !challenge || submitting || !check.checked || !eligible(current(), challenge.key)) return
+    if (!isUnlockReasonVisiblyValid(reason.value)) return
     const decision = unlockReason(reason.value)
     const selected = action.value
     if (!decision || !isUnlockAction(selected)) return

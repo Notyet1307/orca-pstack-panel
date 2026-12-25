@@ -42,8 +42,17 @@ import {
   verifyBadgeLabel
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, SliceReviewEntry, TaskStateKind, VerificationCheckView } from './format.ts'
-import { createGlassButtonGroup } from './glass.ts'
-import type { GlassButtonGroupItem } from './glass.ts'
+import { attachSlidingGlassLens, createGlassButtonGroup } from './glass.ts'
+import type { GlassButtonGroupItem, SlidingLensHandle } from './glass.ts'
+import {
+  deriveMotionBudget,
+  deriveOwnershipCapsules,
+  deriveRootCauseModel,
+  deriveStageRulerModel,
+  resolveInspectedStage
+} from './lg-fusion-model.ts'
+import type { InspectorHeadComparison, StageKey } from './lg-fusion-model.ts'
+import type { LgPopoverAction, LgPopoverPayload } from './popover.ts'
 import type { ProgressItem, ProgressLedger, ProgressTier, UnmappedProgressItem } from './progress.ts'
 
 export const NO_WORKTREE_EVIDENCE = '暂无可归属到本次派工的工作树与检查记录。'
@@ -1734,9 +1743,10 @@ function renderProvenanceRows(roleLabel: string, member: RosterMember): HTMLElem
   return wrap
 }
 
-function renderTreeMark(kind: TreeMarkKind, size: 'stage' | 'twig'): HTMLElement {
+function renderTreeMark(kind: TreeMarkKind, size: 'stage' | 'twig', spin = false): HTMLElement {
   const mark = element('span', undefined, `tree-mark is-${kind}`)
   mark.setAttribute('aria-hidden', 'true')
+  if (spin && size === 'twig' && kind === 'run') mark.dataset.spin = 'true'
   const iconSize = size === 'stage' ? 11 : 10
   if (kind === 'pass') mark.append(treeIcon('check', iconSize))
   else if (kind === 'fail' || kind === 'wait') mark.append(treeIcon('bang', iconSize))
@@ -1798,6 +1808,7 @@ export type FocusCardCallbacks = {
   openIntervention: (ctx: SwarmViewContext, post: BoardPost, task: SwarmTask | null, fallbackLabel: string) => void
   onCollapse?: () => void
   onRerender: () => void
+  onRegisterRulerLens?: (lens: SlidingLensHandle) => void
   onStageToggle?: (stageId: string, open: boolean, twigbox: HTMLElement) => void
 }
 
@@ -1993,13 +2004,28 @@ function buildNormalCallout(
   }
 }
 
-function sourceLink(ctx: SwarmViewContext, post: BoardPost, action: string, label = '查看原文 ›') {
+function sourceLink(
+  ctx: SwarmViewContext,
+  post: BoardPost,
+  action: string,
+  label = '查看原文 ›',
+  headComparison?: InspectorHeadComparison | null
+) {
   const button = element('button', label, 'link-btn focus-source-link')
   button.type = 'button'
   button.dataset.action = action
   button.dataset.postId = post.id
-  button.addEventListener('click', () => void ctx.openPostDetail(post))
+  button.addEventListener('click', () => void ctx.openPostDetail(post, headComparison, button))
   return button
+}
+
+const STAGE_TO_PHASE: Record<StageKey, ExecutionStageNode['phase']> = {
+  dispatch: 'planning',
+  implementation: 'implementation',
+  verification: 'verification',
+  review: 'review',
+  ci: 'ci',
+  merge: 'release'
 }
 
 export function renderFocusDeliveryCard(
@@ -2012,6 +2038,16 @@ export function renderFocusDeliveryCard(
   const delivery = buildDeliveryDetail(ctx.snapshot, entry)
   const { attention, guidance, participants, repair } = delivery
   const treeNodes = buildExecutionTree(ctx.snapshot, entry, delivery)
+  const rootCause = deriveRootCauseModel(ctx.snapshot, entry, delivery, ctx.snapshot.at ?? NaN)
+  const rulerModel = deriveStageRulerModel(ctx.snapshot, entry, delivery)
+  const motionBudget = deriveMotionBudget(ctx.snapshot, entry, treeNodes ?? [], rootCause)
+  const ownershipCapsules = deriveOwnershipCapsules(ctx.snapshot, entry)
+  const scope = progressScope(ctx.snapshot)
+  const inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage)
+  ctx.inspectedStage = inspectedStage
+  const reworkHeadCmp: InspectorHeadComparison | null = rootCause.kind === 'rework'
+    ? { rejectedHead: rootCause.rejectedHead, currentHead: rootCause.currentHead, dirtyWorktree: rootCause.dirtyWorktree }
+    : null
   const needsDecision = attention === 'human'
   const showCardSelected = cb.isSelected && !cb.isMultiItem
 
@@ -2093,37 +2129,330 @@ export function renderFocusDeliveryCard(
     hero.append(goalP)
   }
 
+  // Single-row ownership capsule bar directly below focus title
+  if (ownershipCapsules.length > 0) {
+    const capsuleBar = element('div', undefined, 'ownership-capsule-bar')
+    capsuleBar.setAttribute('role', 'group')
+    capsuleBar.setAttribute('aria-label', entry.ended ? '当时分工' : '本次分工')
+    for (const capsule of ownershipCapsules) {
+      const btn = element('button', undefined, `ownership-capsule is-${capsule.provenanceState}`)
+      btn.type = 'button'
+      btn.dataset.role = capsule.role
+      btn.dataset.provenanceState = capsule.provenanceState
+      btn.setAttribute('aria-expanded', 'false')
+      btn.setAttribute('aria-controls', 'lg-popover')
+      btn.append(
+        element('span', capsule.label, 'ownership-capsule-role'),
+        element('span', '·', 'ownership-capsule-sep'),
+        element('span', capsule.summary, 'ownership-capsule-summary')
+      )
+      if (capsule.provenanceState === 'mismatch') {
+        const flag = element('span', '!', 'ownership-capsule-flag')
+        flag.setAttribute('aria-hidden', 'true')
+        btn.append(flag)
+      }
+      ctx.popover.wireTrigger(btn, (): LgPopoverPayload => {
+        const actions: LgPopoverAction[] = []
+        if (capsule.previewTaskId) {
+          actions.push({
+            label: '预览预计终审',
+            action: 'popover-preview-review',
+            primary: true,
+            onClick: () => ctx.openRoutes(capsule.previewTaskId!, btn)
+          })
+        }
+        if (ctx.snapshot.availability === 'ready') {
+          actions.push({
+            label: '模型路由',
+            action: 'popover-open-routes',
+            onClick: () => ctx.openRoutes(undefined, btn)
+          })
+        }
+        return {
+          id: `ownership:${entry.id}:${capsule.role}`,
+          title: `${capsule.label} · 模型来源`,
+          subtitle: capsule.summary,
+          tone: capsule.provenanceState === 'mismatch'
+            ? 'warn'
+            : capsule.provenanceState === 'confirmed'
+              ? 'pass'
+              : 'neutral',
+          rows: capsule.popoverRows.map((row) => ({
+            sourceLabel: row.sourceLabel,
+            sourceKind: row.sourceKind,
+            detail: [row.cli, row.model, row.effort].filter(Boolean).join(' · ') || '未确认'
+          })),
+          lines: capsule.popoverRows.length ? undefined : [capsule.summary],
+          actions
+        }
+      }, { toggleOnClick: true, setAriaExpanded: true })
+      capsuleBar.append(btn)
+    }
+    hero.append(capsuleBar)
+  }
+
+  // 5px six-segment sliding glow stage ruler
+  const rulerWrap = element('div', undefined, 'lg-stage-ruler-wrap')
+  const rulerEl = element('div', undefined, 'lg-stage-ruler')
+  rulerEl.setAttribute('role', 'tablist')
+  rulerEl.setAttribute('aria-label', '交付阶段标尺')
+  const segButtons: HTMLButtonElement[] = []
+  rulerModel.stages.forEach((stage, idx) => {
+    const isCurrent = idx === rulerModel.currentStageIndex
+    const isSelected = idx === inspectedStage.inspectedStageIndex
+    const isGlow = motionBudget.glowStageKey === stage.key
+    const segBtn = element(
+      'button',
+      undefined,
+      `lg-stage-seg is-${stage.state}${isGlow ? ' is-glow' : ''}`
+    )
+    segBtn.type = 'button'
+    segBtn.setAttribute('role', 'tab')
+    segBtn.dataset.stageKey = stage.key
+    segBtn.dataset.stageState = stage.state
+    segBtn.dataset.stageIndex = String(idx)
+    segBtn.dataset.currentStage = String(isCurrent)
+    segBtn.setAttribute('aria-selected', String(isSelected))
+    segBtn.tabIndex = isSelected ? 0 : -1
+
+    const bar = element('span', undefined, 'lg-stage-bar')
+    bar.setAttribute('aria-hidden', 'true')
+    const label = element('span', stage.label, 'lg-stage-label')
+    const currentDot = element('span', undefined, 'lg-stage-current-dot')
+    currentDot.setAttribute('aria-hidden', 'true')
+    segBtn.append(bar, label, currentDot)
+
+    const buildStagePayload = (): LgPopoverPayload => {
+      const actions: LgPopoverAction[] = []
+      if (stage.digest.canOpenReport && slice) {
+        actions.push({
+          label: '打开终审报告',
+          action: 'popover-open-report',
+          onClick: () => void ctx.openReport(slice.key)
+        })
+      }
+      if (stage.digest.post) {
+        const stagePost = stage.digest.post
+        actions.push({
+          label: '查看原文',
+          action: 'popover-open-post',
+          onClick: () => void ctx.openPostDetail(stagePost, reworkHeadCmp, segBtn)
+        })
+      }
+      return {
+        id: `stage:${entry.id}:${stage.key}`,
+        title: stage.digest.title,
+        subtitle: [stage.digest.statusLabel, stage.digest.head].filter(Boolean).join(' · '),
+        tone: stage.digest.tone,
+        lines: stage.digest.lines.length ? stage.digest.lines : [stage.digest.statusLabel],
+        actions
+      }
+    }
+
+    ctx.popover.wireTrigger(segBtn, buildStagePayload, { toggleOnClick: false, setAriaExpanded: false })
+
+    const activateStage = () => {
+      if (!ctx.isDrawerViewport()) {
+        ctx.popover.close(false)
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
+          type: 'inspect',
+          stageIndex: idx
+        })
+        const matchingNode = treeNodes?.find((node) => node.phase === STAGE_TO_PHASE[stage.key])
+        if (matchingNode) ctx.stageToggleOverrides.set(matchingNode.id, true)
+        cb.onRerender()
+      } else {
+        ctx.popover.toggle(segBtn, buildStagePayload())
+      }
+    }
+
+    segBtn.addEventListener('click', activateStage)
+    segBtn.addEventListener('keydown', (event) => {
+      const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+      const targetIdx = event.key === 'Home' ? 0
+        : event.key === 'End' ? segButtons.length - 1
+          : offset ? (idx + offset + segButtons.length) % segButtons.length : -1
+      if (targetIdx < 0) return
+      event.preventDefault()
+      segButtons[targetIdx]?.focus()
+      if (!ctx.isDrawerViewport()) {
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
+          type: 'inspect',
+          stageIndex: targetIdx
+        })
+        cb.onRerender()
+      }
+    })
+
+    segButtons.push(segBtn)
+    rulerEl.append(segBtn)
+  })
+  const rulerLens = attachSlidingGlassLens(rulerEl, '.lg-stage-seg')
+  cb.onRegisterRulerLens?.(rulerLens)
+  rulerWrap.append(rulerEl)
+
+  if (inspectedStage.isInspectingOther && !ctx.isDrawerViewport()) {
+    const inspectedObj = rulerModel.stages[inspectedStage.inspectedStageIndex]
+    if (inspectedObj) {
+      const inspectBar = element('div', undefined, 'lg-stage-inspect-bar')
+      const digestPreview = inspectedObj.digest.lines[0]
+      const noteText = [
+        `正在查看「${inspectedObj.label}」· ${inspectedObj.digest.statusLabel}`,
+        digestPreview && digestPreview !== inspectedObj.digest.statusLabel ? clipPathLine(digestPreview, 80) : null
+      ].filter(Boolean).join(' · ')
+      inspectBar.append(element('span', noteText, 'lg-stage-inspect-note muted'))
+      const resetBtn = element('button', '返回当前阶段', 'link-btn lg-stage-reset-btn')
+      resetBtn.type = 'button'
+      resetBtn.dataset.action = 'reset-inspected-stage'
+      resetBtn.addEventListener('click', () => {
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, { type: 'reset' })
+        cb.onRerender()
+      })
+      inspectBar.append(resetBtn)
+      rulerWrap.append(inspectBar)
+    }
+  }
+  hero.append(rulerWrap)
+
+  // Root cause bar directly below stage ruler
   let calloutSig = ''
-  if (guidance.decisionHeadline) {
-    const calloutTone = guidance.decisionKind === 'question' || guidance.decisionKind === 'gate'
-      ? 'warn'
-      : entry.tone === 'danger' || guidance.decisionKind === 'ci-blocked' || guidance.decisionKind === 'circuit'
-        ? 'danger'
-        : 'warn'
-    const callout = element('div', undefined, `focus-callout focus-decision is-${calloutTone}`)
-    const decisionTag = guidance.decisionKind === 'question'
+  const blockerSuffix = slice && slice.blockingFindings.length > 1 ? `（共 ${slice.blockingFindings.length} 项阻塞）` : ''
+  if (rootCause.kind === 'circuit') {
+    const callout = element('div', undefined, 'focus-callout focus-root-cause focus-decision is-danger is-circuit-cause')
+    callout.dataset.causeKind = 'circuit'
+    const headlineP = element('p', undefined, 'focus-decision-text')
+    headlineP.append(
+      element('strong', '熔断阻塞项 · ', 'focus-decision-label'),
+      document.createTextNode(`${rootCause.summary}${blockerSuffix}`)
+    )
+    const metaParts = [
+      rootCause.circuitReason,
+      rootCause.streakLabel ? `连续失败 ${rootCause.streakLabel}` : null,
+      rootCause.unlockQuotaLabel
+    ].filter(Boolean)
+    callout.append(headlineP, element('p', metaParts.join(' · '), 'focus-callout-body'))
+    if (guidance.action && guidance.action !== rootCause.summary) {
+      const nextP = element('p', undefined, 'focus-next is-human')
+      nextP.append(element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'), document.createTextNode(` · ${guidance.action}`))
+      callout.append(nextP)
+    }
+    const actionRow = element('div', undefined, 'focus-root-cause-actions')
+    if (rootCause.canOfferUnlock && slice) {
+      const unlockBtn = ctx.unlock.offer(slice)
+      if (unlockBtn) actionRow.append(unlockBtn)
+    }
+    if (rootCause.post) {
+      actionRow.append(sourceLink(ctx, rootCause.post, 'focus-open-post-detail', '查看原文 ›'))
+    }
+    if (actionRow.childNodes.length) callout.append(actionRow)
+    callout.append(element('p', '核对完整证据后，可直接按确认流程申请解锁。', 'focus-boundary-note muted'))
+    calloutSig = JSON.stringify(['circuit', rootCause.summary, rootCause.streakLabel, rootCause.canOfferUnlock])
+    callout.dataset.calloutSig = calloutSig
+    hero.append(callout)
+  } else if (rootCause.kind === 'human-decision') {
+    const calloutTone = rootCause.decision === 'ci-blocked' ? 'danger' : 'warn'
+    const callout = element('div', undefined, `focus-callout focus-root-cause focus-decision is-${calloutTone}`)
+    callout.dataset.causeKind = 'human-decision'
+    const decisionTag = rootCause.decision === 'question'
       ? '待决定'
-      : guidance.decisionKind === 'ci-blocked'
+      : rootCause.decision === 'ci-blocked'
         ? 'CI 阻塞原因'
-        : guidance.decisionKind === 'circuit'
-          ? '熔断阻塞项'
-          : guidance.decisionKind === 'gate'
-            ? '待确认事项'
-            : repair?.acknowledgment
-              ? '原阻塞项'
-              : '阻塞项'
-    const blockerSuffix = slice && slice.blockingFindings.length > 1 && guidance.decisionKind !== 'question'
-      ? `（共 ${slice.blockingFindings.length} 项阻塞）`
-      : ''
-    const headlineP = element('p', undefined, `focus-decision-text${guidance.decisionKind === 'question' ? ' progress-summary is-quote' : ''}`)
+        : '待确认事项'
+    const headlineP = element('p', undefined, `focus-decision-text${rootCause.decision === 'question' ? ' progress-summary is-quote' : ''}`)
     headlineP.append(
       element('strong', `${decisionTag} · `, 'focus-decision-label'),
-      document.createTextNode(`${guidance.decisionHeadline}${blockerSuffix}`)
+      document.createTextNode(`${rootCause.summary}${rootCause.decision === 'question' ? '' : blockerSuffix}`)
     )
     callout.append(headlineP)
 
+    if (rootCause.implicitDecisions.length > 0) {
+      const p = element('p', undefined, 'focus-audit-line')
+      p.append(element('strong', '主要取舍 · '), document.createTextNode(rootCause.implicitDecisions.join('；')))
+      callout.append(p)
+    }
+    if (rootCause.notCovered.length > 0) {
+      const p = element('p', undefined, 'focus-audit-line')
+      p.append(element('strong', '未查证 · '), document.createTextNode(rootCause.notCovered.join('；')))
+      callout.append(p)
+    }
+    if (slice?.independentVerification && (slice.independentVerification.execution === 'ENV_BLOCKED' ||
+        slice.independentVerification.result === 'NOT_RUN' || slice.independentVerification.kind === 'env-blocked')) {
+      const p = element('p', undefined, 'focus-audit-line')
+      p.append(
+        element('strong', '独立验证 · '),
+        document.createTextNode([slice.independentVerification.execution, slice.independentVerification.result, slice.independentVerification.summary].filter(Boolean).join(' · '))
+      )
+      callout.append(p)
+    }
+    if (rootCause.action && rootCause.action !== rootCause.summary) {
+      const nextP = element('p', undefined, `focus-next${needsDecision ? ' is-human' : ''}`)
+      nextP.append(element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'), document.createTextNode(` · ${rootCause.action}`))
+      callout.append(nextP)
+    }
+    const post = rootCause.post ?? intervention?.post ?? null
+    if (post) {
+      callout.append(sourceLink(ctx, post, 'focus-open-post-detail', '查看交接原文 ›'))
+    }
+    if (rootCause.decision !== 'ci-blocked') {
+      callout.append(element('p', '请在原会话确认决策，面板仅核对证据。', 'focus-boundary-note muted'))
+    }
+    calloutSig = JSON.stringify(['human-decision', rootCause.decision, rootCause.summary, rootCause.action])
+    callout.dataset.calloutSig = calloutSig
+    hero.append(callout)
+  } else if (rootCause.kind === 'rework') {
+    const isNewCommitReverify = Boolean(
+      rootCause.rejectedHead && rootCause.currentHead &&
+      rootCause.rejectedHead !== rootCause.currentHead && !rootCause.dirtyWorktree
+    )
+    const isActiveRework = !isNewCommitReverify && (Boolean(rootCause.reworkAck) || rootCause.dirtyWorktree)
+    const callout = element('div', undefined, 'focus-callout focus-root-cause focus-decision is-warn is-rework-cause')
+    callout.dataset.causeKind = 'rework'
+    const topStrip = element('div', undefined, 'focus-rework-strip')
+    const stripTag = isNewCommitReverify
+      ? (slice && isRunningVerification(slice) ? '暂无需人工介入 · 返工重验中' : '暂无需人工介入 · 返工已提交')
+      : isActiveRework
+        ? '暂无需人工介入 · 返工中'
+        : '终审退回 · 暂无需人工介入'
+    const roundMeta = isNewCommitReverify
+      ? rootCause.rejectedRoundLabel.replace('退回', '曾退回')
+      : rootCause.rejectedRoundLabel
+    topStrip.append(
+      element('span', stripTag, 'focus-rework-tag'),
+      element('span', [roundMeta, rootCause.streakLabel].filter(Boolean).join(' · '), 'focus-rework-round muted')
+    )
+    callout.append(topStrip)
+
+    if (isNewCommitReverify && delivery.previousChecks) {
+      callout.append(
+        element(
+          'p',
+          `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`,
+          'focus-rework-heads muted'
+        )
+      )
+    } else if (rootCause.rejectedHead || rootCause.currentHead) {
+      const dirtySuffix = rootCause.dirtyWorktree ? '（有未提交改动）' : ''
+      callout.append(
+        element(
+          'p',
+          `退回提交 ${rootCause.rejectedHead ?? '未知'} → 当前 ${rootCause.currentHead ?? '未知'}${dirtySuffix}`,
+          'focus-rework-heads mono muted'
+        )
+      )
+    }
+
+    const headlineP = element('p', undefined, 'focus-decision-text')
+    headlineP.append(
+      element('strong', `${rootCause.reworkAck || isNewCommitReverify ? '原阻塞项' : '阻塞项'} · `, 'focus-decision-label'),
+      document.createTextNode(`${rootCause.summary}${blockerSuffix}`)
+    )
+    if (rootCause.post) {
+      headlineP.append(document.createTextNode(' '), sourceLink(ctx, rootCause.post, 'focus-open-post-detail', '查看原文 ›', reworkHeadCmp))
+    }
+    callout.append(headlineP)
+
     if (slice) {
-      const audit = needsDecision ? callout : element('div', undefined, 'focus-audit-extra muted')
+      const audit = element('div', undefined, 'focus-audit-extra muted')
       if (slice.implicitDecisions.length > 0) {
         const p = element('p', undefined, 'focus-audit-line')
         p.append(element('strong', '主要取舍 · '), document.createTextNode(slice.implicitDecisions.join('；')))
@@ -2134,59 +2463,158 @@ export function renderFocusDeliveryCard(
         p.append(element('strong', '未查证 · '), document.createTextNode(slice.notCovered.join('；')))
         audit.append(p)
       }
-      if (slice.independentVerification && (slice.independentVerification.execution === 'ENV_BLOCKED' ||
-          slice.independentVerification.result === 'NOT_RUN' || slice.independentVerification.kind === 'env-blocked')) {
-        const p = element('p', undefined, 'focus-audit-line')
-        p.append(
-          element('strong', '独立验证 · '),
-          document.createTextNode([slice.independentVerification.execution, slice.independentVerification.result, slice.independentVerification.summary].filter(Boolean).join(' · '))
-        )
-        audit.append(p)
-      }
-      if (audit !== callout && audit.childNodes.length) callout.append(audit)
+      if (audit.childNodes.length) callout.append(audit)
     }
 
-    if (guidance.action && guidance.action !== guidance.decisionHeadline) {
-      const nextP = element('p', undefined, `focus-next${needsDecision ? ' is-human' : ''}`)
+    const nextActionText = repair && !rootCause.reworkAck && guidance.action.includes('接手未确认')
+      ? guidance.action
+      : rootCause.action
+    if (nextActionText) {
+      const nextP = element('p', undefined, 'focus-next')
       nextP.append(
-        element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'),
-        document.createTextNode(` · ${guidance.action}`)
+        element('strong', `下一步 · ${isActiveRework ? '工作树执行者' : guidance.owner}`, 'focus-next-owner'),
+        document.createTextNode(` · ${nextActionText}`)
       )
       callout.append(nextP)
     }
 
-    if (repair?.acknowledgment) {
-      const post = repair.acknowledgment
-      const actor = participants.implementer?.key === post.member && participants.implementer.engine?.trim()
+    if (rootCause.reworkAck && !isNewCommitReverify) {
+      const ack = rootCause.reworkAck
       const ackLine = element('p', undefined, 'focus-callout-inline muted')
       ackLine.append(
         treeIcon('clock', 12),
-        document.createTextNode(`${formatClock(post.at)} · ${actor || '执行者'} 已接手返工`),
-        sourceLink(ctx, post, 'focus-open-rework-post')
+        document.createTextNode(`${formatClock(ack.at)} · ${ack.actor} 已接手返工`),
+        sourceLink(ctx, ack.post, 'focus-open-rework-post', '查看原文 ›', reworkHeadCmp)
       )
       callout.append(ackLine)
     }
 
+    calloutSig = JSON.stringify(['rework', isNewCommitReverify, isActiveRework, rootCause.rejectedRoundLabel, rootCause.rejectedHead, rootCause.currentHead, rootCause.summary, rootCause.reworkAck?.post.id ?? null])
+    callout.dataset.calloutSig = calloutSig
+    hero.append(callout)
+  } else if (rootCause.kind === 'stall') {
+    const callout = element('div', undefined, 'focus-callout focus-root-cause is-warn is-stall-cause')
+    callout.dataset.causeKind = 'stall'
+    const stallHead = element('div', undefined, 'focus-stall-head')
+    stallHead.append(
+      treeIcon('clock', 14, 'stall-clock-icon'),
+      element('strong', rootCause.summary, 'focus-callout-title'),
+      element('span', `停滞 ${rootCause.stalledMinutesLabel}`, 'focus-stall-duration mono')
+    )
+    callout.append(stallHead, element('p', rootCause.disclaimer, 'focus-callout-body'))
+    if (rootCause.canLocateTerminal && entry.jumpMember) {
+      const jumpMember = entry.jumpMember
+      const revision = ctx.snapshot.revision
+      const locateBtn = element('button', '定位终端', 'toolbar-btn')
+      locateBtn.type = 'button'
+      locateBtn.dataset.action = 'stall-locate-terminal'
+      locateBtn.addEventListener('click', async () => {
+        locateBtn.disabled = true
+        try {
+          const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
+          ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+        } catch {
+          ctx.setStatus('定位失败。终端或工作区不可用。')
+        } finally {
+          locateBtn.disabled = false
+        }
+      })
+      const actionRow = element('div', undefined, 'focus-root-cause-actions')
+      actionRow.append(locateBtn)
+      callout.append(actionRow)
+    }
+    calloutSig = JSON.stringify(['stall', rootCause.stageKey, rootCause.stalledMinutesLabel])
+    callout.dataset.calloutSig = calloutSig
+    hero.append(callout)
+  } else if (rootCause.kind === 'verify-issue') {
+    const isDirtyActive = rootCause.dirtyWorktree && slice !== null && isDirtyWorktreeInProgress(slice, ctx.snapshot)
+    const isCompactPrev = !rootCause.dirtyWorktree && Boolean(delivery.previousChecks)
+    const toneClass = isDirtyActive
+      ? (entry.tone === 'active' ? 'is-run' : 'is-neutral')
+      : isCompactPrev
+        ? 'is-neutral'
+        : 'is-warn'
+    const callout = element('div', undefined, `focus-callout focus-root-cause ${toneClass} is-verify-cause`)
+    callout.dataset.causeKind = 'verify-issue'
+    if (isDirtyActive) {
+      const implName = entry.participants.implementer?.engine?.trim() || null
+      callout.append(
+        element('strong', implName ? `${implName} 开发中` : '开发中', 'focus-callout-title'),
+        element('p', `${rootCause.summary} · ${guidance.action}`, 'focus-callout-body'),
+        element('p', '暂不需要你答复。', 'focus-callout-sub muted')
+      )
+    } else if (isCompactPrev && delivery.previousChecks) {
+      callout.append(
+        element('strong', `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`, 'focus-callout-title'),
+        element('p', guidance.action, 'focus-callout-body')
+      )
+    } else {
+      const staleVerifyTitle = slice && slice.stage === 2 && slice.verify === 'stale' &&
+        slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale'
+        ? '本地验单待重验'
+        : rootCause.summary
+      callout.append(element('strong', staleVerifyTitle, 'focus-callout-title'))
+      const uniqueLines = rootCause.lines.filter((line) => line !== staleVerifyTitle && line !== rootCause.summary).slice(0, 4)
+      for (const line of uniqueLines) {
+        callout.append(element('p', line, 'focus-callout-body'))
+      }
+      if (guidance.action && !uniqueLines.includes(guidance.action)) {
+        callout.append(element('p', `预计后续 · ${guidance.action}`, 'focus-callout-sub muted'))
+      }
+    }
     if (intervention?.post) {
       callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
     }
-
-    if (guidance.decisionKind === 'question' || guidance.decisionKind === 'gate') {
-      callout.append(element('p', '请在原会话确认决策，面板仅核对证据。', 'focus-boundary-note muted'))
-    } else if (guidance.decisionKind === 'circuit') {
-      callout.append(element('p', '核对完整证据后，可在检查栏按确认流程申请解锁。', 'focus-boundary-note muted'))
+    calloutSig = JSON.stringify(['verify-issue', rootCause.summary, rootCause.lines.slice(0, 2)])
+    callout.dataset.calloutSig = calloutSig
+    hero.append(callout)
+  } else if (guidance.decisionHeadline) {
+    const calloutTone = entry.tone === 'danger' || guidance.decisionKind === 'ci-blocked' ? 'danger' : 'warn'
+    const callout = element('div', undefined, `focus-callout focus-root-cause focus-decision is-${calloutTone}`)
+    callout.dataset.causeKind = 'normal'
+    const headlineP = element('p', undefined, 'focus-decision-text')
+    headlineP.append(
+      element('strong', '阻塞项 · ', 'focus-decision-label'),
+      document.createTextNode(`${guidance.decisionHeadline}${blockerSuffix}`)
+    )
+    callout.append(headlineP)
+    if (slice && (slice.implicitDecisions.length > 0 || slice.notCovered.length > 0)) {
+      const audit = element('div', undefined, 'focus-audit-extra muted')
+      if (slice.implicitDecisions.length > 0) {
+        const p = element('p', undefined, 'focus-audit-line')
+        p.append(element('strong', '主要取舍 · '), document.createTextNode(slice.implicitDecisions.join('；')))
+        audit.append(p)
+      }
+      if (slice.notCovered.length > 0) {
+        const p = element('p', undefined, 'focus-audit-line')
+        p.append(element('strong', '未查证 · '), document.createTextNode(slice.notCovered.join('；')))
+        audit.append(p)
+      }
+      callout.append(audit)
     }
-
-    calloutSig = JSON.stringify([calloutTone, decisionTag, guidance.decisionHeadline, guidance.owner, guidance.action])
+    if (guidance.action && guidance.action !== guidance.decisionHeadline) {
+      const nextP = element('p', undefined, 'focus-next')
+      nextP.append(element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'), document.createTextNode(` · ${guidance.action}`))
+      callout.append(nextP)
+    }
+    if (intervention?.post) {
+      callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
+    }
+    calloutSig = JSON.stringify(['blocker', calloutTone, guidance.decisionHeadline, guidance.action])
     callout.dataset.calloutSig = calloutSig
     hero.append(callout)
   } else {
     const summary = buildNormalCallout(ctx.snapshot, entry, delivery)
     if (summary) {
-      const callout = element('div', undefined, `focus-callout is-${summary.tone}`)
+      const callout = element('div', undefined, `focus-callout focus-root-cause is-${summary.tone}`)
+      callout.dataset.causeKind = 'normal'
       callout.append(element('strong', summary.headline, 'focus-callout-title'))
       if (summary.body) callout.append(element('p', summary.body, 'focus-callout-body'))
       if (summary.sub) callout.append(element('p', summary.sub, 'focus-callout-sub muted'))
+      const upcoming = !entry.ended ? (nextStageHint(ctx.snapshot, slice, entry, delivery) ?? rootCause.nextStageHint) : null
+      if (upcoming && upcoming !== summary.body && upcoming !== summary.sub && upcoming !== summary.headline) {
+        callout.append(element('p', `预计后续 · ${upcoming}`, 'focus-callout-sub muted'))
+      }
       if (summary.reportPost) {
         const post = summary.reportPost
         const inline = element('div', undefined, 'focus-callout-inline muted')
@@ -2203,7 +2631,7 @@ export function renderFocusDeliveryCard(
         inline.append(sourceLink(ctx, post, 'focus-open-report-post'))
         callout.append(inline)
       }
-      calloutSig = JSON.stringify([summary.tone, summary.headline, summary.body, summary.sub])
+      calloutSig = JSON.stringify(['normal', summary.tone, summary.headline, summary.body, summary.sub])
       callout.dataset.calloutSig = calloutSig
       hero.append(callout)
     }
@@ -2212,15 +2640,20 @@ export function renderFocusDeliveryCard(
   pathway.append(hero)
 
   if (treeNodes && treeNodes.length > 0) {
+    const spinSet = new Set(motionBudget.spinTwigIds)
+    const inspectedPhase = inspectedStage.isInspectingOther && !ctx.isDrawerViewport()
+      ? STAGE_TO_PHASE[rulerModel.stages[inspectedStage.inspectedStageIndex]!.key]
+      : null
     const treeSection = element('div', undefined, 'focus-section focus-tree-section')
     const tree = element('div', undefined, 'delivery-tree')
     tree.setAttribute('role', 'list')
     tree.setAttribute('aria-label', '执行进展树')
 
     for (const node of treeNodes) {
-      const open = ctx.stageToggleOverrides.get(node.id) ?? node.defaultOpen
+      const isInspectedRail = inspectedPhase !== null && node.phase === inspectedPhase
+      const open = isInspectedRail ? true : (ctx.stageToggleOverrides.get(node.id) ?? node.defaultOpen)
       const hasDetails = node.twigs.length > 0 || Boolean(node.note) || node.reportAction || Boolean(node.postAction)
-      const rail = element('div', undefined, `tree-rail is-${node.mark}`)
+      const rail = element('div', undefined, `tree-rail is-${node.mark}${isInspectedRail ? ' is-inspected-stage' : ''}`)
       rail.setAttribute('role', 'listitem')
       rail.dataset.stageId = node.id
       rail.dataset.stagePhase = node.phase
@@ -2237,7 +2670,7 @@ export function renderFocusDeliveryCard(
       const twigboxId = `twigbox-${node.phase}-${entry.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`
       bar.setAttribute('aria-controls', twigboxId)
 
-      bar.append(renderTreeMark(node.mark, 'stage'))
+      bar.append(renderTreeMark(node.mark, 'stage', false))
       bar.append(element('span', node.label, 'tree-rail-label'), document.createTextNode(' '))
 
       const resultWrap = element('span', undefined, 'tree-rail-result-wrap')
@@ -2268,7 +2701,7 @@ export function renderFocusDeliveryCard(
           row.dataset.twigSig = JSON.stringify([twig.mark, twig.label, twig.status])
           row.dataset.checkTone = twig.tone
           row.append(
-            renderTreeMark(twig.mark, 'twig'),
+            renderTreeMark(twig.mark, 'twig', spinSet.has(twig.id)),
             element('span', twig.label, 'tree-twig-label'),
             document.createTextNode(' '),
             element('span', twig.status, 'tree-twig-status')
@@ -2295,7 +2728,7 @@ export function renderFocusDeliveryCard(
           postBtn.type = 'button'
           postBtn.dataset.action = 'tree-open-post'
           postBtn.dataset.postId = post.id
-          postBtn.addEventListener('click', () => void ctx.openPostDetail(post))
+          postBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, postBtn))
           explain.append(postBtn)
         }
         twigbox.append(explain)
@@ -2397,7 +2830,10 @@ export function renderFocusDeliveryCard(
     support.append(assignmentSection)
   }
 
-  const visibleRecent = delivery.recent.items
+  const citedReworkAckId = rootCause.kind === 'rework' ? rootCause.reworkAck?.post.id ?? null : null
+  const visibleRecent = citedReworkAckId
+    ? delivery.recent.items.filter((ev) => ev.post?.id !== citedReworkAckId)
+    : delivery.recent.items
   if (visibleRecent.length > 0) {
     const eventsSection = element('div', undefined, 'focus-section focus-events')
     const eventsHead = element('div', undefined, 'focus-section-head')
@@ -2434,7 +2870,7 @@ export function renderFocusDeliveryCard(
         openBtn.type = 'button'
         openBtn.dataset.action = 'focus-event-open'
         openBtn.dataset.postId = post.id
-        openBtn.addEventListener('click', () => void ctx.openPostDetail(post))
+        openBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, openBtn))
         textWrap.append(openBtn)
       }
       li.append(timeEl, dot, textWrap)

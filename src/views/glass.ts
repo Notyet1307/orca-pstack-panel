@@ -268,7 +268,7 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
     }
   }
 
-  const sync = () => {
+  const sync = (instant = false) => {
     if (disconnected) return
     if (!trackEl.style || typeof trackEl.getBoundingClientRect !== 'function') return
 
@@ -296,10 +296,17 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
       ? activeRect.left - trackRect.left - (trackEl.clientLeft || 0) + (trackEl.scrollLeft || 0)
       : (active.offsetLeft || 0)
 
+    if (instant && lens.style) {
+      lens.style.transition = 'none'
+    }
     trackEl.style.setProperty('--lens-x', `${Math.max(0, x).toFixed(2)}px`)
     trackEl.style.setProperty('--lens-w', `${width.toFixed(2)}px`)
     const wasReady = trackEl.dataset.lensReady === 'true'
     trackEl.dataset.lensReady = 'true'
+    if (instant && lens.style) {
+      void lens.offsetWidth
+      lens.style.transition = ''
+    }
 
     if (!wasReady && typeof requestAnimationFrame === 'function' && animFrameId === null) {
       animFrameId = requestAnimationFrame(() => {
@@ -312,17 +319,24 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
   }
 
   if (typeof ResizeObserver !== 'undefined') {
-    observer = new ResizeObserver(() => sync())
+    observer = new ResizeObserver(() => sync(true))
     observeTargets(getItems())
   }
+  const onResize = () => sync(true)
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onResize)
+  }
 
-  sync()
+  sync(true)
 
   const disconnect = () => {
     disconnected = true
     if (animFrameId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animFrameId)
       animFrameId = null
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', onResize)
     }
     observer?.disconnect()
     observer = null

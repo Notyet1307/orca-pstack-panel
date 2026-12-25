@@ -70,17 +70,13 @@ export function openSituationTarget(ctx: SwarmViewContext, target: PendingTarget
       break
     case 'post': {
       const post = ctx.snapshot.board.find((item) => item.id === target.key)
-      if (post) void ctx.openPostDetail(post)
+      if (post) void ctx.openPostDetail(post, null, trigger)
       break
     }
     case 'member': {
       if (ctx.inspectorDrawerOpen) ctx.closeInspectorDrawer(false)
       ctx.memberQuery = ''
-      if (ctx.ui.tab === 'members') ctx.renderActiveTab()
-      else ctx.dispatch({ type: 'switchTab', tab: 'members' })
-      const row = Array.from(ctx.contentEl.querySelectorAll<HTMLElement>('[data-member-key]'))
-        .find((item) => item.dataset.memberKey === target.key)
-      row?.querySelector<HTMLElement>('[data-action="filter-member"]')?.focus()
+      ctx.openWorktreesFold({ focusMemberKey: target.key })
       break
     }
     case 'task': {
@@ -345,8 +341,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     const extBtn = element('button', `其他工作树 ${situation.externalAlertCount} 项提醒`, 'sb-inline-link')
     extBtn.type = 'button'
     extBtn.addEventListener('click', () => {
-      ctx.externalAlertsExpanded = true
-      ctx.dispatch({ type: 'switchTab', tab: 'members' })
+      ctx.openWorktreesFold({ expandExternalAlerts: true })
     })
     metaRow.append(extBtn)
   }
@@ -1057,9 +1052,9 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
         element('h3', '当前运行暂无交接记录', 'empty-guide-title'),
         element('p', `当前包含 ${slices.length} 棵工作树、${activeMembers} 位活跃成员。可先查看成员与工作树状态，或在右侧检查栏核对本地证据。`, 'empty-guide-body')
       )
-      const jumpBtn = element('button', '查看成员与工作树 →', 'toolbar-btn')
+      const jumpBtn = element('button', '查看工作树与成员 →', 'toolbar-btn')
       jumpBtn.type = 'button'
-      jumpBtn.addEventListener('click', () => ctx.dispatch({ type: 'switchTab', tab: 'members' }))
+      jumpBtn.addEventListener('click', () => ctx.openWorktreesFold())
       guide.append(jumpBtn)
       mount.feedHost.append(guide)
       return

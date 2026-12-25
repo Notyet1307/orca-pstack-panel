@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
-import type { RosterMember, Slice, SwarmTask } from '../protocol.ts'
+import type { BoardPost, RosterMember, Slice, SwarmTask } from '../protocol.ts'
 import { openSituationTarget, renderNextPendingButton, situationActionLabel, situationActions } from './board.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
@@ -9,10 +9,12 @@ import {
   EXTERNAL_ALERT_REASONS,
   buildDispatchGroups,
   currentTaskMemberKeys,
+  disambiguateMemberLabels,
   formatClock,
   formatDecision,
   formatDispatchHeaderCounter,
   formatEngineModel,
+  formatHandleLabel,
   formatSlicePr,
   formatSliceStageSummary,
   formatUnlockQuota,
@@ -24,6 +26,7 @@ import {
   isSliceCircuitOpen,
   nextStepSuggestion,
   pickPrimarySituation,
+  postReference,
   reconcileKeyedChildren,
   renderReviewExcerpts,
   renderStatusBadge,
@@ -70,7 +73,7 @@ type TaskGroupEntry = {
 }
 
 type InspectorState = {
-  mode: 'default' | 'evidence' | 'routes' | null
+  mode: 'default' | 'evidence' | 'source' | 'routes' | null
   taskListEl: HTMLElement | null
   taskCountEl: HTMLElement | null
   taskEmptyEl: HTMLElement | null
@@ -78,6 +81,7 @@ type InspectorState = {
   openPriorGroups: Set<string>
   focusSectionEl: HTMLElement | null
   evidenceSig: string
+  sourceSig: string
 }
 
 const inspectorStates = new WeakMap<HTMLElement, InspectorState>()
@@ -93,7 +97,8 @@ function getInspectorState(el: HTMLElement): InspectorState {
       taskGroups: new Map(),
       openPriorGroups: new Set(),
       focusSectionEl: null,
-      evidenceSig: ''
+      evidenceSig: '',
+      sourceSig: ''
     }
     inspectorStates.set(el, state)
   }
@@ -155,13 +160,23 @@ function inspectorFocus(ctx: SwarmViewContext) {
 
 type InspectorFocus = ReturnType<typeof inspectorFocus>
 
-function inspectorMode(ctx: SwarmViewContext, focus: InspectorFocus) {
-  if (ctx.isDrawerViewport()) return ctx.inspectorDrawerOpen ? ctx.inspectorMode : 'default'
-  if (ctx.inspectorMode !== 'default') return ctx.inspectorMode
-  if (ctx.ui.tab === 'progress' && !ctx.inspectorPinned && (focus.empty || (focus.slice && !isReadOnlyMainSlice(focus.slice)))) {
-    return 'evidence'
+function inspectorMode(ctx: SwarmViewContext): 'default' | 'evidence' | 'source' | 'routes' {
+  if (ctx.isDrawerViewport()) {
+    if (!ctx.inspectorDrawerOpen) return 'default'
+    if (ctx.inspectorPinned && ctx.inspectorMode === 'default') return 'default'
+    return ctx.inspectorState.open ? ctx.inspectorState.kind : ctx.inspectorMode
   }
+  if (ctx.inspectorPinned && ctx.inspectorMode === 'default') return 'default'
+  if (ctx.inspectorState.open) return ctx.inspectorState.kind
+  if (ctx.inspectorMode !== 'default') return ctx.inspectorMode
   return 'default'
+}
+
+function isWideInspectorOpen(ctx: SwarmViewContext): boolean {
+  if (ctx.ui.tab === 'progress' && ctx.progressMount !== null) {
+    return ctx.inspectorState.open || ctx.inspectorMode !== 'default' || ctx.inspectorPinned
+  }
+  return true
 }
 
 function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<string, RosterMember>): string {
@@ -173,13 +188,14 @@ function taskMetaText(ctx: SwarmViewContext, task: SwarmTask, rosterByKey: Map<s
   return `${tree} · ${engine}`
 }
 
-function makeDrawerCloseBtn(ctx: SwarmViewContext): HTMLButtonElement {
-  const btn = element('button', undefined, 'drawer-close-btn')
+function makeDrawerCloseBtn(ctx: SwarmViewContext, alwaysVisible = false, label = '关闭检查栏'): HTMLButtonElement {
+  const btn = element('button', undefined, `drawer-close-btn${alwaysVisible ? ' is-always-visible' : ''}`)
   btn.type = 'button'
-  btn.setAttribute('aria-label', '关闭检查栏')
-  btn.title = '关闭检查栏'
+  btn.dataset.action = 'inspector-close'
+  btn.setAttribute('aria-label', label)
+  btn.title = label
   btn.append(iconSvg('M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5', 13))
-  btn.addEventListener('click', () => ctx.closeInspectorDrawer(true))
+  btn.addEventListener('click', () => ctx.closeInspector(true))
   return btn
 }
 
@@ -221,9 +237,12 @@ function pickerSlices(ctx: SwarmViewContext): Slice[] {
 }
 
 function switchWorktree(ctx: SwarmViewContext, key: string) {
-  targetWorktree(ctx, key)
-  if (ctx.ui.tab === 'progress') ctx.renderActiveTab()
-  else ctx.renderInspector()
+  if (ctx.ui.tab === 'progress') {
+    ctx.inspectSliceEvidence(key)
+  } else {
+    targetWorktree(ctx, key)
+    ctx.renderInspector()
+  }
 }
 
 function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice | null): HTMLElement {
@@ -335,9 +354,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus
     inspectBtn.type = 'button'
     inspectBtn.dataset.action = 'inspector-open-evidence'
     inspectBtn.addEventListener('click', () => {
-      ctx.inspectorMode = 'evidence'
-      ctx.inspectorPinned = true
-      ctx.renderInspector()
+      ctx.inspectSliceEvidence(slice.key, inspectBtn)
     })
     actions.append(inspectBtn)
     card.append(actions)
@@ -359,9 +376,11 @@ function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
   state.taskGroups.clear()
   state.mode = 'default'
   state.evidenceSig = ''
+  state.sourceSig = ''
 
-  const drawerBar = element('div', undefined, 'inspector-drawer-bar')
-  drawerBar.append(element('span', '工作台检查栏', 'inspector-drawer-title'), makeDrawerCloseBtn(ctx))
+  const showBar = ctx.isDrawerViewport() || (ctx.ui.tab === 'progress' && ctx.inspectorPinned)
+  const drawerBar = element('div', undefined, `inspector-drawer-bar${showBar ? ' is-always-visible' : ''}`)
+  drawerBar.append(element('span', '工作台检查栏', 'inspector-drawer-title'), makeDrawerCloseBtn(ctx, showBar))
   inspectorEl.append(drawerBar)
 
   const tasksSection = element('section', undefined, 'inspector-section inspector-tasks')
@@ -543,11 +562,12 @@ function evidenceTopbar(ctx: SwarmViewContext, slice: Slice | null) {
   backBtn.dataset.action = 'inspector-back'
   backBtn.addEventListener('click', () => {
     ctx.inspectorMode = 'default'
-    ctx.inspectorPinned = !ctx.isDrawerViewport() && ctx.ui.tab === 'progress'
+    ctx.inspectorPinned = true
     ctx.renderInspector()
   })
   const topRight = element('div', undefined, 'inspector-topbar-right')
-  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx))
+  const showClose = ctx.isDrawerViewport() || ctx.ui.tab === 'progress'
+  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx, showClose))
   topbar.append(backBtn, topRight)
   return topbar
 }
@@ -799,11 +819,95 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   inspectorEl.append(card)
 }
 
+function postSourceTypeLabel(post: BoardPost): string {
+  if (post.kind === 'review') return post.round !== null ? `独立终审 R${post.round}` : '独立终审'
+  if (post.kind === 'unlock') return '熔断解锁'
+  const lower = post.type.toLowerCase()
+  if (lower === 'worker_done') return '执行回报'
+  if (lower === 'escalation') return '受阻上报'
+  if (lower === 'question' || lower === 'ask') return '提问'
+  if (lower === 'handoff') return '交接'
+  if (lower === 'reply') return '回复'
+  return '交接消息'
+}
+
+function renderSourceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorState) {
+  const post = ctx.sourcePost
+  if (!post) {
+    ctx.closeInspector(false)
+    return
+  }
+  const roster = normalizedRoster(ctx.snapshot)
+  const memberLabels = disambiguateMemberLabels(roster)
+  const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
+  const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
+  const headCmp = ctx.sourcePostHeadComparison
+  const detail = ctx.sourcePostDetail
+  const bodyText = (post.truncated ? detail?.body : null) || post.body || post.subject
+  const nextSig = JSON.stringify([
+    post.id, post.sequence, post.at, post.kind, post.type, post.truncated, fromLabel, toLabel,
+    headCmp, ctx.sourcePostLoading, detail?.available ?? null, detail?.truncated ?? null, bodyText
+  ])
+  if (state.mode === 'source' && state.sourceSig === nextSig && inspectorEl.childNodes.length > 0) return
+
+  state.mode = 'source'
+  state.sourceSig = nextSig
+  state.evidenceSig = ''
+  state.taskGroups.clear()
+  state.taskListEl = null
+  state.focusSectionEl = null
+
+  const topbar = element('div', undefined, 'inspector-evidence-topbar inspector-source-topbar')
+  const titleText = post.sequence === null ? '交接原文' : `交接消息 #${post.sequence}`
+  topbar.append(
+    element('strong', titleText, 'inspector-source-title'),
+    makeDrawerCloseBtn(ctx, true, '关闭原文面板')
+  )
+
+  const card = element('section', undefined, 'inspector-card inspector-source-card')
+  const header = element('div', undefined, 'inspector-source-header')
+  const metaRow = element('div', undefined, 'inspector-source-meta-row')
+  metaRow.append(element('span', postSourceTypeLabel(post), 'inspector-source-type'))
+  const ref = postReference(post)
+  if (ref) metaRow.append(element('span', ref, ref.startsWith('#') ? 'mono muted' : 'muted'))
+  metaRow.append(element('span', formatClock(post.at), 'inspector-source-time mono muted'))
+
+  const routeRow = element('div', undefined, 'inspector-source-route')
+  routeRow.append(element('strong', fromLabel), element('span', ' → ', 'muted'), element('span', toLabel, 'muted'))
+  header.append(metaRow, routeRow)
+
+  if (headCmp && (headCmp.rejectedHead || headCmp.currentHead)) {
+    const compare = element('p', undefined, 'inspector-head-compare mono')
+    const dirtySuffix = headCmp.dirtyWorktree ? '（有未提交改动）' : ''
+    compare.textContent = `退回提交 ${headCmp.rejectedHead ?? '未知'} → 当前 ${headCmp.currentHead ?? '未知'}${dirtySuffix}`
+    header.append(compare)
+  }
+
+  if (ctx.sourcePostLoading) {
+    header.append(element('p', '正在读取完整原文…', 'evidence-note'))
+  } else if (post.truncated && (!detail?.available || detail.truncated)) {
+    header.append(element('p', detail?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
+  }
+
+  const body = element('pre', bodyText, 'post-detail-body inspector-source-body')
+  const actions = element('div', undefined, 'inspector-actions inspector-source-actions')
+  const closeBtn = element('button', '关闭', 'toolbar-btn')
+  closeBtn.type = 'button'
+  closeBtn.dataset.action = 'inspector-close'
+  closeBtn.addEventListener('click', () => ctx.closeInspector(true))
+  actions.append(closeBtn)
+
+  card.append(header, body, actions)
+  inspectorEl.replaceChildren(topbar, card)
+}
+
 function routesBackLabel(ctx: SwarmViewContext): string {
-  const tabNames = { progress: '交付进展', board: '交接记录', members: '成员与工作树' } as const
+  const tabNames = { progress: '项目总览', board: '交接与审计' } as const
   if (ctx.isDrawerViewport()) return `← 返回${tabNames[ctx.ui.tab]}`
   const prev = ctx.routesReturnState
-  if (prev?.mode === 'evidence' || (ctx.ui.tab === 'progress' && !prev?.pinned)) return '← 返回证据'
+  if (prev?.mode === 'evidence') return '← 返回证据'
+  if (prev?.mode === 'source') return '← 返回原文'
+  if (ctx.ui.tab === 'progress' && !prev?.inspectorState.open) return '← 返回项目总览'
   return '← 返回派工列表'
 }
 
@@ -812,23 +916,30 @@ function syncInspectorDrawer(
   inspectorEl: HTMLElement,
   workbenchEl: HTMLElement | null,
   backdropEl: HTMLElement | null,
-  effectiveMode: 'default' | 'evidence' | 'routes'
+  effectiveMode: 'default' | 'evidence' | 'source' | 'routes',
+  wideVisible: boolean
 ) {
   const drawerActive = ctx.isDrawerViewport() && ctx.inspectorDrawerOpen
   workbenchEl?.classList.toggle('is-drawer-open', drawerActive)
+  workbenchEl?.classList.toggle('is-inspector-closed', !wideVisible)
   if (backdropEl) backdropEl.hidden = !drawerActive
   ctx.contentEl.inert = drawerActive
   for (const sibling of Array.from(workbenchEl?.parentElement?.children ?? [])) {
     if (sibling !== workbenchEl && sibling instanceof HTMLElement) sibling.inert = drawerActive
   }
+  const ariaLabel = effectiveMode === 'routes'
+    ? '模型路由'
+    : effectiveMode === 'source'
+      ? '交接原文'
+      : drawerActive ? '工作台检查栏' : '检查栏'
   if (drawerActive) {
     inspectorEl.setAttribute('role', 'dialog')
     inspectorEl.setAttribute('aria-modal', 'true')
-    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '工作台检查栏')
+    inspectorEl.setAttribute('aria-label', ariaLabel)
   } else {
     inspectorEl.removeAttribute?.('role')
     inspectorEl.removeAttribute?.('aria-modal')
-    inspectorEl.setAttribute('aria-label', effectiveMode === 'routes' ? '模型路由' : '检查栏')
+    inspectorEl.setAttribute('aria-label', ariaLabel)
   }
 }
 
@@ -840,33 +951,60 @@ export function renderCanvasInspector(
   routesController?: RoutesController
 ) {
   if (!inspectorEl) return
+  const state = getInspectorState(inspectorEl)
+  const resetInspectorDom = () => {
+    state.mode = null
+    state.evidenceSig = ''
+    state.sourceSig = ''
+    state.taskGroups.clear()
+    state.taskListEl = null
+    state.taskCountEl = null
+    state.taskEmptyEl = null
+    state.focusSectionEl = null
+    inspectorEl.replaceChildren()
+  }
+
   if (ctx.snapshot.availability !== 'ready') {
     inspectorEl.hidden = true
     ctx.inspectorDrawerOpen = false
-    syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, 'default')
+    syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, 'default', false)
+    resetInspectorDom()
     return
   }
 
-  inspectorEl.hidden = false
-  const state = getInspectorState(inspectorEl)
+  const isDrawer = ctx.isDrawerViewport()
+  const wideVisible = isWideInspectorOpen(ctx)
+  const visible = isDrawer ? ctx.inspectorDrawerOpen : wideVisible
+  const effectiveMode = inspectorMode(ctx)
+  syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode, wideVisible)
+  inspectorEl.hidden = !visible
+  if (!visible) {
+    resetInspectorDom()
+    return
+  }
+
   const focus = inspectorFocus(ctx)
-  const effectiveMode = inspectorMode(ctx, focus)
-  syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode)
 
   if (effectiveMode === 'routes' && routesController) {
     if (state.mode !== 'routes') {
       state.mode = 'routes'
       state.evidenceSig = ''
+      state.sourceSig = ''
       state.taskGroups.clear()
       state.taskListEl = null
       state.focusSectionEl = null
     }
     routesController.mount(inspectorEl, {
       backLabel: routesBackLabel(ctx),
-      showCloseBtn: ctx.isDrawerViewport(),
+      showCloseBtn: ctx.isDrawerViewport() || ctx.ui.tab === 'progress',
       onBack: () => ctx.closeRoutes(true),
       onCloseDrawer: () => ctx.closeRoutes(true)
     })
+    return
+  }
+
+  if (effectiveMode === 'source') {
+    renderSourceInspector(ctx, inspectorEl, state)
     return
   }
 

@@ -48,6 +48,9 @@ import {
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
+import type { SlidingLensHandle } from './glass.ts'
+import { deriveIdleWorktreesFold, deriveRootCauseModel, deriveStageRulerModel } from './lg-fusion-model.ts'
+import { renderMembersInto } from './members.ts'
 import {
   analyzeDeliveryRelationships,
   animateTwigboxToggle,
@@ -149,9 +152,14 @@ type ProgressMotionState = {
 export type ProgressMount = {
   root: HTMLElement
   listHost: HTMLElement
+  worktreesFold: HTMLDetailsElement
+  worktreesSummary: HTMLElement
+  worktreesBody: HTMLElement
+  rulerLens: SlidingLensHandle | null
   entries: readonly DeliveryEntry[]
   active: DeliveryEntry | undefined
   motion: ProgressMotionState
+  cleanup: () => void
 }
 
 function chainKindPriority(kind: CausalChainKind): number {
@@ -923,7 +931,7 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
       const postActions = element('div', undefined, 'causal-actions')
       const detailBtn = element('button', '查看完整交接', 'link-btn causal-link')
       detailBtn.type = 'button'
-      detailBtn.addEventListener('click', () => void ctx.openPostDetail(post))
+      detailBtn.addEventListener('click', () => void ctx.openPostDetail(post, null, detailBtn))
       const boardBtn = element('button', '转到交接记录', 'link-btn causal-link')
       boardBtn.type = 'button'
       boardBtn.addEventListener('click', () => {
@@ -1179,6 +1187,17 @@ function renderDeliveryQueueRow(
     head.append(renderStatusBadge(badgeSpec))
   }
 
+  const ruler = deriveStageRulerModel(ctx.snapshot, entry)
+  const cause = deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN)
+  const microbar = element('span', undefined, 'queue-stage-microbar')
+  microbar.setAttribute('aria-hidden', 'true')
+  ruler.stages.forEach((stage, idx) => {
+    const seg = element('span', undefined, `queue-stage-seg is-${stage.state}${idx === ruler.currentStageIndex ? ' is-current' : ''}`)
+    seg.dataset.stageKey = stage.key
+    seg.dataset.stageState = stage.state
+    microbar.append(seg)
+  })
+
   const metaParts: string[] = []
   if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
   if (relation?.kind === 'sequential') {
@@ -1195,6 +1214,8 @@ function renderDeliveryQueueRow(
     const hint = entry.task?.detail?.gateQuestion ||
       (entry.intervention ? clipPathLine(entry.intervention.detail, 64) : null) ||
       (slice?.blockingFindings[0] ? clipPathLine(slice.blockingFindings[0], 64) : null) ||
+      (cause.kind === 'rework' ? `${cause.rejectedRoundLabel} · ${clipPathLine(cause.summary, 48)}` : null) ||
+      (cause.kind === 'circuit' || cause.kind === 'verify-issue' ? clipPathLine(cause.summary, 64) : null) ||
       (slice ? formatPendingAuditHint(slice) : null)
     if (hint) metaParts.push(hint)
   } else if (entry.lane === 'active' && progress && slice) {
@@ -1208,6 +1229,7 @@ function renderDeliveryQueueRow(
     const taskTitle = resolveActiveTaskTitle(progress, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
     if (!entry.task?.detail && taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
     if (stageText) metaParts.push(stageText)
+    if (cause.kind === 'stall' && entry.waitingSince === null) metaParts.push(cause.summary)
     if (prLabel) metaParts.push(prLabel)
     if (microEvent) metaParts.push(microEvent)
   } else if (slice && progress) {
@@ -1229,7 +1251,7 @@ function renderDeliveryQueueRow(
   if (timeText) metaParts.push(timeText)
 
   const metaLine = element('span', metaParts.join(' · '), 'delivery-queue-meta muted')
-  mainBtn.append(head)
+  mainBtn.append(head, microbar)
   if (metaParts.length > 0) mainBtn.append(metaLine)
   mainBtn.addEventListener('click', onSelect)
 
@@ -1406,7 +1428,57 @@ function applyDeliveryTransitions(host: HTMLElement, prev: ProgressMotionState, 
   }
 }
 
+function renderWorktreesFold(
+  ctx: SwarmViewContext,
+  mount: ProgressMount,
+  allEntries: readonly DeliveryEntry[]
+) {
+  const foldModel = deriveIdleWorktreesFold(ctx.snapshot, allEntries)
+  const roster = normalizedRoster(ctx.snapshot)
+  const activeCount = roster.filter((member) => !member.retired).length
+  const attachedMains = attachedMainMembers(ctx.snapshot)
+  const mainLabel = attachedMains.length
+    ? 'main 主控在线'
+    : foldModel.mainWorktrees.length
+      ? 'main 只读协调'
+      : '主控会话未附着'
+
+  const summaryLeft = element('span', undefined, 'worktrees-fold-title-group')
+  const mainDot = element('span', undefined, `main-status-dot${attachedMains.length ? ' is-online' : ' is-unattached'}`)
+  mainDot.setAttribute('aria-hidden', 'true')
+  summaryLeft.append(
+    mainDot,
+    element('strong', '工作树与成员', 'worktrees-fold-title'),
+    element('span', mainLabel, 'worktrees-fold-main muted')
+  )
+
+  const metaParts = [
+    `空闲工作树 ${foldModel.idleWorktrees.length}`,
+    `活跃成员 ${activeCount}`,
+    foldModel.retiredMemberCount > 0 ? `已退出 ${foldModel.retiredMemberCount}` : null,
+    foldModel.externalAlerts.length > 0 ? `外部提醒 ${foldModel.externalAlerts.length}` : null
+  ].filter((part): part is string => Boolean(part))
+  const summaryRight = element('span', undefined, 'worktrees-fold-right')
+  summaryRight.append(
+    element('span', metaParts.join(' · '), 'worktrees-fold-meta muted'),
+    element('span', undefined, 'worktrees-fold-chevron')
+  )
+  summaryRight.lastElementChild!.append(iconSvg('M4.5 6.5 L8 10 L11.5 6.5', 13))
+
+  mount.worktreesSummary.replaceChildren(summaryLeft, summaryRight)
+
+  const shouldOpen = ctx.worktreesFoldOpen ?? (allEntries.length === 0)
+  mount.worktreesFold.dataset.syncing = 'true'
+  mount.worktreesFold.open = shouldOpen
+  delete mount.worktreesFold.dataset.syncing
+  if (shouldOpen) {
+    renderMembersInto(ctx, mount.worktreesBody)
+  }
+}
+
 function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
+  mount.rulerLens?.disconnect()
+  mount.rulerLens = null
   const host = mount.listHost
   host.classList.remove('has-multi-layout')
   host.replaceChildren()
@@ -1420,6 +1492,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   ctx.taskSelection = selection
   mount.entries = allDelivery.all
   mount.active = focusEntry ?? collapsedTarget
+  renderWorktreesFold(ctx, mount, allDelivery.all)
 
   if (allDelivery.all.length === 0) {
     const extBtn = renderExternalAlertButton(ctx, rerender)
@@ -1437,7 +1510,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     const empty = element('div', undefined, 'surface-card board-empty-guide')
     empty.append(
       element('h3', '当前运行暂无交付线程', 'empty-guide-title'),
-      element('p', '尚未发现子工作树或交付任务。可切换到成员与工作树或交接记录查看全局状态。', 'empty-guide-body')
+      element('p', '尚未发现子工作树或交付任务。可在下方工作树与成员折叠区或交接与审计页签查看全局状态。', 'empty-guide-body')
     )
     host.append(empty)
     return
@@ -1476,6 +1549,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   if (isMultiItem) host.classList.add('has-multi-layout')
 
   const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
+    ctx.popover.close(false)
     if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
     ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
     if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
@@ -1683,6 +1757,10 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
           }
         : undefined,
       onRerender: rerender,
+      onRegisterRulerLens: (lens) => {
+        mount.rulerLens?.disconnect()
+        mount.rulerLens = lens
+      },
       onStageToggle: (stageId, open, twigbox) => {
         animateTwigboxToggle(twigbox, open)
         const tracked = mount.motion.stages.get(stageId)
@@ -1721,11 +1799,33 @@ export function renderProgress(ctx: SwarmViewContext) {
   if (!ctx.progressMount || !ctx.contentEl.contains(ctx.progressMount.root)) {
     const root = element('div', undefined, 'progress-view')
     const listHost = element('div', undefined, 'progress-ledger')
-    root.append(listHost)
-    ctx.progressMount = {
-      root, listHost, entries: [], active: undefined,
-      motion: { entryId: null, calloutSig: '', stages: new Map() }
+    const worktreesFold = element('details', undefined, 'surface-card worktrees-fold')
+    worktreesFold.id = 'overview-worktrees-fold'
+    const worktreesSummary = element('summary', undefined, 'worktrees-fold-summary')
+    const worktreesBody = element('div', undefined, 'worktrees-fold-body')
+    worktreesFold.append(worktreesSummary, worktreesBody)
+    worktreesFold.addEventListener('toggle', () => {
+      if (worktreesFold.dataset.syncing === 'true') return
+      ctx.worktreesFoldOpen = worktreesFold.open
+      if (worktreesFold.open) renderMembersInto(ctx, worktreesBody)
+    })
+    root.append(listHost, worktreesFold)
+    const mount: ProgressMount = {
+      root,
+      listHost,
+      worktreesFold,
+      worktreesSummary,
+      worktreesBody,
+      rulerLens: null,
+      entries: [],
+      active: undefined,
+      motion: { entryId: null, calloutSig: '', stages: new Map() },
+      cleanup() {
+        this.rulerLens?.disconnect()
+        this.rulerLens = null
+      }
     }
+    ctx.progressMount = mount
     ctx.contentEl.replaceChildren(root)
   }
   const { listHost } = ctx.progressMount

@@ -75,17 +75,21 @@ export function createMembersMount(ctx: SwarmViewContext): MembersMount {
   return { root, searchInput, searchField, listHost }
 }
 
-export function renderMembers(ctx: SwarmViewContext) {
-  if (ctx.membersMount && ctx.contentEl.contains(ctx.membersMount.root)) {
+export function renderMembersInto(ctx: SwarmViewContext, container: HTMLElement) {
+  if (ctx.membersMount && container.contains(ctx.membersMount.root)) {
     if (ctx.membersMount.searchInput.value !== ctx.memberQuery) ctx.membersMount.searchInput.value = ctx.memberQuery
     ctx.membersMount.searchField.sync()
     renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     return
   }
-  ctx.contentEl.replaceChildren()
+  container.replaceChildren()
   ctx.membersMount = createMembersMount(ctx)
-  ctx.contentEl.append(ctx.membersMount.root)
+  container.append(ctx.membersMount.root)
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
+}
+
+export function renderMembers(ctx: SwarmViewContext) {
+  renderMembersInto(ctx, ctx.contentEl)
 }
 
 function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
