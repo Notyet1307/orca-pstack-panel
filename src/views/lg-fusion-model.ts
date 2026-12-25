@@ -137,16 +137,15 @@ function findRework(
   snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, review: SliceReviewJudgment,
   dirtyWorktree: boolean, runningCheck: boolean, detail?: LgFusionDeliveryDetail
 ): ReworkCause | null {
-  if (slice.explore || isSliceCircuitOpen(slice) || entryIsFinished(snapshot, entry) || review.kind === 'pass') return null
+  if (slice.explore || isSliceCircuitOpen(slice) || review.kind === 'pass') return null
 
   const last = slice.lastRound
   const lastDescription = last ? describeReviewState(last) : null
   const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker
   const currentFailed = (['settled-fail', 'unsettled-fail'].includes(review.kind) && (!last?.head || last.head === slice.head)) ||
     (dirtyWorktree && rejectedCurrentRound)
-  const canBeReworking = dirtyWorktree || runningCheck || slice.stage === 1 || slice.stage === 2 ||
-    (slice.stage === 3 && ['stale', 'not-started'].includes(review.kind))
-  if (!currentFailed && (!canBeReworking || review.kind === 'in-progress' || !slice.head)) return null
+  const canBeReworking = dirtyWorktree || runningCheck || review.kind === 'stale' || review.kind === 'not-started'
+  if (!currentFailed && (!canBeReworking || !slice.head)) return null
 
   const rounds = detail?.rounds ?? sliceReviewHistory(snapshot, slice)
   const previousHead = detail?.previousHead ?? rounds.find((round) =>
@@ -184,18 +183,19 @@ function findRework(
   }
 }
 
+function hasCiIntervention(entry: DeliveryEntry): boolean {
+  return entry.guidance.decisionKind === 'ci-blocked' || entry.intervention?.label === 'CI 受阻'
+}
+
 function humanDecision(
-  snapshot: Snapshot, entry: DeliveryEntry, gate2Ready: boolean
+  snapshot: Snapshot, entry: DeliveryEntry, facts?: DeliveryFacts
 ): Extract<RootCauseModel, { kind: 'human-decision' }> | null {
-  if (entryIsFinished(snapshot, entry)) return null
+  if (facts?.finished ?? entryIsFinished(snapshot, entry)) return null
   const { slice, task, intervention, guidance } = entry
   const gateQuestion = task?.detail?.gateQuestion?.trim()
-  const gate1 = slice && !slice.explore && (slice.stage === 0 && slice.tier === 'L3' ||
-    snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'gate1'))
-  const ciIntervention = guidance.decisionKind === 'ci-blocked' || intervention?.label === 'CI 受阻'
-  const ciBlocked = !slice?.explore && (ciIntervention || slice?.ci?.status === 'restricted' || Boolean(slice?.mergeRestriction))
-  const question = gateQuestion || guidance.decisionKind === 'question' || (!ciIntervention && intervention?.tone === 'warn')
-  const decision = ciBlocked ? 'ci-blocked' : question ? 'question' : gate1 ? 'gate1' : gate2Ready ? 'gate2' : null
+  const ciBlocked = facts?.ciBlocked ?? hasCiIntervention(entry)
+  const question = gateQuestion || guidance.decisionKind === 'question' || (!hasCiIntervention(entry) && intervention?.tone === 'warn')
+  const decision = ciBlocked ? 'ci-blocked' : question ? 'question' : facts?.gate1 ? 'gate1' : facts?.gate2Ready ? 'gate2' : null
   if (!decision) return null
 
   const post = intervention?.post ?? (decision === 'question' && task
@@ -218,38 +218,44 @@ function humanDecision(
 
 function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, detail?: LgFusionDeliveryDetail) {
   const finished = entryIsFinished(snapshot, entry)
-  const dirty = worktreeIsDirty(snapshot, slice)
-  const review = detail?.review ?? resolveSliceReviewJudgment(slice, snapshot)
-  const verification = detail?.verification ?? verificationCheckViews(slice, snapshot)
-  const runningCheck = !finished && !dirty && verification.some((row) =>
-    row.status === 'RUNNING' && row.applicability === 'current')
+  const gate1 = !slice.explore && (slice.stage === 0 && slice.tier === 'L3' ||
+    snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'gate1'))
+  const local = inspectLocalEvidence(snapshot, slice, finished, detail)
+  const { dirty, review, runningCheck, localVerifyReady, localReviewReady } = local
   const workingMembers = normalizedRoster(snapshot).filter((member) =>
     !member.retired && member.slice === slice.key && member.state === 'working')
   const taskActive = entry.task !== null && /^(running|working|in_progress|started|open)$/i.test(entry.task.state.trim())
   const working = !finished && (workingMembers.some((member) => member.role === 'implementer' || member.role === 'member') ||
     (taskActive && entry.guidance.decisionKind === null && entry.attention === 'normal'))
-  const rework = findRework(snapshot, entry, slice, review, dirty, runningCheck, detail)
+  const rework = gate1 || finished ? null : findRework(snapshot, entry, slice, review, dirty, runningCheck, detail)
   const hasPr = slice.pr != null || !!slice.ci || !!entry.progress?.hasPr
   const boundCi = isCiBoundToHead(slice, snapshot)
   const ciPassed = slice.ci ? slice.ci.status === 'ready' && boundCi : !!slice.head && !!entry.progress?.hasCiReady
-  const localVerified = !!slice.head && !dirty && slice.baselineStatus !== 'base_behind' &&
-    slice.baselineStatus !== 'baseline_stale' && isSliceVerifiedPass(slice)
-  const gate2Ready = slice.stage === 5 && localVerified && (!hasPr || ciPassed)
+  const ciBlocked = !slice.explore && (hasCiIntervention(entry) || slice.ci?.status === 'restricted' || !!slice.mergeRestriction)
+  const localVerified = localVerifyReady && localReviewReady
+  const gate2Ready = !gate1 && !ciBlocked && slice.stage === 5 && localVerified && isSliceVerifiedPass(slice) && (!hasPr || ciPassed)
   return {
-    finished, dirty, review, verification, runningCheck, workingMembers, working, rework,
-    hasPr, boundCi, ciPassed, localVerified, gate2Ready
+    ...local, finished, workingMembers, working, rework, gate1,
+    hasPr, boundCi, ciPassed, ciBlocked, localVerified, gate2Ready
   }
 }
 
 type DeliveryFacts = ReturnType<typeof inspectDelivery>
 
-function verificationIssue(snapshot: Snapshot, slice: Slice, { dirty, review, verification, runningCheck }: DeliveryFacts) {
+function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolean, detail?: LgFusionDeliveryDetail) {
+  const dirty = worktreeIsDirty(snapshot, slice)
+  const review = detail?.review ?? resolveSliceReviewJudgment(slice, snapshot)
+  const verification = detail?.verification ?? verificationCheckViews(slice, snapshot)
+  const runningCheck = !finished && !dirty && verification.some((row) =>
+    row.status === 'RUNNING' && row.applicability === 'current')
+  const hasCommit = slice.head !== null && (slice.stage === 2 || slice.stage === 3 || slice.verifyHead === slice.head ||
+    snapshot.timeline.some((event) => event.slice === slice.key && event.kind === 'commit' && event.head === slice.head))
+  const developing = dirty || (slice.verify === 'unknown' && (review.kind === 'not-started' || review.kind === 'stale'))
   const currentFailure = !dirty && verification.some((row) => row.status === 'FAIL' &&
     row.check?.head === slice.head && slice.head !== null && ['current', 'invalid'].includes(row.applicability))
   const invalidBaseline = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
   const awaitingRequiredChecks = !dirty && !currentFailure && !invalidBaseline &&
-    (((slice.stage === 0 || slice.stage === 1) && slice.verify === 'unknown') ||
-      (runningCheck && slice.verify === 'pending'))
+    ((!hasCommit && developing) || (slice.stage === 0 && slice.verify === 'unknown') || (runningCheck && slice.verify === 'pending'))
   const checkGap = (row: VerificationCheckView) => (!awaitingRequiredChecks && row.applicability === 'missing') ||
     ['stale', 'base-behind', 'baseline-stale'].includes(row.applicability)
   const checks = verification.filter((row) => row.status === 'FAIL' || checkGap(row) ||
@@ -277,8 +283,8 @@ function verificationIssue(snapshot: Snapshot, slice: Slice, { dirty, review, ve
   const hardVerifyFailure = currentFailure || invalidVerify || aggregateFailure
   const checkGapNeedsAttention = invalidBaseline || slice.verify === 'stale' || checks.some(checkGap) ||
     gaps.some((gap) => /^(?:缺失检查|过期检查)\s*·/.test(gap.trim()))
-  const needsAttention = checks.length > 0 || gaps.length > 0 || hardVerifyFailure ||
-    checkGapNeedsAttention || dirty || invalidReview
+  const needsAttention = checks.some((row) => !dirty || row.status === 'FAIL') || gaps.length > 0 ||
+    hardVerifyFailure || checkGapNeedsAttention || invalidReview
   const lines = [
     dirty ? '有改动待重验' : hardVerifyFailure || (checks.length === 0 && slice.verify === 'stale')
       ? verifyBadgeLabel(slice) : null,
@@ -286,7 +292,20 @@ function verificationIssue(snapshot: Snapshot, slice: Slice, { dirty, review, ve
     ...gaps,
     invalidReview ? review.detail : null
   ].filter((line): line is string => line !== null)
-  return { checks, gaps, lines, needsAttention, hardVerifyFailure, checkGapNeedsAttention, invalidReview }
+  const issue = { checks, gaps, lines, needsAttention, hardVerifyFailure, checkGapNeedsAttention, invalidReview }
+  const circuit = isSliceCircuitOpen(slice)
+  const hasReview = circuit || !slice.explore ||
+    (review.kind !== 'not-started' && review.kind !== 'stale') || !!slice.reportRef
+  const reviewRestart = slice.reviewRestartRequired && !circuit
+  const reviewPassing = !dirty && !reviewRestart && review.kind === 'pass' && !!slice.head
+  const localVerifyReady = !dirty && slice.head !== null && slice.verify === 'pass' &&
+    !hardVerifyFailure && !checkGapNeedsAttention
+  const localReviewReady = !hasReview || (reviewPassing && !invalidBaseline && !invalidReview &&
+    !slice.deliveryGaps.length && !gaps.length)
+  return {
+    dirty, review, verification, runningCheck, hasCommit, developing, issue,
+    hasReview, reviewRestart, reviewPassing, localVerifyReady, localReviewReady
+  }
 }
 
 function checkLine(row: VerificationCheckView): string {
@@ -299,13 +318,18 @@ function checkLine(row: VerificationCheckView): string {
 function stallCause(
   snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, facts: DeliveryFacts, nowMs: number
 ): Extract<RootCauseModel, { kind: 'stall' }> | null {
-  if (snapshot.availability !== 'ready' || facts.finished || entry.lane === 'passed' || entry.attention === 'exception' ||
-      entry.tone === 'danger' || (entry.task && taskOutcome(entry.task) === 'failed') ||
-      slice.verify === 'fail' || slice.crossReview === 'fail' || facts.review.tone === 'danger') return null
+  const remoteAlert = slice.ci?.status === 'unconfirmed' || slice.ci?.status === 'ready'
+  const editedReceipt = facts.dirty && (slice.verify === 'invalid' || facts.review.kind === 'invalid-receipt')
+  if (snapshot.availability !== 'ready' || facts.finished || entry.lane === 'passed' || entry.intervention ||
+      entry.progress?.members.some((member) => !member.retired && member.state === 'blocked') ||
+      (entry.attention === 'exception' && !remoteAlert && !editedReceipt) ||
+      ((entry.tone === 'danger' || facts.review.tone === 'danger') && !editedReceipt) ||
+      (entry.task && taskOutcome(entry.task) === 'failed') || slice.verify === 'fail' || slice.crossReview === 'fail') return null
 
+  if (facts.dirty && facts.review.kind === 'in-progress') return null
   const stageKey = facts.runningCheck ? 'verification'
-    : facts.review.kind === 'in-progress' && !facts.dirty ? 'review'
-    : facts.working && slice.stage === 1 ? 'implementation' : null
+    : facts.review.kind === 'in-progress' ? 'review'
+    : facts.working && facts.developing ? 'implementation' : null
   if (!stageKey) return null
 
   const eventTimes = [entry.latestAt, stageKey === 'review' ? facts.review.at : null,
@@ -341,13 +365,17 @@ function rootCause(
       canOfferUnlock: snapshot.availability === 'ready' && slice.circuitOpen
     }
   }
-  const decision = humanDecision(snapshot, entry, facts?.gate2Ready ?? false)
+  const decision = humanDecision(snapshot, entry, facts)
   if (decision) return decision
 
   if (slice && facts && !facts.finished) {
     if (facts.rework) return facts.rework
-    const issue = verificationIssue(snapshot, slice, facts)
-    if (issue.needsAttention) {
+    const { issue } = facts
+    if (!issue.needsAttention) {
+      const stall = stallCause(snapshot, entry, slice, facts, nowMs)
+      if (stall) return stall
+    }
+    if (issue.needsAttention || facts.dirty) {
       return {
         kind: 'verify-issue', requiresHuman: false, post: null,
         summary: facts.dirty ? '有改动待重验' : issue.hardVerifyFailure ? verifyBadgeLabel(slice, snapshot)
@@ -355,8 +383,6 @@ function rootCause(
         checks: issue.checks, gaps: issue.gaps, lines: issue.lines, dirtyWorktree: facts.dirty
       }
     }
-    const stall = stallCause(snapshot, entry, slice, facts, nowMs)
-    if (stall) return stall
   }
 
   const finished = facts?.finished ?? entryIsFinished(snapshot, entry)
@@ -403,41 +429,39 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     return { stages, currentStageIndex: result === 'merged' ? 5 : 0 }
   }
   const facts = inspectDelivery(snapshot, entry, slice, detail)
-  const { finished, dirty, review, verification, runningCheck, working, rework,
-    hasPr, boundCi, ciPassed, localVerified, gate2Ready } = facts
+  const { finished, dirty, review, verification, runningCheck, working, rework, hasCommit, developing, issue,
+    hasReview, reviewRestart, reviewPassing, localVerifyReady, localReviewReady,
+    hasPr, boundCi, ciPassed, ciBlocked, localVerified, gate2Ready } = facts
   const cause = rootCause(snapshot, entry, detail, snapshot.at ?? NaN, facts)
-  const issue = verificationIssue(snapshot, slice, facts)
   const circuit = cause.kind === 'circuit'
   const decision = cause.kind === 'human-decision' ? cause.decision : null
   const reached = slice.stage ?? 0
   const localDelivery = !hasPr && (reached === 5 || result === 'verified' || result === 'merged' || localVerified)
-  const hasReview = circuit || !slice.explore ||
-    (review.kind !== 'not-started' && review.kind !== 'stale') || !!slice.reportRef
-  const reviewRestart = slice.reviewRestartRequired && !circuit
-  const ciBlocked = decision === 'ci-blocked' || Boolean(slice.mergeRestriction) || slice.ci?.status === 'restricted'
   const reportHead = slice.reportRef?.head
   const canOpenReport = snapshot.availability === 'ready' && !!slice.head && !!reportHead &&
     (reportHead === slice.head || (slice.head.length === 8 && [40, 64].includes(reportHead.length) && reportHead.startsWith(slice.head)))
-  const reviewPassing = !dirty && !reviewRestart && review.kind === 'pass' && !!slice.head
-  const verifyPassing = !dirty && slice.verify === 'pass' && !!slice.head
-  const dispatched = reached > 0 || entry.task?.detail?.attemptMember != null || working || verifyPassing || reviewPassing || circuit
+  const dispatched = reached > 0 || entry.task?.detail?.attemptMember != null || working || localVerifyReady || reviewPassing || circuit
   const reworkLines = rework ? [rework.rejectedRoundLabel, rework.streakLabel] : []
   const currentRejectedHead = rework !== null && rework.rejectedHead === slice.head
   const verifyIssue = dirty || issue.hardVerifyFailure || issue.checkGapNeedsAttention
+  const reviewRunning = !dirty && !finished && review.kind === 'in-progress'
+  const receiptStage = !localVerifyReady ? 2 : !localReviewReady ? 3 : 4
+  const localStage = reached >= 4 || ciBlocked ? receiptStage
+    : currentRejectedHead || reviewRunning || issue.invalidReview ? 3
+    : verifyIssue ? 2 : reached
   const states: Record<StageKey, StageState> = {
     dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
     implementation: dirty ? (working ? 'running' : 'wait') : rework ? 'rework'
-      : reached >= 2 && slice.head || verifyPassing || reviewPassing ? 'pass'
-      : reached === 1 && !finished ? (working ? 'running' : 'wait') : 'pending',
+      : hasCommit || runningCheck || localVerifyReady || reviewPassing ? 'pass'
+      : developing && working && !facts.gate1 ? 'running' : reached === 1 && !finished ? 'wait' : 'pending',
     verification: dirty ? 'wait' : issue.hardVerifyFailure && !finished ? 'danger'
-      : runningCheck ? 'running' : verifyIssue ? 'wait' : verifyPassing ? 'pass'
-      : reached >= 2 ? 'wait' : 'pending',
+      : runningCheck ? 'running' : verifyIssue ? 'wait' : localVerifyReady ? 'pass'
+      : localStage >= 2 ? 'wait' : 'pending',
     review: circuit ? 'danger' : !hasReview ? 'na' : reviewRestart ? 'pending'
       : issue.invalidReview ? 'danger' : currentRejectedHead ? 'rework' : reviewPassing ? 'pass'
-      : !dirty && !finished && review.kind === 'in-progress' ? 'running'
-      : rework || review.kind !== 'not-started' || reached >= 3 ? 'wait' : 'pending',
-    ci: slice.explore || localDelivery ? 'na' : ciBlocked ? 'danger'
-      : dirty ? 'pending' : ciPassed ? 'pass'
+      : reviewRunning ? 'running'
+      : rework || review.kind !== 'not-started' || localStage >= 3 ? 'wait' : 'pending',
+    ci: slice.explore || localDelivery ? 'na' : ciBlocked ? 'danger' : ciPassed ? 'pass'
       : slice.ci?.status === 'waiting' && boundCi && !finished ? 'running'
       : hasPr || reached >= 4 ? 'wait' : 'pending',
     merge: slice.explore ? 'na' : gate2Ready ? 'wait' : 'pending'
@@ -465,12 +489,9 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     stage('merge', states.merge, [prLabel, decision === 'gate2' ? cause.summary : null],
       states.merge === 'na' ? null : slice.head, decision === 'gate2' ? cause.post : null)
   ]
-  const receiptStage = !verifyPassing ? 2 : !reviewPassing || !localVerified ? 3 : 4
   const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0
-    : cause.kind === 'stall' ? STAGE_KEYS.indexOf(cause.stageKey)
-    : dirty ? 1 : runningCheck || issue.hardVerifyFailure ? 2
-    : decision === 'ci-blocked' && !slice.explore ? 4 : currentRejectedHead || states.review === 'running' || issue.invalidReview ? 3
-    : gate2Ready ? 5 : verifyIssue ? 2 : reached === 5 ? receiptStage : reached
+    : dirty || states.implementation === 'stall' ? 1 : runningCheck || issue.hardVerifyFailure ? 2
+    : gate2Ready ? 5 : localStage
   const currentStageIndex = stages.reduce((last, item, index) =>
     index <= preferredIndex && item.state !== 'na' ? index : last, 0)
   return { stages, currentStageIndex }

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { boundReportPath, parseMetrics, readEvidence } from './evidence.ts'
 import { watchPrReadiness } from './orchestration.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
@@ -31,6 +32,9 @@ const NOW = Date.UTC(2025, 11, 25, 8)
 const MINUTE = 60_000
 const HEAD = 'abcd1234'
 const OLD_HEAD = 'defa5678'
+const FULL_HEAD = HEAD.repeat(5)
+const PREVIOUS_HEAD = OLD_HEAD.repeat(5)
+const WATCH_AT = NOW - MINUTE
 const DIRTY_GAP = '工作树有未提交的产品改动'
 
 function worktree(overrides: Partial<Slice> = {}): Slice {
@@ -41,6 +45,10 @@ function worktree(overrides: Partial<Slice> = {}): Slice {
     unlocksUsed: null, unlockLimit: 2, runScope: 'current', report: null, unlockable: false, decisions: 0,
     ...overrides
   }
+}
+
+function evidenceSlice(evidence: Awaited<ReturnType<typeof readEvidence>>, overrides: Partial<Slice>): Slice {
+  return worktree({ ...evidence, decisions: evidence.decisions.length, ...overrides })
 }
 
 function snapshot(slice: Slice | null = null, overrides: Partial<Snapshot> = {}): Snapshot {
@@ -184,25 +192,24 @@ test('a real report reference opens for the review stage on the ready current wo
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lg-fusion-report-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   const audit = join(root, '.audit')
-  const fullHead = HEAD.repeat(5)
   const reviewId = 'deadbeef1234'
-  const roundFile = `cross-review-pre-${fullHead.slice(0, 12)}-${reviewId}.json`
-  const reportFile = `cross-review-report-${fullHead.slice(0, 12)}-${reviewId}.md`
+  const roundFile = `cross-review-pre-${FULL_HEAD.slice(0, 12)}-${reviewId}.json`
+  const reportFile = `cross-review-report-${FULL_HEAD.slice(0, 12)}-${reviewId}.md`
   await mkdir(audit)
   await writeFile(join(audit, reportFile), [
     '# Review Report', '## BLOCKING', '- src/example.ts:1: 缺少空输入校验。',
     'INDEPENDENT_VERIFICATION: EXECUTED PASS (node --test)', 'CROSS_REVIEW_VERDICT: FAIL'
   ].join('\n'))
   await writeFile(join(audit, roundFile), JSON.stringify({
-    repo: root, review_id: reviewId, head: fullHead, tier: 'L2', author_agent: 'codex', reviewer_agent: 'antigravity',
+    repo: root, review_id: reviewId, head: FULL_HEAD, tier: 'L2', author_agent: 'codex', reviewer_agent: 'antigravity',
     created_at: new Date(NOW - 5 * MINUTE).toISOString(), report_path: join(audit, reportFile)
   }))
-  const evidence = await readEvidence(root, 'branch', fullHead, parseMetrics({ text: '', partial: false }))
+  const evidence = await readEvidence(root, 'branch', FULL_HEAD, parseMetrics({ text: '', partial: false }))
   assert.ok(evidence.reportRef)
-  assert.equal(evidence.reportRef.head, fullHead)
+  assert.equal(evidence.reportRef.head, FULL_HEAD)
   assert.equal(await boundReportPath(root, evidence.reportRef), `.audit/${reportFile}`)
   const reportPost = post({ id: 'review-note', from: '@reviewer', head: HEAD })
-  const slice = worktree({ ...evidence, stage: 3, head: fullHead.slice(0, 8), reviewMessageId: reportPost.id })
+  const slice = evidenceSlice(evidence, { stage: 3, head: FULL_HEAD.slice(0, 8), reviewMessageId: reportPost.id })
   const snap = snapshot(slice, { board: [reportPost] })
   const delivery = buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all.find((row) => row.slice?.key === slice.key)!
   assert.ok(delivery)
@@ -285,13 +292,12 @@ test('first cause exposes Gate 1, local Gate 2, open questions and genuine CI bl
 })
 
 test('watch-pr readiness triggers Gate 2 only with applicable local evidence and CI on the current commit', () => {
-  const fullHead = HEAD.repeat(5)
   const pr = 42
   const readiness = watchPrReadiness({
-    generation: 1, pr_ref: 'https://github.com/owner/repo/pull/42', head_sha: fullHead, status: 'already_settled',
+    generation: 1, pr_ref: 'https://github.com/owner/repo/pull/42', head_sha: FULL_HEAD, status: 'already_settled',
     reason: 'all_checks_green', ci_settled: true, required_checks_passed: true, merge_ready: true,
     merge_state_status: 'CLEAN', review_requirements_satisfied: true, checked_at: NOW - 2 * MINUTE
-  }, null, pr, 'owner/repo', fullHead)
+  }, null, pr, 'owner/repo', FULL_HEAD)
   assert.equal(readiness.status, 'ready')
   const slice = worktree({ stage: 5, pr, verify: 'pass', verifyHead: HEAD, crossReview: 'pass', receiptHead: HEAD,
     ci: { status: readiness.status, at: readiness.at, armedAt: readiness.armedAt } })
@@ -339,13 +345,18 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
   assert.equal(unverified.ruler.byKey.merge?.state, 'pending')
 })
 
+function rejectionPosts(round: ReviewRound) {
+  const review = post({ id: 'r1', kind: 'review', type: round.status, outcome: round.verdict, reasonCode: round.reasonCode,
+    at: round.at!, round: round.round, head: round.head, taskId: null, dispatchId: 'review-dispatch', from: '@reviewer', member: 'reviewer' })
+  const reason = post({ id: 'reason', type: 'worker_done', body: '缺少空输入校验', at: round.at! + 1, head: round.head,
+    taskId: null, dispatchId: 'review-dispatch', from: '@reviewer', member: 'reviewer' })
+  const ack = post({ id: 'ack', body: '已接手本轮返工。', head: round.head, at: round.at! + 2 })
+  return { review, reason, ack }
+}
+
 test('current and prior rejected rounds preserve the bound acknowledgment and distinct heads', () => {
   const round = rejected()
-  const review = post({ id: 'r1', kind: 'review', type: round.status, outcome: round.verdict, reasonCode: round.reasonCode,
-    at: round.at!, round: round.round, head: HEAD, taskId: null, dispatchId: 'review-dispatch', from: '@reviewer', member: 'reviewer' })
-  const reason = post({ id: 'reason', type: 'worker_done', body: '缺少空输入校验', at: round.at! + 1, head: HEAD,
-    taskId: null, dispatchId: 'review-dispatch', from: '@reviewer', member: 'reviewer' })
-  const ack = post({ id: 'ack', body: '已接手本轮返工。', head: HEAD, at: round.at! + 2 })
+  const { review, reason, ack } = rejectionPosts(round)
   const samePhrase = post({ id: 'old-ack', body: ack.body, head: HEAD, dispatchId: 'old', member: 'prior-worker', at: ack.at - 1 })
   const late = post({ id: 'late', body: ack.body, head: HEAD, at: NOW })
   const bound = task({ members: ['prior-worker', 'worker'], detail: taskDetail({ recentPosts: [ack.id] }) })
@@ -392,6 +403,11 @@ test('current and prior rejected rounds preserve the bound acknowledgment and di
   const ciEntry = { ...newEntry, slice: withCi }
   assert.equal(assertKind(deriveRootCauseModel(ciSnapshot, ciEntry), 'rework').rejectedHead, HEAD)
   assert.equal(stageByKey(ciSnapshot, ciEntry).currentStageIndex, 2)
+  const l3 = { ...withCi, tier: 'L3' } satisfies Slice
+  const planning = { ...ciSnapshot, slices: [l3], alerts: [{ slice: l3.key, kind: 'gate1' }] } satisfies Snapshot
+  const planningEntry = { ...ciEntry, slice: l3 }
+  assert.equal(assertKind(deriveRootCauseModel(planning, planningEntry), 'human-decision').decision, 'gate1')
+  assert.equal(stageByKey(planning, planningEntry).byKey.implementation.digest.lines.length, 0)
 
   const dirty = { ...fresh, verify: 'invalid', verifyHead: OLD_HEAD, deliveryGaps: [DIRTY_GAP], reviewRestartRequired: true } satisfies Slice
   const dirtyCause = assertKind(deriveRootCauseModel({ ...newer, slices: [dirty] }, entry(dirty, { task: bound })), 'rework')
@@ -404,6 +420,198 @@ test('current and prior rejected rounds preserve the bound acknowledgment and di
   assert.equal(sameHeadCause.dirtyWorktree, true)
   assert.equal(sameHeadCause.rejectedRoundLabel, 'R1 退回')
   assert.equal(sameHeadCause.streakLabel, null)
+})
+
+async function localEvidence(
+  t: TestContext, verify: 'unknown' | 'stale' | 'pending' | 'pass' | 'dirty',
+  review?: 'rejected' | 'stale' | 'pass'
+) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lg-fusion-pr-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const audit = join(root, '.audit')
+  await mkdir(audit)
+  const receipt = (head: string) => JSON.stringify({
+    generator: 'orca-kit verify', product_head: head, status: 'PASS',
+    verified_at: NOW - (head === FULL_HEAD ? 4 : 12) * MINUTE,
+    checks: [{ name: 'doctor', status: 'PASS', exit_code: 0 }]
+  })
+  if (verify === 'pending') {
+    await mkdir(join(audit, 'verify-runs'))
+    await writeFile(join(audit, 'verify-runs/doctor.json'), JSON.stringify({
+      name: 'doctor', product_head: FULL_HEAD, status: 'RUNNING', exit_code: null, started_at: NOW - 4 * MINUTE
+    }))
+  } else if (verify === 'unknown') {
+    await writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ tier: 'L2', required_checks: ['doctor'] }))
+  } else {
+    await writeFile(join(audit, 'verify-receipt.json'), receipt(verify === 'stale' ? PREVIOUS_HEAD : FULL_HEAD))
+  }
+  let text = ''
+  if (review) {
+    const head = review === 'pass' ? FULL_HEAD : PREVIOUS_HEAD
+    const verifiedAt = NOW - (review === 'pass' ? 2 : 8) * MINUTE
+    const suffix = `${head.slice(0, 12)}-deadbeef1234`
+    const pre = {
+      repo: root, review_id: 'deadbeef1234', head, tier: 'L2', author_agent: 'codex', reviewer_agent: 'antigravity',
+      created_at: verifiedAt - MINUTE, report_path: join(audit, `cross-review-report-${suffix}.md`),
+      tree_sha256: 'c'.repeat(64), verify_receipt_sha256: createHash('sha256').update(receipt(head)).digest('hex')
+    }
+    const verdict = review === 'rejected' ? 'FAIL' : 'PASS'
+    await writeFile(join(audit, `cross-review-pre-${suffix}.json`), JSON.stringify(pre))
+    await writeFile(pre.report_path, `INDEPENDENT_VERIFICATION: EXECUTED PASS (node --test)\nCROSS_REVIEW_VERDICT: ${verdict}\n`)
+    text = JSON.stringify({ ...pre, status: verdict === 'FAIL' ? 'REJECTED' : 'VERIFIED', verdict,
+      tree_unchanged: true, verified_at: verifiedAt })
+    if (verdict === 'PASS') await writeFile(join(audit, 'cross-review-receipt.json'), text)
+  }
+  return readEvidence(root, 'branch', FULL_HEAD, parseMetrics({ text, partial: false }), verify === 'dirty' ? {
+    mainHead: PREVIOUS_HEAD, linkedPR: true, signal: new AbortController().signal,
+    readApplicability: async () => ({ schema_version: 1, product_head: FULL_HEAD, worktree_dirty: true,
+      verify: 'diagnostic_dirty', cross_review: 'diagnostic_dirty' })
+  } : undefined)
+}
+
+function workerStage(slice: Slice, hasCommit: boolean) {
+  if (slice.ci?.status === 'ready') return 5
+  if (slice.pr != null) return 4
+  if (slice.crossReview === 'fail') return 1
+  if (slice.crossReview === 'pending' || slice.crossReview === 'pass' || slice.verify === 'pass') return 3
+  if (slice.verify === 'fail' || slice.verify === 'pending' || hasCommit) return 2
+  return slice.head === null ? null : 1
+}
+
+function deliveryView(
+  evidence: Awaited<ReturnType<typeof readEvidence>>, status: 'unconfirmed' | 'waiting' | 'ready' | 'restricted' | null,
+  board: BoardPost[] = [], at = NOW
+) {
+  const pr = status === null ? null : 42
+  const watch = pr === null ? null : watchPrReadiness({
+    generation: 1, pr_ref: 'owner/repo#42', head_sha: status === 'unconfirmed' ? PREVIOUS_HEAD : FULL_HEAD,
+    status: status === 'waiting' ? 'armed' : 'already_settled', checked_at: WATCH_AT, armed_at: WATCH_AT,
+    ci_settled: true, required_checks_passed: true, merge_ready: status !== 'restricted'
+  }, null, pr, 'owner/repo', FULL_HEAD)
+  assert.equal(watch?.status ?? null, status)
+  const slice = evidenceSlice(evidence, { pr, mergeRestriction: watch?.mergeRestriction ?? null,
+    ci: watch ? { status: watch.status, at: watch.at, armedAt: watch.armedAt } : undefined })
+  const timeline = [...evidence.timeline]
+  if (slice.verify !== 'unknown') timeline.push({ slice: slice.key, head: HEAD, kind: 'commit', at: NOW - 5 * MINUTE, round: null })
+  if (pr) timeline.push({ slice: slice.key, head: null, kind: 'pr', at: null, round: null })
+  const ready = watch?.status === 'ready'
+  if (ready) timeline.push({ slice: slice.key, head: HEAD, kind: 'ci-ready', at: watch.at, round: null })
+  slice.stage = workerStage(slice, timeline.some((row) => row.kind === 'commit' && row.head === slice.head))
+  const snap = snapshot(slice, {
+    at, timeline, board, alerts: ready ? [{ slice: slice.key, kind: 'gate2' }] : [],
+    roster: [member({ since: WATCH_AT }), member({ key: 'reviewer', role: 'reviewer', state: 'done', retired: true })],
+    tasks: [task({ detail: taskDetail({ recentPosts: board.filter((row) => row.member === 'worker').map((row) => row.id) }) })]
+  })
+  const delivery = buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all.find((row) => row.slice?.key === slice.key)!
+  assert.ok(delivery)
+  const detail = buildDeliveryDetail(snap, delivery)
+  const cause = deriveRootCauseModel(snap, delivery, detail)
+  const ruler = stageByKey(snap, delivery)
+  return { slice, cause, ruler, review: detail.review, snap, delivery }
+}
+
+const prStates = [[null, 'pending'], ['unconfirmed', 'wait'], ['waiting', 'running'], ['ready', 'pass']] as const
+
+for (const [verify, checkState, index] of [['stale', 'wait', 2], ['pending', 'running', 2], ['pass', 'pass', 3]] as const) {
+  test(`R1 rework stays attached to the next commit with local checks ${verify}, with and without a PR`, async (t) => {
+    const evidence = await localEvidence(t, verify, 'rejected')
+    assert.equal(evidence.verify, verify)
+    assert.equal(evidence.crossReview, 'stale')
+    const { review, reason, ack } = rejectionPosts(evidence.lastRound!)
+    for (const [status, ciState] of prStates) {
+      const view = deliveryView(evidence, status, [review, reason, ack])
+      const { ruler, slice } = view
+      assert.equal(slice.stage, status === null ? index : status === 'ready' ? 5 : 4)
+      const cause = assertKind(view.cause, 'rework')
+      assert.deepEqual(deriveRootCauseModel(view.snap, view.delivery), cause)
+      assert.equal(cause.rejectedRoundLabel, 'R1 退回')
+      assert.equal(cause.streakLabel, '1/3 · 距熔断余 2 次')
+      assert.deepEqual([cause.rejectedHead, cause.currentHead, cause.dirtyWorktree], [OLD_HEAD, HEAD, false])
+      assert.equal(cause.summary, reason.body)
+      assert.equal(cause.post, reason)
+      assert.deepEqual(cause.reworkAck, { actor: 'codex', at: ack.at, post: ack })
+      assert.equal(JSON.stringify(cause).match(/"id":"reason"/g)?.length, 1)
+      assert.equal(JSON.stringify(cause).match(/"id":"ack"/g)?.length, 1)
+      assert.equal(ruler.currentStageIndex, index)
+      assert.equal(ruler.byKey.implementation.state, 'rework')
+      assert.equal(ruler.byKey.verification.state, checkState)
+      assert.equal(ruler.byKey.ci.state, ciState)
+      assert.equal(ruler.byKey.merge.state, 'pending')
+    }
+  })
+}
+
+test('PR readiness never advances a new commit past stale or unstarted review', async (t) => {
+  for (const review of ['stale', undefined] as const) {
+    const evidence = await localEvidence(t, 'pass', review)
+    assert.equal(evidence.verify, 'pass')
+    assert.equal(evidence.failures, 0)
+    for (const [status, state] of [...prStates, ['restricted', 'danger'] as const]) {
+      const view = deliveryView(evidence, status)
+      assert.equal(view.review?.kind, review ?? 'not-started')
+      assert.equal(view.slice.stage, status === null ? 3 : status === 'ready' ? 5 : 4)
+      assert.equal(view.ruler.currentStageIndex, 3)
+      assert.equal(view.ruler.byKey.review.state, 'wait')
+      assert.equal(view.ruler.byKey.ci.state, state)
+      assert.equal(view.ruler.byKey.merge.state, 'pending')
+      assert.notEqual(view.cause.kind, 'rework')
+    }
+  }
+})
+
+test('local receipts pass before watch-pr confirms this HEAD, and only a bound green PR reaches Gate 2', async (t) => {
+  const evidence = await localEvidence(t, 'pass', 'pass')
+  assert.deepEqual([evidence.verify, evidence.crossReview, evidence.deliveryGaps], ['pass', 'pass', []])
+  for (const [status, state] of prStates) {
+    if (!status) continue
+    const { ruler, cause } = deliveryView(evidence, status)
+    assert.equal(ruler.currentStageIndex, status === 'ready' ? 5 : 4)
+    assert.equal(ruler.byKey.ci.state, state)
+    assert.equal(ruler.byKey.merge.state, status === 'ready' ? 'wait' : 'pending')
+    if (status === 'ready') assert.equal(assertKind(cause, 'human-decision').decision, 'gate2')
+    else assert.equal(cause.kind, 'normal')
+  }
+})
+
+test('local failures, gaps and invalid receipts keep the ruler on the affected phase regardless of PR readiness', async (t) => {
+  const passed = await localEvidence(t, 'pass', 'pass')
+  const cases: [Partial<typeof passed>, number][] = [
+    [{ baselineStatus: 'base_behind' }, 2],
+    [{ baselineStatus: 'baseline_stale' }, 2],
+    [{ verifyChecks: [check('doctor', { status: 'FAIL', exitCode: 1 })] }, 2],
+    [{ deliveryGaps: ['缺失检查 · drive'] }, 2],
+    [{ deliveryGaps: ['交付需有独立验证实跑通过的回执'] }, 3],
+    [{ independentVerification: { kind: 'env-blocked', execution: 'ENV_BLOCKED', summary: '运行环境不可用' } }, 3],
+    [{ crossReview: 'invalid' }, 3]
+  ]
+  for (const status of ['unconfirmed', 'waiting', 'ready'] as const) {
+    for (const [gap, index] of cases) {
+      const { ruler, cause } = deliveryView({ ...passed, ...gap }, status)
+      assert.equal(cause.kind, 'verify-issue')
+      assert.equal(ruler.currentStageIndex, index)
+      assert.equal(ruler.byKey.merge.state, 'pending')
+    }
+  }
+})
+
+test('PR-linked development and uncommitted edits stall at 20 minutes of silence', async (t) => {
+  const at = WATCH_AT + 20 * MINUTE
+  for (const [verify, review] of [['unknown'], ['dirty'], ['dirty', 'pass']] as const) {
+    const evidence = await localEvidence(t, verify, review)
+    if (verify === 'dirty') assert.match(evidence.deliveryGaps.join(' '), /未提交的产品改动/)
+    for (const status of ['waiting', 'ready', 'unconfirmed'] as const) {
+      const { cause, ruler, slice, snap, delivery } = deliveryView(evidence, status, [], at)
+      assert.equal(slice.stage, status === 'ready' ? 5 : 4)
+      assert.equal(deriveRootCauseModel(snap, delivery, undefined, at - 1).kind, verify === 'dirty' ? 'verify-issue' : 'normal')
+      assert.equal(stageByKey({ ...snap, at: at - 1 }, delivery).byKey.implementation.state, 'running')
+      const stall = assertKind(cause, 'stall')
+      assert.equal(stall.stageKey, 'implementation')
+      assert.equal(stall.stalledDurationMs, 20 * MINUTE)
+      assert.equal(ruler.currentStageIndex, 1)
+      assert.equal(ruler.byKey.implementation.state, 'stall')
+      assert.equal(ruler.byKey.ci.state, status === 'ready' ? 'pass' : status === 'waiting' ? 'running' : 'wait')
+    }
+  }
 })
 
 test('verification issues preserve each result, recorded head, gaps, and exit codes', () => {
@@ -476,14 +684,13 @@ test('dispatch-required check gaps stay visible during progress without taking o
   t.after(() => rm(root, { recursive: true, force: true }))
   const audit = join(root, '.audit')
   const runs = join(audit, 'verify-runs')
-  const fullHead = HEAD.repeat(5)
   await mkdir(runs, { recursive: true })
   await writeFile(join(audit, 'dispatch-context.json'), JSON.stringify({ tier: 'L2', required_checks: ['doctor', 'drive'] }))
   const at = NOW - 25 * MINUTE
   const metrics = parseMetrics({ text: '', partial: false })
   const bound = task({ at, detail: taskDetail() })
   const roster = [member({ since: at })]
-  const readSlice = async (stage: Slice['stage']) => worktree({ ...await readEvidence(root, 'branch', fullHead, metrics), stage })
+  const readSlice = async (stage: Slice['stage']) => evidenceSlice(await readEvidence(root, 'branch', FULL_HEAD, metrics), { stage })
   const view = (slice: Slice, now: number) => {
     const snap = snapshot(slice, { tasks: [bound], roster, at: now })
     const delivery = buildDeliveryEntries(snap, buildProgressLedger(snap), 'all').all.find((item) => item.task?.id === bound.id)!
@@ -513,7 +720,7 @@ test('dispatch-required check gaps stay visible during progress without taking o
   assert.equal(idle.ruler.byKey.verification?.state, 'wait')
 
   await writeFile(join(runs, 'doctor.json'), JSON.stringify({
-    name: 'doctor', product_head: fullHead, status: 'RUNNING', exit_code: null, started_at: new Date(at).toISOString()
+    name: 'doctor', product_head: FULL_HEAD, status: 'RUNNING', exit_code: null, started_at: new Date(at).toISOString()
   }))
   const checking = await readSlice(2)
   assert.deepEqual(checking.deliveryGaps, ['缺失检查 · drive'])
