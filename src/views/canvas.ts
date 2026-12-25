@@ -361,9 +361,8 @@ function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
   state.evidenceSig = ''
   state.sourceSig = ''
 
-  const showBar = ctx.isDrawerViewport() || (ctx.ui.tab === 'progress' && ctx.inspectorState.open)
-  const drawerBar = element('div', undefined, `inspector-drawer-bar${showBar ? ' is-always-visible' : ''}`)
-  drawerBar.append(element('span', '工作台检查栏', 'inspector-drawer-title'), makeDrawerCloseBtn(ctx, showBar))
+  const drawerBar = element('div', undefined, 'inspector-drawer-bar')
+  drawerBar.append(element('span', '工作台检查栏', 'inspector-drawer-title'), makeDrawerCloseBtn(ctx))
   inspectorEl.append(drawerBar)
 
   const tasksSection = element('section', undefined, 'inspector-section inspector-tasks')
@@ -980,6 +979,7 @@ export function renderCanvasInspector(
   const effectiveMode = ready ? inspector.kind ?? 'default' : 'default'
   syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode, visibility)
   inspectorEl.hidden = !visibility.drawerOpen && !visibility.inlineOpen
+  inspectorEl.classList.toggle('is-dismissible', inspector.open)
   if (inspectorEl.hidden) {
     resetInspectorDom()
     return

@@ -5254,7 +5254,7 @@ dialog dd {
   border-bottom: 1px solid var(--sw-border);
 }
 
-.inspector-drawer-bar.is-always-visible {
+.canvas-inspector.is-dismissible .inspector-drawer-bar {
   display: flex;
 }
 
@@ -5281,7 +5281,8 @@ dialog dd {
   transition: background-color 0.16s ease-out, color 0.16s ease-out, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.drawer-close-btn.is-always-visible {
+.drawer-close-btn.is-always-visible,
+.canvas-inspector.is-dismissible .inspector-drawer-bar .drawer-close-btn {
   display: inline-flex;
 }
 
@@ -6149,10 +6150,6 @@ dialog dd {
     .canvas-workbench.is-drawer-open .inspector-backdrop {
       opacity: 0;
     }
-  }
-
-  .inspector-drawer-bar {
-    display: flex;
   }
 
   .drawer-close-btn {

@@ -1079,7 +1079,9 @@ type StubViewContext = Omit<SwarmViewContext, 'inspectorState'> & {
 }
 
 function openedInspector(kind: 'default' | 'evidence' | 'routes') {
-  return reduceOnDemandInspector(initialOnDemandInspectorState(), { type: `open-${kind}` })
+  return reduceOnDemandInspector(initialOnDemandInspectorState(), kind === 'default'
+    ? { type: 'open-default', drawerViewport: false }
+    : { type: `open-${kind}` })
 }
 
 function makeStubCtx(snapshot: Snapshot, overrides: Partial<StubViewContext> = {}): StubViewContext {
@@ -1136,7 +1138,9 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<StubViewContext> = {
     renderInspector() {},
     inspectSliceEvidence() {},
     openInspectorDefault() {
-      this.inspectorState = reduceOnDemandInspector(this.inspectorState, { type: 'open-default' })
+      this.inspectorState = reduceOnDemandInspector(this.inspectorState, {
+        type: 'open-default', drawerViewport: this.isDrawerViewport()
+      })
       this.renderInspector()
     },
     closeInspector() {},

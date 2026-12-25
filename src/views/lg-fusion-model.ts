@@ -688,7 +688,8 @@ export type OnDemandInspectorState = InspectorReturnState | Readonly<{
 }>
 export type OnDemandInspectorAction =
   | { type: 'sync-context'; scope: InspectorScope }
-  | { type: 'open-default' }
+  | { type: 'open-default'; drawerViewport: boolean }
+  | { type: 'sync-viewport'; drawerViewport: boolean }
   | { type: 'open-evidence' }
   | { type: 'open-source'; headComparison?: InspectorHeadComparison }
   | { type: 'open-routes'; previewTaskId?: string }
@@ -705,7 +706,15 @@ export function reduceOnDemandInspector(
   const { scope } = state
   switch (action.type) {
     case 'open-default':
-      return { scope, open: true, kind: 'default' }
+    case 'sync-viewport': {
+      const next = action.type === 'open-default' ? { scope, open: true, kind: 'default' } as const : state
+      if (action.drawerViewport || scope?.tab !== 'board') return next
+      if (next.kind === 'default') return initialOnDemandInspectorState(scope)
+      if (next.kind === 'routes' && next.returnTo.kind === 'default') {
+        return { ...next, returnTo: initialOnDemandInspectorState(scope) }
+      }
+      return next
+    }
     case 'open-evidence':
       return { scope, open: true, kind: 'evidence' }
     case 'open-source':

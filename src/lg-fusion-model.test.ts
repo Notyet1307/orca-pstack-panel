@@ -943,12 +943,40 @@ test('evidence and source inspectors open on demand and clear on branch, task, t
 test('return-list restores the explicit dispatch list through both general and task routes', () => {
   const initial = initialOnDemandInspectorState()
   const evidence = reduceOnDemandInspector(initial, { type: 'open-evidence' })
-  const list = reduceOnDemandInspector(evidence, { type: 'open-default' })
+  const list = reduceOnDemandInspector(evidence, { type: 'open-default', drawerViewport: false })
   assert.deepEqual(list, { scope: null, open: true, kind: 'default' })
   const routes = reduceOnDemandInspector(list, { type: 'open-routes' })
   const preview = reduceOnDemandInspector(routes, { type: 'open-routes', previewTaskId: 'task' })
   assert.equal(reduceOnDemandInspector(preview, { type: 'close-routes' }), list)
   assert.deepEqual(reduceOnDemandInspector(preview, { type: 'close' }), initial)
+})
+
+test('the board dispatch list rests inline when wide and opens a modal only on request when narrow', () => {
+  const scope: InspectorScope = { projectKey: 'project', runId: 'run', tab: 'board', entryId: null, sliceKey: 'branch' }
+  const initial = initialOnDemandInspectorState(scope)
+  const evidence = reduceOnDemandInspector(initial, { type: 'open-evidence' })
+  const openWide = { type: 'open-default', drawerViewport: false } as const
+  const widen = { type: 'sync-viewport', drawerViewport: false } as const
+  const shrink = { type: 'sync-viewport', drawerViewport: true } as const
+
+  assert.deepEqual(reduceOnDemandInspector(evidence, openWide), initial)
+  const drawer = reduceOnDemandInspector(evidence, { type: 'open-default', drawerViewport: true })
+  assert.equal(drawer.kind, 'default')
+  assert.deepEqual(deriveInspectorVisibility(drawer, scope.tab, true), { inlineOpen: false, drawerOpen: true })
+  const wide = reduceOnDemandInspector(drawer, widen)
+  assert.deepEqual(wide, initial)
+  assert.equal(reduceOnDemandInspector(wide, shrink), wide)
+  assert.deepEqual(deriveInspectorVisibility(wide, scope.tab, false), { inlineOpen: true, drawerOpen: false })
+
+  const routes = reduceOnDemandInspector(drawer, { type: 'open-routes' })
+  const wideRoutes = reduceOnDemandInspector(routes, widen)
+  assert.equal(wideRoutes.kind, 'routes')
+  assert.deepEqual(reduceOnDemandInspector(wideRoutes, { type: 'close-routes' }), initial)
+
+  assert.equal(reduceOnDemandInspector(evidence, widen), evidence)
+  const progressList = reduceOnDemandInspector(initialOnDemandInspectorState({ ...scope, tab: 'progress' }), openWide)
+  assert.equal(progressList.kind, 'default')
+  assert.equal(reduceOnDemandInspector(progressList, widen), progressList)
 })
 
 test('responsive-return derives visibility at the current breakpoint and discards stale route returns', () => {

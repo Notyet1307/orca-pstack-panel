@@ -347,6 +347,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function renderInspector() {
+    updateInspector({ type: 'sync-viewport', drawerViewport: isDrawerBreakpoint() })
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl, routes)
     syncRoutesButton()
@@ -417,7 +418,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
     if (!inspectorEl?.contains(triggerEl ?? activeControl())) ctx.inspectorSliceKey = null
     syncInspectorContext()
-    updateInspector({ type: 'open-default' })
+    updateInspector({ type: 'open-default', drawerViewport: isDrawerBreakpoint() })
     renderInspector()
     if (ctx.inspectorDrawerOpen) focusInspectorControl()
   }
@@ -866,7 +867,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     lastDrawerViewport = drawerViewport
     popover.close(false)
     if (ctx.snapshot.availability !== 'ready') return
+    const focusedListClose = activeControl()?.matches('.inspector-drawer-bar .drawer-close-btn')
     renderInspector()
+    if (!drawerViewport && focusedListClose && !inspectorState.open) focusInspectorControl('.inspector-task-row')
     if (ctx.inspectorDrawerOpen && !inspectorEl?.contains(document.activeElement) && !document.querySelector('dialog[open]')) {
       if (inspectorState.kind === 'routes') routes.focusInitial()
       else inspectorEl?.querySelector<HTMLElement>('.drawer-close-btn, [data-action="inspector-back"]')?.focus()

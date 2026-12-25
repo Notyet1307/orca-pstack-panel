@@ -1113,6 +1113,65 @@ for (const width of [1440, 340]) {
 }
 log.journeys.push({ name: 'return-list', widths: [1440, 340] })
 
+async function assertInlineBoardList(label) {
+  await has(dispatchList, '本次派工')
+  const state = await page.evaluate(() => {
+    const inspector = document.querySelector('#inspector')
+    return {
+      visible: !inspector.hidden,
+      modal: inspector.hasAttribute('aria-modal'),
+      inert: document.querySelector('#content').inert,
+      barVisible: getComputedStyle(inspector.querySelector('.inspector-drawer-bar')).display !== 'none',
+      closeVisible: getComputedStyle(inspector.querySelector('.inspector-drawer-bar .drawer-close-btn')).display !== 'none'
+    }
+  })
+  ensure(state.visible && !state.modal && !state.inert && !state.barVisible && !state.closeVisible,
+    `${label}: incorrect resting board list ${JSON.stringify(state)}`)
+}
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(1440, 900)
+await page.click('#tab-board')
+await page.click('#inspector [data-action="inspector-open-evidence"]')
+await page.click(inspectorBack)
+await assertInlineBoardList('board-back-open')
+await page.focus('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.keyboard.press('Escape')
+await page.click('#routes')
+await has('[data-action="routes-back"]', '返回派工列表')
+await page.keyboard.press('Escape')
+await assertInlineBoardList('board routes return')
+await viewport(340, 800)
+await page.waitForSelector('#inspector', { state: 'hidden' })
+ensure(await page.evaluate(() => !document.querySelector('#content').inert &&
+  !document.querySelector('#inspector').hasAttribute('aria-modal')), 'board-back-open: shrinking must leave the drawer closed')
+log.journeys.push({ name: 'board-back-open', widths: [1440, 340] })
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(1440, 900)
+await page.click(inspectEvidence)
+await page.click(inspectorBack)
+await page.waitForSelector('#inspector .inspector-drawer-bar .drawer-close-btn')
+await page.click('#inspector .inspector-task-row >> nth=0')
+await page.waitForSelector('#tab-board[aria-selected="true"]')
+await assertInlineBoardList('default-bar-stale after tab switch')
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(340, 800)
+await page.click('#tab-board')
+await page.click('#situation-strip [data-action="strip-inspect-evidence"]')
+await page.click(inspectorBack)
+await page.waitForSelector('#inspector[aria-modal="true"] .inspector-drawer-bar .drawer-close-btn')
+await viewport(1440, 900)
+await page.waitForFunction(() => !document.querySelector('#inspector').hasAttribute('aria-modal'))
+await assertInlineBoardList('default-bar-stale after widening')
+ensure(await page.evaluate(() => document.activeElement.matches('#inspector .inspector-task-row')),
+  'default-bar-stale: widening moves focus from the drawer close button to the dispatch list')
+await viewport(340, 800)
+await page.waitForSelector('#inspector', { state: 'hidden' })
+log.journeys.push({ name: 'default-bar-stale', widths: [1440, 340, 1440, 340] })
+
 await navigate(URL + 'canvas?theme=light')
 await viewport(1440, 900)
 await page.click(inspectEvidence)
