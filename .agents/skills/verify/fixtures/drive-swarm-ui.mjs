@@ -2246,7 +2246,13 @@ async function auditLgFusionGeometry(label, width, height) {
       }
     }
 
-    // 2. Unified left reading axis on focus card
+    // 2. Unified left reading axis & single-row ownership capsules on focus card
+    const capsules = [...document.querySelectorAll('.focus-task-card .ownership-capsule')]
+      .map((el) => rectObj(el))
+      .filter((r) => r && r.width > 0)
+    const capsuleTopSpread = capsules.length >= 2
+      ? Math.round((Math.max(...capsules.map((r) => r.top)) - Math.min(...capsules.map((r) => r.top))) * 10) / 10
+      : 0
     const axisEls = ['.focus-title', '.ownership-capsule-bar', '.lg-stage-ruler', '.focus-callout', '.delivery-tree']
       .map((sel) => [sel, rectObj(document.querySelector(`.focus-task-card ${sel}`))])
       .filter(([, r]) => r && r.width > 0)
@@ -2288,6 +2294,8 @@ async function auditLgFusionGeometry(label, width, height) {
       rulerLensFits,
       segOverlap,
       axisSpread,
+      capsuleCount: capsules.length,
+      capsuleTopSpread,
       axisLefts: Object.fromEntries(axisEls.map(([sel, r]) => [sel, Math.round(r.left * 10) / 10])),
       maxStageMarkDrift: stageMarkDrifts.length ? Math.max(...stageMarkDrifts) : 0,
       maxTwigMarkDrift: twigChecks.length ? Math.max(...twigChecks.map((t) => t.markDrift)) : 0,
@@ -2298,6 +2306,7 @@ async function auditLgFusionGeometry(label, width, height) {
   assert(geo.rulerSegCount === 6 && geo.rulerLensFits && !geo.segOverlap,
     `${label}: 6-segment ruler lens fit or overlap failed: ${JSON.stringify(geo)}`)
   assert(geo.axisSpread <= 2.5, `${label}: focus card left reading axis drifted (${geo.axisSpread}px): ${JSON.stringify(geo.axisLefts)}`)
+  assert(geo.capsuleTopSpread <= 1.5, `${label}: ownership capsules wrapped onto multiple rows (topSpread=${geo.capsuleTopSpread}px, count=${geo.capsuleCount})`)
   assert(geo.maxStageMarkDrift <= 6.5 && geo.maxTwigMarkDrift <= 6.5 && geo.twigOverlapCount === 0,
     `${label}: curved-elbow tree first-line anchoring or overlap failed: ${JSON.stringify(geo)}`)
   await assertCleanLayout(label)
@@ -2306,6 +2315,10 @@ async function auditLgFusionGeometry(label, width, height) {
 }
 
 async function auditPopoverSafe(label, triggerSelector) {
+  await page.evaluate((sel) => {
+    const el = document.querySelector(sel)
+    if (el && !el.closest('.canvas-header')) el.scrollIntoView({ block: 'center' })
+  }, triggerSelector)
   await page.click(triggerSelector)
   await page.waitForSelector('#lg-popover:not([hidden])')
   const pop = await page.evaluate(() => {
@@ -2361,6 +2374,16 @@ for (const [w, h, themes, useCanvas] of [
       }))
       assert(inspectCheck.selectedKey === 'dispatch' && inspectCheck.currentKey !== 'dispatch' && inspectCheck.hasResetBtn,
         `wide stage ruler in-place inspection failed: ${JSON.stringify(inspectCheck)}`)
+      // Wide stage ruler supports repeated ArrowLeft keyboard navigation without losing focus
+      await page.focus('.lg-stage-seg[data-stage-key="merge"]')
+      await page.keyboard.press('ArrowLeft')
+      await page.keyboard.press('ArrowLeft')
+      const arrowCheck = await page.evaluate(() => ({
+        focusedKey: document.activeElement?.dataset?.stageKey ?? '',
+        selectedKey: document.querySelector('.lg-stage-seg[aria-selected="true"]')?.dataset.stageKey ?? ''
+      }))
+      assert(arrowCheck.focusedKey === 'review' && arrowCheck.selectedKey === 'review',
+        `wide stage ruler repeated ArrowLeft failed: ${JSON.stringify(arrowCheck)}`)
       await page.click('[data-action="reset-inspected-stage"]')
       await page.waitForFunction(() => !document.querySelector('.lg-stage-inspect-bar'))
     }
@@ -2434,19 +2457,169 @@ const stallAudit = await page.evaluate(() => {
   listeners.get('swarm.snapshot')(stalled)
   const card = document.querySelector('.focus-root-cause[data-cause-kind="stall"]')
   const clock = card?.querySelector('.stall-clock-icon')
+  const infiniteAnimations = document.getAnimations()
+    .filter((a) => a.effect?.getTiming().iterations === Infinity && a.playState === 'running')
+    .map((a) => a.animationName || a.id || 'infinite')
   return {
     present: Boolean(card),
     text: card?.textContent ?? '',
     clockAnim: clock ? getComputedStyle(clock).animationName : 'missing',
-    hasLocateBtn: Boolean(card?.querySelector('[data-action="stall-locate-terminal"]'))
+    hasLocateBtn: Boolean(card?.querySelector('[data-action="stall-locate-terminal"]')),
+    infiniteAnimations
   }
 })
 assert(
   stallAudit.present && stallAudit.text.includes('28m') &&
     stallAudit.text.includes('尚无失败退出码，长耗时不等同于失败') &&
-    stallAudit.clockAnim === 'none' && stallAudit.hasLocateBtn,
+    stallAudit.clockAnim === 'none' && stallAudit.hasLocateBtn &&
+    stallAudit.infiniteAnimations.length === 0,
   `stall state audit failed: ${JSON.stringify(stallAudit)}`
 )
+
+// Round 1 review regression checks:
+// 1. Exclusive popover after evidence -> routes -> source-pill on 1440px canvas
+await navigate(`${URL}canvas?theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.waitForSelector('.inspector-evidence-card')
+await page.click('#routes')
+await page.waitForSelector('.routes-panel')
+await page.click('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+assert(await page.evaluate(() =>
+  document.querySelector('#lg-popover')?.hidden === false &&
+  document.querySelector('#inspector')?.hidden === true
+), 'locked popover after evidence -> routes -> source-pill must keep #inspector closed')
+await page.keyboard.press('Escape')
+
+// 2. 960px & 1024px keep 3 columns side-by-side when inspector is open
+for (const w of [960, 1024]) {
+  await setViewport(w, 900)
+  await page.evaluate(() => {
+    document.querySelector('.focus-task-card [data-action="progress-inspect-evidence"]')?.scrollIntoView({ block: 'center' })
+  })
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+  await page.waitForSelector('.inspector-evidence-card')
+  const cols = await page.evaluate(() => {
+    const q = document.querySelector('.progress-queue-column')?.getBoundingClientRect()
+    const d = document.querySelector('.progress-detail-column')?.getBoundingClientRect()
+    const i = document.querySelector('#inspector')?.getBoundingClientRect()
+    return {
+      qLeft: Math.round(q?.left ?? -1), dLeft: Math.round(d?.left ?? -1), iLeft: Math.round(i?.left ?? -1),
+      qRight: Math.round(q?.right ?? -1), dRight: Math.round(d?.right ?? -1)
+    }
+  })
+  assert(cols.qLeft >= 0 && cols.dLeft > cols.qLeft + 100 && cols.iLeft > cols.dLeft + 100 &&
+    cols.qRight <= cols.dLeft + 2 && cols.dRight <= cols.iLeft + 2,
+    `${w}px 3-column layout stacked unexpectedly: ${JSON.stringify(cols)}`)
+  await assertCleanLayout(`lg-3col-${w}-light`)
+  await page.click('[data-action="inspector-close"]')
+}
+
+// 3. Legacy { tab: 'members' } canvas intent lands on progress and opens #overview-worktrees-fold
+await page.click('#tab-board')
+await page.evaluate(() => window.orca.plugin.request('swarm.openCanvas', { tab: 'members' }))
+await page.waitForFunction(() =>
+  document.querySelector('#tab-progress')?.getAttribute('aria-selected') === 'true' &&
+  document.querySelector('#overview-worktrees-fold')?.open === true
+)
+
+// 4. Narrow 340px evidence slice-select keeps drawer open, preserves popover after close, and stays closed at 1440px
+await navigate(`${URL}canvas?theme=light`)
+await setViewport(340, 800)
+await page.waitForSelector('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
+await page.waitForSelector('.inspector-slice-select')
+await page.selectOption('.inspector-slice-select', 'slice-a')
+const narrowSwitch = await page.evaluate(() => ({
+  openClass: document.querySelector('#canvas-workbench')?.classList.contains('is-drawer-open') === true,
+  modal: document.querySelector('#inspector')?.getAttribute('aria-modal') === 'true',
+  title: document.querySelector('.inspector-slice-title')?.textContent?.trim() ?? '',
+  focusInside: document.querySelector('#inspector')?.contains(document.activeElement) === true
+}))
+assert(narrowSwitch.openClass && narrowSwitch.modal && narrowSwitch.title === 'issue-1a' && narrowSwitch.focusInside,
+  `narrow 340px slice switch broke drawer state: ${JSON.stringify(narrowSwitch)}`)
+
+// 5. Reduced transparency makes narrow drawer backdrop opaque with zero backdrop-filter; normal uses 24-28px blur
+const normalBackdrop = await page.evaluate(() => {
+  const b = getComputedStyle(document.querySelector('.inspector-backdrop'))
+  const i = getComputedStyle(document.querySelector('#inspector'))
+  return { backdropBlur: b.backdropFilter, inspectorBlur: i.backdropFilter }
+})
+assert(normalBackdrop.backdropBlur.includes('24px') && normalBackdrop.inspectorBlur.includes('26px'),
+  `normal drawer glass blur mismatch: ${JSON.stringify(normalBackdrop)}`)
+await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
+const reducedBackdrop = await page.evaluate(() => {
+  const b = getComputedStyle(document.querySelector('.inspector-backdrop'))
+  return { bg: b.backgroundColor, filter: b.backdropFilter }
+})
+await page.cdp('Emulation.setEmulatedMedia', { features: [] })
+assert(reducedBackdrop.filter === 'none', `reduced-transparency backdrop must disable blur: ${JSON.stringify(reducedBackdrop)}`)
+await resolveColorRgba(reducedBackdrop.bg, 'reduced-transparency .inspector-backdrop opaque bg')
+
+await page.click('.drawer-close-btn')
+await page.focus('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.keyboard.press('Escape')
+await setViewport(1440, 900)
+assert(await page.evaluate(() => document.querySelector('#inspector')?.hidden === true),
+  'closing narrow drawer then resizing to 1440px must keep #inspector closed')
+
+// 6. Locked ownership popover refreshes live on same-run snapshot update
+await navigate(`${URL}canvas?scenario=single-lifecycle&theme=light`)
+await setViewport(1440, 900)
+await page.waitForSelector('.ownership-capsule[data-role="reviewer"]')
+await page.click('.ownership-capsule[data-role="reviewer"]')
+await page.waitForSelector('#lg-popover:not([hidden])')
+assert(await page.evaluate(() => document.querySelector('#lg-popover')?.textContent?.includes('预览预计终审') === true),
+  'initial reviewer popover must show preview action')
+await page.evaluate(() => window.advanceToReview())
+await page.waitForFunction(() => {
+  const pop = document.querySelector('#lg-popover')
+  return pop && !pop.hidden && pop.textContent.includes('gemini-4-neon') && !pop.textContent.includes('预览预计终审')
+})
+await page.keyboard.press('Escape')
+
+// 7. Narrow 340px source drawer retains focus when full post arrives; wide temporary #routes preserves in-flight detail
+await navigate(`${URL}canvas?scenario=long&theme=light`)
+await setViewport(340, 800)
+await page.click('#tab-board')
+await page.click('.board-mode-seg .seg-btn[data-mode="all"]')
+await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.textContent?.includes('保留最后一项。'))
+const narrowSourceFocus = await page.evaluate(() => ({
+  inside: document.querySelector('#inspector')?.contains(document.activeElement) === true,
+  tag: document.activeElement?.tagName ?? ''
+}))
+assert(narrowSourceFocus.inside && narrowSourceFocus.tag !== 'BODY',
+  `340px source drawer lost focus on full detail arrival: ${JSON.stringify(narrowSourceFocus)}`)
+await page.click('.inspector-source-topbar [data-action="inspector-close"]')
+
+await setViewport(1440, 900)
+await page.evaluate(() => {
+  const orig = window.orca.plugin.request.bind(window.orca.plugin)
+  window.__releaseDetail = null
+  window.orca.plugin.request = (name, data) => {
+    if (name === 'swarm.post.detail') {
+      return new Promise((resolve) => {
+        window.__releaseDetail = () => orig(name, data).then(resolve)
+      })
+    }
+    return orig(name, data)
+  }
+})
+await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => document.querySelector('.inspector-source-card')?.textContent?.includes('正在读取完整原文'))
+await page.click('#routes')
+await page.waitForSelector('.routes-panel')
+await page.evaluate(async () => { await window.__releaseDetail?.() })
+await page.keyboard.press('Escape')
+await page.waitForFunction(() => {
+  const card = document.querySelector('.inspector-source-card')
+  return card && card.textContent.includes('保留最后一项。') && !card.textContent.includes('正在读取完整原文')
+})
+await page.click('.inspector-source-card [data-action="inspector-close"]')
 
 // Unavailable state shows #source-notice, hides #source-pill, freezes motion & disables controls
 const unavailAudit = await page.evaluate(() => {

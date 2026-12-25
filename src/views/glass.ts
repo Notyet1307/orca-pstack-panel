@@ -26,7 +26,7 @@ export type GlassButtonGroupOptions = {
 }
 
 export type SlidingLensHandle = {
-  sync: () => void
+  sync: (instant?: boolean) => void
   disconnect: () => void
 }
 

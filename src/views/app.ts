@@ -19,6 +19,7 @@ import {
 import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import {
   deriveHeaderSourceModel,
+  deriveRootCauseModel,
   initialOnDemandInspectorState,
   normalizePrimaryTab,
   reduceOnDemandInspector
@@ -167,11 +168,22 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     canOpen: (locked) => {
       if (ctx.ui.unlockDialog !== 'closed' || document.querySelector('dialog[open]')) return false
       if (ctx.inspectorDrawerOpen) return false
-      if (!locked && ctx.inspectorState.open) return false
+      const wideOnDemandOpen = ctx.inspectorState.open ||
+        (ctx.ui.tab === 'progress' && (ctx.inspectorPinned || ctx.inspectorMode !== 'default')) ||
+        (ctx.ui.tab === 'board' && ctx.inspectorMode !== 'default')
+      if (!locked && wideOnDemandOpen) return false
       return true
     },
     onBeforeLockedOpen: () => {
-      if (ctx.inspectorState.open) closeInspector(false)
+      if (ctx.inspectorMode === 'routes') {
+        routes.close()
+        ctx.routesTaskId = null
+        ctx.routesReturnState = null
+        ctx.routesReturnFocus = null
+      }
+      if (ctx.inspectorState.open || ctx.inspectorDrawerOpen || ctx.inspectorPinned || ctx.inspectorMode !== 'default') {
+        closeInspector(false)
+      }
     }
   })
   const routes = createRoutesController({
@@ -218,7 +230,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         tone: compact.hasPartialWarning ? 'warn' : 'pass',
         lines
       }
-    }, { toggleOnClick: true, setAriaExpanded: true })
+    }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })
   }
 
   function setStatus(text: string) {
@@ -365,6 +377,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl, routes)
     syncRoutesButton()
+    ctx.progressMount?.rulerLens?.sync(true)
+    tabLens?.sync(true)
   }
 
   function isDrawerBreakpoint(): boolean {
@@ -479,24 +493,40 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     ctx.routesTaskId = null
     ctx.routesReturnState = null
     ctx.routesReturnFocus = null
-    if (sliceKey) targetWorktree(ctx, sliceKey)
     const openDrawer = isDrawerBreakpoint()
+    const wasInInspector = Boolean(
+      inspectorEl && document.activeElement instanceof HTMLElement && inspectorEl.contains(document.activeElement)
+    )
+    const wasSelectFocused = wasInInspector &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.classList.contains('inspector-slice-select')
     if (!ctx.inspectorState.open && !ctx.inspectorDrawerOpen) captureDrawerFocus(triggerEl)
     else if (triggerEl) captureDrawerFocus(triggerEl)
+    const savedReturnFocus = ctx.drawerReturnFocus
+    if (sliceKey) targetWorktree(ctx, sliceKey)
+    const needsProgressRender = ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key
+    if (needsProgressRender) renderActiveTab()
+    if (savedReturnFocus && !ctx.drawerReturnFocus) ctx.drawerReturnFocus = savedReturnFocus
     ctx.inspectorMode = 'evidence'
     ctx.inspectorPinned = false
     if (openDrawer) ctx.inspectorDrawerOpen = true
-    const needsProgressRender = ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key
-    if (needsProgressRender) renderActiveTab()
     ctx.inspectorState = reduceOnDemandInspector(
-      { ...ctx.inspectorState, scope: currentInspectorScope() },
+      initialOnDemandInspectorState(currentInspectorScope()),
       { type: 'open-evidence' }
     )
     renderInspector()
-    if (inspectorEl && (openDrawer || triggerEl)) {
-      const target = inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
-      if (openDrawer) target?.focus()
+    if (inspectorEl && openDrawer) {
+      const target = (wasSelectFocused
+        ? inspectorEl.querySelector<HTMLElement>('.inspector-slice-select')
+        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
+      target?.focus()
     }
+  }
+
+  function isSourceDetailActive(postId: string): boolean {
+    if (ctx.sourcePost?.id !== postId) return false
+    if (ctx.inspectorState.open && ctx.inspectorState.kind === 'source') return true
+    return ctx.inspectorMode === 'routes' && ctx.routesReturnState?.mode === 'source'
   }
 
   async function openPostDetail(
@@ -536,12 +566,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (post.truncated) {
       const revision = ctx.snapshot.revision
       const result = await orca.plugin.request('swarm.post.detail', { revision, postId: post.id }).catch(() => null)
-      if (token !== sourceRequest || !ctx.inspectorState.open || ctx.inspectorState.kind !== 'source' || ctx.sourcePost?.id !== post.id) {
+      if (token !== sourceRequest || !isSourceDetailActive(post.id)) {
         return
       }
       ctx.sourcePostDetail = result
       ctx.sourcePostLoading = false
-      renderInspector()
+      if (ctx.inspectorState.open && ctx.inspectorState.kind === 'source') {
+        renderInspector()
+      }
     }
   }
 
@@ -652,6 +684,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }
     syncInspectorContext()
     renderInspector()
+    popover.refresh()
   }
 
   function renderHeader() {
@@ -667,9 +700,20 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       }
     }
 
+    const ledger = buildProgressLedger(ctx.snapshot)
+    const allEntries = buildDeliveryEntries(ctx.snapshot, ledger, 'all').all
     const pill = headerStatus(ctx.snapshot)
-    statusPill.className = `status-pill is-${pill.tone}`
-    statusPill.dataset.tone = pill.tone
+    const activeEntries = allEntries.filter((entry) => !entry.ended && entry.lane === 'active' && entry.slice)
+    const allActiveStalled = pill.tone === 'active' &&
+      activeEntries.length > 0 &&
+      activeEntries.every((entry) =>
+        deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN).kind === 'stall'
+      )
+    const headerTone = allActiveStalled ? 'warn' : pill.tone
+    statusPill.className = `status-pill is-${headerTone}`
+    statusPill.dataset.tone = headerTone
+    if (allActiveStalled) statusPill.dataset.stalled = 'true'
+    else delete statusPill.dataset.stalled
     statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', pill.text))
 
     if (snapshotTimeEl) {
@@ -708,8 +752,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       projectSelect.disabled = pending
     }
 
-    const ledger = buildProgressLedger(ctx.snapshot)
-    const deliveryCount = buildDeliveryEntries(ctx.snapshot, ledger, 'all').all.length
+    const deliveryCount = allEntries.length
     if (progressCountEl) progressCountEl.textContent = deliveryCount ? String(deliveryCount) : ''
     if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
     tabLens?.sync()

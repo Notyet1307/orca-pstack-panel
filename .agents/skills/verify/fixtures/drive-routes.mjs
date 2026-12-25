@@ -347,7 +347,7 @@ for (const theme of ['light', 'dark']) {
           }
         })
         ensure(compact.oldHeadMentions === 1 && compact.warnings === 0 && compact.historyClosed &&
-          compact.banner.includes('新提交待重验，上轮 3 项检查仅适用于 612da303'), JSON.stringify(compact))
+          compact.banner.includes('新提交待重验，上轮 3 项检查仅适用于退回提交 612da303 → 当前 ca46e219'), JSON.stringify(compact))
         await capture('submitted-old-checks-collapsed-340x1380-light', 340, 1380, s340)
         await page.click('[data-stage-phase="history"] .tree-rail-bar')
         const history = await page.evaluate(() => {

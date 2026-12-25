@@ -674,6 +674,15 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     return
   }
 
+  const activeEl = typeof document !== 'undefined' &&
+    typeof HTMLElement !== 'undefined' &&
+    document.activeElement instanceof HTMLElement
+    ? document.activeElement
+    : null
+  const hadFocusInside = Boolean(activeEl && typeof inspectorEl.contains === 'function' && inspectorEl.contains(activeEl))
+  const focusedSelect = Boolean(hadFocusInside && activeEl?.classList.contains('inspector-slice-select'))
+  const focusedAction = hadFocusInside ? activeEl?.dataset.action ?? null : null
+
   state.mode = 'evidence'
   state.evidenceSig = nextSig
   state.taskGroups.clear()
@@ -817,6 +826,14 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
 
   inspectorEl.append(card)
+  if (hadFocusInside) {
+    const target = (focusedSelect
+      ? inspectorEl.querySelector<HTMLElement>('.inspector-slice-select')
+      : focusedAction
+        ? inspectorEl.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
+        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
+    target?.focus()
+  }
 }
 
 function postSourceTypeLabel(post: BoardPost): string {
@@ -849,6 +866,15 @@ function renderSourceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
     headCmp, ctx.sourcePostLoading, detail?.available ?? null, detail?.truncated ?? null, bodyText
   ])
   if (state.mode === 'source' && state.sourceSig === nextSig && inspectorEl.childNodes.length > 0) return
+
+  const activeEl = typeof document !== 'undefined' &&
+    typeof HTMLElement !== 'undefined' &&
+    document.activeElement instanceof HTMLElement
+    ? document.activeElement
+    : null
+  const hadFocusInside = Boolean(activeEl && typeof inspectorEl.contains === 'function' && inspectorEl.contains(activeEl))
+  const focusedAction = hadFocusInside ? activeEl?.dataset.action ?? null : null
+  const focusedInTopbar = Boolean(hadFocusInside && activeEl?.closest('.inspector-source-topbar'))
 
   state.mode = 'source'
   state.sourceSig = nextSig
@@ -899,6 +925,16 @@ function renderSourceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
 
   card.append(header, body, actions)
   inspectorEl.replaceChildren(topbar, card)
+  const shouldKeepDrawerFocus = hadFocusInside ||
+    (ctx.isDrawerViewport() && ctx.inspectorDrawerOpen && !document.querySelector('dialog[open]'))
+  if (shouldKeepDrawerFocus) {
+    const target = (focusedInTopbar
+      ? inspectorEl.querySelector<HTMLElement>('.inspector-source-topbar [data-action="inspector-close"]')
+      : focusedAction
+        ? inspectorEl.querySelector<HTMLElement>(`.inspector-source-card [data-action="${focusedAction}"]`)
+        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')
+    target?.focus()
+  }
 }
 
 function routesBackLabel(ctx: SwarmViewContext): string {

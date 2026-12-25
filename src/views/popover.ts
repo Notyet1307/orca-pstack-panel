@@ -30,11 +30,14 @@ export type LgPopoverOpenOptions = {
   locked?: boolean
   modality?: 'pointer' | 'keyboard'
   ariaExpandedTarget?: HTMLElement | null
+  animate?: boolean
+  popoverKey?: string | null
 }
 
 export type LgPopoverTriggerOptions = {
   toggleOnClick?: boolean
   setAriaExpanded?: boolean
+  popoverKey?: string
 }
 
 export type PopoverController = {
@@ -43,6 +46,7 @@ export type PopoverController = {
   scheduleClose(trigger?: HTMLElement): void
   cancelClose(): void
   close(restoreFocus?: boolean): void
+  refresh(): void
   isOpen(id?: string): boolean
   wireTrigger(trigger: HTMLElement, getPayload: () => LgPopoverPayload | null, opts?: LgPopoverTriggerOptions): void
   destroy(): void
@@ -89,6 +93,7 @@ export function createNoopPopoverController(): PopoverController {
     scheduleClose() {},
     cancelClose() {},
     close() {},
+    refresh() {},
     isOpen: () => false,
     wireTrigger() {},
     destroy() {}
@@ -112,12 +117,23 @@ export function createPopoverController(deps: {
   }
 
   let activeId: string | null = null
+  let activeKey: string | null = null
   let activeTrigger: HTMLElement | null = null
   let expandedTrigger: HTMLElement | null = null
   let locked = false
   let prevRect: PopoverRect | null = null
   let closeTimer: ReturnType<typeof setTimeout> | undefined
   let keyboardModality = false
+  const triggerRegistry = new WeakMap<HTMLElement, {
+    getPayload: () => LgPopoverPayload | null
+    setAriaExpanded: boolean
+    popoverKey: string | null
+  }>()
+  const keyedTriggers = new Map<string, {
+    trigger: HTMLElement
+    getPayload: () => LgPopoverPayload | null
+    setAriaExpanded: boolean
+  }>()
 
   const clearCloseTimer = () => {
     if (closeTimer !== undefined) {
@@ -146,6 +162,7 @@ export function createPopoverController(deps: {
     const triggerToRestore = restoreFocus && wasInside ? activeTrigger : null
     if (expandedTrigger) setExpanded(expandedTrigger, false)
     activeId = null
+    activeKey = null
     activeTrigger = null
     expandedTrigger = null
     locked = false
@@ -229,7 +246,10 @@ export function createPopoverController(deps: {
   const open = (trigger: HTMLElement, payload: LgPopoverPayload, opts: LgPopoverOpenOptions = {}) => {
     const nextLocked = Boolean(opts.locked)
     if (!deps.canOpen(nextLocked)) return
-    if (nextLocked) deps.onBeforeLockedOpen?.()
+    if (nextLocked) {
+      deps.onBeforeLockedOpen?.()
+      if (!deps.canOpen(false)) return
+    }
 
     clearCloseTimer()
     const triggerRect = rectFromElement(trigger)
@@ -250,6 +270,7 @@ export function createPopoverController(deps: {
       setExpanded(expandedTrigger, false)
     }
     activeId = payload.id
+    activeKey = opts.popoverKey ?? triggerRegistry.get(trigger)?.popoverKey ?? null
     activeTrigger = trigger
     expandedTrigger = opts.ariaExpandedTarget ?? null
     locked = nextLocked
@@ -293,7 +314,7 @@ export function createPopoverController(deps: {
     prevRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
 
     const modality = opts.modality ?? (keyboardModality ? 'keyboard' : 'pointer')
-    const animateMotion = !prefersReducedMotion() && !deps.isFrozen() && modality !== 'keyboard'
+    const animateMotion = opts.animate !== false && !prefersReducedMotion() && !deps.isFrozen() && modality !== 'keyboard'
     if (animateMotion && typeof shell.animate === 'function' && rect.width > 0 && rect.height > 0) {
       const from = wasOpen && previous
         ? {
@@ -333,18 +354,56 @@ export function createPopoverController(deps: {
     open(trigger, payload, { ...opts, locked: true })
   }
 
+  const refresh = () => {
+    if (shell.hidden) return
+    if (!deps.canOpen(false)) {
+      close(false)
+      return
+    }
+    let trigger: HTMLElement | null = activeTrigger?.isConnected ? activeTrigger : null
+    let record = trigger ? triggerRegistry.get(trigger) : undefined
+    if (!trigger && activeKey) {
+      const keyed = keyedTriggers.get(activeKey)
+      if (keyed && keyed.trigger.isConnected) {
+        trigger = keyed.trigger
+        record = { getPayload: keyed.getPayload, setAriaExpanded: keyed.setAriaExpanded, popoverKey: activeKey }
+      }
+    }
+    if (!trigger || !record) {
+      close(false)
+      return
+    }
+    const payload = record.getPayload()
+    if (!payload) {
+      close(false)
+      return
+    }
+    open(trigger, payload, {
+      locked,
+      modality: keyboardModality ? 'keyboard' : 'pointer',
+      ariaExpandedTarget: record.setAriaExpanded ? trigger : null,
+      animate: false,
+      popoverKey: record.popoverKey
+    })
+  }
+
   const wireTrigger = (
     trigger: HTMLElement,
     getPayload: () => LgPopoverPayload | null,
     opts: LgPopoverTriggerOptions = {}
   ) => {
     const expandedTarget = opts.setAriaExpanded ? trigger : null
+    const popoverKey = opts.popoverKey ?? null
+    triggerRegistry.set(trigger, { getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded), popoverKey })
+    if (popoverKey) {
+      keyedTriggers.set(popoverKey, { trigger, getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded) })
+    }
     trigger.addEventListener('pointerenter', () => {
       keyboardModality = false
       if (locked && activeTrigger !== trigger) return
       const payload = getPayload()
       if (!payload) return
-      open(trigger, payload, { locked: false, modality: 'pointer', ariaExpandedTarget: expandedTarget })
+      open(trigger, payload, { locked: false, modality: 'pointer', ariaExpandedTarget: expandedTarget, popoverKey })
     })
     trigger.addEventListener('pointerleave', () => {
       scheduleClose(trigger)
@@ -353,7 +412,7 @@ export function createPopoverController(deps: {
       if (locked && activeTrigger === trigger) return
       const payload = getPayload()
       if (!payload) return
-      open(trigger, payload, { locked: false, modality: 'keyboard', ariaExpandedTarget: expandedTarget })
+      open(trigger, payload, { locked: false, modality: 'keyboard', ariaExpandedTarget: expandedTarget, popoverKey })
     })
     trigger.addEventListener('blur', (event) => {
       if (locked) return
@@ -366,7 +425,7 @@ export function createPopoverController(deps: {
         event.stopPropagation()
         const payload = getPayload()
         if (!payload) return
-        toggle(trigger, payload, { modality: keyboardModality ? 'keyboard' : 'pointer', ariaExpandedTarget: expandedTarget })
+        toggle(trigger, payload, { modality: keyboardModality ? 'keyboard' : 'pointer', ariaExpandedTarget: expandedTarget, popoverKey })
       })
     }
   }
@@ -436,6 +495,7 @@ export function createPopoverController(deps: {
     scheduleClose,
     cancelClose,
     close,
+    refresh,
     isOpen: (id?: string) => !shell.hidden && (id === undefined || activeId === id),
     wireTrigger,
     destroy

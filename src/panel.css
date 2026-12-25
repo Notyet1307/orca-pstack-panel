@@ -6042,12 +6042,12 @@ dialog dd {
     align-items: start;
   }
 
-  .canvas-workbench.is-inspector-closed .progress-ledger.has-multi-layout > .progress-summary-bar,
-  .canvas-workbench.is-inspector-closed .progress-ledger.has-multi-layout > .progress-external-panel {
+  .progress-ledger.has-multi-layout > .progress-summary-bar,
+  .progress-ledger.has-multi-layout > .progress-external-panel {
     grid-column: 1 / -1;
   }
 
-  .canvas-workbench.is-inspector-closed .delivery-queue:not(.is-collapsed) > .delivery-queue-compact-bar {
+  .delivery-queue:not(.is-collapsed) > .delivery-queue-compact-bar {
     display: none;
   }
 
@@ -6060,6 +6060,12 @@ dialog dd {
   .canvas-workbench:not(.is-inspector-closed) {
     grid-template-columns: minmax(0, 1fr) 320px;
     gap: 16px;
+  }
+
+  .canvas-workbench:not(.is-inspector-closed) .progress-ledger.has-multi-layout {
+    grid-template-columns: minmax(204px, 232px) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
   }
 
   .canvas-inspector {
@@ -6095,8 +6101,8 @@ dialog dd {
     max-block-size: none;
     padding: 14px;
     background: color-mix(in oklab, var(--sw-surface) 91%, transparent);
-    backdrop-filter: blur(20px) saturate(1.5);
-    -webkit-backdrop-filter: blur(20px) saturate(1.5);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
     border-left: 1px solid var(--sw-glass-border);
     box-shadow: -12px 0 36px rgb(0 0 0 / 0.24), inset 1px 0 0 var(--sw-glass-rim);
     overflow-y: auto;
@@ -6133,8 +6139,8 @@ dialog dd {
     inset: 0;
     z-index: 30;
     background: rgb(0 0 0 / 0.28);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(24px) saturate(160%);
+    -webkit-backdrop-filter: blur(24px) saturate(160%);
     opacity: 1;
     transition: opacity 0.2s ease-out;
   }
@@ -6766,19 +6772,23 @@ dialog dd {
 
 .ownership-capsule-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .ownership-capsule {
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   min-height: 24px;
   max-width: 100%;
-  padding: 2px 9px;
+  overflow: hidden;
+  padding: 2px 8px;
   border: 1px solid var(--sw-glass-border);
   border-radius: var(--sw-radius-pill);
   background-color: var(--sw-glass-pill);
@@ -7311,10 +7321,21 @@ body.is-source-frozen *::after {
   transition: none !important;
 }
 
+[data-stalled="true"],
+[data-stalled="true"]::before,
+[data-stalled="true"]::after,
+[data-stalled="true"] *,
+[data-stalled="true"] *::before,
+[data-stalled="true"] *::after {
+  animation: none !important;
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .canvas-header.is-scrolled,
   .canvas-inspector,
+  .canvas-workbench.is-drawer-open .canvas-inspector,
   .inspector-backdrop,
+  .canvas-workbench.is-drawer-open .inspector-backdrop,
   .morph-shell,
   .glass-sliding-lens {
     backdrop-filter: none;
@@ -7323,8 +7344,15 @@ body.is-source-frozen *::after {
 
   .canvas-header.is-scrolled,
   .canvas-inspector,
+  .canvas-workbench.is-drawer-open .canvas-inspector,
   .morph-shell {
     background-color: var(--sw-surface);
+  }
+
+  .inspector-backdrop,
+  .canvas-workbench.is-drawer-open .inspector-backdrop {
+    background: var(--sw-bg);
+    background-color: var(--sw-bg);
   }
 }
 

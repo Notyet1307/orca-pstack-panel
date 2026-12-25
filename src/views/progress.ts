@@ -1130,9 +1130,14 @@ function renderDeliveryQueueRow(
     : progress?.reportedOnly
       ? 'submitted'
       : stagePalette
+  const ruler = deriveStageRulerModel(ctx.snapshot, entry)
+  const cause = deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN)
+  const rowStalled = cause.kind === 'stall'
+  const effectiveStagePalette: BadgePalette = rowStalled && stagePalette === 'active' ? 'warn' : stagePalette
+  const effectiveGlyphPalette: BadgePalette = rowStalled && glyphPalette === 'active' ? 'warn' : glyphPalette
   const toneClass = entry.lane === 'passed' || entry.lane === 'archived'
     ? (progress?.verifiedPass ? 'pass' : 'neutral')
-    : stagePalette
+    : effectiveStagePalette
 
   const row = element(
     'div',
@@ -1146,6 +1151,7 @@ function renderDeliveryQueueRow(
   row.dataset.progressTier = entry.lane
   row.dataset.tone = entry.tone
   row.dataset.attention = entry.attention
+  if (rowStalled) row.dataset.stalled = 'true'
   if (relation) row.dataset.relationKind = relation.kind
 
   const mainBtn = element('button', undefined, 'delivery-queue-main')
@@ -1155,7 +1161,7 @@ function renderDeliveryQueueRow(
 
   const head = element('span', undefined, 'delivery-queue-head')
   const lead = element('span', undefined, 'delivery-queue-lead')
-  const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
+  const glyph = element('span', statusGlyphForPalette(effectiveGlyphPalette), `status-glyph is-${effectiveGlyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   lead.append(glyph)
 
@@ -1167,12 +1173,12 @@ function renderDeliveryQueueRow(
   head.append(lead)
 
   const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.ended
-    ? { label: stageLabel, palette: stagePalette }
+    ? { label: stageLabel, palette: effectiveStagePalette }
     : entry.lane === 'pending'
       ? {
           label: slice && isSliceCircuitOpen(slice) ? circuitBadgeText(slice) : stageLabel,
-          palette: stagePalette,
-          tone: entry.tone
+          palette: effectiveStagePalette,
+          tone: rowStalled ? 'warn' : entry.tone
         }
       : entry.lane === 'passed'
         ? entry.result === 'verified'
@@ -1187,8 +1193,6 @@ function renderDeliveryQueueRow(
     head.append(renderStatusBadge(badgeSpec))
   }
 
-  const ruler = deriveStageRulerModel(ctx.snapshot, entry)
-  const cause = deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN)
   const microbar = element('span', undefined, 'queue-stage-microbar')
   microbar.setAttribute('aria-hidden', 'true')
   ruler.stages.forEach((stage, idx) => {
@@ -1832,7 +1836,7 @@ export function renderProgress(ctx: SwarmViewContext) {
   const prevMotion = captureMotionState(listHost)
   const focused = document.activeElement && listHost.contains(document.activeElement) ? document.activeElement as HTMLElement : null
   const entryId = focused?.closest?.<HTMLElement>('[data-focus-entry-id]')?.dataset.focusEntryId
-  const { action, progressFilter, postId, stageId } = focused?.dataset ?? {}
+  const { action, progressFilter, postId, stageId, stageKey, role } = focused?.dataset ?? {}
   const scope = ctx.taskSelection.scope
   const scrollHost = listHost.closest?.('.canvas-inner') ?? document.scrollingElement
   const scrollTop = scrollHost?.scrollTop
@@ -1842,12 +1846,14 @@ export function renderProgress(ctx: SwarmViewContext) {
   ctx.progressMount.motion = nextMotion
   if (scope !== ctx.taskSelection.scope) return
   if (scrollHost && scrollTop !== undefined && scrollHost.scrollTop !== scrollTop) scrollHost.scrollTop = scrollTop
-  if (focused && (action || progressFilter)) {
+  if (focused && (action || progressFilter || stageKey || role)) {
     const replacement = Array.from(listHost.querySelectorAll<HTMLButtonElement>('button')).find((control) =>
       control.dataset.action === action &&
       control.dataset.progressFilter === progressFilter &&
       control.dataset.postId === postId &&
       control.dataset.stageId === stageId &&
+      control.dataset.stageKey === stageKey &&
+      control.dataset.role === role &&
       control.closest?.<HTMLElement>('[data-focus-entry-id]')?.dataset.focusEntryId === entryId)
     replacement?.focus({ preventScroll: true })
   }

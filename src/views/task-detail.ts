@@ -2072,13 +2072,16 @@ export function renderFocusDeliveryCard(
   const hero = element('div', undefined, `focus-section focus-hero${needsDecision ? ' is-decide' : ''}`)
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
+  const isStalled = rootCause.kind === 'stall'
+  if (isStalled) card.dataset.stalled = 'true'
   const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
-  const stageTone = paletteToSemanticTone(stagePalette)
+  const effectiveStagePalette: BadgePalette = isStalled && stagePalette === 'active' ? 'warn' : stagePalette
+  const stageTone = paletteToSemanticTone(effectiveStagePalette)
   const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
     ? 'pass'
     : progress?.reportedOnly
       ? 'submitted'
-      : stagePalette
+      : effectiveStagePalette
   const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
   glyph.setAttribute('aria-hidden', 'true')
   titleRow.append(glyph)
@@ -2093,7 +2096,7 @@ export function renderFocusDeliveryCard(
   if (prLabel) {
     titleRow.append(element('span', prLabel, 'pr-tag mono'))
   }
-  titleRow.append(renderStatusBadge({ label: badgeLabel, palette: stagePalette, tone: stageTone }))
+  titleRow.append(renderStatusBadge({ label: badgeLabel, palette: effectiveStagePalette, tone: stageTone }))
 
   const headRight = element('div', undefined, 'progress-head-right')
   const timeText = cb.formatTime(entry.latestAt, entry.waitingSince)
@@ -2129,7 +2132,6 @@ export function renderFocusDeliveryCard(
     hero.append(goalP)
   }
 
-  // Single-row ownership capsule bar directly below focus title
   if (ownershipCapsules.length > 0) {
     const capsuleBar = element('div', undefined, 'ownership-capsule-bar')
     capsuleBar.setAttribute('role', 'group')
@@ -2137,6 +2139,7 @@ export function renderFocusDeliveryCard(
     for (const capsule of ownershipCapsules) {
       const btn = element('button', undefined, `ownership-capsule is-${capsule.provenanceState}`)
       btn.type = 'button'
+      btn.dataset.action = 'ownership-capsule'
       btn.dataset.role = capsule.role
       btn.dataset.provenanceState = capsule.provenanceState
       btn.setAttribute('aria-expanded', 'false')
@@ -2185,13 +2188,12 @@ export function renderFocusDeliveryCard(
           lines: capsule.popoverRows.length ? undefined : [capsule.summary],
           actions
         }
-      }, { toggleOnClick: true, setAriaExpanded: true })
+      }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: `ownership:${entry.id}:${capsule.role}` })
       capsuleBar.append(btn)
     }
     hero.append(capsuleBar)
   }
 
-  // 5px six-segment sliding glow stage ruler
   const rulerWrap = element('div', undefined, 'lg-stage-ruler-wrap')
   const rulerEl = element('div', undefined, 'lg-stage-ruler')
   rulerEl.setAttribute('role', 'tablist')
@@ -2208,6 +2210,7 @@ export function renderFocusDeliveryCard(
     )
     segBtn.type = 'button'
     segBtn.setAttribute('role', 'tab')
+    segBtn.dataset.action = 'inspect-stage'
     segBtn.dataset.stageKey = stage.key
     segBtn.dataset.stageState = stage.state
     segBtn.dataset.stageIndex = String(idx)
@@ -2249,7 +2252,11 @@ export function renderFocusDeliveryCard(
       }
     }
 
-    ctx.popover.wireTrigger(segBtn, buildStagePayload, { toggleOnClick: false, setAriaExpanded: false })
+    ctx.popover.wireTrigger(segBtn, buildStagePayload, {
+      toggleOnClick: false,
+      setAriaExpanded: false,
+      popoverKey: `stage:${entry.id}:${stage.key}`
+    })
 
     const activateStage = () => {
       if (!ctx.isDrawerViewport()) {
@@ -2314,7 +2321,6 @@ export function renderFocusDeliveryCard(
   }
   hero.append(rulerWrap)
 
-  // Root cause bar directly below stage ruler
   let calloutSig = ''
   const blockerSuffix = slice && slice.blockingFindings.length > 1 ? `（共 ${slice.blockingFindings.length} 项阻塞）` : ''
   if (rootCause.kind === 'circuit') {
@@ -2423,10 +2429,12 @@ export function renderFocusDeliveryCard(
     callout.append(topStrip)
 
     if (isNewCommitReverify && delivery.previousChecks) {
+      const oldHead = rootCause.rejectedHead ?? delivery.previousChecks.head
+      const curHead = rootCause.currentHead ?? slice?.head ?? '未知'
       callout.append(
         element(
           'p',
-          `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`,
+          `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于退回提交 ${oldHead} → 当前 ${curHead}`,
           'focus-rework-heads muted'
         )
       )
