@@ -41,7 +41,7 @@ import {
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
-import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, TaskStateKind, VerificationCheckView } from './format.ts'
+import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, SliceReviewEntry, TaskStateKind, VerificationCheckView } from './format.ts'
 import { createGlassButtonGroup } from './glass.ts'
 import type { GlassButtonGroupItem } from './glass.ts'
 import type { ProgressItem, ProgressLedger, ProgressTier, UnmappedProgressItem } from './progress.ts'
@@ -422,7 +422,7 @@ export function isExplicitReworkStatement(body: string): boolean {
   return rest === '' || /^[。！，：,.!;\s]/.test(rest)
 }
 
-function findReworkAckForRound(
+export function findReworkAckForRound(
   snapshot: Snapshot,
   entry: DeliveryTarget,
   roundHead: string | null,
@@ -440,6 +440,87 @@ function findReworkAckForRound(
     (!post.sliceKey || post.sliceKey === slice.key) && (!post.head || post.head === roundHead) &&
     /^(?:message|status|handoff|reply)$/i.test(post.type) &&
     isExplicitReworkStatement(post.body)) ?? null
+}
+
+export function findRejectedRoundPost(
+  snapshot: Snapshot,
+  entry: DeliveryTarget,
+  slice: Slice,
+  priorHead: string,
+  priorFailed: Pick<SliceReviewEntry, 'id' | 'round' | 'at'> | undefined
+) {
+  const nextCommitAt = slice.head
+    ? snapshot.timeline
+        .filter((ev) => ev.slice === slice.key && ev.kind === 'commit' && ev.head === slice.head && ev.at !== null)
+        .reduce<number | null>((earliest, ev) => earliest === null || ev.at! < earliest ? ev.at! : earliest, null)
+    : null
+  const priorReviewPost = priorFailed
+    ? snapshot.board.find((post) => post.kind === 'review' && post.id === priorFailed.id && post.sliceKey === slice.key) ?? null
+    : null
+  const priorRoundStartPost = priorFailed
+    ? snapshot.board.find((post) =>
+        post.kind === 'review' &&
+        post.sliceKey === slice.key &&
+        post.type.toUpperCase() === 'STARTED' &&
+        (post.head === priorHead || post.head === null) &&
+        (priorFailed.round !== null ? post.round === priorFailed.round : post.at <= (priorFailed.at ?? Infinity))
+      ) ?? null
+    : null
+  const roundStartAt = priorRoundStartPost?.at ?? null
+  const rosterByKey = new Map(normalizedRoster(snapshot).map((m) => [m.key, m]))
+  const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
+  const priorReasonCandidates = priorFailed && priorFailed.at !== null
+    ? snapshot.board.filter((post) => {
+        if (post.kind !== 'inbox' || !post.body.trim()) return false
+        if (/^(?:dispatch|worker_start(?:ed)?|assignment)$/i.test(post.type)) return false
+        if (post.from === '@main' || post.from === '@coordinator') return false
+        if (post.head !== null && post.head !== priorHead) return false
+        if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
+        if (nextCommitAt !== null && post.at > nextCommitAt) return false
+        const matchesSlice = post.sliceKey === slice.key
+        const matchesReviewDispatch = Boolean(priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId)
+        const matchesReviewerMember = Boolean(
+          priorReviewPost?.member &&
+          post.member === priorReviewPost.member &&
+          rosterByKey.get(post.member)?.slice === slice.key &&
+          rosterByKey.get(post.member)?.role === 'reviewer'
+        )
+        // Reviewers report on their own task before the rejection is recorded.
+        if (matchesReviewDispatch) {
+          if (priorReviewPost?.member && post.member && post.member !== priorReviewPost.member) return false
+          if (roundStartAt !== null && post.at < roundStartAt) return false
+          if (roundStartAt === null && entry.task?.at != null && post.at < entry.task.at) return false
+          if (post.taskId !== null) {
+            const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
+            if (postTaskSlice !== null && postTaskSlice !== slice.key) return false
+          }
+          return true
+        }
+        if (!matchesSlice && !matchesReviewerMember) return false
+        if (post.at < priorFailed.at!) return false
+        if (entry.task) {
+          if (post.taskId !== null) {
+            const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
+            const isOwnReviewerTask = matchesReviewerMember && (postTaskSlice === null || postTaskSlice === slice.key)
+            if (!isOwnReviewerTask && (post.taskId !== entry.task.id || postConflictsWithTaskAttempt(snapshot, post, entry.task))) {
+              return false
+            }
+          } else if (entry.task.at !== null && post.at < entry.task.at) {
+            return false
+          }
+        }
+        return matchesReviewerMember ||
+          (matchesSlice && post.from === '@reviewer' && (post.head === priorHead || post.at === priorFailed.at))
+      })
+    : []
+  priorReasonCandidates.sort((a, b) => {
+    const score = (post: BoardPost) =>
+      (priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId ? 4 : 0) +
+      (post.type.toLowerCase() === 'worker_done' ? 2 : 0) +
+      (post.from === '@reviewer' ? 1 : 0)
+    return score(b) - score(a) || b.at - a.at
+  })
+  return { post: priorReasonCandidates[0] ?? null, nextCommitAt }
 }
 
 function repairAcknowledgment(snapshot: Snapshot, entry: DeliveryTarget, judgment: ReturnType<typeof resolveSliceReviewJudgment>) {
@@ -1083,78 +1164,7 @@ export function buildExecutionTree(
     const priorPassed = !priorFailed ? priorRounds.find((r) => r.desc.tone === 'pass' || r.desc.code === 'VERIFIED/PASS') : undefined
     hasPriorRejection = Boolean(priorFailed)
     const priorVerify = snapshot.timeline.some((ev) => ev.slice === slice.key && ev.head === priorHead && ev.kind === 'verify-pass')
-    const nextCommitAt = slice.head
-      ? snapshot.timeline
-          .filter((ev) => ev.slice === slice.key && ev.kind === 'commit' && ev.head === slice.head && ev.at !== null)
-          .reduce<number | null>((earliest, ev) => earliest === null || ev.at! < earliest ? ev.at! : earliest, null)
-      : null
-    const priorReviewPost = priorFailed
-      ? snapshot.board.find((post) => post.kind === 'review' && post.id === priorFailed.id && post.sliceKey === slice.key) ?? null
-      : null
-    const priorRoundStartPost = priorFailed
-      ? snapshot.board.find((post) =>
-          post.kind === 'review' &&
-          post.sliceKey === slice.key &&
-          post.type.toUpperCase() === 'STARTED' &&
-          (post.head === priorHead || post.head === null) &&
-          (priorFailed.round !== null ? post.round === priorFailed.round : post.at <= (priorFailed.at ?? Infinity))
-        ) ?? null
-      : null
-    const roundStartAt = priorRoundStartPost?.at ?? null
-    const rosterByKey = new Map(normalizedRoster(snapshot).map((m) => [m.key, m]))
-    const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
-    const priorReasonCandidates = priorFailed && priorFailed.at !== null
-      ? snapshot.board.filter((post) => {
-          if (post.kind !== 'inbox' || !post.body.trim()) return false
-          if (/^(?:dispatch|worker_start(?:ed)?|assignment)$/i.test(post.type)) return false
-          if (post.from === '@main' || post.from === '@coordinator') return false
-          if (post.head !== null && post.head !== priorHead) return false
-          if (post.sliceKey !== null && post.sliceKey !== slice.key) return false
-          if (nextCommitAt !== null && post.at > nextCommitAt) return false
-          const matchesSlice = post.sliceKey === slice.key
-          const matchesReviewDispatch = Boolean(priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId)
-          const matchesReviewerMember = Boolean(
-            priorReviewPost?.member &&
-            post.member === priorReviewPost.member &&
-            rosterByKey.get(post.member)?.slice === slice.key &&
-            rosterByKey.get(post.member)?.role === 'reviewer'
-          )
-          // Reviewers report on their own task before the rejection is recorded.
-          if (matchesReviewDispatch) {
-            if (priorReviewPost?.member && post.member && post.member !== priorReviewPost.member) return false
-            if (roundStartAt !== null && post.at < roundStartAt) return false
-            if (roundStartAt === null && entry.task?.at != null && post.at < entry.task.at) return false
-            if (post.taskId !== null) {
-              const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
-              if (postTaskSlice !== null && postTaskSlice !== slice.key) return false
-            }
-            return true
-          }
-          if (!matchesSlice && !matchesReviewerMember) return false
-          if (post.at < priorFailed.at!) return false
-          if (entry.task) {
-            if (post.taskId !== null) {
-              const postTaskSlice = taskById.get(post.taskId)?.detail?.sliceKey ?? null
-              const isOwnReviewerTask = matchesReviewerMember && (postTaskSlice === null || postTaskSlice === slice.key)
-              if (!isOwnReviewerTask && (post.taskId !== entry.task.id || postConflictsWithTaskAttempt(snapshot, post, entry.task))) {
-                return false
-              }
-            } else if (entry.task.at !== null && post.at < entry.task.at) {
-              return false
-            }
-          }
-          return matchesReviewerMember ||
-            (matchesSlice && post.from === '@reviewer' && (post.head === priorHead || post.at === priorFailed.at))
-        })
-      : []
-    priorReasonCandidates.sort((a, b) => {
-      const score = (post: BoardPost) =>
-        (priorReviewPost?.dispatchId && post.dispatchId === priorReviewPost.dispatchId ? 4 : 0) +
-        (post.type.toLowerCase() === 'worker_done' ? 2 : 0) +
-        (post.from === '@reviewer' ? 1 : 0)
-      return score(b) - score(a) || b.at - a.at
-    })
-    const priorReasonPost = priorReasonCandidates[0] ?? null
+    const { post: priorReasonPost, nextCommitAt } = findRejectedRoundPost(snapshot, entry, slice, priorHead, priorFailed)
     const priorReworkPost = priorFailed && priorFailed.at !== null
       ? findReworkAckForRound(snapshot, entry, priorHead, priorFailed.at, nextCommitAt)
       : null

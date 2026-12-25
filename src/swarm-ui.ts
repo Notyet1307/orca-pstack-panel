@@ -91,3 +91,43 @@ const SURFACES = { panel: SIDEBAR_SURFACE, canvas: CANVAS_SURFACE } as const
 export function mountSwarmSurface(surface: SwarmSurfaceId) {
   mountSwarmView(SURFACES[surface])
 }
+
+export {
+  computePopoverPlacement,
+  countVisibleUnlockGraphemes,
+  deriveHeaderSourceModel,
+  deriveIdleWorktreesFold,
+  deriveMotionBudget,
+  deriveOwnershipCapsules,
+  deriveRootCauseModel,
+  deriveStageRulerModel,
+  initialOnDemandInspectorState,
+  isUnlockReasonVisiblyValid,
+  normalizePrimaryTab,
+  reduceOnDemandInspector,
+  resolveInspectedStage
+} from './views/lg-fusion-model.ts'
+export type {
+  HeaderSourceModel,
+  IdleWorktreesFold,
+  InspectedStageAction,
+  InspectedStageState,
+  InspectorHeadComparison,
+  InspectorScope,
+  LgFusionDeliveryDetail,
+  MotionBudget,
+  OnDemandInspectorAction,
+  OnDemandInspectorState,
+  OwnershipCapsule,
+  PopoverPlacement,
+  PopoverPlacementInput,
+  PopoverRect,
+  PrimaryTab,
+  ReworkAcknowledgment,
+  RootCauseModel,
+  SourceCoverage,
+  StageDigest,
+  StageKey,
+  StageRulerModel,
+  StageState
+} from './views/lg-fusion-model.ts'

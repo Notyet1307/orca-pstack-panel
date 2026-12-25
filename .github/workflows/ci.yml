@@ -13,5 +13,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test src/{canvas,evidence,orchestration,redaction,task-coverage,ui,unlock}.test.ts
+      - run: node --test src/{canvas,evidence,lg-fusion-model,orchestration,redaction,task-coverage,ui,unlock}.test.ts
         shell: bash

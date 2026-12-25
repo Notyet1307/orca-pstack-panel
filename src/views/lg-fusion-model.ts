@@ -1,0 +1,799 @@
+import { attachedMainMembers, normalizedRoster } from '../graph-state.ts'
+import { CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot } from '../protocol.ts'
+import {
+  describeReviewState,
+  earlyCircuitReason,
+  formatSlicePr,
+  formatSliceStageSummary,
+  formatUnlockQuota,
+  isCiBoundToHead,
+  isDirtyWorktreeInProgress,
+  isReadOnlyMainSlice,
+  isRunningVerification,
+  isSliceCircuitOpen,
+  isSliceVerifiedPass,
+  newestBoard,
+  postConflictsWithTaskAttempt,
+  resolveSliceReviewJudgment,
+  sliceReviewHistory,
+  verificationBaselineNote,
+  verificationCheckViews,
+  verifyBadgeLabel
+} from './format.ts'
+import type { SemanticTone, SliceReviewJudgment, VerificationCheckView } from './format.ts'
+import { describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
+import type { buildDeliveryDetail, DeliveryEntry, ExecutionStageNode, ProvenanceRow } from './task-detail.ts'
+
+const STAGE_LABELS = {
+  dispatch: '派工',
+  implementation: '开发',
+  verification: '检查',
+  review: '独审',
+  ci: 'PR/CI',
+  merge: '合入'
+} as const
+const STAGE_KEYS = Object.keys(STAGE_LABELS) as StageKey[]
+const STAGE_STATUS = {
+  pass: ['已通过', 'pass'],
+  running: ['进行中', 'active'],
+  danger: ['受阻', 'danger'],
+  rework: ['返工中', 'warn'],
+  stall: ['停滞', 'warn'],
+  wait: ['等待中', 'warn'],
+  pending: ['待开始', 'neutral'],
+  na: ['不适用', 'neutral']
+} as const satisfies Record<StageState, readonly [string, SemanticTone]>
+
+export type StageKey = keyof typeof STAGE_LABELS
+export type StageState = 'pass' | 'running' | 'danger' | 'rework' | 'stall' | 'wait' | 'pending' | 'na'
+export type StageDigest = {
+  title: string
+  statusLabel: string
+  tone: SemanticTone
+  lines: string[]
+  head: string | null
+  canOpenReport: boolean
+  post: BoardPost | null
+}
+export type StageRulerModel = {
+  stages: { key: StageKey; label: string; state: StageState; digest: StageDigest }[]
+  currentStageIndex: number
+}
+
+export type LgFusionDeliveryDetail = Pick<ReturnType<typeof buildDeliveryDetail>,
+  'review' | 'rounds' | 'previousHead' | 'verification' | 'conclusion' | 'heroReportPost'>
+
+type CauseBase = { summary: string; requiresHuman: boolean; post: BoardPost | null }
+export type ReworkAcknowledgment = { actor: string; at: number; post: BoardPost }
+type ReworkCause = CauseBase & {
+  kind: 'rework'
+  requiresHuman: false
+  rejectedRoundLabel: string
+  streakLabel: string | null
+  rejectedHead: string | null
+  currentHead: string | null
+  dirtyWorktree: boolean
+  reworkAck: ReworkAcknowledgment | null
+  action: string
+}
+export type RootCauseModel =
+  | (CauseBase & {
+      kind: 'circuit'; requiresHuman: true; canOfferUnlock: boolean
+      streakLabel: string | null; circuitReason: string; unlockQuotaLabel: string
+    })
+  | (CauseBase & {
+      kind: 'human-decision'; requiresHuman: true; decision: 'gate1' | 'gate2' | 'question' | 'ci-blocked'
+      implicitDecisions: readonly string[]; notCovered: readonly string[]; action: string
+    })
+  | ReworkCause
+  | (CauseBase & {
+      kind: 'verify-issue'; requiresHuman: false; checks: VerificationCheckView[]; gaps: string[]
+      lines: string[]; dirtyWorktree: boolean
+    })
+  | (CauseBase & {
+      kind: 'stall'; requiresHuman: false; stageKey: StageKey; stageLabel: string; lastEventAt: number
+      stalledDurationMs: number; stalledMinutesLabel: string; disclaimer: string; isStaticStall: true
+      canLocateTerminal: boolean
+    })
+  | (CauseBase & { kind: 'normal'; requiresHuman: false; nextStageHint: string | null })
+
+const DIRTY_GAP = '工作树有未提交的产品改动'
+const STALL_MS = 20 * 60_000
+
+function worktreeIsDirty(snapshot: Snapshot, slice: Slice): boolean {
+  return isDirtyWorktreeInProgress(slice, snapshot) || slice.deliveryGaps.some((gap) => gap.includes(DIRTY_GAP))
+}
+
+function entryIsFinished(snapshot: Snapshot, entry: DeliveryEntry): boolean {
+  return entry.ended || entry.result === 'merged' || entry.lane === 'archived' ||
+    snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
+}
+
+function currentReviewPost(snapshot: Snapshot, slice: Slice): BoardPost | null {
+  const sourceHead = slice.reviewReusedFrom
+  return snapshot.board.find((post) => post.id === slice.reviewMessageId && post.kind === 'inbox' &&
+    post.from === '@reviewer' && (!post.sliceKey || post.sliceKey === slice.key) &&
+    (!post.head || post.head === slice.head || (slice.crossReview === 'pass' && post.head === sourceHead))) ?? null
+}
+
+function failureStreak(slice: Slice, remaining: boolean): string | null {
+  if (slice.failures !== null) {
+    const count = `${slice.failures}/${CIRCUIT_LIMIT}`
+    return remaining ? `${count} · 距熔断余 ${Math.max(0, CIRCUIT_LIMIT - slice.failures)} 次` : count
+  }
+  return slice.failuresLowerBound === null ? null : `至少 ${slice.failuresLowerBound}/${CIRCUIT_LIMIT}`
+}
+
+function circuitReason(slice: Slice): string {
+  const round = slice.lastRound
+  if (round?.reasonCode === 'PREMISE_SUSPECT' || round?.attribution?.premiseSuspect) {
+    return ['共享前提冲突，已提前熔断', round.attribution?.premiseSuspect].filter(Boolean).join(' · ')
+  }
+  return earlyCircuitReason(slice) ?? '连续终审未通过，已触发熔断保护'
+}
+
+function findRework(
+  snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, review: SliceReviewJudgment,
+  dirtyWorktree: boolean, runningCheck: boolean, detail?: LgFusionDeliveryDetail
+): ReworkCause | null {
+  if (slice.explore || isSliceCircuitOpen(slice) || entryIsFinished(snapshot, entry) || review.kind === 'pass') return null
+
+  const last = slice.lastRound
+  const lastDescription = last ? describeReviewState(last) : null
+  const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker
+  const currentFailed = (['settled-fail', 'unsettled-fail'].includes(review.kind) && (!last?.head || last.head === slice.head)) ||
+    (dirtyWorktree && rejectedCurrentRound)
+  const canBeReworking = dirtyWorktree || runningCheck || slice.stage === 1 || slice.stage === 2 ||
+    (slice.stage === 3 && ['stale', 'not-started'].includes(review.kind))
+  if (!currentFailed && (!canBeReworking || review.kind === 'in-progress' || !slice.head)) return null
+
+  const rounds = detail?.rounds ?? sliceReviewHistory(snapshot, slice)
+  const previousHead = detail?.previousHead ?? rounds.find((round) =>
+    round.kind === 'review' && round.head && round.head !== slice.head)?.head ??
+    (last?.head !== slice.head ? last?.head : null)
+  const priorOutcome = rounds.find((round) => round.kind === 'review' && round.head === previousHead &&
+    (round.desc.countsForBreaker || round.desc.code === 'VERIFIED/PASS'))
+  const priorFailed = priorOutcome?.desc.countsForBreaker ? priorOutcome : null
+  const prior = priorFailed ?? (last && last.head === previousHead && lastDescription?.countsForBreaker && !priorOutcome
+    ? { ...last, id: '', desc: lastDescription } : null)
+  if (!currentFailed && !prior) return null
+
+  const rejectedHead = currentFailed ? review.sourceHead ?? slice.head : previousHead ?? null
+  const round = currentFailed ? review.round ?? (rejectedCurrentRound ? last?.round : null) ?? null : prior?.round ?? null
+  const at = currentFailed ? review.at ?? (rejectedCurrentRound ? last?.at : null) ?? null : prior?.at ?? null
+  const priorPost = prior && rejectedHead && !currentFailed
+    ? findRejectedRoundPost(snapshot, entry, slice, rejectedHead, prior)
+    : null
+  const post = currentFailed ? currentReviewPost(snapshot, slice) : priorPost?.post ?? null
+  const ack = findReworkAckForRound(snapshot, entry, rejectedHead, at, priorPost?.nextCommitAt)
+  const actor = ack && normalizedRoster(snapshot).find((member) => member.key === ack.member)
+  const currentReason = rejectedCurrentRound ? lastDescription.detail : review.detail
+  const summary = (currentFailed ? slice.blockingFindings[0] : null) ||
+    post?.body.trim() || (currentFailed ? currentReason : prior?.desc.detail) || '等待核对退回原因'
+  const action = dirtyWorktree ? '提交修复后重新运行本地检查并发起复审。'
+    : runningCheck ? '当前提交正在重跑本地检查，通过后发起复审。'
+    : currentFailed ? '修复阻塞项并提交，重新验证后发起复审。'
+    : '完成当前提交的本地检查后发起复审。'
+  return {
+    kind: 'rework', requiresHuman: false, summary, post,
+    rejectedRoundLabel: round === null ? '终审退回' : `R${round} 退回`,
+    streakLabel: failureStreak(slice, true), rejectedHead, currentHead: slice.head, dirtyWorktree,
+    reworkAck: ack ? { actor: (actor && (actor.engine || actor.label)) || ack.from, at: ack.at, post: ack } : null,
+    action
+  }
+}
+
+function humanDecision(
+  snapshot: Snapshot, entry: DeliveryEntry, gate2Ready: boolean
+): Extract<RootCauseModel, { kind: 'human-decision' }> | null {
+  if (entryIsFinished(snapshot, entry)) return null
+  const { slice, task, intervention, guidance } = entry
+  const gateQuestion = task?.detail?.gateQuestion?.trim()
+  const gate1 = slice && !slice.explore && (slice.stage === 0 && slice.tier === 'L3' ||
+    snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'gate1'))
+  const ciIntervention = guidance.decisionKind === 'ci-blocked' || intervention?.label === 'CI 受阻'
+  const ciBlocked = !slice?.explore && (ciIntervention || slice?.ci?.status === 'restricted' || Boolean(slice?.mergeRestriction))
+  const question = gateQuestion || guidance.decisionKind === 'question' || (!ciIntervention && intervention?.tone === 'warn')
+  const decision = ciBlocked ? 'ci-blocked' : question ? 'question' : gate1 ? 'gate1' : gate2Ready ? 'gate2' : null
+  if (!decision) return null
+
+  const post = intervention?.post ?? (decision === 'question' && task
+    ? newestBoard(snapshot).find((row) => row.kind === 'inbox' && row.taskId === task.id &&
+        row.questionState === 'open' && (!row.sliceKey || row.sliceKey === slice?.key) &&
+        !postConflictsWithTaskAttempt(snapshot, row, task)) ?? null
+    : null)
+  const headline = {
+    gate1: '等待 Gate 1 规划与范围确认',
+    gate2: '等待 Gate 2 放行与收口',
+    question: '等待回复提问',
+    'ci-blocked': slice?.mergeRestriction || 'CI 受阻'
+  }
+  return {
+    kind: 'human-decision', requiresHuman: true, decision, post,
+    summary: gateQuestion || intervention?.detail || guidance.decisionHeadline || headline[decision],
+    implicitDecisions: slice?.implicitDecisions ?? [], notCovered: slice?.notCovered ?? [], action: guidance.action
+  }
+}
+
+function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, detail?: LgFusionDeliveryDetail) {
+  const finished = entryIsFinished(snapshot, entry)
+  const dirty = worktreeIsDirty(snapshot, slice)
+  const review = detail?.review ?? resolveSliceReviewJudgment(slice, snapshot)
+  const verification = detail?.verification ?? verificationCheckViews(slice, snapshot)
+  const runningCheck = !finished && !dirty && verification.some((row) =>
+    row.status === 'RUNNING' && row.applicability === 'current')
+  const workingMembers = normalizedRoster(snapshot).filter((member) =>
+    !member.retired && member.slice === slice.key && member.state === 'working')
+  const taskActive = entry.task !== null && /^(running|working|in_progress|started|open)$/i.test(entry.task.state.trim())
+  const working = !finished && (workingMembers.some((member) => member.role === 'implementer' || member.role === 'member') ||
+    (taskActive && entry.guidance.decisionKind === null && entry.attention === 'normal'))
+  const rework = findRework(snapshot, entry, slice, review, dirty, runningCheck, detail)
+  const hasPr = slice.pr != null || !!slice.ci || !!entry.progress?.hasPr
+  const boundCi = isCiBoundToHead(slice, snapshot)
+  const ciPassed = slice.ci ? slice.ci.status === 'ready' && boundCi : !!slice.head && !!entry.progress?.hasCiReady
+  const localVerified = !!slice.head && !dirty && slice.baselineStatus !== 'base_behind' &&
+    slice.baselineStatus !== 'baseline_stale' && isSliceVerifiedPass(slice)
+  const gate2Ready = slice.stage === 5 && localVerified && (!hasPr || ciPassed)
+  return {
+    finished, dirty, review, verification, runningCheck, workingMembers, working, rework,
+    hasPr, boundCi, ciPassed, localVerified, gate2Ready
+  }
+}
+
+type DeliveryFacts = ReturnType<typeof inspectDelivery>
+
+function verificationIssue(snapshot: Snapshot, slice: Slice, { dirty, review, verification, runningCheck }: DeliveryFacts) {
+  const currentFailure = !dirty && verification.some((row) => row.status === 'FAIL' &&
+    row.check?.head === slice.head && slice.head !== null && ['current', 'invalid'].includes(row.applicability))
+  const invalidBaseline = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
+  const awaitingRequiredChecks = !dirty && !currentFailure && !invalidBaseline &&
+    (((slice.stage === 0 || slice.stage === 1) && slice.verify === 'unknown') ||
+      (runningCheck && slice.verify === 'pending'))
+  const checkGap = (row: VerificationCheckView) => (!awaitingRequiredChecks && row.applicability === 'missing') ||
+    ['stale', 'base-behind', 'baseline-stale'].includes(row.applicability)
+  const checks = verification.filter((row) => row.status === 'FAIL' || checkGap(row) ||
+    row.applicability === 'invalid' || row.applicability === 'previous')
+  const gaps = slice.deliveryGaps.filter((gap) => {
+    if (gap === '探索轮次无法交付' || gap.includes(DIRTY_GAP)) return false
+    const named = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
+    if (!named) return true
+    const applicability = named[1] === '缺失检查' ? 'missing' : 'stale'
+    if (applicability === 'missing' && awaitingRequiredChecks) return false
+    return !named[2]!.split('、').every((name) => verification.some((row) => row.name.toLowerCase() === name.trim().toLowerCase() &&
+      (row.applicability === applicability || (applicability === 'missing' && row.applicability === 'current'))))
+  })
+  const baselineNote = invalidBaseline ? verificationBaselineNote(slice, snapshot) : null
+  if (baselineNote && !gaps.includes(baselineNote)) gaps.push(baselineNote)
+  const independent = slice.independentVerification
+  if ((independent?.kind === 'env-blocked' || independent?.execution === 'ENV_BLOCKED') &&
+      !gaps.some((gap) => gap.includes('ENV_BLOCKED'))) {
+    const summary = independent.summary.trim()
+    gaps.push(summary.includes('ENV_BLOCKED') ? summary : ['ENV_BLOCKED', summary].filter(Boolean).join(' · '))
+  }
+  const invalidReview = ['invalid-receipt', 'invalid-report'].includes(review.kind) && !dirty
+  const invalidVerify = !dirty && slice.verify === 'invalid'
+  const aggregateFailure = !dirty && slice.verify === 'fail' && checks.length === 0 && gaps.length === 0
+  const hardVerifyFailure = currentFailure || invalidVerify || aggregateFailure
+  const checkGapNeedsAttention = invalidBaseline || slice.verify === 'stale' || checks.some(checkGap) ||
+    gaps.some((gap) => /^(?:缺失检查|过期检查)\s*·/.test(gap.trim()))
+  const needsAttention = checks.length > 0 || gaps.length > 0 || hardVerifyFailure ||
+    checkGapNeedsAttention || dirty || invalidReview
+  const lines = [
+    dirty ? '有改动待重验' : hardVerifyFailure || (checks.length === 0 && slice.verify === 'stale')
+      ? verifyBadgeLabel(slice) : null,
+    ...checks.map((row) => `${row.name} · ${checkLine(row)}`),
+    ...gaps,
+    invalidReview ? review.detail : null
+  ].filter((line): line is string => line !== null)
+  return { checks, gaps, lines, needsAttention, hardVerifyFailure, checkGapNeedsAttention, invalidReview }
+}
+
+function checkLine(row: VerificationCheckView): string {
+  if (row.status === null) return row.label
+  const exit = row.check?.exitCode
+  return [row.status, exit == null ? null : `退出码 ${exit}`,
+    row.check?.head ? `HEAD ${row.check.head}` : null, row.applicability === 'current' ? null : row.label].filter(Boolean).join(' · ')
+}
+
+function stallCause(
+  snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, facts: DeliveryFacts, nowMs: number
+): Extract<RootCauseModel, { kind: 'stall' }> | null {
+  if (snapshot.availability !== 'ready' || facts.finished || entry.lane === 'passed' || entry.attention === 'exception' ||
+      entry.tone === 'danger' || (entry.task && taskOutcome(entry.task) === 'failed') ||
+      slice.verify === 'fail' || slice.crossReview === 'fail' || facts.review.tone === 'danger') return null
+
+  const stageKey = facts.runningCheck ? 'verification'
+    : facts.review.kind === 'in-progress' && !facts.dirty ? 'review'
+    : facts.working && slice.stage === 1 ? 'implementation' : null
+  if (!stageKey) return null
+
+  const eventTimes = [entry.latestAt, stageKey === 'review' ? facts.review.at : null,
+    ...snapshot.timeline.filter((event) => event.slice === slice.key).map((event) => event.at),
+    ...slice.verifyChecks.filter((check) => check.head === slice.head).map((check) => check.startedAt),
+    ...facts.workingMembers.map((member) => member.since)
+  ].filter((at): at is number => typeof at === 'number' && Number.isFinite(at))
+  const lastEventAt = Math.max(...eventTimes)
+  const stalledDurationMs = nowMs - lastEventAt
+  if (!Number.isFinite(stalledDurationMs) || stalledDurationMs < STALL_MS) return null
+
+  const stageLabel = STAGE_LABELS[stageKey]
+  const stalledMinutesLabel = `${Math.floor(stalledDurationMs / 60_000)}m`
+  return {
+    kind: 'stall', requiresHuman: false, post: null, summary: `${stageLabel}已 ${stalledMinutesLabel} 无新事件`,
+    stageKey, stageLabel, lastEventAt, stalledDurationMs, stalledMinutesLabel,
+    disclaimer: '尚无失败退出码，长耗时不等同于失败', isStaticStall: true,
+    canLocateTerminal: entry.jumpMember?.jump === 'terminal' || facts.workingMembers.some((member) => member.jump === 'terminal')
+  }
+}
+
+function rootCause(
+  snapshot: Snapshot, entry: DeliveryEntry, detail: LgFusionDeliveryDetail | undefined, nowMs: number,
+  facts?: DeliveryFacts
+): RootCauseModel {
+  const { slice } = entry
+  if (slice && isSliceCircuitOpen(slice)) {
+    const circuitReasonText = circuitReason(slice)
+    const post = currentReviewPost(snapshot, slice)
+    return {
+      kind: 'circuit', requiresHuman: true, post, summary: slice.blockingFindings[0] || post?.body.trim() || circuitReasonText,
+      streakLabel: failureStreak(slice, false), circuitReason: circuitReasonText, unlockQuotaLabel: formatUnlockQuota(slice),
+      canOfferUnlock: snapshot.availability === 'ready' && slice.circuitOpen
+    }
+  }
+  const decision = humanDecision(snapshot, entry, facts?.gate2Ready ?? false)
+  if (decision) return decision
+
+  if (slice && facts && !facts.finished) {
+    if (facts.rework) return facts.rework
+    const issue = verificationIssue(snapshot, slice, facts)
+    if (issue.needsAttention) {
+      return {
+        kind: 'verify-issue', requiresHuman: false, post: null,
+        summary: facts.dirty ? '有改动待重验' : issue.hardVerifyFailure ? verifyBadgeLabel(slice, snapshot)
+          : issue.gaps.length ? '交付缺口待处理' : '检查与回执待核对',
+        checks: issue.checks, gaps: issue.gaps, lines: issue.lines, dirtyWorktree: facts.dirty
+      }
+    }
+    const stall = stallCause(snapshot, entry, slice, facts, nowMs)
+    if (stall) return stall
+  }
+
+  const finished = facts?.finished ?? entryIsFinished(snapshot, entry)
+  if (!finished && slice?.stage === 5 && facts && !slice.explore && !facts.gate2Ready) {
+    return {
+      kind: 'normal', requiresHuman: false, post: null,
+      summary: facts.localVerified ? '当前提交的 CI 就绪状态待核对' : '当前提交的验审结果待核对',
+      nextStageHint: facts.localVerified ? '核对当前提交的 PR 监听回执。' : '核对当前提交的本地检查与独立终审结果。'
+    }
+  }
+  const concluded = entry.result === 'merged' ? '已合并'
+    : entry.result === 'verified' ? '验审通过'
+    : entry.result === 'reported' ? '已交卷' : finished ? '已结束' : null
+  return {
+    kind: 'normal', requiresHuman: false, post: detail?.heroReportPost ?? null,
+    summary: detail?.conclusion ?? concluded ?? entry.guidance.decisionHeadline ??
+      (slice ? formatSliceStageSummary(slice, snapshot) : entry.guidance.action || '等待派工'),
+    nextStageHint: finished ? null : entry.guidance.action || null
+  }
+}
+
+export function deriveRootCauseModel(
+  snapshot: Snapshot, entry: DeliveryEntry, detail?: LgFusionDeliveryDetail, nowMs = snapshot.at ?? Date.now()
+): RootCauseModel {
+  return rootCause(snapshot, entry, detail, nowMs, entry.slice ? inspectDelivery(snapshot, entry, entry.slice, detail) : undefined)
+}
+
+function stage(
+  key: StageKey, state: StageState, lines: (string | null | undefined)[] = [], head: string | null = null,
+  post: BoardPost | null = null, canOpenReport = false
+): StageRulerModel['stages'][number] {
+  const label = STAGE_LABELS[key]
+  const [statusLabel, tone] = STAGE_STATUS[state]
+  return { key, label, state, digest: {
+    title: label, statusLabel, tone, lines: [...new Set(lines.filter((line): line is string => Boolean(line)))],
+    head, canOpenReport, post
+  } }
+}
+
+export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, detail?: LgFusionDeliveryDetail): StageRulerModel {
+  const { slice, result } = entry
+  if (!slice) {
+    const stages = STAGE_KEYS.map((key) => stage(key, result === 'merged' ? 'pass' : 'pending'))
+    return { stages, currentStageIndex: result === 'merged' ? 5 : 0 }
+  }
+  const facts = inspectDelivery(snapshot, entry, slice, detail)
+  const { finished, dirty, review, verification, runningCheck, working, rework,
+    hasPr, boundCi, ciPassed, localVerified, gate2Ready } = facts
+  const cause = rootCause(snapshot, entry, detail, snapshot.at ?? NaN, facts)
+  const issue = verificationIssue(snapshot, slice, facts)
+  const circuit = cause.kind === 'circuit'
+  const decision = cause.kind === 'human-decision' ? cause.decision : null
+  const reached = slice.stage ?? 0
+  const localDelivery = !hasPr && (reached === 5 || result === 'verified' || result === 'merged' || localVerified)
+  const hasReview = circuit || !slice.explore ||
+    (review.kind !== 'not-started' && review.kind !== 'stale') || !!slice.reportRef
+  const reviewRestart = slice.reviewRestartRequired && !circuit
+  const ciBlocked = decision === 'ci-blocked' || Boolean(slice.mergeRestriction) || slice.ci?.status === 'restricted'
+  const reportHead = slice.reportRef?.head
+  const canOpenReport = snapshot.availability === 'ready' && !!slice.head && !!reportHead &&
+    (reportHead === slice.head || (slice.head.length === 8 && [40, 64].includes(reportHead.length) && reportHead.startsWith(slice.head)))
+  const reviewPassing = !dirty && !reviewRestart && review.kind === 'pass' && !!slice.head
+  const verifyPassing = !dirty && slice.verify === 'pass' && !!slice.head
+  const dispatched = reached > 0 || entry.task?.detail?.attemptMember != null || working || verifyPassing || reviewPassing || circuit
+  const reworkLines = rework ? [rework.rejectedRoundLabel, rework.streakLabel] : []
+  const currentRejectedHead = rework !== null && rework.rejectedHead === slice.head
+  const verifyIssue = dirty || issue.hardVerifyFailure || issue.checkGapNeedsAttention
+  const states: Record<StageKey, StageState> = {
+    dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
+    implementation: dirty ? (working ? 'running' : 'wait') : rework ? 'rework'
+      : reached >= 2 && slice.head || verifyPassing || reviewPassing ? 'pass'
+      : reached === 1 && !finished ? (working ? 'running' : 'wait') : 'pending',
+    verification: dirty ? 'wait' : issue.hardVerifyFailure && !finished ? 'danger'
+      : runningCheck ? 'running' : verifyIssue ? 'wait' : verifyPassing ? 'pass'
+      : reached >= 2 ? 'wait' : 'pending',
+    review: circuit ? 'danger' : !hasReview ? 'na' : reviewRestart ? 'pending'
+      : issue.invalidReview ? 'danger' : currentRejectedHead ? 'rework' : reviewPassing ? 'pass'
+      : !dirty && !finished && review.kind === 'in-progress' ? 'running'
+      : rework || review.kind !== 'not-started' || reached >= 3 ? 'wait' : 'pending',
+    ci: slice.explore || localDelivery ? 'na' : ciBlocked ? 'danger'
+      : dirty ? 'pending' : ciPassed ? 'pass'
+      : slice.ci?.status === 'waiting' && boundCi && !finished ? 'running'
+      : hasPr || reached >= 4 ? 'wait' : 'pending',
+    merge: slice.explore ? 'na' : gate2Ready ? 'wait' : 'pending'
+  }
+  if (result === 'merged' && !circuit) {
+    for (const key of STAGE_KEYS) if (states[key] !== 'na') states[key] = 'pass'
+  }
+  if (cause.kind === 'stall') states[cause.stageKey] = 'stall'
+
+  const reviewPost = circuit ? cause.post : currentReviewPost(snapshot, slice)
+  const prLabel = slice.explore || localDelivery ? null : formatSlicePr(slice)
+  const stages = [
+    stage('dispatch', states.dispatch, decision === 'gate1' ? [cause.summary] : [], null, decision === 'gate1' ? cause.post : null),
+    stage('implementation', states.implementation, reworkLines, slice.head),
+    stage('verification', states.verification, [
+      verifyIssue ? (dirty ? '有改动待重验' : verifyBadgeLabel(slice, snapshot)) : null,
+      ...verification.map((row) => `${row.name} · ${checkLine(row)}`)
+    ], runningCheck || dirty ? slice.head : slice.verifyHead ?? slice.head),
+    stage('review', states.review, !hasReview ? [] : [
+      circuit ? cause.circuitReason : reviewRestart ? '提交验证后需重新终审' : review.kind !== 'not-started' ? review.label : null,
+      ...reworkLines, circuit ? cause.streakLabel : null
+    ], hasReview ? slice.head : null, hasReview ? reviewPost : null, hasReview && canOpenReport),
+    stage('ci', states.ci, [prLabel, ciBlocked && states.ci !== 'na' ? cause.summary : null],
+      states.ci === 'na' ? null : slice.head, decision === 'ci-blocked' && states.ci !== 'na' ? cause.post : null),
+    stage('merge', states.merge, [prLabel, decision === 'gate2' ? cause.summary : null],
+      states.merge === 'na' ? null : slice.head, decision === 'gate2' ? cause.post : null)
+  ]
+  const receiptStage = !verifyPassing ? 2 : !reviewPassing || !localVerified ? 3 : 4
+  const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0
+    : cause.kind === 'stall' ? STAGE_KEYS.indexOf(cause.stageKey)
+    : dirty ? 1 : runningCheck || issue.hardVerifyFailure ? 2
+    : decision === 'ci-blocked' && !slice.explore ? 4 : currentRejectedHead || states.review === 'running' || issue.invalidReview ? 3
+    : gate2Ready ? 5 : verifyIssue ? 2 : reached === 5 ? receiptStage : reached
+  const currentStageIndex = stages.reduce((last, item, index) =>
+    index <= preferredIndex && item.state !== 'na' ? index : last, 0)
+  return { stages, currentStageIndex }
+}
+
+export type InspectedStageState = {
+  scopeKey: string
+  entryId: string
+  currentStageIndex: number
+  inspectedStageIndex: number
+  isInspectingOther: boolean
+}
+export type InspectedStageAction = { type: 'inspect'; stageIndex: number } | { type: 'reset' }
+
+function validStageIndex(index: number): boolean {
+  return Number.isInteger(index) && index >= 0 && index < STAGE_KEYS.length
+}
+
+export function resolveInspectedStage(
+  scopeKey: string, entryId: string, currentStageIndex: number,
+  prevState?: InspectedStageState | null, action?: InspectedStageAction
+): InspectedStageState {
+  const current = validStageIndex(currentStageIndex) ? currentStageIndex : 0
+  let inspected = current
+  if (prevState?.scopeKey === scopeKey && prevState.entryId === entryId) {
+    if (action?.type === 'inspect' && validStageIndex(action.stageIndex)) {
+      inspected = action.stageIndex
+    } else if (action?.type !== 'reset' && prevState.isInspectingOther && validStageIndex(prevState.inspectedStageIndex)) {
+      inspected = prevState.inspectedStageIndex
+    }
+  }
+  return { scopeKey, entryId, currentStageIndex: current, inspectedStageIndex: inspected, isInspectingOther: inspected !== current }
+}
+
+export type SourceCoverage = { loaded: number; total: number | null; label: string }
+export type HeaderSourceModel = {
+  showUnavailableBanner: boolean
+  unavailableText: string | null
+  freezeWriteAndMotion: boolean
+  compactPill: {
+    mainLabel: '主控在线' | '主控会话未附着'
+    runCoverage: SourceCoverage
+    taskCoverage: SourceCoverage
+    hasPartialWarning: boolean
+    summary: string
+    popoverLines: string[]
+  } | null
+}
+
+function coverage(loaded: number, total: number | null): SourceCoverage {
+  return { loaded, total, label: total === null ? `${loaded} 项已载入` : `${loaded}/${total}` }
+}
+
+export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
+  const unavailable = snapshot.availability === 'unavailable'
+  const model = {
+    showUnavailableBanner: unavailable,
+    unavailableText: unavailable ? '项目来源不可用，写入操作与动态效果已暂停。' : null,
+    freezeWriteAndMotion: unavailable
+  }
+  if (snapshot.availability !== 'ready') return { ...model, compactPill: null }
+
+  const mains = attachedMainMembers(snapshot)
+  const mainLabel = mains.length ? '主控在线' : '主控会话未附着'
+  const runCoverage = coverage(snapshot.runs.length, snapshot.runCount)
+  const taskCoverage = coverage(snapshot.tasks.length, snapshot.taskScope?.total ?? null)
+  const { inboxScope, taskScope } = snapshot
+  const warnings = [
+    snapshot.orchestration !== 'available' ? '编排来源覆盖不全' : null,
+    snapshot.metrics !== 'available' ? '指标来源覆盖不全' : null,
+    snapshot.inventoryTruncated ? '工作树清单已截断' : null,
+    runCoverage.loaded < snapshot.runCount ? '运行列表已截断' : null,
+    taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
+    taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
+    taskScope?.readFailures ? `${taskScope.readFailures} 次运行任务读取不全` : null,
+    inboxScope.truncated || inboxScope.totalKnown === false ? '运行消息覆盖不全' : null,
+    inboxScope.failedRuns ? `${inboxScope.failedRuns} 次运行消息读取失败` : null,
+    inboxScope.limitedRuns || inboxScope.postsLimited ? '部分消息触及展示上限' : null,
+    snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
+  ].filter((line): line is string => line !== null)
+  const hasPartialWarning = warnings.length > 0
+  const summary = [mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
+    hasPartialWarning ? '数据不完整' : null].filter(Boolean).join(' · ')
+  return {
+    ...model,
+    compactPill: {
+      mainLabel, runCoverage, taskCoverage, hasPartialWarning, summary,
+      popoverLines: [
+        mains.length ? `${mainLabel} · ${mains.map((member) => member.label).join('、')}` : mainLabel,
+        `运行列表 · ${runCoverage.label}`, `任务窗口 · ${taskCoverage.label}`,
+        `运行消息 · ${coverage(inboxScope.loadedRuns, inboxScope.totalKnown === false ? null : inboxScope.totalRuns).label}`,
+        ...(hasPartialWarning ? ['数据不完整', ...warnings] : [])
+      ]
+    }
+  }
+}
+
+export type OwnershipCapsule = {
+  role: 'implementer' | 'reviewer' | 'watch-pr' | 'main'
+  label: string
+  summary: string
+  memberKey: string | null
+  previewTaskId: string | null
+  provenanceState: 'confirmed' | 'configured' | 'unconfirmed' | 'mismatch' | 'preview' | 'na'
+  popoverRows: ProvenanceRow[]
+}
+
+const OWNERSHIP_LABELS = { implementer: '执行', reviewer: '终审', 'watch-pr': 'PR 监听', main: '主控' } as const
+
+function ownershipCapsule(
+  role: OwnershipCapsule['role'], member: RosterMember | undefined,
+  fallback = '归属未确认', fallbackState: OwnershipCapsule['provenanceState'] = 'unconfirmed', previewTaskId: string | null = null
+): OwnershipCapsule {
+  const base = { role, label: OWNERSHIP_LABELS[role], memberKey: member?.key ?? null, previewTaskId }
+  if (!member) return { ...base, summary: fallback, provenanceState: fallbackState, popoverRows: [] }
+
+  const popoverRows = describeMemberProvenance(member)
+  const primary = popoverRows[0]!
+  const provenanceState = popoverRows.some((row) => row.sourceKind === 'diff') ? 'mismatch'
+    : primary.sourceKind === 'actual' ? 'confirmed'
+    : primary.sourceKind === 'configured' ? 'configured' : 'unconfirmed'
+  return {
+    ...base, provenanceState, popoverRows,
+    summary: [primary.cli, primary.model, primary.effort].filter(Boolean).join(' · ') || member.label
+  }
+}
+
+export function deriveOwnershipCapsules(snapshot: Snapshot, entry: DeliveryEntry): OwnershipCapsule[] {
+  const { participants, task, slice } = entry
+  const retired = entryIsFinished(snapshot, entry)
+  const current = (role: OwnershipCapsule['role'], member: RosterMember | undefined) => {
+    if (!member || member.role !== role) return undefined
+    const attempt = task?.detail?.attemptMember
+    if (attempt === member.key) return member
+    if (task?.members.includes(member.key) && attempt !== undefined) return undefined
+    if (role === 'implementer' && attempt !== undefined) return undefined
+    return member
+  }
+  const implementer = current('implementer', participants.implementer)
+  const reviewer = current('reviewer', participants.reviewer)
+  const watchPr = current('watch-pr', participants.watchPr)
+  const coordinator = current('main', participants.coordinator)
+  const previewTaskId = task?.detail?.canPreviewReview && !retired && !reviewer ? task.id : null
+  return [
+    ownershipCapsule('implementer', implementer),
+    slice?.explore ? ownershipCapsule('reviewer', undefined, '探索模式不适用', 'na')
+      : previewTaskId ? ownershipCapsule('reviewer', undefined, '预计', 'preview', previewTaskId)
+      : ownershipCapsule('reviewer', reviewer),
+    ...(watchPr && !slice?.explore ? [ownershipCapsule('watch-pr', watchPr)] : []),
+    ...(coordinator ? [ownershipCapsule('main', coordinator)] : [])
+  ]
+}
+
+export type PrimaryTab = 'progress' | 'board'
+
+export function normalizePrimaryTab(tab: CanvasIntent['tab']): { tab: PrimaryTab; expandWorktreesFold: boolean } {
+  return { tab: tab === 'board' ? 'board' : 'progress', expandWorktreesFold: tab === 'members' }
+}
+
+export type InspectorScope = {
+  projectKey: string | null
+  runId: string | null
+  tab: PrimaryTab
+  entryId: string | null
+  sliceKey: string | null
+}
+export type InspectorHeadComparison = { rejectedHead: string | null; currentHead: string | null; dirtyWorktree: boolean }
+export type OnDemandInspectorState = { scope: InspectorScope | null } & (
+  | { open: false; kind: null }
+  | { open: true; kind: 'evidence' }
+  | { open: true; kind: 'source'; headComparison: InspectorHeadComparison | null }
+  | { open: true; kind: 'routes'; previewTaskId: string | null }
+)
+export type OnDemandInspectorAction =
+  | { type: 'sync-context'; scope: InspectorScope }
+  | { type: 'open-evidence' }
+  | { type: 'open-source'; headComparison?: InspectorHeadComparison }
+  | { type: 'open-routes'; previewTaskId?: string }
+  | { type: 'close' }
+
+export function initialOnDemandInspectorState(scope: InspectorScope | null = null): OnDemandInspectorState {
+  return { open: false, kind: null, scope }
+}
+
+export function reduceOnDemandInspector(
+  state: OnDemandInspectorState, action: OnDemandInspectorAction
+): OnDemandInspectorState {
+  const { scope } = state
+  switch (action.type) {
+    case 'open-evidence':
+      return { scope, open: true, kind: 'evidence' }
+    case 'open-source':
+      return { scope, open: true, kind: 'source', headComparison: action.headComparison ?? null }
+    case 'open-routes':
+      return { scope, open: true, kind: 'routes', previewTaskId: action.previewTaskId ?? null }
+    case 'close':
+      return initialOnDemandInspectorState(scope)
+    case 'sync-context': {
+      const next = action.scope
+      if (scope?.projectKey !== next.projectKey || scope.runId !== next.runId) return initialOnDemandInspectorState(next)
+      if (scope.tab === next.tab && scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
+      if (state.kind === 'routes') return { ...state, scope: next }
+      return initialOnDemandInspectorState(next)
+    }
+  }
+}
+
+export type IdleWorktreesFold = {
+  mainWorktrees: Slice[]
+  idleWorktrees: Slice[]
+  retiredMemberCount: number
+  externalAlerts: readonly ExternalAlert[]
+}
+
+export function deriveIdleWorktreesFold(snapshot: Snapshot, entries: readonly DeliveryEntry[]): IdleWorktreesFold {
+  const busy = new Set(entries.filter((entry) => !entryIsFinished(snapshot, entry) && entry.slice).map((entry) => entry.slice!.key))
+  const roster = normalizedRoster(snapshot)
+  for (const member of roster) {
+    if (!member.retired && (member.state === 'working' || member.state === 'waiting' || member.state === 'blocked')) busy.add(member.slice)
+  }
+  for (const alert of [...snapshot.alerts, ...snapshot.externalAlerts]) busy.add(alert.slice)
+  return {
+    mainWorktrees: snapshot.slices.filter(isReadOnlyMainSlice),
+    idleWorktrees: snapshot.slices.filter((slice) => !slice.main && !busy.has(slice.key) &&
+      !isSliceCircuitOpen(slice) && slice.ci?.status !== 'waiting' && !isRunningVerification(slice) &&
+      resolveSliceReviewJudgment(slice).kind !== 'in-progress'),
+    retiredMemberCount: roster.filter((member) => member.retired).length,
+    externalAlerts: snapshot.externalAlerts
+  }
+}
+
+export type MotionBudget = { spinTwigIds: string[]; glowStageKey: StageKey | null }
+
+export function deriveMotionBudget(
+  snapshot: Snapshot, entry: DeliveryEntry, treeNodes: readonly ExecutionStageNode[], rootCause: RootCauseModel
+): MotionBudget {
+  if (snapshot.availability !== 'ready' || rootCause.kind === 'stall' || rootCause.kind === 'circuit' ||
+      entryIsFinished(snapshot, entry) || (entry.slice && isSliceCircuitOpen(entry.slice))) {
+    return { spinTwigIds: [], glowStageKey: null }
+  }
+  const phaseKeys = { planning: 'dispatch', implementation: 'implementation', verification: 'verification',
+    review: 'review', ci: 'ci', release: 'merge', history: null } as const
+  const active = treeNodes.filter((node) => node.phase !== 'history')
+  return {
+    spinTwigIds: [...new Set(active.flatMap((node) => node.twigs.filter((twig) => twig.mark === 'run').map((twig) => twig.id)))],
+    glowStageKey: phaseKeys[active.find((node) => node.mark === 'run')?.phase ?? 'history']
+  }
+}
+
+const stripInvisible = /[\s\p{Cf}]/gu
+const hasVisibleBase = /[^\s\u2800\p{Cc}\p{M}\p{Default_Ignorable_Code_Point}\p{Emoji_Modifier}]/u
+const fallbackClusters = /\p{Regional_Indicator}{1,2}|\p{Extended_Pictographic}(?:\p{M}|\p{Emoji_Modifier})*(?:\u200D\p{Extended_Pictographic}(?:\p{M}|\p{Emoji_Modifier})*)*|[\x21-\x7E\p{Script=Han}\p{Script=Latin}\p{P}]\p{M}*/gu
+
+export function countVisibleUnlockGraphemes(value: unknown): number {
+  const reason = unlockReason(value)
+  if (reason === null) return 0
+  // Keep joiners only as segmentation hints so a family emoji counts as one cluster.
+  const text = reason.replace(/[\s\p{Cf}]/gu, (char) => char === '\u200D' ? char : '')
+  const clusters = typeof Intl.Segmenter === 'function'
+    ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), ({ segment }) => segment)
+    : text.match(fallbackClusters) ?? []
+  return clusters.filter((cluster) => hasVisibleBase.test(cluster.replace(stripInvisible, ''))).length
+}
+
+export function isUnlockReasonVisiblyValid(value: unknown): boolean {
+  return countVisibleUnlockGraphemes(value) >= MIN_UNLOCK_REASON
+}
+
+export type PopoverRect = { left: number; top: number; width: number; height: number }
+export type PopoverPlacementInput = {
+  triggerRect: PopoverRect
+  popoverSize: Pick<PopoverRect, 'width' | 'height'>
+  viewport: { width: number; height: number; margin?: number }
+  gap?: number
+  protectedRects?: readonly PopoverRect[]
+}
+export type PopoverPlacement = {
+  rect: PopoverRect & { placement: 'bottom' | 'top' }
+  morphFrom: { translateX: number; translateY: number; scaleX: number; scaleY: number }
+}
+
+function clamp(value: number, lower: number, upper: number): number {
+  return Math.max(lower, Math.min(value, upper))
+}
+
+export function computePopoverPlacement(input: PopoverPlacementInput): PopoverPlacement {
+  const { triggerRect: trigger, viewport, popoverSize, gap = 7, protectedRects = [] } = input
+  const margin = clamp(viewport.margin ?? 8, 0, Math.min(viewport.width, viewport.height) / 2)
+  const bottom = Math.max(margin, viewport.height - margin)
+  const width = clamp(popoverSize.width, 0, viewport.width - 2 * margin)
+  const left = clamp(trigger.left, margin, viewport.width - margin - width)
+  const requestedHeight = clamp(popoverSize.height, 0, bottom - margin)
+  const blockers = protectedRects
+    .filter((rect) => rect.width > 0 && rect.height > 0 && rect.left < left + width && rect.left + rect.width > left)
+    .map((rect) => ({ start: clamp(rect.top, margin, bottom), end: clamp(rect.top + rect.height, margin, bottom) }))
+    .filter(({ start, end }) => end > start)
+    .sort((a, b) => a.start - b.start)
+  const freeSpans: { start: number; end: number }[] = []
+  let start = margin
+  for (const blocker of blockers) {
+    if (blocker.start > start) freeSpans.push({ start, end: blocker.start })
+    start = Math.max(start, blocker.end)
+  }
+  if (start < bottom) freeSpans.push({ start, end: bottom })
+
+  const maxFreeHeight = Math.max(0, ...freeSpans.map((span) => span.end - span.start))
+  const height = freeSpans.length ? Math.min(requestedHeight, maxFreeHeight) : 0
+  const below = trigger.top + trigger.height + gap
+  const above = trigger.top - gap - height
+  const spans = freeSpans.filter((span) => span.end - span.start >= height)
+  const contained = (top: number) => spans.some((span) => top >= span.start && top + height <= span.end)
+  const belowCandidates = spans.filter((span) => span.end - height >= below).map((span) => Math.max(below, span.start))
+  const aboveCandidates = spans.filter((span) => span.start <= above).map((span) => Math.min(above, span.end - height))
+  const closestBelow = Math.min(...belowCandidates)
+  const closestAbove = Math.max(...aboveCandidates)
+  const top = contained(below) ? below : contained(above) ? above
+    : closestBelow - below <= above - closestAbove && Number.isFinite(closestBelow) ? closestBelow
+    : Number.isFinite(closestAbove) ? closestAbove
+    : clamp(below, spans[0]?.start ?? margin, (spans[0]?.end ?? bottom) - height)
+  const placement = top === above || top < trigger.top ? 'top' : 'bottom'
+  return {
+    rect: { left, top, width, height, placement },
+    morphFrom: { translateX: trigger.left - left, translateY: trigger.top - top,
+      scaleX: width > 0 ? trigger.width / width : 1, scaleY: height > 0 ? trigger.height / height : 1 }
+  }
+}
