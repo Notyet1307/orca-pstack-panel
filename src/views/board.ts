@@ -74,7 +74,7 @@ export function openSituationTarget(ctx: SwarmViewContext, target: PendingTarget
       break
     }
     case 'member': {
-      if (ctx.inspectorDrawerOpen) ctx.closeInspectorDrawer(false)
+      if (ctx.inspectorDrawerOpen) ctx.closeInspector(false)
       ctx.memberQuery = ''
       ctx.openWorktreesFold({ focusMemberKey: target.key })
       break

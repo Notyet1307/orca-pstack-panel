@@ -10,7 +10,7 @@ Open `Pstack Swarm` from the right activity bar or open the full-width canvas. I
 
 ## Driving it with Orca
 
-Run `bash scripts/verify.sh` to exercise worker evidence parsing (`src/evidence.test.ts`, `src/worker.test.ts`), LG-FUSION pure view-model derivations (`src/lg-fusion-model.test.ts`), and UI state/safety tests (`src/ui.test.ts`). Run `node scripts/verify-drive.mjs` for rendered evidence scenarios, including explicit local base checks (`drive-evidence.mjs`), same-tree receipt reuse and original report opening, failed and running named checks, independent execution gaps, quota, sidebar-to-canvas navigation, and `open-source` full handoff rendering.
+Run `bash scripts/verify.sh` to exercise worker evidence parsing (`src/evidence.test.ts`, `src/worker.test.ts`), LG-FUSION pure view-model derivations (`src/lg-fusion-model.test.ts`), and UI state/safety tests (`src/ui.test.ts`). Run `node scripts/verify-drive.mjs` for rendered evidence scenarios, including explicit local base checks (`drive-evidence.mjs`), same-tree receipt reuse and original report opening, failed and running named checks, independent execution gaps, quota, sidebar-to-canvas navigation, and `open-source` full handoff rendering with cached text when a new revision invalidates its pending response. The `return-list` journey restores the dispatch list through routes and verifies focus in the narrow list. The `return-switch` journey verifies that Escape returns focus to the active focus card’s evidence control after switching worktrees in the drawer.
 
 ## Gotchas
 

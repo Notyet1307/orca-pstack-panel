@@ -6742,7 +6742,6 @@ dialog dd {
   }
 }
 
-/* LG-FUSION: Microbar, Ownership Capsules, Sliding Glow Stage Ruler, Root Cause, Source Panel, Worktrees Fold & Morph Popover */
 .queue-stage-microbar {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));

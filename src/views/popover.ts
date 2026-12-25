@@ -124,6 +124,7 @@ export function createPopoverController(deps: {
   let prevRect: PopoverRect | null = null
   let closeTimer: ReturnType<typeof setTimeout> | undefined
   let keyboardModality = false
+  let restoringFocusTo: HTMLElement | null = null
   const triggerRegistry = new WeakMap<HTMLElement, {
     getPayload: () => LgPopoverPayload | null
     setAriaExpanded: boolean
@@ -172,7 +173,14 @@ export function createPopoverController(deps: {
     shell.removeAttribute('data-placement')
     shell.classList.remove('is-open', 'is-locked')
     contentEl?.replaceChildren()
-    if (triggerToRestore?.isConnected) triggerToRestore.focus()
+    if (triggerToRestore?.isConnected) {
+      restoringFocusTo = triggerToRestore
+      try {
+        triggerToRestore.focus()
+      } finally {
+        restoringFocusTo = null
+      }
+    }
   }
 
   const scheduleClose = (trigger?: HTMLElement) => {
@@ -396,6 +404,7 @@ export function createPopoverController(deps: {
     const popoverKey = opts.popoverKey ?? null
     triggerRegistry.set(trigger, { getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded), popoverKey })
     if (popoverKey) {
+      trigger.dataset.popoverKey = popoverKey
       keyedTriggers.set(popoverKey, { trigger, getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded) })
     }
     trigger.addEventListener('pointerenter', () => {
@@ -409,7 +418,7 @@ export function createPopoverController(deps: {
       scheduleClose(trigger)
     })
     trigger.addEventListener('focus', () => {
-      if (locked && activeTrigger === trigger) return
+      if (restoringFocusTo === trigger || (locked && activeTrigger === trigger)) return
       const payload = getPayload()
       if (!payload) return
       open(trigger, payload, { locked: false, modality: 'keyboard', ariaExpandedTarget: expandedTarget, popoverKey })

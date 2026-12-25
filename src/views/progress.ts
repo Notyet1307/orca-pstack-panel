@@ -1556,10 +1556,6 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     ctx.popover.close(false)
     if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
     ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
-    if (!ctx.isDrawerViewport() && ctx.inspectorMode !== 'routes') {
-      ctx.inspectorMode = 'default'
-      ctx.inspectorPinned = false
-    }
     rerender()
     if (focusRow) focusQueueItem(host, entry.id)
   }

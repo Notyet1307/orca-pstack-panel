@@ -1083,6 +1083,109 @@ ensure(await page.evaluate(() => document.activeElement.id === 'routes' && docum
   'close and back restore trigger and preserve the wide selection')
 log.journeys.push({ name: 'drawer-focus', focusTrail })
 
+const inspectEvidence = `${focusCard} [data-action="progress-inspect-evidence"]`
+const inspectorBack = '#inspector [data-action="inspector-back"]'
+const dispatchList = '#inspector .inspector-tasks'
+
+for (const width of [1440, 340]) {
+  await navigate(URL + 'canvas?theme=light')
+  await viewport(width, 800)
+  await page.click(inspectEvidence)
+  await page.click(inspectorBack)
+  await has(dispatchList, '本次派工')
+  if (width === 340) {
+    ensure(await page.evaluate(() =>
+      document.activeElement.matches('#inspector .drawer-close-btn, #inspector .inspector-task-row') &&
+      document.querySelector('#content').inert
+    ), 'return-list: narrow dispatch list must retain focus inside the drawer')
+    await page.keyboard.press('Escape')
+    ensure(await page.evaluate(() =>
+      document.activeElement.matches('.focus-task-card [data-action="progress-inspect-evidence"]')
+    ), 'return-list: closing the list returns to the evidence trigger')
+  } else {
+    await page.click('#routes')
+    await has('[data-action="routes-back"]', '返回派工列表')
+    await page.keyboard.press('Escape')
+    await has(dispatchList, '本次派工')
+    ensure(await page.evaluate(() => !document.querySelector('.inspector-evidence-card')),
+      'return-list: routes must return to the dispatch list')
+  }
+}
+log.journeys.push({ name: 'return-list', widths: [1440, 340] })
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(1440, 900)
+await page.click(inspectEvidence)
+await page.click('#routes')
+await page.waitForSelector(routesPanel)
+await viewport(340, 800)
+await page.waitForFunction(() => document.querySelector('#inspector').getAttribute('aria-modal') === 'true')
+await page.keyboard.press('Escape')
+await page.waitForSelector('.inspector-evidence-card')
+ensure(await page.evaluate(() => {
+  const inspector = document.querySelector('#inspector')
+  return !inspector.hidden && inspector.getAttribute('aria-modal') === 'true' &&
+    document.querySelector('#content').inert && inspector.contains(document.activeElement)
+}), 'responsive-return: evidence reopened at 340px must be a focused modal drawer')
+await page.keyboard.press('Escape')
+await page.waitForSelector('#inspector', { state: 'hidden' })
+await page.focus('#source-pill')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await viewport(1440, 900)
+ensure(await page.evaluate(() => document.querySelector('#inspector').hidden && !document.querySelector('#content').inert),
+  'responsive-return: closed evidence must stay closed after widening')
+log.journeys.push({ name: 'responsive-return', widths: [1440, 340, 1440] })
+
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+await viewport(340, 800)
+await page.click('.ownership-capsule[data-role="reviewer"]')
+await page.click('#lg-popover [data-action="popover-open-routes"]')
+await page.waitForSelector(routesPanel)
+const ownershipRepainted = await page.evaluate(() => {
+  const reviewer = document.querySelector('.ownership-capsule[data-role="reviewer"]')
+  window.advanceDelivery('review-1')
+  return reviewer !== document.querySelector('.ownership-capsule[data-role="reviewer"]')
+})
+ensure(ownershipRepainted, 'return-role: fixture must replace the original ownership control')
+await page.keyboard.press('Escape')
+ensure(await page.evaluate(() => document.activeElement.matches('.ownership-capsule[data-role="reviewer"]')),
+  'return-role: routes return must disambiguate the reviewer from the implementer after repaint')
+log.journeys.push({ name: 'return-role', width: 340 })
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(340, 800)
+await page.click(inspectEvidence)
+await page.selectOption('.inspector-slice-select', 'slice-a')
+await page.waitForFunction(() =>
+  document.querySelector('.focus-task-card').dataset.sliceKey === 'slice-a' &&
+  document.querySelector('.inspector-slice-select').value === 'slice-a'
+)
+await page.keyboard.press('Escape')
+ensure(await page.evaluate(() =>
+  document.querySelector('#inspector').hidden &&
+  document.activeElement.matches('.focus-task-card[data-slice-key="slice-a"] [data-action="progress-inspect-evidence"]')
+), 'return-switch: closing evidence after changing worktree must focus the new card’s evidence control')
+log.journeys.push({ name: 'return-switch', width: 340 })
+
+await navigate(URL + 'canvas?theme=light')
+await viewport(900, 1800)
+const reviewSegment = '.lg-stage-seg[data-stage-key="review"]'
+await page.click(reviewSegment)
+const reportAction = '#lg-popover [data-action="popover-open-report"]'
+for (let step = 0; step < 20 && !await page.evaluate((selector) => document.activeElement.matches(selector), reportAction); step += 1) {
+  await page.keyboard.press('Tab')
+}
+ensure(await page.evaluate((selector) => document.activeElement.matches(selector), reportAction),
+  'dismiss-keyboard: Tab must reach the report action')
+await page.keyboard.press('Escape')
+ensure(await page.evaluate((selector) =>
+  document.activeElement.matches(selector) && document.querySelector('#lg-popover').hidden, reviewSegment),
+  'dismiss-keyboard: Escape must restore the review segment without reopening its popover')
+await page.keyboard.press('Enter')
+await page.waitForSelector('#lg-popover:not([hidden])')
+await page.keyboard.press('Escape')
+log.journeys.push({ name: 'dismiss-keyboard', width: 900, height: 1800 })
+
 // 6. Unlock dialog coexistence: opening unlock dialog disables #routes and Esc closes unlock dialog first
 await navigate(URL + '?scenario=early-circuit&theme=dark')
 await viewport(340, 860)

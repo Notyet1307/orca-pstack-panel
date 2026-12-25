@@ -14,6 +14,7 @@ import {
   countVisibleUnlockGraphemes,
   deriveHeaderSourceModel,
   deriveIdleWorktreesFold,
+  deriveInspectorVisibility,
   deriveMotionBudget,
   deriveOwnershipCapsules,
   deriveRootCauseModel,
@@ -349,7 +350,9 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
     crossReview: 'pending',
     lastRound: { round: 2, head: HEAD, at: NOW - MINUTE, status: 'STARTED', verdict: 'PENDING', reasonCode: null }
   })
-  assert.equal(assertKind(reviewingR2.cause, 'normal').summary, 'R2 · 终审中')
+  const reviewingCause = assertKind(reviewingR2.cause, 'normal')
+  assert.equal(reviewingCause.summary, 'R2 · 终审中')
+  assert.equal(reviewingCause.nextStageHint, '等待独立终审完成并核对结果。')
   assert.equal(reviewingR2.ruler.byKey.review?.state, 'running')
   assert.equal(reviewingR2.ruler.byKey.merge?.state, 'pending')
 
@@ -933,8 +936,43 @@ test('evidence and source inspectors open on demand and clear on branch, task, t
     assert.deepEqual(reduceOnDemandInspector(opened, { type: 'close' }), initial)
   }
   const routes = reduceOnDemandInspector(initial, { type: 'open-routes', previewTaskId: 'task' })
-  assert.deepEqual(routes, { scope, open: true, kind: 'routes', previewTaskId: 'task' })
+  assert.deepEqual(routes, { scope, open: true, kind: 'routes', previewTaskId: 'task', returnTo: initial })
   assert.equal(reduceOnDemandInspector(routes, { type: 'sync-context', scope: { ...scope, projectKey: 'new' } }).open, false)
+})
+
+test('return-list restores the explicit dispatch list through both general and task routes', () => {
+  const initial = initialOnDemandInspectorState()
+  const evidence = reduceOnDemandInspector(initial, { type: 'open-evidence' })
+  const list = reduceOnDemandInspector(evidence, { type: 'open-default' })
+  assert.deepEqual(list, { scope: null, open: true, kind: 'default' })
+  const routes = reduceOnDemandInspector(list, { type: 'open-routes' })
+  const preview = reduceOnDemandInspector(routes, { type: 'open-routes', previewTaskId: 'task' })
+  assert.equal(reduceOnDemandInspector(preview, { type: 'close-routes' }), list)
+  assert.deepEqual(reduceOnDemandInspector(preview, { type: 'close' }), initial)
+})
+
+test('responsive-return derives visibility at the current breakpoint and discards stale route returns', () => {
+  const scope: InspectorScope = { projectKey: 'project', runId: 'run', tab: 'progress', entryId: 'task', sliceKey: 'branch' }
+  const initial = initialOnDemandInspectorState(scope)
+  for (const action of [{ type: 'open-evidence' }, { type: 'open-source' }] as const) {
+    const before = reduceOnDemandInspector(initial, action)
+    const routes = reduceOnDemandInspector(before, { type: 'open-routes' })
+    const restored = reduceOnDemandInspector(routes, { type: 'close-routes' })
+    assert.equal(restored, before)
+    assert.deepEqual(deriveInspectorVisibility(restored, scope.tab, false), { drawerOpen: false, inlineOpen: true })
+    assert.deepEqual(deriveInspectorVisibility(restored, scope.tab, true), { drawerOpen: true, inlineOpen: false })
+    const closed = reduceOnDemandInspector(restored, { type: 'close' })
+    assert.deepEqual(deriveInspectorVisibility(closed, scope.tab, true), { drawerOpen: false, inlineOpen: false })
+    assert.deepEqual(deriveInspectorVisibility(closed, scope.tab, false), { drawerOpen: false, inlineOpen: false })
+    assert.deepEqual(deriveInspectorVisibility(closed, 'board', false), { drawerOpen: false, inlineOpen: true })
+
+    for (const change of [{ tab: 'board' }, { entryId: 'other-task' }, { sliceKey: 'other-branch' }] as const) {
+      const nextScope = { ...scope, ...change }
+      const moved = reduceOnDemandInspector(routes, { type: 'sync-context', scope: nextScope })
+      assert.equal(moved.kind, 'routes')
+      assert.deepEqual(reduceOnDemandInspector(moved, { type: 'close-routes' }), initialOnDemandInspectorState(nextScope))
+    }
+  }
 })
 
 test('worktree fold lists read-only main and unbound idle trees, with retired count and external alerts', () => {

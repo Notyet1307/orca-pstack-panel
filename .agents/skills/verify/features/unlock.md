@@ -16,4 +16,4 @@ Run `node scripts/verify-drive.mjs` (`drive-unlock.mjs`) for the synthetic HTML 
 
 ## Gotchas
 
-The mock page injects a synthetic bridge with no Worker, filesystem credentials or executable path. Use it for all unlock interaction proofs. Floating `#lg-popover` overlays never obstruct visible `.unlock-offer` buttons and close automatically whenever `<dialog id="unlock-dialog">` opens. When `availability === 'unavailable'`, write controls and unlock offers are frozen.
+The mock page injects a synthetic bridge with no Worker, filesystem credentials or executable path. Use it for all unlock interaction proofs. The popover avoids the visible unlock buttons and dismisses when the confirmation dialog opens. The `early-circuit` routing journey verifies that Escape closes `#unlock-dialog` first and leaves its evidence drawer open. When `availability === 'unavailable'`, write controls and unlock offers are frozen.

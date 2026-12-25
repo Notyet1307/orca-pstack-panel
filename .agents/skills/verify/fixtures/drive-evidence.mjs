@@ -185,6 +185,27 @@ await page.waitForSelector('.inspector-source-card .inspector-source-body')
 assert((await text('.inspector-source-card')).includes('仅载入已缓存片段'), 'expired inbox detail uses the cached excerpt')
 await page.click('.inspector-source-card [data-action="inspector-close"]')
 
+await page.evaluate(() => {
+  window.postDetailAvailable = true
+  const request = window.orca.plugin.request.bind(window.orca.plugin)
+  window.orca.plugin.request = async (name, data) => {
+    const result = await request(name, data)
+    if (name !== 'swarm.post.detail') return result
+    return new Promise((resolve) => { window.releasePostDetail = () => resolve(result) })
+  }
+})
+await page.click('button:text-is("已截断 · 查看完整内容")')
+await page.waitForFunction(() => typeof window.releasePostDetail === 'function')
+await page.evaluate(() => {
+  window.pushStatusOnlySnapshot()
+  window.releasePostDetail()
+})
+await page.waitForFunction(() => document.querySelector('.inspector-source-card')?.textContent.includes('仅载入已缓存片段'))
+assert(!(await text('.inspector-source-body')).includes('保留最后一项。'), 'late detail from a previous revision must stay out of the current source panel')
+await page.click('.inspector-source-card [data-action="inspector-close"]')
+assert(await page.evaluate(() => document.activeElement.dataset.action === 'open-post-detail'),
+  'closing source after a snapshot update restores focus to its source button')
+
 const scenarios = new Map([
   ['empty', '未聚焦本机 Git 项目'], ['non-pstack', '当前项目未启用 pstack'],
   ['tree-only', '只读协调'], ['active', '实现中'], ['local', '待合并收口'],

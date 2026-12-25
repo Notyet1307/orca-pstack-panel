@@ -324,6 +324,8 @@ export function postDetailControl(
   if (post.kind !== 'inbox') return element('span', '仅载入已缓存片段', 'evidence-note')
   const button = element('button', '已截断 · 查看完整内容', 'link-btn')
   button.type = 'button'
+  button.dataset.action = 'open-post-detail'
+  button.dataset.postId = post.id
   button.addEventListener('click', () => void show(post, null, button))
   return button
 }

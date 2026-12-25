@@ -673,20 +673,29 @@ export type InspectorScope = {
   sliceKey: string | null
 }
 export type InspectorHeadComparison = { rejectedHead: string | null; currentHead: string | null; dirtyWorktree: boolean }
-export type OnDemandInspectorState = { scope: InspectorScope | null } & (
+type InspectorReturnState = Readonly<{ scope: InspectorScope | null } & (
   | { open: false; kind: null }
+  | { open: true; kind: 'default' }
   | { open: true; kind: 'evidence' }
   | { open: true; kind: 'source'; headComparison: InspectorHeadComparison | null }
-  | { open: true; kind: 'routes'; previewTaskId: string | null }
-)
+)>
+export type OnDemandInspectorState = InspectorReturnState | Readonly<{
+  scope: InspectorScope | null
+  open: true
+  kind: 'routes'
+  previewTaskId: string | null
+  returnTo: InspectorReturnState
+}>
 export type OnDemandInspectorAction =
   | { type: 'sync-context'; scope: InspectorScope }
+  | { type: 'open-default' }
   | { type: 'open-evidence' }
   | { type: 'open-source'; headComparison?: InspectorHeadComparison }
   | { type: 'open-routes'; previewTaskId?: string }
+  | { type: 'close-routes' }
   | { type: 'close' }
 
-export function initialOnDemandInspectorState(scope: InspectorScope | null = null): OnDemandInspectorState {
+export function initialOnDemandInspectorState(scope: InspectorScope | null = null): InspectorReturnState {
   return { open: false, kind: null, scope }
 }
 
@@ -695,21 +704,35 @@ export function reduceOnDemandInspector(
 ): OnDemandInspectorState {
   const { scope } = state
   switch (action.type) {
+    case 'open-default':
+      return { scope, open: true, kind: 'default' }
     case 'open-evidence':
       return { scope, open: true, kind: 'evidence' }
     case 'open-source':
       return { scope, open: true, kind: 'source', headComparison: action.headComparison ?? null }
     case 'open-routes':
-      return { scope, open: true, kind: 'routes', previewTaskId: action.previewTaskId ?? null }
+      return {
+        scope, open: true, kind: 'routes', previewTaskId: action.previewTaskId ?? null,
+        returnTo: state.kind === 'routes' ? state.returnTo : state
+      }
+    case 'close-routes':
+      return state.kind === 'routes' ? state.returnTo : state
     case 'close':
       return initialOnDemandInspectorState(scope)
     case 'sync-context': {
       const next = action.scope
       if (scope?.projectKey !== next.projectKey || scope.runId !== next.runId) return initialOnDemandInspectorState(next)
       if (scope.tab === next.tab && scope.entryId === next.entryId && scope.sliceKey === next.sliceKey) return state
-      if (state.kind === 'routes') return { ...state, scope: next }
+      if (state.kind === 'routes') return { ...state, scope: next, returnTo: initialOnDemandInspectorState(next) }
       return initialOnDemandInspectorState(next)
     }
+  }
+}
+
+export function deriveInspectorVisibility(state: OnDemandInspectorState, tab: PrimaryTab, drawerViewport: boolean) {
+  return {
+    drawerOpen: drawerViewport && state.open,
+    inlineOpen: !drawerViewport && (tab === 'board' || state.open)
   }
 }
 

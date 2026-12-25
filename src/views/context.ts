@@ -11,17 +11,14 @@ import type { SwarmSurfaceId } from './surface.ts'
 import type { TaskSelection } from './task-detail.ts'
 
 export type DrawerFocusTarget = {
-  el: HTMLElement | null
+  el: HTMLElement
   action: string | null
   sliceKey: string | null
-  taskId?: string | null
-}
-
-export type RoutesReturnState = {
-  mode: 'default' | 'evidence' | 'source'
-  pinned: boolean
-  drawerWasOpen: boolean
-  inspectorState: OnDemandInspectorState
+  taskId: string | null
+  role: string | null
+  stageKey: string | null
+  postId: string | null
+  popoverKey: string | null
 }
 
 export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
@@ -50,19 +47,12 @@ export type SwarmViewContext = {
   boardMemberFilter: BoardMemberFilter | null
   boardTaskFilter: { ids: string[]; label: string } | null
   boardKindFilter: BoardKindFilter
-  inspectorState: OnDemandInspectorState
-  inspectorMode: 'default' | 'evidence' | 'source' | 'routes'
-  inspectorPinned: boolean
+  readonly inspectorState: OnDemandInspectorState
+  readonly inspectorDrawerOpen: boolean
   inspectorSliceKey: string | null
-  inspectorDrawerOpen: boolean
-  drawerReturnFocus: DrawerFocusTarget | null
   sourcePost: BoardPost | null
   sourcePostDetail: PostDetail | null
   sourcePostLoading: boolean
-  sourcePostHeadComparison: InspectorHeadComparison | null
-  routesTaskId: string | null
-  routesReturnState: RoutesReturnState | null
-  routesReturnFocus: DrawerFocusTarget | null
   readonly expandedSlices: Set<string>
   readonly expandedPosts: Set<string>
   readonly expandedProgressChains: Set<string>
@@ -76,10 +66,8 @@ export type SwarmViewContext = {
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
   renderInspector(): void
-  syncInspectorContext(): void
   inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null): void
   openInspectorDefault(triggerEl?: HTMLElement | null): void
-  closeInspectorDrawer(restoreFocus?: boolean): void
   closeInspector(restoreFocus?: boolean): void
   openWorktreesFold(opts?: { expandExternalAlerts?: boolean; focusMemberKey?: string }): void
   syncSourceNotice(): void

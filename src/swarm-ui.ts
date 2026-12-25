@@ -97,6 +97,7 @@ export {
   countVisibleUnlockGraphemes,
   deriveHeaderSourceModel,
   deriveIdleWorktreesFold,
+  deriveInspectorVisibility,
   deriveMotionBudget,
   deriveOwnershipCapsules,
   deriveRootCauseModel,
