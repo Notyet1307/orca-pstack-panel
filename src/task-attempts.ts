@@ -1,7 +1,7 @@
 import { taskOutcome } from './protocol.ts'
 import type { RosterMember, Slice, SwarmTask } from './protocol.ts'
 
-export type AttemptTask = Pick<SwarmTask, 'id' | 'state' | 'at' | 'completedAt' | 'dependsOn' | 'members'> & {
+export type AttemptTask = Pick<SwarmTask, 'id' | 'state' | 'at' | 'completedAt' | 'dependsOn' | 'members' | 'priorTaskIds'> & {
   detail?: Pick<NonNullable<SwarmTask['detail']>, 'attemptMember' | 'runId' | 'history'>
 }
 
@@ -168,6 +168,7 @@ function isSequentialAttemptOrder(
 function followsAttempt(prev: AttemptTask, curr: AttemptTask, originalOrder: ReadonlyMap<string, number>): boolean {
   if (prev.id === curr.id || prev.detail?.history === 'unlinked' || taskOutcome(prev) === 'active') return false
   if (taskStateKind(prev) === 'blocked' && taskStateKind(curr) === 'cancelled') return false
+  if (!curr.priorTaskIds?.includes(prev.id)) return false
   const prevRun = prev.detail?.runId
   const currRun = curr.detail?.runId
   if (prevRun && currRun && prevRun !== currRun) {

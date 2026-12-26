@@ -7,7 +7,7 @@ import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, saf
 import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle, taskWorkspaceIds } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WatchPrHandoff, WorkerDetail, WorkerEvidence } from './orchestration.ts'
 import { asRecord, emptySwarm, recordList, sameEmbeddedModel, taskOutcome, timestamp } from './protocol.ts'
-import type { BoardPost, ModelEvidence, ModelSettings, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, SwarmView } from './protocol.ts'
+import type { BoardPost, ModelEvidence, ModelSettings, Role, RosterMember, RunScope, Slice, SwarmGraph, SwarmTask, TaskAttempt, TaskDeliveryEvent, TimelineEvent, SwarmView } from './protocol.ts'
 import { publicLabel, redact, redactText } from './redaction.ts'
 import { routeAuthor } from './route-query.ts'
 import type { RouteAuthor } from './routes.ts'
@@ -25,6 +25,7 @@ export type WorktreeView = {
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
   delivery?: {
     dispatch: DispatchIdentity; history?: readonly DispatchIdentity[]; slice: Slice; reviewUnstarted: boolean
+    timeline?: readonly TimelineEvent[]; exclusiveAttempt?: boolean
   }
 }
 type Key = (value: string) => string
@@ -244,6 +245,7 @@ function inboxPosts(
     const subject = redactText(row.subject, 144, postRole)
     const body = redactText(row.body, 384, postRole)
     const detail = body.text ? row.body : row.subject
+    const atLatest = latestInboxTime(row, at)
     const slices = watch ? pullRequests?.slices.filter((slice) => !slice.main && slice.pr === watch.number) : null
     const recheck: InboxPostSource['recheck'] = (rows) => {
       // A sequence is run-local. Keep the envelope and ownership of the row offered by the frame.
@@ -255,7 +257,7 @@ function inboxPosts(
         ? checked.source : undefined
     }
     return [{
-      id, sequence, at, type, subject: subject.text || type, body: body.text,
+      id, sequence, at, ...(atLatest > at && { atLatest }), type, subject: subject.text || type, body: body.text,
       from: postRole(from), to: role(to), member: sender ? rosterKey(key, sender) : null,
       recipient: recipient ? rosterKey(key, recipient) : null, taskId, dispatchId, endpoints,
       outcome: publicLabel(payload.outcome, '') || null,
@@ -289,7 +291,7 @@ function reviewPosts(
   }).sort((a, b) => b.event.at - a.event.at || b.event.index - a.event.index).slice(0, MAX_POSTS)
   return recent.map(({ event, workspace, candidate }) => {
     const { id, index, at, details, subject, engine, unlock, tamperKind, truncated } = event
-    const { status: type, verdict: outcome, reasonCode, round, head, attribution } = details
+    const { status: type, verdict: outcome, reasonCode, round, head, attribution, processViolation, rejectionReason } = details
     const circuit = event.effect === 'reset'
     const model = safeModel(event.model)
     const actor = candidate && !circuit ? rosterKey(key, candidate) : null
@@ -304,7 +306,7 @@ function reviewPosts(
       subject, body: circuit ? unlock?.reason ?? '' : [engine, model].filter(Boolean).join(' · '),
       from: circuit ? '@main' : '@reviewer', to: '@project', member: member?.key ?? null, recipient: null,
       taskId: null, dispatchId: candidate && member ? key(`dispatch:${candidate.run}:${candidate.dispatch}`) : null,
-      outcome, kind: circuit ? 'unlock' : 'review', round, head, reasonCode, tamperKind, unlock, attribution,
+      outcome, kind: circuit ? 'unlock' : 'review', round, head, reasonCode, tamperKind, unlock, attribution, ...(processViolation && { processViolation }), ...(rejectionReason && { rejectionReason }),
       truncated, sliceKey: key(workspace), thread: key(`review:${workspace}:${id ?? index}`)
     }
   })
@@ -397,6 +399,8 @@ function actualAuthor(tier: RouteAuthor['tier'], launch: ModelEvidence | undefin
 type TaskCandidate = AttemptTask & {
   input: Record<string, unknown>
   detail: { attemptMember: string | null; runId: string }
+  previous: MemberObservation[]
+  recycled: boolean
   current?: MemberObservation
   archived: boolean
   handedOff: boolean
@@ -404,7 +408,7 @@ type TaskCandidate = AttemptTask & {
   delivery?: WorktreeView['delivery']
 }
 
-function ownedTasks(run: RunObservation) {
+function ownedTasks(run: RunObservation, trees: ReadonlyMap<string, WorktreeView>) {
   const groups = new Map<string, Record<string, unknown>[]>()
   for (const task of run.tasks) {
     const id = idOrNull(task.id)
@@ -424,6 +428,16 @@ function ownedTasks(run: RunObservation) {
       continue
     }
     if (new Set(rows.flatMap(taskWorkspaceIds)).size > 1) continue
+    const linked = rows.filter((row) => run.members.some((member) => {
+      const delivery = trees.get(member.workspace)?.delivery?.dispatch
+      return member.task === id && member.dispatch === row.dispatch_id &&
+        delivery?.run === run.id && delivery.task === id && delivery.dispatch === member.dispatch
+    }))
+    if (linked.length === 1) {
+      owned.set(id, linked[0]!)
+      continue
+    }
+    if (linked.length > 1) continue
     const [first, second] = rows.sort((a, b) => rank(b) - rank(a))
     if (rank(first) > rank(second)) owned.set(id, first)
   }
@@ -432,7 +446,7 @@ function ownedTasks(run: RunObservation) {
 
 function taskCandidates(run: RunObservation, byId: ReadonlyMap<string, Record<string, unknown>>, trees: Map<string, WorktreeView>,
   roster: Map<string, RosterMember>, dispatchCounts: ReadonlyMap<string, number>, completeInventory: boolean,
-  selected: boolean, key: Key): TaskCandidate[] {
+  selected: boolean, key: Key, observations: readonly MemberObservation[]): TaskCandidate[] {
   const membersByTask = new Map<string, MemberObservation[]>()
   for (const member of run.members) {
     if (!member.task) continue
@@ -459,14 +473,23 @@ function taskCandidates(run: RunObservation, byId: ReadonlyMap<string, Record<st
     const archived = memberKey ? roster.get(memberKey)?.retired === true
       : completeInventory && ![...taskWorkspaceIds(input), ...assigned.map(({ workspace }) => workspace)]
         .some((workspace) => typeof workspace === 'string' && trees.has(workspace))
-    const handedOff = !!(current?.settled && (current.history?.next || (delivery && !bound && delivery.history?.some((past) =>
-      past.run === run.id && past.task === task && past.dispatch === current.dispatch))))
+    const chain = delivery ? [...(delivery.history ?? []), delivery.dispatch] : []
+    const chainIndex = current ? chain.findIndex((item) =>
+      item.run === run.id && item.task === task && item.dispatch === current.dispatch) : -1
+    const history = chainIndex > 0 ? chain.slice(0, chainIndex) : []
+    const previous = current ? observations.filter((old) => old !== current && old.task && old.settled &&
+      old.workspace === current.workspace && dispatchCounts.get(old.dispatch) === 1 &&
+      (old.history?.next === current || history.some((past) =>
+        past.run === old.run && past.task === old.task && past.dispatch === old.dispatch))) : []
+    const handedOff = !!(current?.settled && (current.history?.next || (chainIndex >= 0 && chainIndex < chain.length - 1)))
     return {
-      id: taskKey(key, run.id, task), input, current, archived, handedOff, gate: gates.get(task),
+      id: taskKey(key, run.id, task), input, current, archived, handedOff, previous,
+      recycled: !!(current && completeInventory && !tree), gate: gates.get(task),
       delivery: bound ? delivery : undefined,
       state: publicLabel(input.status, 'unknown'), at: timestamp(input.created_at), completedAt: timestamp(input.completed_at),
       members: assigned.map((member) => rosterKey(key, member)),
       dependsOn: deps(input.deps).filter((dep) => dep !== task && byId.has(dep)).map((dep) => taskKey(key, run.id, dep)),
+      priorTaskIds: [...new Set(previous.map((old) => taskKey(key, old.run, old.task!)))].filter((id) => id !== taskKey(key, run.id, task)),
       detail: { attemptMember: memberKey, runId: key(run.id) }
     }
   })
@@ -480,6 +503,62 @@ function sameAttempt(post: Post, task: TaskCandidate, key: Key) {
   const old = task.members.filter((member) => member !== task.detail.attemptMember)
   return !old.some((member) => member === post.member || member === post.recipient) &&
     (task.members.length === 1 || post.member === task.detail.attemptMember || post.recipient === task.detail.attemptMember)
+}
+
+function taskAttempt(task: TaskCandidate, current: MemberObservation, launch: WorkerDetail | null | undefined,
+  posts: readonly Post[], key: Key, evidence: WorkerEvidence | undefined, runs: readonly RunObservation[]): TaskAttempt {
+  const { delivery } = task
+  const dispatchId = key(`dispatch:${current.run}:${current.dispatch}`)
+  const worktreeKey = key(current.workspace)
+  const dispatched = posts.find((post) => post.dispatchId === dispatchId &&
+    /^(?:dispatch|assignment|worker_start(?:ed)?)$/i.test(post.type))
+  const startedAt = launch?.startedAt ?? current.dispatchedAt ?? dispatched?.at ?? null
+  const events: TaskDeliveryEvent[] = startedAt === null ? [] : [{ kind: 'dispatch', at: startedAt }]
+  if (startedAt !== null && delivery?.exclusiveAttempt) {
+    const endedAt = launch?.completedAt ?? task.completedAt ?? Infinity
+    for (const event of delivery.timeline ?? []) {
+      const { kind, at, head, round } = event
+      if (event.slice === worktreeKey && at !== null && at > startedAt && at <= endedAt) {
+        events.push({ kind, at, head, round })
+      }
+    }
+    const { slice } = delivery
+    for (const check of slice.verifyChecks) {
+      if (check.status === 'RUNNING' && check.head === slice.head && check.startedAt != null &&
+          check.startedAt > startedAt && check.startedAt <= endedAt) {
+        events.push({ kind: 'verify-start', at: check.startedAt, head: check.head })
+      }
+    }
+    const mergeAt = slice.ci?.at
+    if (slice.ci?.merged && mergeAt != null && mergeAt > startedAt &&
+        !delivery.timeline?.some((event) => event.kind === 'commit' && event.at !== null && event.at > mergeAt)) {
+      events.push({ kind: 'merged', at: mergeAt, head: slice.head })
+    }
+  }
+  for (const post of posts) {
+    if (post.type === 'worker_done' && post.member === task.detail.attemptMember && post.dispatchId === dispatchId &&
+        (post.outcome === 'succeeded' || post.outcome === 'failed')) {
+      events.push({ kind: 'report', at: post.at, outcome: post.outcome })
+    }
+  }
+  const previous = task.previous.map((old): TaskAttempt['previous'][number] => {
+    const dispatch = detailFor(old, evidence)
+    const row = runs.find(({ id }) => id === old.run)?.tasks.find((row) =>
+      row.id === old.task && taskWorkspaceIds(row).every((workspace) => workspace === old.workspace) &&
+      (row.dispatch_id === old.dispatch || (old.task !== current.task && row.dispatch_id == null)))
+    const result = row ? taskOutcome({ state: String(row.status), completedAt: null }) : 'active'
+    return {
+      taskId: taskKey(key, old.run, old.task!),
+      dispatchId: key(`dispatch:${old.run}:${old.dispatch}`),
+      completedAt: dispatch?.completedAt ?? timestamp(row?.completed_at),
+      outcome: old.outcome ?? (result === 'passed' ? 'succeeded' : result === 'failed' ? 'failed' : 'unknown')
+    }
+  })
+  return { dispatchId, worktreeKey, previous,
+    events: events.sort((a, b) => b.at - a.at).slice(0, 24),
+    ...(startedAt !== null && { dispatchedAt: startedAt }),
+    ...(task.recycled && { worktreeRecycled: true })
+  }
 }
 
 function priorAttempts(tasks: TaskCandidate[], roster: Map<string, RosterMember>, slices?: PullRequests['slices']) {
@@ -651,6 +730,7 @@ export function swarmView(
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
       ...memberModel(mergeModelEvidence(recorded, detailFor(member, workerEvidence)?.settings ?? {})),
       state: member.state, since: member.since,
+      ...(member.observedAt !== undefined && { observedAt: member.observedAt }), ...(member.offline && { offline: true as const }),
       retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })
   }
@@ -662,8 +742,8 @@ export function swarmView(
   const postsByRun = new Map<RunObservation, Post[]>()
   const reportedByMember = new Map<MemberObservation, ModelEvidence>()
   const projections = visible.map((run) => {
-    const owned = ownedTasks(run)
-    const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, !!selectedRun, key)
+    const owned = ownedTasks(run, trees)
+    const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, !!selectedRun, key, orchestration.members)
     return { run, owned, tasks }
   })
   const prior = priorAttempts(projections.flatMap(({ tasks }) => tasks), roster, pullRequests?.slices)
@@ -715,6 +795,7 @@ export function swarmView(
     const tier = delivery?.slice.tier
     const launch = current ? detailFor(current, workerEvidence) : undefined
     const reported = current ? reportedByMember.get(current) : undefined
+    const attempt = current ? taskAttempt(task, current, launch, related, key, workerEvidence, orchestration.runs) : undefined
     const author = reviewAuthors && tier && delivery.reviewUnstarted && current &&
       member?.role === 'implementer' && !member.retired && !current.transferred &&
       (!current.owner || current.owner === current.dispatch) && launch !== null && (launch || reported) &&
@@ -726,9 +807,10 @@ export function swarmView(
     return {
       id, title: redact(title, 144, role) || '任务', summary: redact(summary, 256, role), state,
       members: attemptMember ? [attemptMember, ...members.filter((id) => id !== attemptMember)].slice(0, 4) : members.slice(0, 4),
-      dependsOn: task.dependsOn, at, completedAt,
+      dependsOn: task.dependsOn, priorTaskIds: task.priorTaskIds, at, completedAt,
       detail: {
-        sliceKey: delivery?.slice.key ?? null, attemptMember, runId: task.detail.runId, goal: redact(action || title, 384, role),
+        sliceKey: delivery?.slice.key ?? null, attemptMember, runId: task.detail.runId,
+        ...(attempt && { attempt }), goal: redact(action || title, 384, role),
         report: report?.body || null, gateQuestion: redact(task.gate, 384, role) || null,
         canPreviewReview: Boolean(author), recentPosts: current ? related.slice(0, 3).map((post) => post.id) : [],
         ...(history && { history })

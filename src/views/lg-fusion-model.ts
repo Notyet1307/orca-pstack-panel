@@ -1,8 +1,13 @@
 import { attachedMainMembers, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot } from '../protocol.ts'
+import { ACCEPTANCE_INCOMPLETE_LABEL, RETRY_PAUSED_LABEL, CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
 import {
   describeReviewState,
+  formatTaskDeliveryEvent,
+  formatClock,
+  acceptanceDetail,
+  canConfirmMerge,
+  mergeDecisionApplies,
   earlyCircuitReason,
   formatSlicePr,
   formatSliceStageSummary,
@@ -12,6 +17,7 @@ import {
   isReadOnlyMainSlice,
   isRunningVerification,
   isSliceCircuitOpen,
+  sliceBlockingKind,
   isSliceVerifiedPass,
   newestBoard,
   postConflictsWithTaskAttempt,
@@ -69,6 +75,7 @@ export type ReworkAcknowledgment = { actor: string; at: number; post: BoardPost 
 type ReworkCause = CauseBase & {
   kind: 'rework'
   requiresHuman: false
+  rejectedRound: number | null
   rejectedRoundLabel: string
   streakLabel: string | null
   rejectedHead: string | null
@@ -137,11 +144,11 @@ function findRework(
   snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, review: SliceReviewJudgment,
   dirtyWorktree: boolean, runningCheck: boolean, detail?: LgFusionDeliveryDetail
 ): ReworkCause | null {
-  if (slice.explore || isSliceCircuitOpen(slice) || review.kind === 'pass') return null
+  if (slice.explore || isSliceCircuitOpen(slice) || review.kind === 'pass' || review.processViolation) return null
 
   const last = slice.lastRound
   const lastDescription = last ? describeReviewState(last) : null
-  const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker
+  const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker && !lastDescription.processViolation
   const currentFailed = (['settled-fail', 'unsettled-fail'].includes(review.kind) && (!last?.head || last.head === slice.head)) ||
     (dirtyWorktree && rejectedCurrentRound)
   const canBeReworking = dirtyWorktree || runningCheck || review.kind === 'stale' || review.kind === 'not-started'
@@ -156,7 +163,7 @@ function findRework(
   const priorFailed = priorOutcome?.desc.countsForBreaker ? priorOutcome : null
   const prior = priorFailed ?? (last && last.head === previousHead && lastDescription?.countsForBreaker && !priorOutcome
     ? { ...last, id: '', desc: lastDescription } : null)
-  if (!currentFailed && !prior) return null
+  if (!currentFailed && (!prior || prior.desc.processViolation)) return null
 
   const rejectedHead = currentFailed ? review.sourceHead ?? slice.head : previousHead ?? null
   const round = currentFailed ? review.round ?? (rejectedCurrentRound ? last?.round : null) ?? null : prior?.round ?? null
@@ -175,7 +182,7 @@ function findRework(
     : currentFailed ? '修复阻塞项并提交，重新验证后发起复审。'
     : '完成当前提交的本地检查后发起复审。'
   return {
-    kind: 'rework', requiresHuman: false, summary, post,
+    kind: 'rework', requiresHuman: false, summary, post, rejectedRound: round,
     rejectedRoundLabel: round === null ? '终审退回' : `R${round} 退回`,
     streakLabel: failureStreak(slice, true), rejectedHead, currentHead: slice.head, dirtyWorktree,
     reworkAck: ack ? { actor: (actor && (actor.engine || actor.label)) || ack.from, at: ack.at, post: ack } : null,
@@ -225,7 +232,8 @@ function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice,
   const workingMembers = normalizedRoster(snapshot).filter((member) =>
     !member.retired && member.slice === slice.key && member.state === 'working')
   const taskActive = entry.task !== null && /^(running|working|in_progress|started|open)$/i.test(entry.task.state.trim())
-  const working = !finished && (workingMembers.some((member) => member.role === 'implementer' || member.role === 'member') ||
+  const working = entry.task?.detail?.attempt ? deriveTaskExecution(snapshot, entry).status === 'working'
+    : !finished && (workingMembers.some((member) => member.role === 'implementer' || member.role === 'member') ||
     (taskActive && entry.guidance.decisionKind === null && entry.attention === 'normal'))
   const rework = gate1 || finished ? null : findRework(snapshot, entry, slice, review, dirty, runningCheck, detail)
   const hasPr = slice.pr != null || !!slice.ci || !!entry.progress?.hasPr
@@ -233,7 +241,7 @@ function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice,
   const ciPassed = slice.ci ? slice.ci.status === 'ready' && boundCi : !!slice.head && !!entry.progress?.hasCiReady
   const ciBlocked = !slice.explore && (hasCiIntervention(entry) || slice.ci?.status === 'restricted' || !!slice.mergeRestriction)
   const localVerified = localVerifyReady && localReviewReady
-  const gate2Ready = !gate1 && !ciBlocked && slice.stage === 5 && localVerified && isSliceVerifiedPass(slice) && (!hasPr || ciPassed)
+  const gate2Ready = !gate1 && !ciBlocked && localVerified && canConfirmMerge(slice, snapshot)
   return {
     ...local, finished, workingMembers, working, rework, gate1,
     hasPr, boundCi, ciPassed, ciBlocked, localVerified, gate2Ready
@@ -286,7 +294,7 @@ function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolea
   const needsAttention = checks.some((row) => !dirty || row.status === 'FAIL') || gaps.length > 0 ||
     hardVerifyFailure || checkGapNeedsAttention || invalidReview
   const lines = [
-    dirty ? '有改动待重验' : hardVerifyFailure || (checks.length === 0 && slice.verify === 'stale')
+    dirty ? '有未提交改动' : hardVerifyFailure || (checks.length === 0 && slice.verify === 'stale')
       ? verifyBadgeLabel(slice) : null,
     ...checks.map((row) => `${row.name} · ${checkLine(row)}`),
     ...gaps,
@@ -315,9 +323,77 @@ function checkLine(row: VerificationCheckView): string {
     row.check?.head ? `HEAD ${row.check.head}` : null, row.applicability === 'current' ? null : row.label].filter(Boolean).join(' · ')
 }
 
+const EXECUTOR_STATUS = {
+  working: '执行者工作中',
+  waiting: '等待中',
+  blocked: '已阻塞',
+  offline: '已离线',
+  unknown: '状态无法确认',
+  ended: '已结束'
+} as const
+
+export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
+  const { task, slice } = entry
+  const attempt = task?.detail?.attempt
+  const member = task?.detail?.attemptMember
+    ? normalizedRoster(snapshot).find((candidate) => candidate.key === task.detail?.attemptMember &&
+        (!attempt || candidate.slice === attempt.worktreeKey)) ?? null
+    : null
+  const reported = attempt?.events.find((event) => event.kind === 'report' || event.kind === 'merged')
+  const blocked = task?.state.trim().toLowerCase() === 'blocked'
+  const outcome = reported?.kind === 'merged' || reported?.outcome === 'succeeded' ? 'passed'
+    : reported?.outcome === 'failed' ? 'failed' : task ? taskOutcome(task) : 'active'
+  const ended = entryIsFinished(snapshot, entry) || outcome === 'passed' ||
+    (outcome === 'failed' && (reported != null || task?.completedAt != null || !blocked))
+  const status = ended ? 'ended' : member?.offline ? 'offline'
+    : blocked ? 'blocked' : !member || member.retired || member.state === 'done' ? 'unknown' : member.state
+  const latest: TaskDeliveryEvent | null = attempt?.events[0] ??
+    (!attempt && member && task?.at != null ? { kind: 'dispatch', at: task.at } : null)
+  const label = latest?.kind === 'dispatch' ? '已派工，尚无新提交' : latest ? formatTaskDeliveryEvent(latest) : null
+  const now = snapshot.at ?? Date.now()
+  const afterHandoff = Boolean(attempt?.previous.length)
+  const currentPhaseEvent = attempt?.events.find((event) => event.head === slice?.head &&
+    (event.kind.startsWith('verify-') || event.kind.startsWith('review-')))
+  const blocker = slice && sliceBlockingKind(slice, snapshot)
+  const phase = slice && isSliceCircuitOpen(slice) ? 'paused'
+    : reported?.outcome === 'failed' ? 'ended'
+    : slice && isRunningVerification(slice) && (!afterHandoff || currentPhaseEvent?.kind === 'verify-start') ? 'checking'
+    : slice && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress' &&
+      (!afterHandoff || currentPhaseEvent?.kind === 'review-start') ? 'reviewing'
+    : slice && (blocker && (!afterHandoff || currentPhaseEvent?.kind === blocker) ||
+      isSliceVerifiedPass(slice) && (!attempt || currentPhaseEvent?.kind === 'review-pass')) ? 'result'
+    : ended ? 'ended' : outcome === 'failed' ? 'result' : 'execution'
+  const minutes = latest ? Math.floor((now - latest.at) / 60_000) : null
+  const stall = snapshot.availability === 'ready' && status === 'working' && phase === 'execution' &&
+    !entry.guidance.isWaitingOnHuman && minutes !== null && minutes >= 20 ? {
+      minutes,
+      label: `${minutes} 分钟没有新的推进记录`,
+      detail: '未见本次派工的新提交、检查、审查或执行回报。'
+    } : null
+  const worktreeVisibility = attempt?.worktreeRecycled
+    ? '工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。' : null
+  return {
+    taskId: task?.id ?? null, entryId: entry.id, title: entry.title,
+    status, statusLabel: EXECUTOR_STATUS[status], phase,
+    activityAt: status !== 'ended' && !member?.retired ? member?.since ?? null : null,
+    observedAt: member?.observedAt ?? null,
+    latest, recentLabel: latest && label ? `最近记录 · ${formatClock(latest.at, now)} ${label}` : null,
+    stall, previous: attempt?.previous ?? [], worktreeVisibility
+  }
+}
+
+export function deriveOtherActiveTasks(snapshot: Snapshot, selected: DeliveryEntry | null, entries: readonly DeliveryEntry[]) {
+  return entries.filter((entry) => entry.task && entry.task.id !== selected?.task?.id &&
+    entry.id !== selected?.id && !entry.guidance.isWaitingOnHuman &&
+    !entry.ended && /^(dispatched|running|working|in_progress|started|open|waiting|blocked)$/i.test(entry.task.state.trim()))
+    .map((entry) => deriveTaskExecution(snapshot, entry))
+    .filter(({ status, phase }) => status !== 'ended' || phase === 'checking' || phase === 'reviewing')
+}
+
 function stallCause(
   snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, facts: DeliveryFacts, nowMs: number
 ): Extract<RootCauseModel, { kind: 'stall' }> | null {
+  if (entry.task?.detail?.attempt) return scopedTaskStall(snapshot, entry, nowMs)
   const remoteAlert = slice.ci?.status === 'unconfirmed' || slice.ci?.status === 'ready'
   const editedReceipt = facts.dirty && (slice.verify === 'invalid' || facts.review.kind === 'invalid-receipt')
   if (snapshot.availability !== 'ready' || facts.finished || entry.lane === 'passed' || entry.intervention ||
@@ -351,6 +427,18 @@ function stallCause(
   }
 }
 
+function scopedTaskStall(snapshot: Snapshot, entry: DeliveryEntry, nowMs: number): Extract<RootCauseModel, { kind: 'stall' }> | null {
+  const { stall, latest } = deriveTaskExecution({ ...snapshot, at: nowMs }, entry)
+  if (!stall || !latest) return null
+  return {
+    kind: 'stall', requiresHuman: false, post: null, summary: stall.label,
+    stageKey: 'implementation', stageLabel: STAGE_LABELS.implementation,
+    stalledDurationMs: nowMs - latest.at, stalledMinutesLabel: `${stall.minutes} 分钟`,
+    lastEventAt: latest.at, disclaimer: stall.detail, isStaticStall: true,
+    canLocateTerminal: entry.jumpMember?.jump === 'terminal'
+  }
+}
+
 function rootCause(
   snapshot: Snapshot, entry: DeliveryEntry, detail: LgFusionDeliveryDetail | undefined, nowMs: number,
   facts?: DeliveryFacts
@@ -360,7 +448,7 @@ function rootCause(
     const circuitReasonText = circuitReason(slice)
     const post = currentReviewPost(snapshot, slice)
     return {
-      kind: 'circuit', requiresHuman: true, post, summary: slice.blockingFindings[0] || post?.body.trim() || circuitReasonText,
+      kind: 'circuit', requiresHuman: true, post, summary: slice.blockingFindings[0] || RETRY_PAUSED_LABEL,
       streakLabel: failureStreak(slice, false), circuitReason: circuitReasonText, unlockQuotaLabel: formatUnlockQuota(slice),
       canOfferUnlock: snapshot.availability === 'ready' && slice.circuitOpen
     }
@@ -370,6 +458,10 @@ function rootCause(
 
   if (slice && facts && !facts.finished) {
     if (facts.rework) return facts.rework
+    if (facts.review.processViolation) {
+      return { kind: 'normal', requiresHuman: false, post: currentReviewPost(snapshot, slice),
+        summary: facts.review.label, nextStageHint: facts.review.detail }
+    }
     const { issue } = facts
     if (!issue.needsAttention) {
       const stall = stallCause(snapshot, entry, slice, facts, nowMs)
@@ -378,34 +470,29 @@ function rootCause(
     if (issue.needsAttention || facts.dirty) {
       return {
         kind: 'verify-issue', requiresHuman: false, post: null,
-        summary: facts.dirty ? '有改动待重验' : issue.hardVerifyFailure ? verifyBadgeLabel(slice, snapshot)
-          : issue.gaps.length ? '交付缺口待处理' : '检查与回执待核对',
+        summary: facts.dirty ? '有未提交改动' : issue.hardVerifyFailure ? verifyBadgeLabel(slice, snapshot)
+          : issue.invalidReview ? facts.review.label
+          : issue.gaps.length ? '交付条件未齐' : verifyBadgeLabel(slice, snapshot),
         checks: issue.checks, gaps: issue.gaps, lines: issue.lines, dirtyWorktree: facts.dirty
       }
     }
   }
 
+  if (!slice && entry.task?.detail?.attempt) {
+    const stall = scopedTaskStall(snapshot, entry, nowMs)
+    if (stall) return stall
+  }
   const finished = facts?.finished ?? entryIsFinished(snapshot, entry)
-  if (!finished && slice?.stage === 5 && facts && !slice.explore && !facts.gate2Ready) {
-    if (facts.review.kind === 'in-progress') {
-      const summary = facts.review.round !== null
-        ? `R${facts.review.round} · 终审中`
-        : formatSliceStageSummary(slice, snapshot)
-      return {
-        kind: 'normal', requiresHuman: false, post: null,
-        summary: summary.includes('终审中') ? summary : '终审中',
-        nextStageHint: '等待独立终审完成并核对结果。'
-      }
-    }
+  if (!finished && slice && facts && mergeDecisionApplies(slice) && !facts.gate2Ready) {
     return {
       kind: 'normal', requiresHuman: false, post: null,
-      summary: facts.localVerified ? '当前提交的 CI 就绪状态待核对' : '当前提交的验审结果待核对',
-      nextStageHint: facts.localVerified ? '核对当前提交的 PR 监听回执。' : '核对当前提交的本地检查与独立终审结果。'
+      summary: ACCEPTANCE_INCOMPLETE_LABEL,
+      nextStageHint: acceptanceDetail(slice, snapshot)
     }
   }
   const concluded = entry.result === 'merged' ? '已合并'
     : entry.result === 'verified' ? '验审通过'
-    : entry.result === 'reported' ? '已交卷' : finished ? '已结束' : null
+    : entry.result === 'reported' ? '执行者已回报' : finished ? '已结束' : null
   return {
     kind: 'normal', requiresHuman: false, post: detail?.heroReportPost ?? null,
     summary: detail?.conclusion ?? concluded ?? entry.guidance.decisionHeadline ??
@@ -487,18 +574,22 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     stage('dispatch', states.dispatch, decision === 'gate1' ? [cause.summary] : [], null, decision === 'gate1' ? cause.post : null),
     stage('implementation', states.implementation, reworkLines, slice.head),
     stage('verification', states.verification, [
-      verifyIssue ? (dirty ? '有改动待重验' : verifyBadgeLabel(slice, snapshot)) : null,
+      verifyIssue ? (dirty ? '有未提交改动' : verifyBadgeLabel(slice, snapshot)) : null,
       ...verification.map((row) => `${row.name} · ${checkLine(row)}`)
     ], runningCheck || dirty ? slice.head : slice.verifyHead ?? slice.head),
     stage('review', states.review, !hasReview ? [] : [
-      circuit ? cause.circuitReason : reviewRestart ? '提交验证后需重新终审' : review.kind !== 'not-started' ? review.label : null,
+      circuit ? RETRY_PAUSED_LABEL : reviewRestart ? '提交验证后需重新终审' : review.kind !== 'not-started' ? review.label : null,
       ...reworkLines, circuit ? cause.streakLabel : null
     ], hasReview ? slice.head : null, hasReview ? reviewPost : null, hasReview && canOpenReport),
     stage('ci', states.ci, [prLabel, ciBlocked && states.ci !== 'na' ? cause.summary : null],
       states.ci === 'na' ? null : slice.head, decision === 'ci-blocked' && states.ci !== 'na' ? cause.post : null),
-    stage('merge', states.merge, [prLabel, decision === 'gate2' ? cause.summary : null],
+    stage('merge', states.merge, [prLabel, decision === 'gate2' ? cause.summary
+      : mergeDecisionApplies(slice) && !finished ? acceptanceDetail(slice, snapshot) : null],
       states.merge === 'na' ? null : slice.head, decision === 'gate2' ? cause.post : null)
   ]
+  if (circuit) stages[3]!.digest.statusLabel = RETRY_PAUSED_LABEL
+  if (verifyIssue) stages[2]!.digest.statusLabel = verifyBadgeLabel(slice, snapshot)
+  if (!circuit && issue.invalidReview) stages[3]!.digest.statusLabel = review.label
   const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0
     : dirty || states.implementation === 'stall' ? 1 : runningCheck || issue.hardVerifyFailure ? 2
     : gate2Ready ? 5 : localStage

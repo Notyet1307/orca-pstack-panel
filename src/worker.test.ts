@@ -350,7 +350,7 @@ test('project-bound Gate 1, PR readiness and an early premise-conflict breaker p
     assert.equal(snapshot.members[0].jump, 'terminal')
     assert.ok(snapshot.members[0].since !== null)
     assert.deepEqual(snapshot.timeline.map((event) => event.kind), ['pr', 'ci-ready'])
-    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 已熔断 · 主机未知/)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 自动重试已暂停 · 主机未知/)
     assert.ok(!JSON.stringify(snapshot).includes(session))
     assert.ok(!JSON.stringify(snapshot).match(/task_synthetic|run_fixture|demo\/alpha/))
     assert.deepEqual(worker.refusals, [])
@@ -1147,7 +1147,7 @@ test('project alerts and notifications use the same facts across run and project
       enabled = false
       await circuits(true)
       await refresh()
-      assert.match(status(), /已熔断/)
+      assert.match(status(), /自动重试已暂停/)
       assert.equal(notices().length, 3)
       enabled = true
       await refresh()
@@ -1159,7 +1159,7 @@ test('project alerts and notifications use the same facts across run and project
       assert.match(status(), /待 Gate 0 · 未熔断/)
       await circuits(true)
       assert.equal((await refresh()).externalAlerts.filter(({ kind }) => kind === 'circuit').length, 2)
-      assert.match(status(), /待 Gate 0 · 已熔断/)
+      assert.match(status(), /待 Gate 0 · 自动重试已暂停/)
       assert.equal(notices().length, 4)
 
       runIds.push(...Array.from({ length: 23 }, (_, i) => `run_older_${i}`))
@@ -1842,19 +1842,25 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     const expect = async (stage: number, label: string, restriction: RegExp | null = null) => {
       const { slice, events, alerts } = await read()
       assert.equal(slice.stage, stage, label)
-      assert.equal(events.includes('ci-ready'), stage === 5, label)
-      assert.equal(alerts.includes('gate2'), stage === 5, label)
+      assert.equal(events.includes('ci-ready'), slice.ci?.status === 'ready', label)
+      assert.equal(alerts.includes('gate2'), slice.ci?.status === 'ready', label)
       if (restriction) assert.match(slice.mergeRestriction ?? '', restriction)
       assert.ok(!JSON.stringify(slice).includes(root))
+      return slice
+    }
+    const expectReadyCi = async (label: string) => {
+      const slice = await expect(4, label)
+      assert.equal(slice.ci?.status, 'ready', label)
+      assert.equal(formatSliceStageSummary(slice), '本版验收未完成', label)
       return slice
     }
     const expectUnconfirmed = async (label: string, coverage = '0') => {
       const slice = await expect(4, label)
       assert.equal(slice.ci?.status, 'unconfirmed', label)
       assert.equal(slice.ci.at, null, label)
-      assert.match(formatSliceStageSummary(slice), /CI 曾就绪，待核实/, label)
+      assert.match(formatSliceStageSummary(slice), /CI 结果待确认/, label)
       const status = lastStatus(host)
-      assert.match(status.text, new RegExp(`待 Gate ${coverage}.*CI 曾就绪，待核实`), label)
+      assert.match(status.text, new RegExp(`待 Gate ${coverage}.*CI 结果待确认`), label)
       assert.equal(status.tone, 'warning', label)
     }
 
@@ -1864,9 +1870,9 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expectUnconfirmed('ready comment with an empty receipt')
     await write({})
     comment = 'PR opened'
-    assert.equal((await expect(5, 'green without ready comment')).ci?.at, checkedAt)
+    assert.equal((await expectReadyCi('green without ready comment')).ci?.at, checkedAt)
     comment = ready
-    await expect(5, 'green with ready comment')
+    await expectReadyCi('green with ready comment')
     await write({ merge_ready: false, merge_state_status: 'BLOCKED', review_requirements_satisfied: false })
     await expect(4, 'new blocked generation overrules old green', /BLOCKED.*需评审/)
     await write({})
@@ -1887,7 +1893,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     }
     const { snapshot: mergedSnapshot, slice: mergedSlice } = await read()
     assert.equal(buildProgressLedger(mergedSnapshot).passed[0]?.slice.key, mergedSlice.key)
-    assert.equal(formatSliceStageSummary(mergedSlice, mergedSnapshot), 'PR 已合并')
+    assert.equal(formatSliceStageSummary(mergedSlice, mergedSnapshot), '已合并')
     const changedHead = head.slice(0, 8) + 'b'.repeat(32)
     await writeFile(join(checkout, 'HEAD'), changedHead)
     await writeFile(join(audit, 'verify-receipt.json'), JSON.stringify({
@@ -1918,7 +1924,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     assert.deepEqual([circuit.slice.verify, circuit.slice.crossReview, circuit.slice.failures, circuit.slice.circuitOpen],
       ['fail', 'fail', 3, true])
     assert.deepEqual(circuit.alerts, ['circuit'])
-    assert.equal(formatSliceStageSummary(circuit.slice, circuit.snapshot), '已熔断')
+    assert.equal(formatSliceStageSummary(circuit.slice, circuit.snapshot), '自动重试已暂停')
     assert.equal(buildProgressLedger(circuit.snapshot).pending[0]?.slice.key, circuit.slice.key)
     await rm(join(cache, 'review-metrics.jsonl'))
     await rm(join(audit, 'verify-receipt.json'))
@@ -1946,7 +1952,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     comment = '[ready] https://github.com/demo/alpha/pull/30 CI green; awaiting Gate 2'
     await expectUnconfirmed('URL comment on unbound armed generation')
     await write({ status: 'armed', armed_at: checkedAt })
-    await expect(5, 'URL comment on armed generation')
+    await expectReadyCi('URL comment on armed generation')
 
     const watcher = 'orca_session_id:abc00001-0000-0000-0000-000000000001'
     const armedAt = Math.floor(checkedAt / 1000) * 1000 + 500
@@ -1963,7 +1969,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     messages = [notify(1, 'ready', `HEAD: \`${head.slice(0, 12)}\` · ${watcher}`)]
     for (const status of ['armed', 'cancelled'] as const) {
       await writeWatch(status)
-      assert.equal((await expect(5, status)).ci?.at, notifiedAt)
+      assert.equal((await expectReadyCi(status)).ci?.at, notifiedAt)
       const { snapshot, slice } = await read()
       assert.deepEqual(snapshot.board.map(({ from, sliceKey }) => [from, sliceKey]), [['@watch-pr', slice.key]])
       assert.equal(snapshot.timeline.find(({ kind }) => kind === 'ci-ready')?.at, notifiedAt)
@@ -1995,11 +2001,11 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expect(4, 'no longer in-review')
     workspaceStatus = 'in-review'
     await write({ worktree: root + '/.' })
-    await expect(5, 'canonical worktree path')
+    await expectReadyCi('canonical worktree path')
     const alias = join(home, 'slice-alias')
     await symlink(root, alias, 'dir')
     await write({ worktree: alias })
-    await expect(5, 'symlinked worktree path')
+    await expectReadyCi('symlinked worktree path')
     await write({ worktree: alias, merge_ready: false, merge_state_status: 'BLOCKED' })
     await expect(4, 'symlinked worktree path with merge restriction', /BLOCKED/)
     await writeContext({ ...dispatchContext, explore: true })
@@ -2101,7 +2107,7 @@ async function mountStartupFixture(home: string, alpha: string, watch: typeof at
       state.treeReads++
       return { ...reply([
         { ...cliWorktree(main), isMainWorktree: true },
-        ...(state.childPresent ? [{ ...cliWorktree(child), isArchived: false, isBare: false, displayName: child.name }] : [])
+        ...(state.childPresent ? [{ ...cliWorktree(child), isArchived: false, isBare: false, isMainWorktree: false, displayName: child.name }] : [])
       ]), truncated: state.inventoryTruncated }
     }
     if (query.kind === 'workers') {
@@ -2278,7 +2284,7 @@ test('startup distinguishes an idle, unavailable, dispatched and locally active 
   await writeFile(malformedVerify, 'incomplete')
   child = f.slice(await f.refresh())
   assert.equal(child.stage, null)
-  assert.equal(formatSliceStageSummary(child), '阶段未知')
+  assert.equal(formatSliceStageSummary(child), '检查记录异常')
   await rm(malformedVerify)
 
   await f.writeHead('invalid')
@@ -2316,7 +2322,7 @@ test('startup distinguishes an idle, unavailable, dispatched and locally active 
   await writeFile(malformedVerify, 'invalid')
   child = f.slice(await f.refresh())
   assert.equal(child.stage, null)
-  assert.equal(formatSliceStageSummary(child), '阶段未知')
+  assert.equal(formatSliceStageSummary(child), '检查记录异常')
   await rm(malformedVerify)
   f.state.assignments = [coordinator]
   snapshot = await f.refresh()
@@ -2611,8 +2617,8 @@ test('required checks from dispatch remain ordinary work until there is a delive
   assert.deepEqual(slice.deliveryGaps, ['缺失检查 · drive'])
   assert.equal(slice.stage, 2)
   assert.equal(slice.verify, 'pending')
-  assert.equal(formatSliceStageSummary(slice), '验证中')
-  assert.equal(buildDispatchGroups(snapshot)[0]?.badge.label, '验证中')
+  assert.equal(formatSliceStageSummary(slice), '检查中')
+  assert.equal(buildDispatchGroups(snapshot)[0]?.badge.label, '检查中')
   assert.equal(headerStatus(snapshot).tone, 'active')
   const ledger = buildProgressLedger(snapshot)
   assert.equal(ledger.pending.length, 0)

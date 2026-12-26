@@ -1,10 +1,11 @@
 import { element } from '../frame.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT } from '../protocol.ts'
+import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
   ALERT_LABELS,
+  ASSESSMENT_LABELS,
   EXTERNAL_ALERT_REASONS,
   clipPathLine,
   disambiguateMemberLabels,
@@ -15,8 +16,8 @@ import {
   formatRoleEngineChip,
   formatSliceStageSummary,
   iconSvg,
+  isCurrentCiReady,
   isReadOnlyMainSlice,
-  earlyCircuitReason,
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isUnattachedMainMember,
@@ -336,8 +337,8 @@ function renderMainRootCard(
     const vTone = verifyBadgeTone(mainSlice, ctx.snapshot)
     const rPalette = resolveReviewBadgePalette(mainSlice, ctx.snapshot)
     const verifyLabel = verifyBadgeLabel(mainSlice, ctx.snapshot)
-    const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
-    const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
+    const verifyPrefix = verifyLabel === ASSESSMENT_LABELS.unknown ? '验证 ' : ''
+    const reviewPrefix = judgment.badgeLabel === ASSESSMENT_LABELS.unknown ? '终审 ' : ''
     const mainSlots: Array<{ id: string; palette: BadgePalette; prefix: string; badgeText: string; plainText: string }> = [
       { id: 'verify', palette: vTone, prefix: verifyPrefix, badgeText: verifyLabel, plainText: verifyPrefix + verifyLabel },
       { id: 'review', palette: rPalette, prefix: reviewPrefix, badgeText: judgment.badgeLabel, plainText: reviewPrefix + judgment.badgeLabel }
@@ -405,7 +406,7 @@ function renderWorktreeCard(
   const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const sliceEvents = ctx.snapshot.timeline.filter((ev) => ev.slice === slice.key)
-  const hasCiReady = sliceEvents.some((ev) => ev.kind === 'ci-ready')
+  const hasCiReady = isCurrentCiReady(slice, ctx.snapshot)
   const hasPr = sliceEvents.some((ev) => ev.kind === 'pr')
   const isCircuit = isSliceCircuitOpen(slice)
   const verifiedPass = isSliceVerifiedPass(slice)
@@ -438,8 +439,8 @@ function renderWorktreeCard(
     const vTone = verifyBadgeTone(slice, ctx.snapshot)
     const rPalette = resolveReviewBadgePalette(slice, ctx.snapshot)
     const verifyLabel = verifyBadgeLabel(slice, ctx.snapshot)
-    const verifyPrefix = verifyLabel === '未验证' ? '' : '验证 '
-    const reviewPrefix = judgment.badgeLabel === '未终审' ? '' : '终审 '
+    const verifyPrefix = verifyLabel === ASSESSMENT_LABELS.unknown ? '验证 ' : ''
+    const reviewPrefix = judgment.badgeLabel === ASSESSMENT_LABELS.unknown ? '终审 ' : ''
     type MetaSlot = {
       id: string
       palette: BadgePalette
@@ -482,14 +483,14 @@ function renderWorktreeCard(
       }
     ]
     if (isCircuit) {
-      slots.push({ id: 'breaker', palette: 'circuit', badgeText: '已熔断', plainText: earlyCircuitReason(slice) ?? '已熔断' })
+      slots.push({ id: 'breaker', palette: 'circuit', badgeText: RETRY_PAUSED_LABEL, plainText: RETRY_PAUSED_LABEL })
     } else if (slice.failures !== null && slice.failures > 0) {
       const text = `连续失败 ${slice.failures}/${CIRCUIT_LIMIT}`
       slots.push({ id: 'breaker', palette: 'warn', badgeText: text, plainText: text })
     }
     if (hasCiReady) {
       const ciPalette: BadgePalette = verifiedPass ? 'pass' : 'warn'
-      const text = verifiedPass ? 'CI 就绪' : 'CI 就绪·未验审'
+      const text = verifiedPass ? 'CI 通过' : ACCEPTANCE_INCOMPLETE_LABEL
       slots.push({ id: 'delivery', palette: ciPalette, badgeText: text, plainText: text })
     } else if (hasPr) {
       slots.push({ id: 'delivery', palette: 'neutral', badgeText: '已关联 PR', plainText: '已关联 PR' })

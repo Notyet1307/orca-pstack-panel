@@ -14,6 +14,10 @@ export type MemberObservation = {
   terminal: string | null
   handles: string[]
   since: number | null
+  observedAt?: number | null
+  dispatchedAt?: number
+  offline?: true
+  outcome?: 'succeeded' | 'failed'
   role: Role
   modelEvidence: ModelEvidence
   endpoint: string | null
@@ -148,7 +152,12 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   const settled = stages.some((value) => typeof value === 'string' &&
     ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
   const activity = agentState(stage.activity)
+  const liveness = asRecord(projection.liveness)
+  const offline = liveness.state === 'offline' || liveness.status === 'offline'
+  const failed = stages.some((value) => value === 'failed')
+  const succeeded = stages.some((value) => value === 'succeeded' || value === 'completed')
   const observed = modelSettings({ agent: provider.id, model: provider.model })
+  const dispatchedAt = timestamp(row.dispatchedAt)
   return {
     workspace: id, dispatch: row.dispatchId, task: idOrNull(row.taskId), run: row.runId,
     session: sessionUuid(resource.endpointIncarnation) ?? sessionUuid(row.agentTerminalHandle),
@@ -158,7 +167,11 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
     modelEvidence: observed ? { observed } : {},
     settled, ...(asRecord(projection.resource).state === 'transferred' && { transferred: true as const }),
     state: settled ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
-    since: timestamp(asRecord(projection.liveness).observedAt)
+    since: null,
+    observedAt: timestamp(liveness.observedAt),
+    ...(dispatchedAt !== null && { dispatchedAt }),
+    ...(offline && !settled && { offline: true as const }),
+    ...(settled && (failed || succeeded) && { outcome: failed ? 'failed' as const : 'succeeded' as const })
   }
 }
 
@@ -268,14 +281,21 @@ export async function readOrchestration(
       const workspaces = taskWorkspaceIds(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
-    const byId = new Map(tasks.map((task) => [task.id, task]))
+    const byId = new Map<string, Record<string, unknown>[]>()
+    for (const task of tasks) {
+      const rows = byId.get(String(task.id)) ?? []
+      rows.push(task)
+      byId.set(String(task.id), rows)
+    }
     for (const task of tasks) {
       const workspace = projectWorkspace(projectId, ...taskWorkspaceIds(task))
       if (workspace) taskWorkspaces.add(workspace)
     }
     const coordinator = exclusive ? idOrNull(metadata?.coordinator_handle) : null
     for (const member of members) {
-      const task = byId.get(member.task)
+      const rows = member.task ? byId.get(member.task) ?? [] : []
+      const exact = rows.filter((row) => row.dispatch_id === member.dispatch)
+      const task = exact.length === 1 ? exact[0] : rows.length === 1 && rows[0]?.dispatch_id == null ? rows[0] : undefined
       const listed = workers.get(member.dispatch)
       if (listed && task) {
         if (taskWorkspaceIds(task).some((id) => id !== member.workspace)) workers.set(member.dispatch, null)
@@ -377,7 +397,7 @@ export function workerDetailTargets(runs: readonly RunObservation[]): MemberObse
   const queues = runs.map((run) => run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
     !run.foreignHandles.has(`dispatch:${member.dispatch}`))
-    .sort((a, b) => newestFirst(a.since, b.since)))
+    .sort((a, b) => newestFirst(a.dispatchedAt ?? a.observedAt ?? a.since, b.dispatchedAt ?? b.observedAt ?? b.since)))
   const targets: MemberObservation[] = []
   // Take one current member per run before taking a second, and read settled members with the remaining budget.
   for (const settled of [false, true]) {
@@ -421,9 +441,12 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   } else if ((resource.worktreeId != null && resource.worktreeId !== member.workspace) ||
       (resource.ownerDispatchId != null && resource.ownerDispatchId !== member.dispatch)) return null
   const settings = launchEvidence(worker.startOptions)
-  if (!member.transferred) return { settings }
   const startedAt = timestamp(dispatch.dispatchedAt)
   const completedAt = timestamp(dispatch.completedAt)
+  if (!member.transferred) return { settings,
+    ...(startedAt !== null && { startedAt }),
+    ...(completedAt !== null && (startedAt === null || completedAt >= startedAt) && { completedAt })
+  }
   if (!history?.next || result.handedOnTo !== history.next.dispatch || worker.stage !== 'settled' ||
       (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
       startedAt === null || completedAt === null || completedAt < startedAt) return null

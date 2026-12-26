@@ -78,7 +78,7 @@ for (const [prefix, width, params] of [
   await openPendingBoard()
   const selector = width < 900 ? '#situation-strip' : '.canvas-situation-card'
   const next = selector + ' button:has-text("另有 1 项待处理")'
-  await has(selector, '已熔断')
+  await has(selector, '自动重试已暂停')
   const card = await page.evaluate((selector) => document.querySelector(selector).innerText, selector)
   await capture('pending-order-' + width, width, 900, scale)
   ensure(card.includes('另有 1 项待处理'), `pending count at ${width}: ${card}`)
@@ -138,7 +138,7 @@ await page.waitForFunction(() => document.activeElement.dataset.action === 'stri
 await navigate(URL + 'canvas?scenario=pending-order&pending-target=invalid-review')
 await viewport(1440, 900)
 await openPendingBoard()
-await has('.canvas-situation-card', '终审证据不一致 · 损坏报告树')
+await has('.canvas-situation-card', '审查未得出结论 · 损坏报告树')
 const observedReview = await page.evaluate(() => {
   const first = document.querySelector('.board-thread')
   const dispatch = document.querySelector('.inspector-task-row[data-task-id="broken-worker"] .sb-badge')
@@ -171,7 +171,7 @@ for (const [prefix, width] of [['', 280], ['canvas', 1440]]) {
     await page.waitForFunction((selector) => document.activeElement.matches(selector), primary)
     await page.click(more)
     await has('.inspector-evidence-card', '同树验审证据')
-    await has('.inspector-evidence-card', variant === 'escalation-invalid' ? '证据不一致' : '独立终审')
+    await has('.inspector-evidence-card', variant === 'escalation-invalid' ? '审查记录异常' : '独立终审')
     const evidence = await page.evaluate(() => document.querySelector('.inspector-evidence-card').innerText)
     await capture('pending-' + variant + '-' + width, width, 900, scale)
     if (width === 280) {
@@ -215,7 +215,7 @@ for (const theme of ['light', 'dark']) {
       hasDeliveryTree: Boolean(card?.querySelector('.delivery-tree')) && !card?.querySelector('.stage-rail, .progress-proof-bar, .focus-checks'),
       verifyExpanded: verifyRail?.dataset.stageOpen === 'true' && verifyRail?.classList.contains('is-run') === true,
       noPrematureFuture: !card?.querySelector('.tree-rail[data-stage-phase="review"], .tree-rail[data-stage-phase="ci"], .tree-rail[data-stage-phase="release"]'),
-      hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 缺结果'),
+      hasChecks: text.includes('doctor 已通过') && text.includes('drive 运行中') && text.includes('lint 检查未齐'),
       noAggregatePass: !card?.querySelector('.focus-events')?.textContent.includes('验证通过'),
       hasProvenance: text.includes('运行回报') && text.includes('启动配置有差异'),
       hasPreviewBtn: Boolean(document.querySelector('[data-action="focus-preview-review"]')),
@@ -282,7 +282,7 @@ for (const theme of ['light', 'dark']) {
   // Transition live from verifying -> review R1
   await page.focus('[data-action="focus-open-routes"]')
   await page.evaluate(() => window.advanceToReview())
-  await has(focusCard, '终审中')
+  await has(focusCard, '独立审查中')
   const reviewCheck = await page.evaluate(() => {
     const text = document.querySelector('.focus-task-card')?.textContent ?? ''
     return {
@@ -298,14 +298,14 @@ for (const theme of ['light', 'dark']) {
   await capture(`after-single-review-340x1380-${theme}`, 340, 1380, s340)
   if (theme === 'light') {
     const transitions = [
-      ['returned', 'R1 退回', 'exception', ['接手未确认', '快速切换批次', '终审 R1 · 终审未通过', '退回提交 612da303 → 当前 612da303'], ['返工中', '历史验证记录']],
-      ['rework', '返工中', 'exception', ['暂无需人工介入 · 返工中', '已接手返工', '退回提交 612da303 → 当前 612da303'], ['接手未确认', '工作树执行者 · 工作树执行者', '历史验证记录']],
-      ['submitted', 'ca46e219', 'normal', ['上次提交', 'R1 曾退回', '快速切换批次', 'doctor 当时已通过', '待重验'], ['doctor 已通过', '已接手返工，提交后']],
-      ['reverify', 'drive 运行中', 'normal', ['上次提交', 'doctor 已通过', 'lint 缺结果'], ['同树复用']],
-      ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', 'R2 复审 进行中', 'doctor 已通过'], ['已验审:']],
+      ['returned', '审查未通过', 'exception', ['接手未确认', '快速切换批次', '终审 R1 · 审查未通过', '退回提交 612da303 → 当前 612da303'], ['返工中', '历史验证记录']],
+      ['rework', '正在修改', 'exception', ['正在修改', '已接手返工', '退回提交 612da303 → 当前 612da303'], ['接手未确认', '工作树执行者 · 工作树执行者', '历史验证记录']],
+      ['submitted', 'ca46e219', 'normal', ['上次提交', '历史 · 第 1 轮退回', '快速切换批次', 'doctor 当时已通过', '新版待检查'], ['doctor 已通过', '已接手返工，提交后']],
+      ['reverify', 'drive 运行中', 'normal', ['上次提交', 'doctor 已通过', 'lint 检查未齐'], ['同树复用']],
+      ['review-2', 'R2 复审', 'normal', ['上次提交', '快速切换批次', '第 2 轮复审中', 'doctor 已通过'], ['已验审:']],
       ['ci', '等待 CI', 'normal', ['PR #74', '已验审:ca46e219', '解决 1 项'], ['待确认事项']],
-      ['gate', '是否放行并合并 PR #74？', 'human', ['主要取舍', '未查证', '原会话'], ['PR 已合并']],
-      ['merged', 'PR 已合并', 'normal', ['当时分工', '上次提交'], ['待确认事项']]
+      ['gate', '是否合并 PR #74？', 'human', ['主要取舍', '未查证', '原会话'], ['已合并']],
+      ['merged', 'PR #74 已合并入目标分支', 'normal', ['当时分工', '上次提交'], ['待确认事项']]
     ]
     for (const [scene, visible, attention, includes, excludes] of transitions) {
       await page.evaluate((next) => window.advanceDelivery(next), scene)
@@ -347,7 +347,7 @@ for (const theme of ['light', 'dark']) {
           }
         })
         ensure(compact.oldHeadMentions === 1 && compact.warnings === 0 && compact.historyClosed &&
-          compact.banner.includes('新提交待重验，上轮 3 项检查仅适用于退回提交 612da303 → 当前 ca46e219'), JSON.stringify(compact))
+          compact.banner.includes('新版待检查，上轮 3 项检查仅适用于退回提交 612da303 → 当前 ca46e219'), JSON.stringify(compact))
         await capture('submitted-old-checks-collapsed-340x1380-light', 340, 1380, s340)
         await page.click('[data-stage-phase="history"] .tree-rail-bar')
         const history = await page.evaluate(() => {
@@ -364,7 +364,7 @@ for (const theme of ['light', 'dark']) {
         log.journeys.push({ name: 'submitted-check-history', compact, history })
       }
       if (scene === 'ci' || scene === 'gate') {
-        ensure(!state.text.includes('PR 已合并'), `${scene} has no merge receipt: ${state.text}`)
+        ensure(!state.text.includes('已合并'), `${scene} has no merge receipt: ${state.text}`)
       }
       if (scene === 'review-2') {
         ensure(state.hero.includes('antigravity') && state.hero.match(/报告/g)?.length === 1 &&
@@ -388,7 +388,9 @@ const gateAudit = await page.evaluate(() => {
     hasTradeoff: text.includes('主要取舍') && text.includes('沿用当前工作树归属'),
     hasNotCovered: text.includes('未查证') && text.includes('其他宿主机'),
     hasBoundary: text.includes('在原会话确认决策'),
-    noMergeBtn: ![...document.querySelectorAll('button')].some((b) => /合并|通过审批|改开关|余额/.test(b.textContent ?? ''))
+    noMergeBtn: ![...document.querySelectorAll('button')].some((button) =>
+      /合并|通过审批|改开关|余额/.test(button.textContent ?? '') &&
+      !button.matches('.tree-rail[data-stage-phase="release"] .tree-rail-bar'))
   }
 })
 ensure(gateAudit.hasDecision && gateAudit.hasTradeoff && gateAudit.hasNotCovered && gateAudit.hasBoundary && gateAudit.noMergeBtn,
@@ -398,12 +400,12 @@ await capture('after-single-gate2-340x1380-light', 340, 1380, sGate)
 
 await navigate(URL + '?scenario=single-ended&theme=light')
 const sEnded = await viewport(340, 1380)
-await has(focusCard, 'PR 已合并')
+await has(focusCard, 'PR #47 已合并入目标分支')
 const endedOutcomes = []
 for (const [mode, expected] of [
   ['merged', 'PR #47 已合并入目标分支'],
   ['passed', '本地验证、跨家族终审与 CI 均通过，尚无合并记录'],
-  ['reported', '执行者已交卷，尚无适用的验审或合并记录'],
+  ['reported', '执行者已回报，尚无适用的验审或合并记录'],
   ['archived', '已归档，未见交付完成记录']
 ]) {
   await page.evaluate((m) => window.showEndedOutcome(m), mode)
@@ -440,7 +442,7 @@ const incomplete = await page.evaluate(() => {
   }
 })
 ensure(incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '' && incomplete.time !== '--:--' &&
-  !incomplete.text.includes('Kickoff Bar') && !incomplete.text.includes('已交卷') &&
+  !incomplete.text.includes('Kickoff Bar') && !incomplete.text.includes('执行者已回报') &&
   incomplete.text.includes('未见交付完成记录') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
 log.journeys.push({ name: 'incomplete-history', ...incomplete })
 log.journeys.push({ name: 'single-ended-outcomes', endedOutcomes })
@@ -895,8 +897,8 @@ const historyState = () => page.evaluate(() => ({
 }))
 await page.click('[data-progress-filter="reported"]')
 const reports = await historyState()
-ensure(reports.pills.includes('已交卷2') && reports.rows.length === 2 &&
-  reports.rows.every((row) => row.includes('已交卷')), JSON.stringify(reports))
+ensure(reports.pills.includes('执行者已回报2') && reports.rows.length === 2 &&
+  reports.rows.every((row) => row.includes('执行者已回报')), JSON.stringify(reports))
 await page.click('.delivery-queue-row[data-task-id="t-report-b"] button[data-action="select-progress-slice"]')
 await page.evaluate(() => window.pushStatusOnlySnapshot())
 await has(focusCard, '历史交卷乙')
@@ -907,10 +909,10 @@ await page.evaluate(() => window.showMixedHistory())
 await page.click('[data-progress-filter="all"]')
 const mixed = await historyState()
 ensure(mixed.task === 't-report-b' && mixed.rows.length === 6 &&
-  ['已交卷2', '验审通过1', 'PR已合并1', '已归档·未完成1', '无交付证据1'].every((label) => mixed.pills.includes(label)),
+  ['执行者已回报2', '验审通过1', '已合并1', '已归档·未完成1', '无交付证据1'].every((label) => mixed.pills.includes(label)),
   JSON.stringify(mixed))
 for (const [filter, key, label] of [
-  ['verified', 'slice-verified', '验审通过'], ['merged', 'slice-end', 'PR 已合并'],
+  ['verified', 'slice-verified', '验审通过'], ['merged', 'slice-end', 'PR #47 已合并入目标分支'],
   ['unfinished', undefined, '已归档·未完成'], ['unconfirmed', undefined, '无交付证据']
 ]) {
   await page.evaluate(() => { const inner = document.querySelector('.canvas-inner'); if (inner) inner.scrollTop = 0 })
@@ -933,27 +935,27 @@ await page.evaluate(() => window.pushStatusOnlySnapshot())
 const active = await historyState()
 ensure(active.pressed === 'active' && active.task === 't-report-a' &&
   active.pills.includes('待处理0') && active.pills.includes('进行中1') &&
-  active.pills.includes('已通过/已交卷1'), JSON.stringify(active))
+  active.pills.includes('已通过/执行者已回报1'), JSON.stringify(active))
 await page.evaluate(() => window.toggleRunRetired(true))
 const retired = await historyState()
 ensure(retired.pressed === 'all' && retired.task === 't-report-a' &&
-  retired.pills.includes('已交卷2') && retired.pills.includes('已归档·未完成1') &&
+  retired.pills.includes('执行者已回报2') && retired.pills.includes('已归档·未完成1') &&
   retired.cardText.includes('暂无可归属') && retired.inspectorHidden, JSON.stringify(retired))
 log.journeys.push({ name: 'run-outcomes', reports, mixed, active, retired })
 
 // Ended and pending decisions use the same guidance on both sides.
 await navigate(URL + 'canvas?scenario=single-ended&theme=light')
-await has(focusCard, 'PR 已合并')
+await has(focusCard, 'PR #47 已合并入目标分支')
 await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
 await page.waitForSelector('.inspector-evidence-card')
 const merged = await page.evaluate(() => document.querySelector('#inspector')?.innerText)
-ensure(merged.includes('PR 已合并') && !/待合并|Gate 2|已关闭或合并/.test(merged), `merged guidance: ${merged}`)
+ensure(merged.includes('已合并') && !/待合并|Gate 2|已关闭或合并/.test(merged), `merged guidance: ${merged}`)
 await capture('merged-1440-light', 1440, 900, wide)
 
 for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) {
   await navigate(URL + prefix + '?scenario=post-merge-base-behind&theme=light')
   const completedScale = await viewport(width, height)
-  await has(focusCard, 'PR 已合并')
+  await has(focusCard, 'PR #47 已合并入目标分支')
   await has('#live-pill', '空闲')
   if (prefix === 'canvas') {
     await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
@@ -965,20 +967,20 @@ for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) 
   await page.click('#tab-board', { label: '核对合并后的派工与提醒' })
   await has('#situation-strip', '1 项派工均已完成')
   if (prefix === 'canvas') {
-    await has('.inspector-task-row', 'PR 已合并')
+    await has('.inspector-task-row', '已合并')
     await has('.inspector-count', '1 / 1 完成')
-    await has('.inspector-focus', '终审基线已过期')
+    await has('.inspector-focus', '历史审查记录')
   }
   const focus = await page.evaluate(() => document.querySelector('.inspector-focus')?.innerText ?? '')
-  ensure(progress.includes('已过期') && !/需(?:更新后|同步后)?重新|待重验|旧 HEAD/.test(progress + focus),
+  ensure(progress.includes('待同步目标分支') && !/需(?:更新后|同步后)?重新|待重验|旧 HEAD/.test(progress + focus),
     `post-merge stale guidance ${width}: ${progress} ${focus}`)
   await capture(`post-merge-base-behind-${width}`, width, height, completedScale)
 
   await navigate(URL + prefix + '?scenario=historical-pr-merge&theme=light')
   const scale = await viewport(width, height)
-  await has(focusCard, '已熔断')
+  await has(focusCard, '自动重试已暂停')
   const ci = '.focus-task-card .tree-rail[data-stage-phase="ci"]'
-  await has(ci, '历史 PR 已合并')
+  await has(ci, '合并范围待确认')
   await page.click(ci + ' .tree-rail-bar')
   if (prefix === 'canvas') {
     await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
@@ -993,19 +995,19 @@ for (const [prefix, width, height] of [['', 340, 1380], ['canvas', 1440, 900]]) 
     }
   })
   ensure(state.lane === 'pending' && /3\s*\/\s*3/.test(state.card) &&
-    state.card.includes('尚未确认是否包含当前提交') &&
+    state.card.includes('核对是否包含本版') &&
     !/已完成|已验审|可合并|Gate 2/.test(state.card) &&
-    (!prefix || (state.inspector.includes('尚未确认是否包含当前提交') && state.inspector.includes('已熔断'))),
+    (!prefix || (state.inspector.includes('核对是否包含本版') && state.inspector.includes('自动重试已暂停'))),
     `historical PR merge ${width}: ${JSON.stringify(state)}`)
   await capture(`historical-pr-merge-${width}`, width, height, scale)
   log.journeys.push({ name: `historical-pr-merge-${width}`, ...state })
   if (prefix === 'canvas') {
     await page.evaluate(() => window.showHistoricalMerge(false))
     await page.waitForFunction(() =>
-      !document.querySelector('#inspector').innerText.includes('尚未确认是否包含当前提交'), undefined, { timeout: 4000 })
+      !document.querySelector('#inspector').innerText.includes('核对是否包含本版'), undefined, { timeout: 4000 })
     await page.evaluate(() => window.showHistoricalMerge(true))
-    await has('#inspector', '尚未确认是否包含当前提交')
-    await has('#inspector', '已熔断')
+    await has('#inspector', '核对是否包含本版')
+    await has('#inspector', '自动重试已暂停')
   }
 }
 
@@ -1485,11 +1487,10 @@ for (const [label, path, w, h] of [
   })
   ensure(
     dirtyAudit.pill === '进行中' && dirtyAudit.attention === 'normal' && dirtyAudit.summaryAttention === 'normal' &&
-      dirtyAudit.cardText.includes('开发中') && dirtyAudit.cardText.includes('有未提交改动') &&
-      dirtyAudit.cardText.includes('有改动待重验') && dirtyAudit.cardText.includes('提交验证后需重新终审') &&
-      !dirtyAudit.cardText.includes('未通过') && !dirtyAudit.cardText.includes('证据不一致') &&
+      dirtyAudit.cardText.includes('开发中') && dirtyAudit.cardText.includes('有未提交改动') && dirtyAudit.cardText.includes('提交验证后需重新终审') &&
+      !/未通过|审查记录异常|检查记录异常|检查报错/.test(dirtyAudit.cardText) &&
       !dirtyAudit.cardText.includes('修复失败项') && !dirtyAudit.cardText.includes('Kickoff Bar') &&
-      (w < 960 || (dirtyAudit.inspText.includes('有改动待重验') && !dirtyAudit.inspText.includes('回执无效'))),
+      (w < 960 || (dirtyAudit.inspText.includes('有未提交改动') && !/审查记录异常|检查记录异常|检查报错/.test(dirtyAudit.inspText))),
     `${label} dirty-redispatch audit failed: ${JSON.stringify(dirtyAudit)}`
   )
   await assertNoOverflow(label)
@@ -1503,13 +1504,13 @@ await has(focusCard, 'drive 运行中')
 await page.click('.focus-task-card [data-action="progress-inspect-evidence"]')
 await page.waitForSelector('.inspector-evidence-card')
 await page.evaluate(() => window.editDuringVerification())
-await has('#inspector', '有改动待重验')
+await has('#inspector', '有未提交改动')
 const editing = await page.evaluate(() => ({
   card: document.querySelector('.focus-task-card')?.innerText ?? '',
   drive: [...document.querySelectorAll('.tree-twig.is-check')].find((row) => row.innerText.startsWith('drive'))?.innerText ?? '',
   inspector: document.querySelector('#inspector')?.innerText ?? ''
 }))
-ensure(/doctor\s*原提交已通过/.test(editing.card) && editing.drive.includes('运行中') && !editing.drive.includes('通过') &&
+ensure(/doctor\s*上版检查通过/.test(editing.card) && editing.drive.includes('运行中') && !editing.drive.includes('通过') &&
   editing.inspector.includes('drive · RUNNING') && !/drive · RUNNING.*已通过/.test(editing.inspector) &&
   !/验证通过|通过记录|已验审/.test(editing.card), `editing during verification: ${JSON.stringify(editing)}`)
 await assertNoOverflow('editing-during-verification')
