@@ -47,6 +47,16 @@ import {
 import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
 import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
+import { locateDelivery } from './progress.ts'
+import { deliveryIndex } from './task-detail.ts'
+
+function memberDelivery(snapshot: SwarmViewContext['snapshot'], key: string) {
+  const index = deliveryIndex(snapshot)
+  const targets = index.byMember.get(key)
+  const target = targets?.length === 1 ? targets[0] : undefined
+  const record = target && index.byId.get(target.deliveryId)
+  return { target, task: record ? index.tasks.get(record.taskId) : snapshot.tasks.find((task) => task.members.includes(key)) }
+}
 
 export type MembersMount = {
   root: HTMLElement
@@ -117,7 +127,7 @@ function makeMemberRow(
   const row = element('article', undefined, `member-row${member.retired ? ' is-retired' : ''}`)
   row.dataset.memberKey = member.key
 
-  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+  const { task, target } = memberDelivery(ctx.snapshot, member.key)
   const status = memberStatusBadge(member)
   const statusPalette = resolveMemberStatePalette(status.tone)
   const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
@@ -190,6 +200,17 @@ function makeMemberRow(
       iconSize: 12
     }
   ]
+  if (target) {
+    const button = element('button', target.reviewId ? '定位独审' : '定位交付', 'link-btn')
+    button.type = 'button'
+    button.dataset.action = 'locate-delivery'
+    if (target.reviewId) button.dataset.reviewId = target.reviewId
+    button.addEventListener('click', () => {
+      ctx.dispatch({ type: 'switchTab', tab: 'progress' }, true)
+      locateDelivery(ctx, target.deliveryId, target.reviewId)
+    })
+    actionItems.push({ button, iconPath: 'M3 8 H12 M8 4 L12 8 L8 12', iconSize: 12 })
+  }
 
   const focusBtn = makeJumpButton(ctx, member)
   if (focusBtn) {
@@ -588,7 +609,7 @@ function memberRowSignature(
   memberLabels: Map<string, string>,
   newestPosts: BoardPost[]
 ): string {
-  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+  const { task, target } = memberDelivery(ctx.snapshot, member.key)
   const status = memberStatusBadge(member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
   const completion = member.state === 'done'
@@ -612,6 +633,7 @@ function memberRowSignature(
     status,
     task?.title ?? null,
     task?.summary ?? null,
+    target,
     lastPost?.id ?? null,
     lastPost?.body ?? null,
     lastPost?.sequence ?? null,
@@ -664,11 +686,11 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
 
   const matchesMember = (member: RosterMember) => {
     if (!needle) return true
-    const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+    const { task, target } = memberDelivery(ctx.snapshot, member.key)
     const status = memberStatusBadge(member)
     const label = memberLabels.get(member.key) ?? displayHandle(member)
     const model = member.modelEvidence ? formatModelEvidence(member.modelEvidence).join(' ') : formatEngineModel(member)
-    const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${model} ${task?.title ?? ''}`.toLowerCase()
+    const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${model} ${task?.title ?? ''} ${target?.reviewId ?? ''}`.toLowerCase()
     return hay.includes(needle)
   }
 

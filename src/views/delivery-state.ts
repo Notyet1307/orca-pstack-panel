@@ -1,0 +1,109 @@
+import type { DeliveryRecord, Slice, Snapshot } from '../protocol.ts'
+
+export function sameVersion(a?: string | null, b?: string | null) {
+  return !!a && !!b && Math.min(a.length, b.length) >= 7 && (a.startsWith(b) || b.startsWith(a))
+}
+
+export function atDeliveryHead(record: DeliveryRecord, head: string | null): DeliveryRecord {
+  const reviews = record.reviews.map((review) => ({
+    ...review, applicability: review.attemptId !== record.currentAttemptId ? 'historical' as const
+      : !head ? 'unknown' as const : sameVersion(review.head, head) ? 'current' as const : 'historical' as const
+  }))
+  return { ...record, currentHead: head, reviews }
+}
+
+export function currentAttempt(record?: DeliveryRecord) {
+  return record?.attempts.find((item) => item.dispatchId === record.currentAttemptId)
+}
+
+export function currentReception(record?: DeliveryRecord) {
+  return record?.acceptance && sameVersion(record.currentHead, record.acceptance.sourceHead) ? record.acceptance : null
+}
+
+export function reportedVersionApplies(record: DeliveryRecord) {
+  const reported = record.acceptance?.sourceHead ?? record.reportedHead
+  return !reported || sameVersion(record.currentHead, reported)
+}
+
+function scopedEvidence(slice: Slice, record: DeliveryRecord, blocked: boolean, reviewOwners: Map<string, string | null>): Slice {
+  const moved = !reportedVersionApplies(record)
+  const reviewId = slice.reportRef?.reviewId
+  const start = currentAttempt(record)?.startedAt
+  const beforeDispatch = (at?: number | null) => start != null && at != null && at < start
+  const otherReview = beforeDispatch(slice.lastRound?.at) ||
+    (reviewId && reviewOwners.has(reviewId) && reviewOwners.get(reviewId) !== record.currentAttemptId)
+  const verifyOutdated = beforeDispatch(slice.verifiedAt) || (moved && slice.verify === 'pass' &&
+    !slice.verifyReusedFrom && !sameVersion(slice.verifyHead, slice.head))
+  const reviewOutdated = otherReview || (moved && slice.crossReview === 'pass' &&
+    !slice.reviewReusedFrom && !sameVersion(slice.receiptHead, slice.head))
+  const priorPr = record.acceptance && (slice.pr == null || slice.pr === record.acceptance.pr)
+  const oldCi = beforeDispatch(slice.ci?.at ?? slice.ci?.armedAt) ||
+    moved && (priorPr || !slice.ci?.at || slice.ci.at <= (record.acceptance?.at ?? 0))
+  const hideCi = oldCi || (blocked && !slice.ci?.merged && !slice.mergeRestriction && slice.ci?.status !== 'restricted')
+  if (!verifyOutdated && !reviewOutdated && !hideCi) return slice
+  return {
+    ...slice,
+    ...(verifyOutdated && { verify: 'stale' as const, verifyReusedFrom: null }),
+    ...(reviewOutdated && { crossReview: 'unknown' as const, lastRound: null, review: null, receiptHead: null,
+      report: null, reportRef: null, reviewMessageId: null, reviewReusedFrom: null, blockingFindings: [],
+      implicitDecisions: [], notCovered: [], independentVerification: null }),
+    ...(hideCi && { ci: undefined, mergeRestriction: null }),
+    ...(slice.stage && slice.stage >= 3 && { stage: verifyOutdated ? 2 : reviewOutdated ? 3 : 4 })
+  }
+}
+
+type DeliveryLocation = { deliveryId: string; reviewId: string | null }
+const deliveryIndexes = new WeakMap<Snapshot, ReturnType<typeof indexDeliveries>>()
+
+function indexDeliveries(snapshot: Snapshot) {
+  const taskList = [...snapshot.tasks, ...snapshot.deliveryCatalog?.extraTasks ?? []]
+  const tasks = new Map(taskList.map((task) => [task.id, task]))
+  const slices = new Map(snapshot.slices.map((slice) => [slice.key, slice]))
+  const bySlice = new Map<string, DeliveryRecord>()
+  const byTask = new Map<string, DeliveryRecord>()
+  const byMember = new Map<string, DeliveryLocation[]>()
+  const byId = new Map<string, DeliveryRecord>()
+  const reviewOwners = new Map<string, string | null>()
+  const link = (member: string, location: DeliveryLocation) => {
+    const locations = byMember.get(member) ?? []
+    if (!locations.some((item) => item.deliveryId === location.deliveryId && item.reviewId === location.reviewId)) locations.push(location)
+    byMember.set(member, locations)
+  }
+  for (const raw of snapshot.deliveryCatalog?.records ?? []) {
+    const task = tasks.get(raw.taskId)
+    const sliceKey = task?.detail?.sliceKey
+    const live = sliceKey ? slices.get(sliceKey) : undefined
+    const record = live && (!live.head || !raw.currentHead?.startsWith(live.head))
+      ? atDeliveryHead(raw, live.head) : raw
+    if (live && record.currentAttemptId && record.currentAttemptId === task?.detail?.attempt?.dispatchId) {
+      bySlice.set(live.key, record)
+    }
+    byId.set(record.id, record)
+    byTask.set(record.taskId, record)
+    for (const attempt of record.attempts) {
+      byTask.set(attempt.taskId, record)
+      link(attempt.member, { deliveryId: record.id, reviewId: null })
+    }
+    for (const review of record.reviews) {
+      reviewOwners.set(review.id, reviewOwners.has(review.id) ? null : review.attemptId)
+      byTask.set(review.taskId, record)
+      link(review.member, { deliveryId: record.id, reviewId: review.id })
+    }
+  }
+  const blocked = new Set(snapshot.board.flatMap((post) =>
+    post.ciState === 'blocked' && post.deliveryId && (!post.head || sameVersion(post.head, byId.get(post.deliveryId)?.currentHead))
+      ? [post.deliveryId] : []))
+  for (const [key, record] of bySlice) {
+    const slice = slices.get(key)!
+    slices.set(key, scopedEvidence(slice, record, blocked.has(record.id), reviewOwners))
+  }
+  return { tasks, taskList, byTask, byId, byMember, bySlice, slices }
+}
+
+export function deliveryIndex(snapshot: Snapshot) {
+  const cached = deliveryIndexes.get(snapshot)
+  if (cached) return cached
+  const index = indexDeliveries(snapshot)
+  deliveryIndexes.set(snapshot, index)
+  return index
+}

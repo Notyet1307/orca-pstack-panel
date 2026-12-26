@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { circuitFailures, circuitState, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import { applyDeliveryReceptions, parseTargetHistory } from './deliveries.ts'
+import { deliveryCatalogFixture, deliveryResumptionFixture } from './fixtures/delivery-catalog.ts'
 import { watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
@@ -85,7 +87,7 @@ import {
   enhanceGlassSearchField
 } from './views/glass.ts'
 import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handoffs.ts'
-import { deriveInspectorVisibility, initialOnDemandInspectorState, reduceOnDemandInspector } from './views/lg-fusion-model.ts'
+import { deriveRootCauseModel, deriveStageRulerModel, deriveInspectorVisibility, initialOnDemandInspectorState, reduceOnDemandInspector } from './views/lg-fusion-model.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { createNoopPopoverController } from './views/popover.ts'
 import { renderProgress } from './views/progress.ts'
@@ -98,6 +100,7 @@ import {
   deliveryStage,
   isExplicitReworkStatement,
   progressScope,
+  queryDeliveryEntries,
   resolveDeliverySelection
 } from './views/task-detail.ts'
 import { routeResponse } from './fixtures/routes.ts'
@@ -8512,3 +8515,187 @@ test('R2 review regressions: cross-run filtering, unavailable & stale action fen
   assert.equal(treeAWrapAfter, treeAWrapBefore, 'childrenWrapEl stays mounted across sibling HEAD updates')
   assert.equal(walk(treeAWrapAfter).find((n) => n.textContent.includes('tree-a')), cardABefore, 'unchanged sibling card stays mounted')
 }))
+
+test('live delivery history preserves unlock reasons and void review events in Check', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.metrics.rows.push({
+    repo: fixture.root, head: fixture.head, status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+    verified_at: fixture.at + 13_000, reason: '人工解锁依据'
+  }, {
+    repo: fixture.root, head: fixture.head, review_id: 'aa3000ff0001', status: 'TAMPERED',
+    verified_at: fixture.at + 12_000, tamper_kind: 'dirty'
+  })
+  const { view, slices } = await fixture.projectView(true, true)
+  const snapshot = redlineSnapshot({ ...view, slices })
+  withStubDocument(() => {
+    const entry = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all[0]!
+    const detail = buildDeliveryDetail(snapshot, entry)
+    assert.ok(detail.rounds.some((round) => round.kind === 'unlock' && round.desc.detail.includes('人工解锁依据')))
+    assert.ok(detail.rounds.some((round) => round.desc.isVoid))
+    const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence') })
+    renderProgress(ctx)
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.match(inspector.textContent, /终审与解锁轮次/)
+    assert.match(inspector.textContent, /人工解锁依据/)
+    assert.match(inspector.textContent, /不计入熔断/)
+  })
+})
+
+test('reset and direct active-task navigation recover from a conflicting delivery search', async () => {
+  const fixture = deliveryCatalogFixture(2)
+  fixture.input.incompleteInventory = true
+  const other = fixture.task('task_running', '同时执行的交付', fixture.at + 20_000)
+  other.status = 'running'
+  fixture.input.rows.push(other)
+  const { view } = await fixture.projectView(true)
+  withStubDocument(() => {
+    const ctx = makeStubCtx(redlineSnapshot(view), { deliveryQuery: '查无此项', deliveryPage: 5 })
+    renderProgress(ctx)
+    const reset = redlineNodes(ctx.contentEl).find(({ dataset }) => dataset.action === 'reset-progress-filter')!
+    assert.ok(reset)
+    reset.click()
+    assert.equal(ctx.deliveryQuery, '')
+    assert.equal(ctx.deliveryPage, 0)
+    assert.equal(redlineNodes(ctx.contentEl).some((node) => redlineHasClass(node, 'progress-filter-empty')), false)
+
+    ctx.deliveryQuery = fixture.title
+    renderProgress(ctx)
+    assert.equal(ctx.progressMount?.active?.title, fixture.title)
+    const chip = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'other-active-pill'))!
+    assert.ok(chip)
+    chip.click()
+    assert.equal(ctx.progressMount?.active?.title, other.task_title)
+    assert.equal(ctx.deliveryQuery, '')
+  })
+})
+
+function inspectCatalog(snapshot: Snapshot, title: string) {
+  const entries = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  const entry = entries.all.find((item) => item.title === title)!
+  const detail = buildDeliveryDetail(snapshot, entry)
+  const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence'), deliveryQuery: title })
+  renderProgress(ctx)
+  assert.equal(ctx.progressMount?.active?.id, entry.id)
+  const card = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'focus-task-card'))!
+  const inspector = new StubDomNode('aside')
+  renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+  const model = deriveStageRulerModel(snapshot, entry, detail)
+  return { entry, detail, card: card.textContent, check: inspector.textContent, model,
+    stage: deliveryStage(snapshot, entry).label, cause: deriveRootCauseModel(snapshot, entry, detail),
+    merged: queryDeliveryEntries(entries, { query: title, filter: 'merged', page: 0 }).total }
+}
+
+test('delivery reception belongs to the reported version before and after reclamation', async () => {
+  for (const head of ['a157bc23', 'ffffffff', null]) {
+    const f = deliveryCatalogFixture(0)
+    const { view, sources, slices } = await f.projectView(true, !!head, undefined, f.parent, head ?? undefined)
+    const target = parseTargetHistory('refs/remotes/origin/main',
+      ['ae'.repeat(20), f.base + ' ' + f.head, f.at / 1000 + 40, 'Merge pull request #101 from demo/topic'].join('\t'))
+    applyDeliveryReceptions(view.deliveryCatalog!.records, sources.prClaims!, target)
+    if (head) Object.assign(slices[0]!, { ci: { status: 'ready', at: f.at + 10_000, armedAt: f.at + 10_000 },
+      verify: 'pass', crossReview: 'pass', stage: 5, pr: 101 })
+    const snapshot = redlineSnapshot({ ...view, slices, alerts: slices.map((slice) => ({ slice: slice.key, kind: 'gate2' })) })
+    assert.equal(buildPendingCandidates(snapshot).some((row) => row.kind === 'gate2'), false)
+    assert.notEqual(pickPrimarySituation(snapshot).kind, 'gate2')
+    withStubDocument(() => {
+      const { entry, detail, card, check, stage, model, cause, merged } = inspectCatalog(snapshot, f.title)
+      assert.equal(entry.guidance.isWaitingOnHuman || cause.requiresHuman, false)
+      assert.doesNotMatch(card + check, /等你确认合并|确认是否合并|未见交付完成记录/)
+      assert.match(check, /#101 已合并/)
+      if (head === 'ffffffff') {
+        assert.equal(merged, 0)
+        assert.notEqual(entry.lane, 'passed')
+        assert.equal(entry.progress?.hasReportedEvidence, false)
+        assert.equal(entry.ended, false)
+        assert.equal(entry.delivery?.reviews[0]?.applicability, 'historical')
+        assert.doesNotMatch(stage + (detail.conclusion ?? ''), /已合并|通过|已回报/)
+        assert.match(check, /历史版本/)
+        for (const phase of ['review', 'verification', 'ci', 'merge']) {
+          assert.notEqual(model.stages.find(({ key }) => key === phase)?.state, 'pass')
+        }
+      } else {
+        assert.deepEqual([stage, merged, entry.ended, model.currentStageIndex], ['已合并', 1, true, 5])
+        assert.match(card, /#101 已合并/)
+        assert.match(detail.conclusion!, /#101 已合并/)
+        if (!head) {
+          assert.match(check, /本地检查与远端检查结果待核实/)
+          assert.deepEqual(model.stages.slice(2).map((step) => step.state), ['pending', 'pass', 'pending', 'pass'])
+        }
+      }
+    })
+  }
+})
+
+test('archived review success alone cannot prove local or remote checks and an exercise stays read-only', async () => {
+  const f = deliveryCatalogFixture(0)
+  f.input.mail[0]!.body = '交付提交 ' + f.head.slice(0, 8)
+  const explore = f.task('task_explore', '只读探索演练', f.at + 60_000)
+  explore.spec = '[Explore] 仅作只读探索'
+  f.input.rows.push(explore)
+  f.report(explore, '仅作只读演练总结')
+  const { view } = await f.projectView(true)
+  withStubDocument(() => {
+    const snapshot = redlineSnapshot(view)
+    const reviewed = inspectCatalog(snapshot, f.title)
+    assert.equal(reviewed.stage, '独审通过')
+    assert.match(reviewed.card, /独审通过/)
+    assert.doesNotMatch(reviewed.card + reviewed.check, /本地验证与跨家族终审均通过|验审通过|CI 均通过/)
+    assert.match(reviewed.check, /本地检查与远端检查结果待核实/)
+    const exercise = inspectCatalog(snapshot, explore.task_title)
+    assert.equal(exercise.stage, '只读演练')
+    assert.doesNotMatch(exercise.card, /未见交付完成记录/)
+  })
+})
+
+test('same-tree redispatch never inherits review rounds, even at the same commit', async () => {
+  for (const selected of [true, false]) {
+    const f = deliveryResumptionFixture()
+    const second = f.task('task_next', '同树新交付', f.at + 80_000)
+    Object.assign(second, { status: 'running', completed_at: null, spec: '独立的新需求' })
+    f.input.rows.push(second)
+    for (const submitted of [false, true]) {
+      const next = submitted ? f.addReview(second, 1, 6, 'pass') : null
+      const { view, slices } = await f.projectView(selected, true, f.proofs, second, (next?.head ?? f.firstPass.head).slice(0, 8))
+      if (!next) Object.assign(slices[0]!, {
+        verify: 'pass', verifyHead: slices[0]!.head, verifiedAt: f.at + 5_000, crossReview: 'pass',
+        reportRef: { head: f.firstPass.head, reviewId: f.firstPass.id }, receiptHead: slices[0]!.head,
+        ci: { status: 'ready', at: f.at + 10_000, armedAt: null }, stage: 5
+      })
+      withStubDocument(() => {
+        const snapshot = redlineSnapshot({ ...view, slices })
+        const { entry, detail, check, model } = inspectCatalog(snapshot, second.task_title)
+        if (!next) {
+          assert.equal(entry.guidance.isWaitingOnHuman, false)
+          assert.equal(model.stages.slice(2).some((stage) => stage.state === 'pass'), false)
+          assert.equal(entry.slice?.reportRef, null)
+        }
+        assert.deepEqual(detail.rounds.map((item) => item.reviewId), next ? [next.id] : [])
+        assert.doesNotMatch(check, /终审 R2|审查通过.*审查通过|终审派发/)
+        assert.equal(entry.progress?.chain.some((item) => item.post?.deliveryId && item.post.deliveryId !== entry.id), false)
+        assert.equal(inspectCatalog(snapshot, f.title).detail.rounds.length, 2)
+      })
+    }
+  }
+})
+
+test('settled execution and an actionable CI failure share the delivery, cause, and source link', async () => {
+  for (const active of [true, false]) {
+    const f = deliveryCatalogFixture(0)
+    const mail = f.handoff('ci-blocked', f.head, null)
+    const { view, slices } = await f.projectView(true, active)
+    if (active) Object.assign(slices[0]!, { stage: 5, pr: 101, ci: { status: 'ready', at: f.at + 5000, armedAt: null } })
+    withStubDocument(() => {
+      const { entry, card, check, stage, model, cause } = inspectCatalog(redlineSnapshot({ ...view, slices }), f.title)
+      assert.equal(entry.delivery?.attempts[0]?.ended, true)
+      assert.equal(entry.attention, 'exception')
+      assert.deepEqual([stage, model.currentStageIndex, model.stages[4]?.state], ['CI 受阻', 4, 'danger'])
+      assert.equal(cause.requiresHuman, false)
+      assert.equal(cause.post?.sequence, mail.sequence)
+      assert.match(cause.summary, /build failed/)
+      assert.match(card, /CI 阻塞原因.*build failed/)
+      assert.doesNotMatch(card, /等你确认合并|确认是否合并|需要你决定/)
+      assert.match(check, /查看 CI 交接原文/)
+    })
+  }
+})

@@ -375,8 +375,14 @@ function reportSummary(text: string) {
     blockers.find((line) => reviewAccessViolation.test(line)), all.includes('FAIL') ? 'FAIL' : null)
   return {
     verdict: all.includes('FAIL') ? 'fail' : all.includes('PASS') ? 'pass' : 'invalid',
+    structuredVerdict: verdicts.length && verdicts.every((value) => value === verdicts[0])
+      ? verdicts[0] === 'PASS' ? 'pass' : 'fail' : null,
     fields, blockers, ...violation
   } as const
+}
+
+export function archivedReviewVerdict(text: string) {
+  return reportSummary(text).structuredVerdict
 }
 
 function boundPre(root: string, name: string, pre: Record<string, unknown>) {
@@ -591,9 +597,9 @@ function dispatchedLocalRef(dispatchBase: unknown, target: unknown) {
   const ref = target.startsWith('refs/') ? target : `refs/heads/${target}`
   if (!ref.startsWith('refs/heads/') || !gitRef(ref)) return undefined
   const branch = ref.slice('refs/heads/'.length)
-  if (gitHash(branch) || branch === 'HEAD') return undefined
   // A short name with a slash may also name a remote-tracking ref.
-  return dispatchBase === ref || (dispatchBase === branch && !branch.includes('/')) ? ref : undefined
+  const matches = dispatchBase === ref || (dispatchBase === branch && !branch.includes('/'))
+  return matches && branch !== 'HEAD' && !gitHash(branch) ? ref : undefined
 }
 
 function runningLocalBase(dispatchBase: unknown, runs: Record<string, unknown>[], head: string | null) {

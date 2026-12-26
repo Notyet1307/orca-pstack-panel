@@ -21,7 +21,7 @@ export type DrawerFocusTarget = {
   popoverKey: string | null
 }
 
-export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
+export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'reviewed' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
 
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId
@@ -37,6 +37,10 @@ export type SwarmViewContext = {
   worktreesFoldOpen: boolean | null
   queueCollapsed: boolean | null
   progressFilter: ProgressFilter
+  deliveryQuery?: string
+  deliveryPage?: number
+  deliveryReviewId?: string | null
+  deliveryLocate?: { id: string; reviewId: string | null }
   taskSelection: TaskSelection
   inspectedStage: InspectedStageState | null
   readonly stageToggleOverrides: Map<string, boolean>

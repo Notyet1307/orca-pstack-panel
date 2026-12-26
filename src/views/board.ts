@@ -55,6 +55,20 @@ import type {
 import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
 import { buildKeyHandoffPlan } from './key-handoffs.ts'
+import { locateDelivery } from './progress.ts'
+import { deliveryIndex } from './task-detail.ts'
+
+function deliveryLink(ctx: SwarmViewContext, post: BoardPost) {
+  const id = post.deliveryId
+  if (!id) return null
+  const button = element('button', post.reviewId ? '定位该轮' : '定位交付', 'link-btn')
+  button.type = 'button'
+  button.addEventListener('click', () => {
+    ctx.dispatch({ type: 'switchTab', tab: 'progress' }, true)
+    locateDelivery(ctx, id, post.reviewId ?? null)
+  })
+  return button
+}
 
 export function situationActionLabel(target: PendingTarget): string {
   switch (target.kind) {
@@ -532,6 +546,8 @@ function renderPostContent(
   if (post.truncated) {
     right.append(postDetailControl(ctx, post))
   }
+  const link = deliveryLink(ctx, post)
+  if (link) right.append(link)
 
   if (attachedPosts.length > 0) {
     const attachedList = element('div', undefined, 'post-attached-list')
@@ -582,6 +598,8 @@ function renderPostContent(
       if (att.truncated) {
         attItem.append(postDetailControl(ctx, att))
       }
+      const attachedLink = deliveryLink(ctx, att)
+      if (attachedLink) attItem.append(attachedLink)
       attachedList.append(attItem)
     }
     right.append(attachedList)
@@ -618,6 +636,8 @@ function postRenderSignature(
     post.head,
     post.truncated,
     post.tamperKind,
+    post.deliveryId,
+    post.reviewId,
     post.unlock,
     reviewDesc ? [reviewDesc.code, reviewDesc.label, reviewDesc.tone, reviewDesc.detail] : null,
     pill ? [pill.label, pill.tone, pill.palette] : null,
@@ -632,6 +652,8 @@ function postRenderSignature(
         att.subject,
         att.body,
         att.truncated,
+        att.deliveryId,
+        att.reviewId,
         pres.reviewDesc?.detail ?? null,
         pres.pill ? [pres.pill.label, pres.pill.palette] : null
       ]
@@ -998,14 +1020,17 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   const keyPlan = effectiveMode === 'key' ? buildKeyHandoffPlan(ctx.snapshot) : null
   const basePosts = keyPlan ? keyPlan.nodePosts : allPosts
   const needle = ctx.boardQuery.trim().toLowerCase()
+  const index = deliveryIndex(ctx.snapshot)
+  const selectedDeliveries = new Set(ctx.boardTaskFilter?.ids.flatMap((id) => index.byTask.get(id)?.id ?? []) ?? [])
   const filtered = basePosts.filter((post) => {
-    if (ctx.boardTaskFilter && (!post.taskId || !ctx.boardTaskFilter.ids.includes(post.taskId))) return false
+    if (ctx.boardTaskFilter && !(post.taskId && ctx.boardTaskFilter.ids.includes(post.taskId)) &&
+        !(post.deliveryId && selectedDeliveries.has(post.deliveryId))) return false
     if (ctx.boardKindFilter !== 'all' && classifyPostKind(post) !== ctx.boardKindFilter) return false
     if (ctx.boardMemberFilter && !postMatchesMemberFilter(post, ctx.boardMemberFilter)) return false
     if (needle) {
       const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
       const toLabel = (post.recipient ? memberLabels.get(post.recipient) : null) ?? formatHandleLabel(post.to, post.recipient, roster)
-      const hay = `${fromLabel} ${toLabel} ${post.subject} ${post.body} ${post.type} ${post.outcome ?? ''}`.toLowerCase()
+      const hay = `${fromLabel} ${toLabel} ${post.subject} ${post.body} ${post.type} ${post.outcome ?? ''} ${post.reviewId ?? ''}`.toLowerCase()
       if (!hay.includes(needle)) return false
     }
     return true

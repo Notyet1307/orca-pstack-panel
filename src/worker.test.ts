@@ -2081,6 +2081,11 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     assert.equal((await read()).snapshot.runCoverage?.gatesComplete, false, 'a tier without a run and task cannot classify the gate')
     explicitGate = true
     assert.equal((await read()).snapshot.projectDecisions?.length, 1, 'an explicit Gate 1 survives an unbound local tier')
+    await writeContext({ tier: 'explore' })
+    const explore = await read()
+    assert.equal(explore.slice.explore, true)
+    assert.deepEqual(explore.snapshot.projectDecisions?.map(({ sliceKey, kind }) => [sliceKey, kind]), [[null, 'gate1']])
+    assert.ok(!explore.alerts.includes('gate1'), 'an unrelated Explore checkout is not a decision target')
     await writeContext(dispatchContext)
     questionTask = null
 
@@ -2244,6 +2249,12 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expectUnconfirmed('later blocked handoff overrides green')
     const blocked = await read()
     assert.equal(openInterventions(blocked.snapshot)[0]?.slice?.key, blocked.slice.key)
+    await writeWatch('armed', armedAt + 1_000)
+    assert.equal(openInterventions((await read()).snapshot).length, 0, 'previous generation cannot block a new watch')
+    await writeWatch('armed')
+    await writeFile(join(checkout, 'HEAD'), 'b'.repeat(40))
+    assert.equal(openInterventions((await read()).snapshot).length, 0, 'missing HEAD cannot follow a changed checkout')
+    await writeFile(join(checkout, 'HEAD'), head)
     messages[1] = notify(2, 'watch-timeout', '等待超时')
     await expectUnconfirmed('later timeout handoff overrides green')
     messages = []

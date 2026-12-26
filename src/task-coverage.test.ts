@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
+import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
+import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource, InboxRead } from './swarm.ts'
@@ -10,6 +12,7 @@ import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import { partitionTaskAttemptChains } from './task-attempts.ts'
 import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
+import { buildDeliveryEntries, deliveryIndex, deliveryStage, matchesDeliveryFilter, queryDeliveryEntries } from './views/task-detail.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
 
@@ -513,4 +516,403 @@ test('whole-second inbox records retain exact attempt ownership at millisecond d
     const post = projected.board.find((post) => post.sequence === sequence)!
     assert.equal(postConflictsWithTaskAttempt(snapshot, post, task), true)
   }
+})
+
+test('delivery ownership precedes the raw activity window for either order and Run scope', async () => {
+  const fixture = deliveryCatalogFixture()
+  let deliveryId: string | undefined
+  for (const selected of [true, false]) {
+    for (const swapped of [true, false]) {
+      fixture.input.rows.splice(-2, 2, ...(swapped ? [fixture.review, fixture.parent] : [fixture.parent, fixture.review]))
+      const { view } = await fixture.projectView(selected)
+      const catalog = view.deliveryCatalog!
+      assert.equal(catalog.scope.raw, 49)
+      assert.equal(view.tasks.length, 48)
+      assert.equal(catalog.records.length, 48)
+      const delivery = catalog.records.find(({ reviews }) => reviews.length)!
+      assert.ok(delivery)
+      deliveryId ??= delivery.id
+      assert.equal(delivery.id, deliveryId)
+      assert.deepEqual(delivery.reviews.map(({ id, round, status }) => [id, round, status]), [[fixture.reviewId, 1, 'pass']])
+      assert.equal(delivery.attempts[0]?.report.state, 'delivered')
+      const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+      const index = deliveryIndex(snapshot)
+      const review = delivery.reviews[0]!
+      assert.equal(index.tasks.get(review.taskId)?.parentId, delivery.taskId)
+      assert.deepEqual(index.tasks.get(review.taskId)?.dependsOn, [])
+      assert.deepEqual(index.byMember.get(review.member), [{ deliveryId, reviewId: fixture.reviewId }])
+      assert.equal(snapshot.board.find(({ id }) => id === review.postId)?.deliveryId, deliveryId)
+      const list = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+      assert.equal(list.all.length, 48)
+      assert.equal(queryDeliveryEntries(list, { query: fixture.reviewId, page: 0, filter: 'all' }).rows[0]?.id, deliveryId)
+    }
+  }
+})
+
+test('delivery pages preserve selection and search archived versions across the raw window', async () => {
+  const fixture = deliveryCatalogFixture(55)
+  const { view, sources } = await fixture.projectView(false)
+  const catalog = view.deliveryCatalog!
+  const target = 'refs/remotes/origin/main'
+  const accepted = 'ae'.repeat(20)
+  const history = parseTargetHistory(target, [accepted, fixture.base + ' ' + fixture.head,
+    String(fixture.at / 1000 + 40), 'Merge pull request #101 from demo/topic'].join('\t'))
+  applyDeliveryReceptions(catalog.records, sources.prClaims!, history)
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const list = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  assert.equal(list.all.length, 56)
+  const found = queryDeliveryEntries(list, { query: fixture.head.slice(0, 8), filter: 'merged', page: 0 })
+  assert.equal(found.total, 1)
+  const selected = found.rows[0]!
+  assert.equal(selected.title, fixture.title)
+  assert.equal(selected.result, 'merged')
+  assert.equal(deliveryStage(snapshot, selected).label, '已合并')
+  const other = queryDeliveryEntries(list, { query: '普通归档', filter: 'all', page: 5, selectedId: selected.id, locateId: selected.id })
+  assert.equal(other.rows.length, 5)
+  assert.equal(other.selected, selected)
+  assert.equal(other.locate, 'filtered')
+  const locate = queryDeliveryEntries(list, { query: '', filter: 'all', page: 0, locateId: selected.id })
+  assert.ok(locate.rows.includes(selected))
+  assert.equal(queryDeliveryEntries(list, { query: '查无此项', filter: 'all', page: 50 }).total, 0)
+  const live = await fixture.projectView(true, true)
+  assert.deepEqual(live.view.deliveryCatalog!.records.find(({ id }) => id === selected.id)?.reviews.map(({ id, status }) => [id, status]),
+    [[fixture.reviewId, 'pass']])
+})
+
+test('ambiguous attribution and unverified delivery reports are retained without changing delivery conclusions', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.input.wrongCreator = true
+  let { view } = await fixture.projectView(true)
+  assert.equal(view.deliveryCatalog?.records.length, 2)
+  assert.equal(view.deliveryCatalog?.records.find(({ kind }) => kind === 'unresolved')?.unresolvedReview?.id, fixture.reviewId)
+  fixture.input.wrongCreator = false
+  const original = fixture.input.mail[1]!
+  fixture.input.mail.push({ ...original, id: 'fixture-late-report', sequence: 3, created_at: fixture.at + 20_000 })
+  ;({ view } = await fixture.projectView(true))
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.status, 'pass')
+  fixture.input.mail.push({ ...original, body: '冲突回报' })
+  ;({ view } = await fixture.projectView(true))
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.status, 'unconfirmed')
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.postId, null)
+  fixture.input.mail.pop()
+  fixture.review.parent_id = null
+  ;({ view } = await fixture.projectView(true))
+  assert.ok(view.deliveryCatalog?.records.some(({ gaps }) => gaps.includes('审查派工、父任务或送审版本待核实')))
+  fixture.parent.spec = '[Explore] 只读排查'
+  ;({ view } = await fixture.projectView(true))
+  assert.ok(view.deliveryCatalog?.records.some(({ kind }) => kind === 'explore'))
+})
+
+test('reception verifies the task, dispatch, target transition and exact rewritten range for each method', async () => {
+  const id = (token: string) => token.repeat(40)
+  const before = id('1'), orig1 = id('2'), orig2 = id('3'), out1 = id('4'), out2 = id('5')
+  const f = deliveryCatalogFixture(0)
+  f.input.mail[0]!.body = '基线 ' + before + '。候选提交 ' + orig2 + '。' + String(f.input.mail[0]!.body).split('。')[1]
+  const entry = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
+  const [attempt] = entry.attempts
+  assert.equal(entry.reportedHead, orig2)
+  const at = attempt!.completedAt! + 1000
+  const target = 'refs/remotes/origin/main'
+  const row = (head: string, ...parents: string[]) => ({ head, parents, at, subject: '合入' })
+  const original = { target: 'refs/heads/topic', rows: [row(orig2, orig1), row(orig1, before)] }
+  const proof = { taskId: entry.taskId, dispatchId: attempt!.dispatchId, target, before, after: out2,
+    sourceHead: orig2, sourceBase: before, pr: 101, at }
+  const mergeHistory = { target, rows: [row(out2, before, orig2)] }
+  const squashHistory = { target, rows: [row(out2, before)] }
+  const rebaseHistory = { target, rows: [row(out2, out1), row(out1, before)] }
+  const rebase = { ...proof, method: 'rebase' as const, original,
+    commits: [{ from: orig1, to: out1 }, { from: orig2, to: out2 }] }
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'merge' }, mergeHistory)?.sourceHead, orig2)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'merge', dispatchId: 'wrong' }, mergeHistory), null)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'squash', original }, squashHistory)?.acceptedHead, out2)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'squash', original, sourceHead: out2 }, squashHistory), null)
+  assert.equal(resolveDeliveryReception(entry, rebase, rebaseHistory)?.sourceBase, before)
+  assert.equal(resolveDeliveryReception(entry, { ...rebase, commits: rebase.commits.slice(1) }, rebaseHistory), null)
+  const local = 'refs/heads/main'
+  const ff = { ...proof, method: 'fast-forward' as const, pr: null, target: local, after: orig2 }
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, { ...original, target: local })?.targetHead, orig2)
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, { ...ff, taskId: 'wrong' }, { ...original, target: local }), null)
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, original), null)
+  const wrong = { ...entry, reportedHead: f.head }
+  assert.equal(resolveDeliveryReception(wrong, { ...proof, method: 'merge' }, mergeHistory), null)
+  assert.equal(resolveDeliveryReception(wrong, { ...proof, method: 'squash', original }, squashHistory), null)
+  assert.equal(resolveDeliveryReception(wrong, rebase, rebaseHistory), null)
+  assert.equal(resolveDeliveryReception({ ...wrong, pr: null }, ff, { ...original, target: local }), null)
+})
+
+test('archive replay keeps two deliveries, three attempts and five reviews before and after reclamation', async () => {
+  const f = deliveryResumptionFixture()
+  const target = 'refs/remotes/origin/main'
+  const receivedFirst = 'aa'.repeat(20)
+  const receivedSecond = 'bb'.repeat(20)
+  const time = f.at / 1000 + 100
+  const history = parseTargetHistory(target, [
+    [receivedSecond, `${receivedFirst} ${f.final.head}`, time + 20, 'Merge pull request #102 from demo/second'],
+    [receivedFirst, `${f.base} ${f.firstPass.head}`, time, 'Merge pull request #101 from demo/first']
+  ].map((line) => line.join('\t')).join('\n'))
+  for (const live of [true, false]) {
+    const { view, sources } = await f.projectView(!live, live, f.proofs)
+    const catalog = view.deliveryCatalog!
+    applyDeliveryReceptions(catalog.records, sources.prClaims!, history)
+    assert.equal(catalog.scope.raw, 8)
+    assert.equal(catalog.records.length, 2)
+    const records = [...catalog.records].sort((a, b) => a.pr! - b.pr!)
+    assert.deepEqual(records.map(({ acceptance, attempts, reviews }) => [acceptance?.pr, attempts.length,
+      reviews.map(({ status, round }) => [status, round])]), [
+      [101, 1, [['pass', 2], ['fail', 1]]],
+      [102, 2, [['pass', 3], ['fail', 2], ['fail', 1]]]
+    ])
+    assert.equal(records[1]!.attempts[0]?.outcome, 'failed')
+    assert.deepEqual(records[1]!.reviews.map(({ applicability }) => applicability), ['current', 'historical', 'historical'])
+  }
+  f.rescue.spec = '同一工作树上的独立派工'
+  const { view } = await f.projectView(true, false, f.proofs)
+  assert.equal(view.deliveryCatalog!.records.length, 3, 'same-tree redispatch is not a takeover')
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const failed = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all.find(({ title }) => title === '第二项交付')!
+  assert.equal(failed.delivery?.attempts[0]?.report.state, 'delivered')
+  assert.equal(failed.result, 'unfinished')
+  assert.equal(matchesDeliveryFilter(failed, 'reported', true), false)
+  assert.equal(matchesDeliveryFilter(failed, 'unfinished', true), true)
+})
+
+test('terminal transfer preserves reviews created by the prior owner within its dispatch window', async () => {
+  const f = deliveryTransferFixture()
+  for (const selected of [false, true]) {
+    for (const omitWorkerDetails of [false, true]) {
+      f.input.omitWorkerDetails = omitWorkerDetails
+      const records = (await f.projectView(selected)).view.deliveryCatalog!.records
+      assert.equal(records.length, 1)
+      const [record] = records
+      assert.equal(record!.attempts.length, 2)
+      assert.equal(record!.reviews[0]?.id, f.reviewId)
+      assert.equal(record!.reviews[0]?.attemptId, record!.attempts[0]?.dispatchId)
+      assert.equal(record!.reviews[0]?.applicability, 'historical')
+    }
+  }
+  f.input.omitWorkerDetails = false
+  f.input.wrongCreator = true
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.input.wrongCreator = false
+  f.input.disputedTransfer = true
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.input.disputedTransfer = false
+  f.parent.completed_at = f.at + 500
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.parent.created_at = f.at + 300
+  Object.assign(f.review, { created_at: '2025-01-01 00:00:00' })
+  assert.equal((await f.projectView(true)).view.deliveryCatalog!.records[0]!.reviews[0]?.id, f.reviewId)
+  f.review.created_at = f.at
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+})
+
+test('open review questions stay on the current delivery exactly once', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.input.incompleteInventory = true
+  fixture.review.status = 'running'
+  fixture.metrics.rows.splice(1)
+  fixture.input.mail.splice(1)
+  for (const i of [2, 3]) fixture.input.mail.push({
+    id: `question_${i}`, run_id: fixture.run, created_at: fixture.at + i * 1000, sequence: i,
+    from_handle: 'tty_review', to_handle: `run:${fixture.run}`, type: 'question', subject: `范围确认 ${i}`,
+    body: '请确认审查范围', payload: { taskId: fixture.review.id, dispatchId: 'ctx_review' }
+  })
+  const { view } = await fixture.projectView(true)
+  assert.equal(view.board.filter(({ questionState }) => questionState === 'open').length, 2)
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const { all } = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  assert.equal(all.length, 1)
+  assert.equal(all[0]?.id, all[0]?.delivery?.id)
+  assert.equal(all[0]?.task?.title, fixture.title)
+  assert.equal(all[0]?.lane, 'pending')
+  const live = deliveryList(await fixture.projectView(true, true))
+  assert.equal(live.entries.all[0]?.waitingSince, fixture.at + 3000)
+  const moved = deliveryList(await fixture.projectView(true, true, undefined, fixture.parent, 'b'.repeat(8)))
+  assert.equal(moved.entries.all[0]?.intervention, null)
+  assert.deepEqual(all[0]?.linkedInterventions?.map(({ post }) => post.subject), ['范围确认 3', '范围确认 2'])
+  fixture.metrics.rows.push({
+    ...fixture.metrics.rows[0], status: 'REJECTED', verdict: 'FAIL', verified_at: fixture.at + 6000
+  })
+  const late = (await fixture.projectView(true)).view
+  assert.deepEqual(late.board.filter(({ type }) => type === 'question').map(({ questionState }) => questionState),
+    ['historical', 'historical'])
+})
+
+test('merged delivery and review applicability are independent when the received version is newer', async () => {
+  const f = deliveryCatalogFixture(0)
+  const target = 'refs/remotes/origin/main'
+  const newHead = 'cf'.repeat(20)
+  const received = 'be'.repeat(20)
+  const history = parseTargetHistory(target,
+    [received, `${f.base} ${newHead}`, f.at / 1000 + 60, 'Merge pull request #101 from demo/topic'].join('\t'))
+  let { view, sources } = await f.projectView(true)
+  applyDeliveryReceptions(view.deliveryCatalog!.records, sources.prClaims!, history)
+  assert.equal(view.deliveryCatalog!.records[0]?.acceptance, null, 'wrong received version')
+  f.input.mail[0]!.body = String(f.input.mail[0]!.body).replace(f.head.slice(0, 8), newHead.slice(0, 8))
+  ;({ view, sources } = await f.projectView(true))
+  applyDeliveryReceptions(view.deliveryCatalog!.records, sources.prClaims!, history)
+  assert.equal(view.deliveryCatalog!.records[0]?.acceptance?.sourceHead, newHead)
+  assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.status, 'pass')
+  assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.applicability, 'historical')
+})
+
+function deliveryList({ view, slices }: Awaited<ReturnType<ReturnType<typeof deliveryCatalogFixture>['projectView']>>) {
+  const snapshot = { ...emptySnapshot(), ...view, slices, availability: 'ready' as const }
+  const ledger = buildProgressLedger(snapshot)
+  const entries = buildDeliveryEntries(snapshot, ledger, 'all')
+  return { snapshot, ledger, entries }
+}
+
+test('post-report CI follows one delivery across the activity limit, both orders and run scopes', async () => {
+  for (const selected of [true, false]) for (const unrelated of [46, 47, 48, 55]) for (const swapped of [true, false]) {
+    const f = deliveryCatalogFixture(unrelated)
+    f.input.incompleteInventory = true
+    for (const item of f.input.rows.slice(0, unrelated)) Object.assign(item, { status: 'running', completed_at: null })
+    if (swapped) f.input.rows.splice(unrelated, 2, f.review, f.parent)
+    f.handoff('ci-blocked')
+    const latest = f.handoff('ci-blocked')
+    const { snapshot, ledger, entries } = deliveryList(await f.projectView(selected))
+    const matches = entries.all.filter((entry) => entry.title === f.title)
+    assert.equal(matches.length, 1)
+    const [entry] = matches
+    assert.equal(entry!.delivery?.reviews.length, 1)
+    assert.equal(ledger.pending.filter((row) => !row.slice && row.label === 'CI 受阻').length, 1)
+    assert.equal(entry!.intervention?.post.sequence, latest.sequence)
+    assert.equal(entry!.intervention?.post.taskId, entry!.task?.id)
+    assert.equal(entry!.linkedInterventions?.length, 1)
+    assert.equal(deliveryStage(snapshot, entry!).label, 'CI 受阻')
+    assert.deepEqual([entry!.lane, entry!.attention, entry!.guidance.isWaitingOnHuman], ['pending', 'exception', false])
+    assert.equal(entries.all.length, unrelated + 1)
+  }
+})
+
+test('watch handoffs bind a unique run, PR and version without task IDs and retain unresolved mail', async () => {
+  for (const selected of [true, false]) for (const active of [true, false]) {
+    const f = deliveryCatalogFixture(0)
+    const mail = f.handoff('ci-blocked', f.head, null)
+    const inspect = async () => deliveryList(await f.projectView(selected, active))
+    const first = await inspect()
+    assert.equal(first.entries.all.length, 1)
+    const [blocked] = first.entries.all
+    assert.equal(blocked?.intervention?.post.sequence, mail.sequence)
+    assert.equal(blocked?.attention, 'exception')
+    f.handoff('ready', 'f'.repeat(40), null)
+    f.handoff('ready', f.head, null, 102)
+    assert.equal((await inspect()).entries.all[0]?.intervention?.post.sequence, mail.sequence)
+    f.handoff('ready', f.head, null)
+    assert.equal((await inspect()).entries.all[0]?.intervention, null)
+    f.handoff('ci-blocked', 'f'.repeat(40), null)
+    const unknown = f.handoff('ci-blocked', undefined, null)
+    const last = await inspect()
+    assert.equal(last.entries.all[0]?.intervention, null)
+    assert.equal(last.entries.all.length, 1)
+    assert.equal(last.snapshot.board.find((p) => p.sequence === unknown.sequence)?.ciState, 'unconfirmed')
+  }
+})
+
+test('a late CI handoff survives the board window without reviving settled questions or unrelated work', async () => {
+  const f = deliveryCatalogFixture(55)
+  const closed = f.handoff('ci-blocked')
+  Object.assign(closed, { created_at: f.at + 3_000, type: 'question', subject: '早前提问' })
+  const blocked = f.handoff('ci-blocked', f.head, null)
+  const other = f.input.rows[0]!
+  f.handoff('ready', f.head, other)
+  for (let i = 0; i < 45; i++) Object.assign(f.handoff('ready', undefined, other), { type: 'message', subject: '执行中' })
+  const { snapshot, entries } = deliveryList(await f.projectView(true))
+  assert.equal(snapshot.inboxScope.postsLimited, true)
+  assert.equal(entries.all.filter((item) => item.intervention).length, 1)
+  const [entry] = entries.all
+  assert.equal(entry?.title, f.title)
+  assert.deepEqual(entry?.linkedInterventions?.map(({ post }) => post.sequence), [blocked.sequence])
+  assert.equal(entry?.delivery?.attempts[0]?.ended, true)
+  assert.equal(entry?.delivery?.attempts[0]?.report.state, 'delivered')
+})
+
+test('concurrent current CI failures are not trimmed as ordinary activity', async () => {
+  const f = deliveryCatalogFixture(41)
+  for (const [i, owner] of f.input.rows.slice(0, 41).entries()) {
+    const number = 200 + i
+    f.report(owner, '交付提交 ' + f.head + ' ' + ['https:', '', 'github.com', 'demo/change', 'pull', number].join('/'))
+    f.handoff('ci-blocked', f.head, null, number)
+  }
+  const { entries } = deliveryList(await f.projectView(true))
+  const pending = entries.all.filter((entry) => entry.intervention)
+  assert.equal(pending.length, 41)
+  assert.equal(new Set(pending.map((entry) => entry.intervention?.post.id)).size, 41)
+  assert.ok(pending.every((entry) => !entry.guidance.isWaitingOnHuman))
+})
+
+test('multiple rounds on one version retain applicability and the most recent verdict', async () => {
+  const f = deliveryResumptionFixture()
+  f.addReview(f.parent, 3, 6, 'fail', undefined, f.firstPass.head)
+  const { entries } = deliveryList(await f.projectView(true, false, f.proofs))
+  const entry = entries.all.find((item) => item.title === f.title)!
+  assert.equal(entry.delivery?.currentHead, f.firstPass.head)
+  assert.deepEqual(entry.delivery?.reviews.map((r) => [r.status, r.applicability]),
+    [['fail', 'current'], ['pass', 'current'], ['fail', 'historical']])
+  assert.notEqual(entry.result, 'reviewed')
+  assert.equal(entry.guidance.isWaitingOnHuman, false)
+})
+
+test('a live dispatch can report a blocker before its first known commit without proving a version', async () => {
+  const f = deliveryCatalogFixture(0)
+  f.input.incompleteInventory = true
+  Object.assign(f.parent, { status: 'running', completed_at: null })
+  const mail = f.handoff('ci-blocked')
+  mail.subject = '[ci-blocked] CI check failed on PR #101'
+  const { entries } = deliveryList(await f.projectView(true))
+  assert.equal(entries.all[0]?.intervention?.post.sequence, mail.sequence)
+  assert.equal(entries.all[0]?.intervention?.post.head, null)
+  assert.equal(entries.all[0]?.guidance.isWaitingOnHuman, false)
+})
+
+test('two tasks claiming one PR and commit leave the watcher message unassigned', async () => {
+  const f = deliveryCatalogFixture(0)
+  const other = f.task('task_other', '另一次派工')
+  f.input.rows.push(other)
+  f.report(other, String(f.input.mail[0]!.body))
+  const blocked = f.handoff('ci-blocked', f.head, null)
+  const { entries, snapshot } = deliveryList(await f.projectView(true))
+  const post = snapshot.board.find((item) => item.sequence === blocked.sequence)
+  assert.equal(entries.all.length, 2)
+  assert.ok(entries.all.every((entry) => !entry.intervention))
+  assert.equal(post?.ciState, 'unconfirmed')
+  assert.equal(post?.taskId, null)
+  assert.match(post!.body, /build failed/)
+})
+
+test('inline candidate labels disambiguate a base but conflicting declarations stay unknown', async () => {
+  const f = deliveryCatalogFixture(0)
+  for (const [body, known] of [
+    ['已回报，候选 ' + f.head + '，冻结基线 ' + f.base, true],
+    ['候选 ' + f.base + '，候选提交 ' + f.head, false],
+    ['比较 ' + f.base + ' 与 ' + f.head, false]
+  ] as const) {
+    f.input.mail[0]!.body = body
+    const record = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
+    assert.equal(record.currentHead, known ? f.head : null)
+    assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown')
+  }
+})
+
+test('a bound rescue can name the failed attempt before requesting a new review', async () => {
+  const f = deliveryResumptionFixture()
+  const prior = f.input.rows.find((item) => item.id === 'task_second_initial')!
+  f.input.rows = f.input.rows.filter((row) => row.id !== 'task_review_5')
+  f.input.mail = f.input.mail.filter((row) => !['tty_review_5', 'tty_second_rescue'].includes(String(row.from_handle)))
+  Object.assign(f.rescue, { status: 'running', completed_at: null, result: {} })
+  const spec = f.rescue.spec
+  const inspect = async () => deliveryList(await f.projectView(true, true, f.proofs, f.rescue))
+  f.rescue.spec = spec + '\n接手 ' + prior.id + ' (ctx_second_initial)'
+  assert.equal((await inspect()).entries.all.length, 3)
+  f.input.priorOwner = prior
+  assert.equal((await inspect()).entries.all.length, 3)
+  f.input.rescue = true
+  const { entries } = await inspect()
+  assert.equal(entries.all.length, 2)
+  const entry = entries.all.find((item) => item.title === prior.task_title)!
+  assert.deepEqual(entry.delivery?.attempts.map(({ ended }) => ended), [true, false])
+  assert.deepEqual(entry.delivery?.reviews.map(({ applicability }) => applicability), ['historical', 'historical'])
+  f.rescue.spec = spec + '\n接手 ' + prior.id + ' (ctx_second_initial_other)'
+  assert.equal((await inspect()).entries.all.length, 3)
 })
