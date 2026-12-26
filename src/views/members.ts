@@ -140,8 +140,9 @@ function makeMemberRow(
   filterBtn.type = 'button'
   filterBtn.dataset.action = 'filter-member'
   filterBtn.title = `在交接记录中筛选 ${label}`
+  const filter = { key: member.key, label, isMain: member.role === 'main' }
   filterBtn.addEventListener('click', () => {
-    ctx.boardMemberFilter = { key: member.key, label, isMain: member.role === 'main' }
+    ctx.boardMemberFilter = filter
     ctx.boardTaskFilter = null
     ctx.boardHandoffMode = 'all'
     ctx.boardFiltersOpen = true
@@ -226,10 +227,11 @@ function renderWorktreeEvents(ctx: SwarmViewContext, slice: Slice, events: Timel
     .sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
 
   const details = element('details', undefined, 'worktree-events')
-  details.open = ctx.expandedSlices.has(slice.key)
+  const sliceKey = slice.key
+  details.open = ctx.expandedSlices.has(sliceKey)
   details.addEventListener('toggle', () => {
-    if (details.open) ctx.expandedSlices.add(slice.key)
-    else ctx.expandedSlices.delete(slice.key)
+    if (details.open) ctx.expandedSlices.add(sliceKey)
+    else ctx.expandedSlices.delete(sliceKey)
   })
 
   const parts = [
@@ -368,7 +370,8 @@ function renderMainRootCard(
     inspectBtn = element('button', '核对证据', 'toolbar-btn worktree-inspect-btn')
     inspectBtn.type = 'button'
     inspectBtn.dataset.action = 'worktree-inspect-evidence'
-    inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(mainSlice.key, inspectBtn))
+    const key = mainSlice.key
+    inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(key, inspectBtn))
   }
   if (rootJumpBtn || inspectBtn) {
     const headActions = element('div', undefined, 'worktree-head-actions')
@@ -416,7 +419,8 @@ function renderWorktreeCard(
   const headMain = element('button', undefined, 'worktree-head-trigger')
   headMain.type = 'button'
   headMain.dataset.action = 'worktree-head-inspect'
-  headMain.addEventListener('click', () => ctx.inspectSliceEvidence(slice.key, headMain))
+  const sliceKey = slice.key
+  headMain.addEventListener('click', () => ctx.inspectSliceEvidence(sliceKey, headMain))
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
@@ -522,7 +526,7 @@ function renderWorktreeCard(
   inspectBtn.dataset.action = 'worktree-inspect-evidence'
   inspectBtn.addEventListener('click', (event) => {
     event.stopPropagation()
-    ctx.inspectSliceEvidence(slice.key, inspectBtn)
+    ctx.inspectSliceEvidence(sliceKey, inspectBtn)
   })
 
   head.append(headMain, inspectBtn)
@@ -844,7 +848,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     header.append(label, chevron)
     header.addEventListener('click', () => {
       ctx.retiredExpanded = !ctx.retiredExpanded
-      renderMemberLists(ctx, host, roster, newestPosts)
+      renderMemberLists(ctx, host, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     })
     divider.append(header)
     if (isOpen) {
@@ -870,7 +874,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     header.append(label, chevron)
     header.addEventListener('click', () => {
       ctx.externalAlertsExpanded = !ctx.externalAlertsExpanded
-      renderMemberLists(ctx, host, roster, newestPosts)
+      renderMemberLists(ctx, host, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     })
     extSection.append(header)
     if (ctx.externalAlertsExpanded) {

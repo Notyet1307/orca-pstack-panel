@@ -44,6 +44,7 @@ import {
   resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
+  sliceName,
   statusGlyphForPalette,
   statusGlyphForTone,
   verificationCheckViews,
@@ -1059,19 +1060,30 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
     }
 
     if (entry.post && entry.post.kind === 'inbox') {
-      const post = entry.post
+      const postId = entry.post.id
+      const sliceKey = item.slice.key
+      const currentPost = () => ctx.snapshot.board.find((post) => post.id === postId)
       const postActions = element('div', undefined, 'causal-actions')
       const detailBtn = element('button', '查看完整交接', 'link-btn causal-link')
       detailBtn.type = 'button'
-      detailBtn.addEventListener('click', () => void ctx.openPostDetail(post, null, detailBtn))
+      detailBtn.dataset.action = 'chain-open-post'
+      detailBtn.dataset.postId = postId
+      detailBtn.addEventListener('click', () => {
+        const post = currentPost()
+        if (post) void ctx.openPostDetail(post, null, detailBtn)
+      })
       const boardBtn = element('button', '转到交接记录', 'link-btn causal-link')
       boardBtn.type = 'button'
+      boardBtn.dataset.action = 'chain-open-board'
+      boardBtn.dataset.postId = postId
       boardBtn.addEventListener('click', () => {
+        const post = currentPost()
+        if (!post) return
         ctx.boardHandoffMode = 'all'
         ctx.boardQuery = ''
         ctx.boardKindFilter = 'all'
         ctx.boardTaskFilter = post.taskId
-          ? { ids: [post.taskId], label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? item.slice.label }
+          ? { ids: [post.taskId], label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? sliceName(ctx.snapshot, sliceKey) }
           : null
         ctx.boardMemberFilter = !post.taskId && post.member
           ? {

@@ -2034,17 +2034,17 @@ function buildNormalCallout(
 }
 
 function sourceLink(
-  ctx: SwarmViewContext,
-  post: BoardPost,
+  mount: FocusCardMount,
+  postId: string,
   action: string,
   label = '查看原文 ›',
-  headComparison?: InspectorHeadComparison | null
+  className = 'focus-source-link'
 ) {
-  const button = element('button', label, 'link-btn focus-source-link')
+  const button = element('button', label, `link-btn ${className}`)
   button.type = 'button'
   button.dataset.action = action
-  button.dataset.postId = post.id
-  button.addEventListener('click', () => void ctx.openPostDetail(post, headComparison, button))
+  button.dataset.postId = postId
+  button.addEventListener('click', () => mount.openSource(postId, button))
   return button
 }
 
@@ -2160,6 +2160,7 @@ export type FocusCardMount = {
   inspectNote: HTMLElement
   inspectResetBtn: HTMLButtonElement
   onInspectReset: (() => void) | null
+  openSource: (postId: string, trigger: HTMLButtonElement) => void
   calloutEl: HTMLElement | null
   calloutSig: string
   treeSection: HTMLElement
@@ -2349,6 +2350,7 @@ function createFocusCardMount(): FocusCardMount {
     inspectNote,
     inspectResetBtn,
     onInspectReset: null,
+    openSource: () => {},
     calloutEl: null,
     calloutSig: '',
     treeSection,
@@ -2392,7 +2394,7 @@ function buildCalloutElement(
   entry: DeliveryEntry,
   delivery: ReturnType<typeof buildDeliveryDetail>,
   rootCause: ReturnType<typeof deriveRootCauseModel>,
-  reworkHeadCmp: InspectorHeadComparison | null
+  mount: FocusCardMount
 ): { el: HTMLElement | null; sig: string } {
   const { slice, intervention } = entry
   const { attention, guidance, repair } = delivery
@@ -2404,6 +2406,8 @@ function buildCalloutElement(
     const sig = JSON.stringify([
       'circuit',
       entry.id,
+      slice?.key,
+      slice?.label,
       rootCause.summary,
       blockerSuffix,
       rootCause.circuitReason,
@@ -2442,7 +2446,7 @@ function buildCalloutElement(
       if (unlockBtn) actionRow.append(unlockBtn)
     }
     if (rootCause.post) {
-      actionRow.append(sourceLink(ctx, rootCause.post, 'focus-open-post-detail', '查看原文 ›'))
+      actionRow.append(sourceLink(mount, rootCause.post.id, 'focus-open-post-detail', '查看原文 ›'))
     }
     if (actionRow.childNodes.length) callout.append(actionRow)
     callout.append(element('p', '核对完整证据后，可直接按确认流程申请解锁。', 'focus-boundary-note muted'))
@@ -2505,7 +2509,7 @@ function buildCalloutElement(
       callout.append(nextP)
     }
     if (post) {
-      callout.append(sourceLink(ctx, post, 'focus-open-post-detail', '查看交接原文 ›'))
+      callout.append(sourceLink(mount, post.id, 'focus-open-post-detail', '查看交接原文 ›'))
     }
     if (rootCause.decision !== 'ci-blocked') {
       callout.append(element('p', '请在原会话确认决策，面板仅核对证据。', 'focus-boundary-note muted'))
@@ -2590,7 +2594,7 @@ function buildCalloutElement(
       document.createTextNode(`${rootCause.summary}${blockerSuffix}`)
     )
     if (rootCause.post) {
-      headlineP.append(document.createTextNode(' '), sourceLink(ctx, rootCause.post, 'focus-open-post-detail', '查看原文 ›', reworkHeadCmp))
+      headlineP.append(document.createTextNode(' '), sourceLink(mount, rootCause.post.id, 'focus-open-post-detail', '查看原文 ›'))
     }
     callout.append(headlineP)
 
@@ -2624,7 +2628,7 @@ function buildCalloutElement(
       ackLine.append(
         treeIcon('clock', 12),
         document.createTextNode(`${formatClock(ack.at)} · ${ack.actor} 已接手返工`),
-        sourceLink(ctx, ack.post, 'focus-open-rework-post', '查看原文 ›', reworkHeadCmp)
+        sourceLink(mount, ack.post.id, 'focus-open-rework-post', '查看原文 ›')
       )
       callout.append(ackLine)
     }
@@ -2734,7 +2738,7 @@ function buildCalloutElement(
       }
     }
     if (intervention?.post) {
-      callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
+      callout.append(sourceLink(mount, intervention.post.id, 'focus-open-post-detail', '查看交接原文 ›'))
     }
     callout.dataset.calloutSig = JSON.stringify(['verify-issue', rootCause.summary, rootCause.lines.slice(0, 2)])
     return { el: callout, sig }
@@ -2782,7 +2786,7 @@ function buildCalloutElement(
       callout.append(nextP)
     }
     if (intervention?.post) {
-      callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
+      callout.append(sourceLink(mount, intervention.post.id, 'focus-open-post-detail', '查看交接原文 ›'))
     }
     callout.dataset.calloutSig = JSON.stringify(['blocker', calloutTone, guidance.decisionHeadline, guidance.action])
     return { el: callout, sig }
@@ -2822,7 +2826,7 @@ function buildCalloutElement(
       element('span', formatClock(post.at), 'focus-report-time mono'),
       document.createTextNode(` · ${sourceName}`)
     )
-    inline.append(sourceLink(ctx, post, 'focus-open-report-post'))
+    inline.append(sourceLink(mount, post.id, 'focus-open-report-post'))
     callout.append(inline)
   }
   callout.dataset.calloutSig = JSON.stringify(['normal', summary.tone, summary.headline, summary.body, summary.sub])
@@ -2900,6 +2904,11 @@ export function syncFocusDeliveryCard(
   const reworkHeadCmp: InspectorHeadComparison | null = rootCause.kind === 'rework'
     ? { rejectedHead: rootCause.rejectedHead, currentHead: rootCause.currentHead, dirtyWorktree: rootCause.dirtyWorktree }
     : null
+  const posts = ctx.snapshot.board
+  mount.openSource = (postId, trigger) => {
+    const post = posts.find((item) => item.id === postId)
+    if (post) void ctx.openPostDetail(post, reworkHeadCmp, trigger)
+  }
   const needsDecision = attention === 'human'
   const showCardSelected = cb.isSelected && !cb.isMultiItem
   const isStalled = rootCause.kind === 'stall'
@@ -3212,7 +3221,7 @@ export function syncFocusDeliveryCard(
   reconcileKeyedChildren(mount.rulerWrap, rulerWrapChildren)
   heroChildren.push(mount.rulerWrap)
 
-  const builtCallout = buildCalloutElement(ctx, entry, delivery, rootCause, reworkHeadCmp)
+  const builtCallout = buildCalloutElement(ctx, entry, delivery, rootCause, mount)
   if (builtCallout.el) {
     if (mount.calloutSig !== builtCallout.sig || !mount.calloutEl) {
       mount.calloutSig = builtCallout.sig
@@ -3370,13 +3379,7 @@ export function syncFocusDeliveryCard(
             explain.append(rptBtn)
           }
           if (node.postAction) {
-            const post = node.postAction
-            const postBtn = element('button', '查看原消息 ›', 'link-btn tree-explain-link')
-            postBtn.type = 'button'
-            postBtn.dataset.action = 'tree-open-post'
-            postBtn.dataset.postId = post.id
-            postBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, postBtn))
-            explain.append(postBtn)
+            explain.append(sourceLink(mount, node.postAction.id, 'tree-open-post', '查看原消息 ›', 'tree-explain-link'))
           }
           boxChildren.push(explain)
         }
@@ -3384,14 +3387,13 @@ export function syncFocusDeliveryCard(
       }
 
       const domRef = railDom
-      const nodeIdRef = node.id
       railDom.onToggle = () => {
         const prevOpen = domRef.rail.dataset.stageOpen === 'true'
         const nextOpen = !prevOpen
-        ctx.stageToggleOverrides.set(nodeIdRef, nextOpen)
+        ctx.stageToggleOverrides.set(domRef.nodeId, nextOpen)
         domRef.bar.setAttribute('aria-expanded', String(nextOpen))
         domRef.rail.dataset.stageOpen = String(nextOpen)
-        if (cb.onStageToggle) cb.onStageToggle(nodeIdRef, nextOpen, domRef.twigbox)
+        if (cb.onStageToggle) cb.onStageToggle(domRef.nodeId, nextOpen, domRef.twigbox)
         else animateTwigboxToggle(domRef.twigbox, nextOpen)
       }
 
@@ -3554,13 +3556,7 @@ export function syncFocusDeliveryCard(
           textWrap.append(element('p', ev.detail, 'focus-event-detail muted'))
         }
         if (ev.post && ev.post.kind === 'inbox') {
-          const post = ev.post
-          const openBtn = element('button', '查看原文', 'link-btn focus-event-open')
-          openBtn.type = 'button'
-          openBtn.dataset.action = 'focus-event-open'
-          openBtn.dataset.postId = post.id
-          openBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, openBtn))
-          textWrap.append(openBtn)
+          textWrap.append(sourceLink(mount, ev.post.id, 'focus-event-open', '查看原文', 'focus-event-open'))
         }
         li.append(timeEl, dot, textWrap)
         ol.append(li)

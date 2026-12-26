@@ -517,9 +517,10 @@ function renderPostContent(
     if (isLong) {
       const toggle = element('button', expanded ? '收起' : '展开', 'link-btn')
       toggle.type = 'button'
+      const postId = post.id
       toggle.addEventListener('click', () => {
-        if (ctx.expandedPosts.has(post.id)) ctx.expandedPosts.delete(post.id)
-        else ctx.expandedPosts.add(post.id)
+        if (ctx.expandedPosts.has(postId)) ctx.expandedPosts.delete(postId)
+        else ctx.expandedPosts.add(postId)
         onToggleExpand()
       })
       right.append(toggle)
@@ -527,7 +528,7 @@ function renderPostContent(
   }
 
   if (post.truncated) {
-    right.append(postDetailControl(post, ctx.openPostDetail))
+    right.append(postDetailControl(ctx, post))
   }
 
   if (attachedPosts.length > 0) {
@@ -577,7 +578,7 @@ function renderPostContent(
       }
 
       if (att.truncated) {
-        attItem.append(postDetailControl(att, ctx.openPostDetail))
+        attItem.append(postDetailControl(ctx, att))
       }
       attachedList.append(attItem)
     }

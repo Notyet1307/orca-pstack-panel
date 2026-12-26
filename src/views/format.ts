@@ -1,4 +1,5 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
+import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ExternalAlert, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask, TaskDeliveryEvent } from '../protocol.ts'
@@ -317,16 +318,16 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
   }
 }
 
-export function postDetailControl(
-  post: BoardPost,
-  show: (post: BoardPost, headComparison?: null, triggerEl?: HTMLElement | null) => Promise<void>
-) {
+export function postDetailControl(ctx: SwarmViewContext, post: BoardPost) {
   if (post.kind !== 'inbox') return element('span', '仅载入已缓存片段', 'evidence-note')
   const button = element('button', '已截断 · 查看完整内容', 'link-btn')
   button.type = 'button'
   button.dataset.action = 'open-post-detail'
   button.dataset.postId = post.id
-  button.addEventListener('click', () => void show(post, null, button))
+  button.addEventListener('click', () => {
+    const current = ctx.snapshot.board.find((item) => item.id === button.dataset.postId)
+    if (current) void ctx.openPostDetail(current, null, button)
+  })
   return button
 }
 

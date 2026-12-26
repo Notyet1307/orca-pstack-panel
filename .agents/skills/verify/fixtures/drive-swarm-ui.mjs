@@ -2646,15 +2646,32 @@ assert(
   `unavailable source freeze audit failed: ${JSON.stringify(unavailAudit)}`
 )
 
-// =========================================================================
-// R2 Slice 2 Acceptance Journeys:
-// A. Hover & DOM node stability across 20 pushed snapshots (wide / canvas / narrow drawer)
-// B. Inspector native worktree <select> stability & real mouse/keyboard/Esc/option-mutation/scope tests
-// C. Scoped fetch error recovery (all 6 scenarios + independent error retention)
-// D. Slice 2 execution view ("正在查看" vs "正在执行", executor states, prior attempts, recycled worktree)
-// =========================================================================
+await navigate(URL + 'canvas?scenario=single-lifecycle&theme=light')
+await setViewport(1440, 900)
+await page.waitForSelector('.focus-task-card')
+const historyButton = '[data-stage-phase="history"] [data-action="tree-open-post"]'
+const historyAudit = await page.evaluate((selector) => {
+  for (const step of ['review-1', 'returned', 'rework', 'submitted']) window.advanceDelivery(step)
+  document.querySelector('[data-stage-phase="history"] .tree-rail-bar').click()
+  const button = document.querySelector(selector)
+  const before = document.querySelector('.focus-callout').textContent
+  const next = structuredClone(snapshot)
+  next.slices.find((slice) => slice.key === 'slice-lc').head = 'cb123456'
+  next.at += 60_000
+  next.timeline.push({ slice: 'slice-lc', at: next.at, kind: 'commit', head: 'cb123456', round: null })
+  window.replaySnapshot(next)
+  return {
+    reused: Boolean(button && document.querySelector(selector) === button),
+    updated: before.includes('ca46e219') && document.querySelector('.focus-callout').textContent.includes('cb123456')
+  }
+}, historyButton)
+await page.click(historyButton)
+await page.waitForSelector('.inspector-source-card')
+historyAudit.comparison = await page.evaluate(() => document.querySelector('.inspector-head-compare')?.textContent)
+assert(historyAudit.reused && historyAudit.updated && historyAudit.comparison?.includes('612da303 → 当前 cb123456'),
+  'retained history link must use the latest submission: ' + JSON.stringify(historyAudit))
 
-// Journey A: 20 pushed snapshots across wide sidebar (960px), full-width canvas (1440px), narrow drawer (340px)
+// Journey A: Four sets of 20 pushes per viewport
 const hoverStabilityAudit = []
 for (const [label, path, width] of [
   ['wide-sidebar', '?scenario=parallel-branches&theme=light', 960],
@@ -2669,7 +2686,7 @@ for (const [label, path, width] of [
     if (collapsed) await page.click('[data-action="toggle-queue-collapse"]')
   }
   await page.waitForSelector('.delivery-queue-row[data-focus-entry-id]')
-  // Expand worktrees fold and open a locked source popover to verify both stay stable across 20 pushes
+  // Expand worktrees fold and open a locked source popover to verify both stay stable across pushes
   await page.click('#overview-worktrees-fold summary')
   await page.waitForFunction(() => document.querySelector('#overview-worktrees-fold')?.open === true)
   // Set a non-zero scroll offset first so we can verify scroll retention AND locked popover stability together
@@ -3421,7 +3438,7 @@ await page.click('.other-active-pill')
 await page.waitForFunction(() => document.querySelector('.focus-task-card')?.dataset.taskId === 't-s2')
 await assertCleanLayout('slice2-active-240-dark')
 
-report.r2Slice2 = { hoverStabilityAudit, selectAudit, errorRecoveryAudit, slice2Initial, slice2Focused }
+report.r2Slice2 = { historyAudit, hoverStabilityAudit, selectAudit, errorRecoveryAudit, slice2Initial, slice2Focused }
 
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')

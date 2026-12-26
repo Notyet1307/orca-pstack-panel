@@ -116,6 +116,7 @@ export function createPopoverController(deps: {
     shell.replaceChildren(contentEl)
   }
 
+  let activeActions: LgPopoverPayload['actions']
   let activeId: string | null = null
   let activeKey: string | null = null
   let activeTrigger: HTMLElement | null = null
@@ -177,6 +178,7 @@ export function createPopoverController(deps: {
       shell.contains(document.activeElement)
     const triggerToRestore = restoreFocus && wasInside ? activeTrigger : null
     if (expandedTrigger) setExpanded(expandedTrigger, false)
+    activeActions = undefined
     activeId = null
     activeKey = null
     activeTrigger = null
@@ -248,14 +250,15 @@ export function createPopoverController(deps: {
 
     if (payload.actions && payload.actions.length > 0) {
       const actionsWrap = element('div', undefined, 'morph-popover-actions')
-      for (const item of payload.actions) {
+      for (const [index, item] of payload.actions.entries()) {
         const btn = element('button', item.label, item.primary ? 'primary-btn morph-popover-btn' : 'toolbar-btn morph-popover-btn')
         btn.type = 'button'
         if (item.action) btn.dataset.action = item.action
         btn.addEventListener('click', (event) => {
           event.stopPropagation()
+          const action = activeActions?.[index]
           close(false)
-          item.onClick()
+          action?.onClick()
         })
         actionsWrap.append(btn)
       }
@@ -290,6 +293,7 @@ export function createPopoverController(deps: {
 
     const wasOpen = !shell.hidden && prevRect !== null
     const previous = prevRect
+    activeActions = payload.actions
     const nextPayloadSig = payloadSignature(payload)
     const nextTriggerSig = `${Math.round(triggerRect.left)}:${Math.round(triggerRect.top)}:${Math.round(triggerRect.width)}:${Math.round(triggerRect.height)}:${vw}:${vh}`
     const nextKey = opts.popoverKey ?? triggerRegistry.get(trigger)?.popoverKey ?? null
