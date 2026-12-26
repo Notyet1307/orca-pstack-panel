@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { reportedVersion } from './delivery-versions.ts'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryFollowUpFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
@@ -1344,4 +1344,89 @@ test('a bound rescue can name the failed attempt before requesting a new review'
   assert.deepEqual(entry.delivery?.reviews.map(({ applicability }) => applicability), ['historical', 'historical'])
   f.rescue.spec = spec + '\n接手 ' + prior.id + ' (ctx_second_initial_other)'
   assert.equal((await inspect()).entries.all.length, 3)
+})
+
+test('a formally reported follow-up reusing a terminal retains one PR, three attempts and four review rounds', async () => {
+  const f = deliveryFollowUpFixture()
+  for (let i = 0; i < 45; i++) {
+    Object.assign(f.handoff('ready'), { type: 'message', subject: '刷新后的普通消息' })
+  }
+  for (const selected of [true, false]) for (const live of [true, false]) {
+    const projection = await f.projectView(selected, live, f.proofs, f.rescue, f.latest.head)
+    const { entries } = deliveryList(projection)
+    const search = (query: string) => queryDeliveryEntries(entries, { query, filter: 'all', page: 0 }).matches
+    const [entry] = search('#102')
+    assert.ok(entry?.delivery, 'the PR is owned by the completed delivery')
+    const delivery = entry.delivery
+    assert.equal(search('#102').length, 1)
+    assert.equal(delivery.currentHead, f.latest.head)
+    assert.equal(delivery.reportedHead, f.latest.head)
+    assert.equal(delivery.acceptance, null)
+    assert.deepEqual(delivery.attempts.map(({ report }) => report.state), ['delivered', 'delivered', 'delivered'])
+    for (const { report } of delivery.attempts) {
+      assert.ok(report.state === 'delivered' && projection.view.board.some(({ id, deliveryId }) =>
+        id === report.postId && deliveryId === delivery.id))
+    }
+    assert.deepEqual(delivery.attempts.slice(1).map(({ version }) => version?.reported), [f.final.head, f.latest.head])
+    assert.equal(delivery.attempts[2]?.followUpOf, delivery.attempts[1]?.dispatchId)
+    assert.ok(entry.task?.priorTaskIds?.includes(delivery.attempts[1]!.taskId))
+    assert.deepEqual(delivery.reviews.map(({ round, status, applicability }) => [round, status, applicability]),
+      [[1, 'pass', 'current'], [3, 'pass', 'historical'], [2, 'fail', 'historical'], [1, 'fail', 'historical']])
+    for (const query of [f.latest.head.slice(0, 7), f.final.head.slice(0, 7), f.final.id, f.latest.id]) {
+      assert.deepEqual(search(query).map(({ id }) => id), [entry.id])
+    }
+    assert.equal(entry.slice !== null, live)
+  }
+})
+
+test('a shared terminal and PR cannot settle a conflicting or unread follow-up relation', async () => {
+  for (const mode of ['no pointer', 'invalid pointer', 'self', 'cycle', 'fork', 'different PR', 'other repository', 'old version',
+    'exercise', 'late', 'impostor', 'wrong recipient', 'changed body', 'duplicate message ID', 'wrong dispatch', 'detail budget']) {
+    const f = deliveryFollowUpFixture()
+    const mail = f.input.mail.find(({ id }) => id === f.next.result.messageId)!
+    const edges = f.input.followUps
+    switch (mode) {
+      case 'no pointer': edges.delete(f.next.id); break
+      case 'invalid pointer': edges.set(f.next.id, 'unrecognized predecessor'); break
+      case 'self': edges.set(f.next.id, 'ctx_followup'); break
+      case 'cycle': edges.set(f.rescue.id, 'ctx_followup'); break
+      case 'fork': {
+        const fork = f.task('task_fork', '并行续派', f.at + 95_000)
+        edges.set(fork.id, 'ctx_second_rescue')
+        f.input.rows.push(fork)
+        break
+      }
+      case 'different PR': mail.body = `已推送 ${f.latest.head}，${f.pr(103)}`; break
+      case 'other repository': mail.body = `已推送 ${f.latest.head}，https://github.com/example/other/pull/102`; break
+      case 'old version': mail.body = `已推送 ${f.final.head}，${f.pr(102)}`; break
+      case 'exercise': f.next.spec = '[Explore]\n纸面推演'; break
+      case 'late': mail.created_at = f.next.completed_at + 1000; break
+      case 'impostor': mail.from_handle = 'tty_candidate'; break
+      case 'wrong recipient': mail.to_handle = 'tty_candidate'; break
+      case 'changed body': f.next.result.body = '实际收件的正文'; break
+      case 'duplicate message ID': f.input.mail.push({ ...mail, sequence: 100 }); break
+      case 'wrong dispatch': Object.assign(mail.payload as object, { dispatchId: 'ctx_second_rescue' }); break
+      case 'detail budget':
+        for (let i = 0; i < 8; i++) {
+          f.input.rows.push({ ...f.task('task_extra_' + i, '其他执行'), status: 'running' })
+        }
+        break
+    }
+    const { view } = await f.projectView(true, true, f.proofs, f.rescue, f.latest.head)
+    const records = view.deliveryCatalog!.records
+    const previous = records.find(({ reviews }) => reviews.some(({ id }) => id === f.final.id))!
+    assert.ok(previous, mode)
+    assert.equal(previous.currentHead, previous.reportedHead ?? null, mode)
+    assert.equal(previous.acceptance, null, mode)
+    assert.ok(!previous.reviews.some(({ id }) => id === f.latest.id), mode)
+    assert.ok(!records.some(({ attempts }) => attempts.some(({ followUpOf }) => followUpOf)), mode)
+    if (['no pointer', 'self', 'cycle', 'fork', 'old version'].includes(mode)) {
+      assert.equal(previous.pr, null, mode)
+      assert.ok(previous.gaps.some((gap) => gap.includes('冲突')), mode)
+    }
+    if (mode === 'different PR') {
+      assert.equal(previous.pr, 102)
+      assert.ok(records.some(({ pr }) => pr === 103))
+    }
+  }
 })

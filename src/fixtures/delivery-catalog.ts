@@ -44,6 +44,8 @@ export function deliveryCatalogFixture(historyCount = 47, {
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
     incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false,
     timeline: undefined as TimelineEvent[] | undefined,
+    followUps: new Map<string, string>(),
+    reusedTerminals: new Map<string, string>(),
     livePr: null as number | null,
     liveCi: undefined as Slice['ci']
   }
@@ -55,11 +57,12 @@ export function deliveryCatalogFixture(historyCount = 47, {
     const kind = row.id.slice(5)
     const prior = input.successor && row === parent
     const successor = input.successor === row
-    const terminalHandle = prior ? null : successor ? terminal : `tty_${kind}`
+    const terminalHandle = prior ? null : successor ? terminal : input.reusedTerminals.get(row.id) ?? `tty_${kind}`
     return {
       runId: run, taskId: row.id, dispatchId: `ctx_${kind}`, dispatchStatus: row.status,
       dispatchedAt: row.created_at, agentTerminalHandle: terminalHandle,
-      resource: successor ? transferResource : { worktreeId: workspace, ...(terminalHandle && { terminalHandle }) },
+      resource: successor ? transferResource : { worktreeId: workspace, ...(terminalHandle && { terminalHandle }),
+        ...(input.reusedTerminals.has(row.id) && { ownerDispatchId: `ctx_${kind}`, endpointIncarnation: endpoint }) },
       projection: { runId: run, taskId: row.id, dispatchId: `ctx_${kind}`,
         host: { id: 'local' }, workspace: { id: workspace }, stage: { activity: row.status === 'running' ? 'working' : 'done' },
         ...(prior && { resource: { state: 'transferred' } })
@@ -112,14 +115,18 @@ export function deliveryCatalogFixture(historyCount = 47, {
       const found = worker(row)
       const prior = input.successor && row === parent
       const transfer = prior || row === input.successor
+      const reused = input.reusedTerminals.has(row.id)
       return {
         projection: found.projection,
         worker: { dispatchId: found.dispatchId, worktreeId: workspace, stage: 'settled',
           agentTerminalHandle: found.agentTerminalHandle ?? terminal },
         ...(transfer && { terminalResource: transferResource }),
+        ...(reused && { terminalResource: found.resource }),
         ...(prior && { handedOnTo: input.disputedTransfer ? 'ctx_unrelated' : 'ctx_successor' }),
         dispatch: { id: found.dispatchId, runId: run, taskId: row.id, dispatchedAt: row.created_at, completedAt: row.completed_at,
+          followUpOf: input.followUps.get(row.id),
           status: row.status, ...(transfer && { assigneeHandle: terminal, processIncarnation: endpoint }),
+          ...(reused && { assigneeHandle: found.agentTerminalHandle, processIncarnation: endpoint }),
           ...(row === review && { creatorDispatchId: input.wrongCreator ? 'ctx_someone_else' : 'ctx_candidate' }) }
       }
     }
@@ -154,13 +161,13 @@ export function deliveryCatalogFixture(historyCount = 47, {
   return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff, cli }
 }
 
-export function deliveryRevisionFixture() {
-  const f = deliveryResumptionFixture()
+export function deliveryRevisionFixture(options?: Parameters<typeof deliveryCatalogFixture>[1]) {
+  const f = deliveryResumptionFixture(options)
   const initial = f.input.rows.find(({ id }) => id === 'task_second_initial')!
   const reportBody = (task: typeof f.parent, body: string) => {
     f.input.mail.find(({ id }) => id === task.result.messageId)!.body = body
   }
-  const pr = (number: number) => ['https:', '', 'github.com', 'demo/change', 'pull', number].join('/')
+  const pr = (number: number) => ['https:', '', 'github.com', options?.repository ?? 'demo/change', 'pull', number].join('/')
   const rejected = '4'.repeat(7)
   const intermediate = 'd7ab3c02'.repeat(5)
   reportBody(f.parent, `已提交，候选 ${f.firstPass.head.slice(0, 7)}，冻结基线 ${f.base.slice(0, 7)}。${pr(101)}`)
@@ -175,6 +182,24 @@ export function deliveryRevisionFixture() {
   return { ...f, initial, rejected, intermediate, reportBody, pr }
 }
 
+export function deliveryFollowUpFixture(options?: Parameters<typeof deliveryCatalogFixture>[1]) {
+  const f = deliveryRevisionFixture(options)
+  const next = f.task('task_followup', '追加修复', f.at + 75_000)
+  f.input.rows.push(next)
+  f.input.reusedTerminals.set(f.rescue.id, 'tty_second_rescue')
+  f.input.reusedTerminals.set(next.id, 'tty_second_rescue')
+  f.input.followUps.set(next.id, 'ctx_second_rescue')
+  const latest = f.addReview(next, 1, 6, 'pass')
+  f.input.rows.find(({ id }) => id === 'task_review_6')!.created_by_terminal_handle = 'tty_second_rescue'
+  f.report(next, `已推送 ${latest.head}，${f.pr(102)}`)
+  for (const row of [f.rescue, next]) {
+    const mail = f.input.mail.find(({ id }) => id === row.result.messageId)!
+    Object.assign(row, { dispatch_id: (mail.payload as { dispatchId: string }).dispatchId })
+    Object.assign(mail.payload as object, { delivery_contract: 'current_delivery' })
+  }
+  return { ...f, next, latest }
+}
+
 export function deliveryTransferFixture() {
   const fixture = deliveryCatalogFixture(0)
   const { input, parent, review, at } = fixture
@@ -187,8 +212,8 @@ export function deliveryTransferFixture() {
   return fixture
 }
 
-export function deliveryResumptionFixture() {
-  const f = deliveryCatalogFixture(0)
+export function deliveryResumptionFixture(options?: Parameters<typeof deliveryCatalogFixture>[1]) {
+  const f = deliveryCatalogFixture(0, options)
   f.metrics.rows[1] = { ...f.metrics.rows[1], status: 'REJECTED', verdict: 'FAIL' }
   const proofs: DeliverySources = { reports: new Map(), prClaims: new Map() }
   const reports = new Map<string, 'pass' | 'fail'>([[`${f.head}:${f.reviewId}`, 'fail']])
@@ -225,7 +250,7 @@ export function deliveryResumptionFixture() {
   rescue.spec = `kind=rescue 承接 ${rejected.path}`
   f.input.rows.push(rescue)
   const final = addReview(rescue, 3, 5, 'pass', rejected.path)
-  const secondPr = ['https:', '', 'github.com', 'demo/change', 'pull', '102'].join('/')
+  const secondPr = ['https:', '', 'github.com', options?.repository ?? 'demo/change', 'pull', '102'].join('/')
   f.report(rescue, `已推送 ${final.head}，${secondPr}`)
   return { ...f, firstPass, rescue, final, addReview, proofs: { ...proofs, reports } }
 }

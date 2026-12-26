@@ -29,7 +29,9 @@ export type MemberObservation = {
   state: AgentState
 }
 
-export type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number; creatorDispatch?: string }
+export type WorkerDetail = {
+  settings: ModelEvidence; startedAt?: number; completedAt?: number; creatorDispatch?: string; followUpOf?: string | null; reportOwner?: true
+}
 export type WorkerEvidence = ReadonlyMap<MemberObservation, WorkerDetail | null>
 
 // A contradiction on any later hop breaks the chain. An unread hop is not a contradiction.
@@ -663,18 +665,35 @@ function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed
   }
 }
 
-export function workerDetailTargets(runs: readonly RunObservation[]): MemberObservation[] {
+export function workerDetailTargets(runs: readonly RunObservation[], priorityRuns: ReadonlySet<RunObservation> = new Set()): MemberObservation[] {
   const queues = runs.map((run) => run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
     !run.foreignHandles.has(`dispatch:${member.dispatch}`))
     .sort((a, b) => newestFirst(a.dispatchedAt ?? a.observedAt ?? a.since, b.dispatchedAt ?? b.observedAt ?? b.since)))
   const targets: MemberObservation[] = []
+  const retained = new Set<MemberObservation>()
+  const reused = queues.flatMap((members, index) => {
+    if (!priorityRuns.has(runs[index]!)) return []
+    const counts = new Map<string, number>()
+    const terminal = (member: MemberObservation) => member.terminal && JSON.stringify([member.workspace, member.terminal])
+    for (const member of members) {
+      const id = terminal(member)
+      if (id && !member.transferred && !member.history) counts.set(id, (counts.get(id) ?? 0) + 1)
+    }
+    return members.filter((member) => member.settled && (counts.get(terminal(member) ?? '') ?? 0) > 1)
+  })
   // Take one current member per run before taking a second, and read settled members with the remaining budget.
   for (const settled of [false, true]) {
+    if (settled) {
+      for (const member of reused.slice(0, MAX_WORKER_DETAILS - targets.length)) {
+        targets.push(member)
+        retained.add(member)
+      }
+    }
     const priority = queues.map((members) => members.filter((member) => member.settled === settled))
     for (let i = 0; targets.length < MAX_WORKER_DETAILS && priority.some((members) => i < members.length); i++) {
       for (const members of priority) {
-        if (members[i]) targets.push(members[i])
+        if (members[i] && !retained.has(members[i]!)) targets.push(members[i]!)
         if (targets.length === MAX_WORKER_DETAILS) return targets
       }
     }
@@ -716,6 +735,12 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   const creator = dispatchId(dispatch.creatorDispatchId) ? { creatorDispatch: dispatch.creatorDispatchId } : {}
   if (!member.transferred) return { settings,
     ...creator,
+    ...(dispatch.followUpOf != null && { followUpOf: dispatchId(dispatch.followUpOf) ? dispatch.followUpOf : null }),
+    ...(member.owner === member.dispatch && resource.ownerDispatchId === member.dispatch &&
+      resource.worktreeId === member.workspace && terminal && resource.terminalHandle === terminal &&
+      dispatch.assigneeHandle === terminal && endpoint && dispatch.processIncarnation === endpoint &&
+      worker.stage === 'settled' && (dispatch.status === 'completed' || dispatch.status === 'failed') &&
+      { reportOwner: true as const }),
     ...(startedAt !== null && { startedAt }),
     ...(completedAt !== null && (startedAt === null || completedAt >= startedAt) && { completedAt })
   }

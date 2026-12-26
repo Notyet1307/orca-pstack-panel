@@ -172,6 +172,43 @@ await writeFile(OUTPUT + '/delivery-pr-ownership.json', JSON.stringify({
   commentOnly, commentSearch, commentMerged, mergedPr, unmergedPr, maintenancePr, rejectionHistory, queries: ownershipResults
 }, null, 2) + '\n')
 
+await navigate(URL + 'canvas?scenario=delivery-followup&theme=light')
+await page.waitForSelector(ownershipSearch)
+const followed = {}
+const run = await page.evaluate(() => document.querySelector('#run').value)
+for (const scope of [run, '', run]) {
+  await page.selectOption('#run', scope)
+  await page.waitForFunction((id) => document.querySelector('#run').value === id, scope)
+  for (const query of ['#102', '5555555', '6666666', 'b5b5b5b5b5b5']) {
+    await page.fill(ownershipSearch, query)
+    await page.waitForSelector('.delivery-attempt-list li:nth-child(3)')
+    const selected = await page.evaluate(() => ({
+      id: document.querySelector('.focus-task-card')?.dataset.focusEntryId,
+      rows: document.querySelectorAll('.delivery-queue-main').length,
+      attempts: [...document.querySelectorAll('.delivery-attempt-list li')].map((node) => node.innerText),
+      review: document.querySelector('.focus-task-card [data-stage-key="review"]')?.dataset.stageState
+    }))
+    assert(selected.rows === 1 && selected.attempts[2]?.includes('续派实施') &&
+      selected.attempts[1]?.includes('55555555') && selected.attempts[2]?.includes('66666666') &&
+      selected.review === 'pass', JSON.stringify(selected))
+    assert(!followed[query] || followed[query] === selected.id, 'the continuation changed delivery when switching run scope')
+    followed[query] = selected.id
+  }
+}
+assert(new Set(Object.values(followed)).size === 1, 'the continuation had multiple searchable owners')
+await clickVisible(row(followed['#102']) + ' [data-action="open-delivery-reviews"]')
+const oldPass = card + ' .delivery-round[data-review-id="b5b5b5b5b5b5"]'
+await clickVisible(oldPass + ' [data-action="view-delivery-round"]')
+await page.waitForFunction(() => {
+  const comparison = document.querySelector('.delivery-round-comparison')
+  return comparison?.textContent.includes('查看第 3 轮') && comparison.textContent.includes('当前 第 1 轮 · 通过')
+})
+await capture('delivery-followup-history', 1440, 900, ownershipScale)
+await clickVisible('[data-action="return-latest-review"]')
+assert(await page.evaluate(() => !document.querySelector('.delivery-round-comparison') &&
+  document.activeElement?.dataset.reviewRound === 'b5b5b5b5b5b5'), 'return did not restore the review control')
+await writeFile(OUTPUT + '/delivery-followup.json', JSON.stringify({ searches: followed, previous: 3, current: 1 }, null, 2) + '\n')
+
 const reviewFrames = []
 await viewport(1440, 900)
 await navigate(URL + 'canvas?scenario=d11-replay&theme=light')

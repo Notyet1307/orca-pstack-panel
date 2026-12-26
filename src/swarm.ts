@@ -1,7 +1,7 @@
 import { basename, isAbsolute, normalize } from 'node:path'
-import { DELIVERY_TASK_LIMIT, deriveDeliveryRecords } from './deliveries.ts'
+import { DELIVERY_TASK_LIMIT, deriveDeliveryRecords, taskResult } from './deliveries.ts'
 import type { DeliveryInput, DeliverySources } from './deliveries.ts'
-import { currentAttempt, isLinkedToDeliveryPr, prEvent, reportedVersionApplies, sameVersion } from './views/delivery-state.ts'
+import { atDeliveryHead, currentAttempt, isLinkedToDeliveryPr, prEvent, reportedVersionApplies, sameVersion } from './views/delivery-state.ts'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { INBOX_LIMIT, json, listIsIncomplete } from './local.ts'
@@ -164,22 +164,22 @@ function latestInboxTime(row: Record<string, unknown> | undefined, at: number) {
 }
 
 function acceptedReport(run: RunObservation, member: MemberObservation, row: Record<string, unknown>,
-  at: number, sender: string, outcome: unknown, detail?: WorkerDetail) {
-  if (!idOrNull(row.id) || (outcome !== 'succeeded' && outcome !== 'failed')) return false
-  return run.tasks.some((task) => {
-    if (task.id !== member.task || task.run_id !== run.id ||
-        (task.dispatch_id != null && task.dispatch_id !== member.dispatch) ||
-        taskWorkspaceIds(task).some((workspace) => workspace !== member.workspace) ||
-        !['completed', 'succeeded', 'failed'].includes(String(task.status))) return false
-    const record = typeof task.result === 'string' ? json(task.result) : asRecord(task.result)
-    const start = task.created_at == null ? detail?.startedAt : timestamp(task.created_at)
-    const end = timestamp(task.completed_at)
-    return start != null && end !== null && start <= end &&
-      latestInboxTime(row, at) >= Math.max(start, detail?.startedAt ?? start) &&
-      at <= Math.min(end, detail?.completedAt ?? end) &&
-      record.provenance === 'worker_report' && record.messageId === row.id && record.reportedBy === sender &&
-      record.completedBy === sender && record.outcome === outcome
-  })
+  task: Record<string, unknown> | null | undefined, at: number, sender: string, outcome: unknown, detail?: WorkerDetail) {
+  if (!task || task.run_id !== run.id || !idOrNull(row.id) || (outcome !== 'succeeded' && outcome !== 'failed') ||
+      (task.dispatch_id != null && task.dispatch_id !== member.dispatch) ||
+      taskWorkspaceIds(task).some((workspace) => workspace !== member.workspace) ||
+      (task.status !== 'completed' && task.status !== outcome) ||
+      (member.outcome !== undefined && member.outcome !== outcome)) return false
+  const record = taskResult(task)
+  const start = task.created_at == null ? detail?.startedAt : timestamp(task.created_at)
+  const end = timestamp(task.completed_at)
+  return start != null && end !== null && start <= end &&
+    latestInboxTime(row, at) >= Math.max(start, member.dispatchedAt ?? start, detail?.startedAt ?? start) &&
+    at <= Math.min(end, detail?.completedAt ?? end) &&
+    record.provenance === 'worker_report' && record.messageId === row.id && record.reportedBy === sender &&
+    record.completedBy === sender && record.outcome === outcome &&
+    (Boolean(member.history) || ((record.subject == null || record.subject === row.subject) &&
+      (record.body == null || record.body === row.body)))
 }
 
 function inboxPosts(
@@ -187,15 +187,31 @@ function inboxPosts(
   trees: Map<string, WorktreeView>, key: Key, pullRequests?: PullRequests, workerEvidence?: WorkerEvidence
 ) {
   const actors = actorsFor(run)
-  const dispatches = new Map(run.members.map((member) => [member.dispatch, member]))
+  const dispatches = new Map<string, MemberObservation | null>()
+  for (const member of run.members) dispatches.set(member.dispatch, dispatches.has(member.dispatch) ? null : member)
+  const taskRows = new Map<string, Record<string, unknown> | null>()
+  const messageOwners = new Map<string, Record<string, unknown> | null>()
+  for (const row of run.tasks) {
+    const id = idOrNull(row.id)
+    if (id) taskRows.set(id, taskRows.has(id) ? null : row)
+    const message = idOrNull(taskResult(row).messageId)
+    if (message) messageOwners.set(message, messageOwners.has(message) ? null : row)
+  }
   const seen = new Set<number>()
   const claims = new Map<number, string>()
   const conflicts = new Set<number>()
+  const messages = new Map<string, number>()
+  const conflictingMessages = new Set<string>()
   for (const row of rows) {
     if (typeof row.sequence !== 'number') continue
     const claim = JSON.stringify([row.id, row.run_id, row.type, row.from_handle, row.to_handle, row.created_at, row.payload, row.subject, row.body])
     if (claims.has(row.sequence) && claims.get(row.sequence) !== claim) conflicts.add(row.sequence)
     claims.set(row.sequence, claim)
+    const id = idOrNull(row.id)
+    if (id) {
+      if (messages.has(id) && messages.get(id) !== row.sequence) conflictingMessages.add(id)
+      messages.set(id, row.sequence)
+    }
   }
   const models = new Map<MemberObservation, ModelEvidence>()
   const reportedModels = new Map<MemberObservation, ModelEvidence>()
@@ -229,7 +245,7 @@ function inboxPosts(
         (task && assignee && assignee.task !== task)) return []
     const scoped = Boolean(task || dispatch)
     if (!watch && !(recipient || onRun(to, scoped))) return []
-    const completed = row.type === 'worker_done' ? assignee : undefined
+    const completed = row.type === 'worker_done' ? assignee ?? undefined : undefined
     if (assignee && !completed && sender !== assignee && recipient !== assignee && !onRun(from, scoped)) return []
     if (row.type === 'worker_done' && !completed && sender?.history) return []
     const history = completed?.history
@@ -239,19 +255,27 @@ function inboxPosts(
     let accepted = false
     if (completed) {
       const detail = detailFor(completed, workerEvidence)
-      const exact = detail !== null && row.run_id === run.id && task && task === completed.task && completed.settled &&
-        !foreignHandle(run, from) && !foreignHandle(run, to)
+      const exact = detail !== null && row.run_id === run.id && (row.runId == null || row.runId === run.id) &&
+        task && task === completed.task && completed.settled
+      const taskRow = task ? taskRows.get(task) : null
+      const messageId = idOrNull(row.id)
+      const formal = Boolean(exact && messageId && !conflicts.has(sequence) && !conflictingMessages.has(messageId) &&
+        (to === run.coordinator || to === `run:${run.id}` ||
+          (recipient?.task && recipient.task === taskRow?.parent_id && to === `dispatch:${recipient.dispatch}`)) &&
+        (payload.delivery_contract == null || payload.delivery_contract === 'current_delivery') &&
+        messageOwners.get(messageId) === taskRow &&
+        acceptedReport(run, completed, row, taskRow, at, from, payload.outcome, detail ?? undefined))
       if (completed.transferred || history) {
-        if (!history || !exact || !fromWorker(from) || (sender && sender.dispatch !== history.owner) ||
-            !acceptedReport(run, completed, row, at, from, payload.outcome, detail)) return []
+        if (!history || !formal || !fromWorker(from) || (sender && sender.dispatch !== history.owner)) return []
+        sender = completed
+      } else if (!sender && formal && detail?.reportOwner && detail.startedAt != null && detail.completedAt != null &&
+          fromWorker(from)) {
         sender = completed
       }
       if ((task && task !== completed.task) || (sender && sender !== completed)) return []
-      accepted = Boolean(exact && !conflicts.has(sequence) && sender === completed &&
-        (payload.delivery_contract == null || payload.delivery_contract === 'current_delivery') &&
+      accepted = Boolean(formal && sender === completed &&
         (history || !completed.owner || completed.owner === dispatch) &&
-        (fromWorker(from) || completed.handles.includes(from)) &&
-        acceptedReport(run, completed, row, at, from, payload.outcome, detail))
+        (fromWorker(from) || completed.handles.includes(from)))
       if (exact && sender === completed && (!completed.owner || completed.owner === dispatch) &&
           (fromWorker(from) || from === `dispatch:${dispatch}`)) {
         const settings = completionEvidence(payload.workerSettings,
@@ -277,7 +301,7 @@ function inboxPosts(
       recipient ? rosterKey(key, recipient) : sessionUuid(to) ?? to] as const
     const postRole = (value: string) => {
       if (watch && value === from) return '@watch-pr'
-      return history && sender && fromWorker(value) ? handle(effectiveRole(sender, trees)) : role(value)
+      return completed && sender === completed && fromWorker(value) ? handle(effectiveRole(sender, trees)) : role(value)
     }
     const subject = redactText(row.subject, 144, postRole)
     const body = redactText(row.body, 384, postRole)
@@ -863,6 +887,7 @@ export function swarmView(
   }
 
   const posts: Post[] = []
+  const projectPosts: Post[] = []
   const candidates: {
     run: RunObservation; task: TaskCandidate; rank: number; history: NonNullable<SwarmTask['detail']>['history']
   }[] = []
@@ -870,7 +895,7 @@ export function swarmView(
   const rolesByRun = new Map<RunObservation, (value: string) => string>()
   const reportedByMember = new Map<MemberObservation, ModelEvidence>()
   const visibleRuns = new Set(visible)
-  const projections = runs.filter((run) => visibleRuns.has(run) || inbox.get(run.id)).map((run) => {
+  const projections = runs.filter((run) => visibleRuns.has(run) || inbox.has(run.id)).map((run) => {
     const owned = ownedTasks(run, trees)
     const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, selectedRun === run, key, byDispatch, transferredFrom)
     return { run, owned, tasks }
@@ -896,6 +921,7 @@ export function swarmView(
       related.push(post)
       postsByTask.set(post.taskId, related)
     }
+    projectPosts.push(...runPosts)
     if (shown) posts.push(...runPosts)
     const awaitingReply = new Set(runPosts.filter((post) => post.questionState === 'open').map((post) => post.taskId))
     for (const task of tasks) {
@@ -1016,22 +1042,74 @@ export function swarmView(
   }
   const allRecords = deriveDeliveryRecords(deliveryInputs, deliverySources, metrics, pullRequests?.repository ?? null, key)
   const inputsById = new Map(deliveryInputs.map((input) => [input.task.id, input]))
+  const implementations = new Map<string, DeliveryInput[]>()
+  const uncertainSlices = new Set<string>()
   for (const record of allRecords) {
-    const bound = candidatesById.get(record.taskId)?.task.delivery?.slice
+    const input = inputsById.get(record.taskId)!
+    if (record.unresolvedReview || !input.member) continue
+    const peers = implementations.get(input.member.workspace) ?? []
+    peers.push(input)
+    implementations.set(input.member.workspace, peers)
+  }
+  for (const record of allRecords) {
+    for (const attempt of record.attempts) {
+      const previous = attempt.followUpOf && record.attempts.find(({ dispatchId }) => dispatchId === attempt.followUpOf)
+      const task = inputsById.get(attempt.taskId)?.task
+      if (!previous || !task?.detail?.attempt) continue
+      task.priorTaskIds = [...new Set([...(task.priorTaskIds ?? []), previous.taskId])]
+      if (!task.detail.attempt.previous.some(({ dispatchId }) => dispatchId === previous.dispatchId)) {
+        const { taskId, dispatchId, completedAt, outcome } = previous
+        task.detail.attempt.previous.push({ taskId, dispatchId, completedAt, outcome })
+      }
+    }
+    const input = inputsById.get(record.taskId)!
+    const prior = currentAttempt(record)?.followUpOf
+      ? record.attempts.map(({ taskId }) => inputsById.get(taskId)!).find((part) => part.task.detail?.sliceKey)
+      : undefined
+    const original = prior ?? input
+    const owner = candidatesById.get(original.task.id)?.task
+    const binding = owner?.delivery
+    const bound = binding?.slice
     if (!bound) continue
+    const { member } = original
+    const peers = member ? implementations.get(member.workspace) ?? [] : []
+    const reused = member?.settled && peers.some((other) => other !== input && other.member &&
+      other.run === original.run && other.task.at !== null && original.task.completedAt !== null &&
+      other.task.at >= original.task.completedAt &&
+      (detailFor(other.member, workerEvidence)?.followUpOf === member.dispatch ||
+        (member.terminal !== null && other.member.terminal === member.terminal) ||
+        (member.session !== null && other.member.session === member.session)))
+    const head = binding.head ?? bound.head
+    const moved = original !== input
+    if (moved || reused) {
+      original.task.detail!.sliceKey = null
+      if (moved && !reused && sameVersion(head, record.reportedHead)) {
+        input.task.detail!.sliceKey = bound.key
+        Object.assign(record, atDeliveryHead(record, head))
+      } else {
+        Object.assign(record, atDeliveryHead(record, record.reportedHead ?? null))
+        deliverySources?.slicePrs?.set(bound.key, { pr: null, prScoped: true })
+        uncertainSlices.add(bound.key)
+        continue
+      }
+    }
     deliverySources?.slicePrs?.set(bound.key, record)
-    const attempt = inputsById.get(record.taskId)?.task.detail?.attempt
+    const attempt = input.task.detail?.attempt
     if (attempt && !isLinkedToDeliveryPr(record, bound)) {
       attempt.events = attempt.events.filter(({ kind }) => !prEvent(kind))
     }
   }
-  bindCiHandoffs(posts, allRecords, deliveryInputs, trees, key, pullRequests)
+  bindCiHandoffs(projectPosts, allRecords, deliveryInputs, trees, key, pullRequests)
+  if (deliverySources) deliverySources.project = {
+    records: allRecords, tasks: deliveryInputs.map(({ task }) => task),
+    blockers: projectPosts.filter(({ ciState }) => ciState === 'blocked'), uncertainSlices
+  }
   const records = allRecords.filter(({ taskId }) => visibleRuns.has(inputsById.get(taskId)!.run))
   const covered = new Set<string>()
   const links = new Map<string, { deliveryId: string; reviewId?: string }>()
   const historicalTasks = new Set<string>()
   const reviewLinks = new Map<string, { deliveryId: string; reviewId: string; head: string; sliceKey: string; taskId: string }>()
-  const roundReports = new Set<string>()
+  const deliveryReports = new Set<string>()
   const rankedRecords = [...records].sort((a, b) => (priorities.get(b.taskId) ?? 0) - (priorities.get(a.taskId) ?? 0) ||
     a.id.localeCompare(b.id))
   const retainedRecords = rankedRecords.filter((record) => {
@@ -1044,11 +1122,16 @@ export function swarmView(
     }
     for (const review of record.reviews) {
       links.set(review.taskId, { deliveryId: record.id, reviewId: review.id })
-      if (review.postId) roundReports.add(review.postId)
+      if (review.postId) deliveryReports.add(review.postId)
       if (review.attemptId === record.currentAttemptId && review.applicability !== 'historical' && review.status === 'pending') historicalTasks.delete(review.taskId)
       const workspace = candidatesById.get(review.taskId)?.task.current?.workspace
       if (workspace) reviewLinks.set(review.id, { deliveryId: record.id, reviewId: review.id, head: review.head,
         sliceKey: key(workspace), taskId: review.taskId })
+    }
+    if (record.attempts.some((attempt) => attempt.followUpOf)) {
+      for (const { report } of record.attempts) {
+        if (report.state === 'delivered') deliveryReports.add(report.postId)
+      }
     }
     return true
   })
@@ -1065,7 +1148,7 @@ export function swarmView(
   const byTime = (a: Post, b: Post) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)
   const priority = (post: Post) => post.ciState === 'blocked' ? 2 : Number(post.questionState === 'open')
   const recent = posts.sort((a, b) => priority(b) - priority(a) || byTime(a, b))
-    .filter((post, i) => i < MAX_POSTS || post.ciState === 'blocked' && i < DELIVERY_TASK_LIMIT || roundReports.has(post.id))
+    .filter((post, i) => i < MAX_POSTS || post.ciState === 'blocked' && i < DELIVERY_TASK_LIMIT || deliveryReports.has(post.id))
     .slice(0, DELIVERY_TASK_LIMIT).sort(byTime)
   if (posts.length > recent.length) view.inboxScope.postsLimited = true
   const postIds = new Set(recent.map(({ id }) => id))
