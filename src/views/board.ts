@@ -647,7 +647,7 @@ function renderSyntheticTrunk(snapshot: Snapshot, thread: BoardThread): HTMLElem
   glyph.setAttribute('aria-hidden', 'true')
   head.append(glyph, element('strong', label, 'board-trunk-title'))
   if (thread.slice) {
-    const stageLabel = isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice, snapshot)
+    const stageLabel = formatSliceStageSummary(thread.slice, snapshot)
     const badge = renderStatusBadge({ label: stageLabel, palette: stagePalette })
     head.append(badge)
   }
@@ -667,7 +667,7 @@ function threadStructureSignature(snapshot: Snapshot, thread: BoardThread): stri
   const trunkSig = thread.hasSyntheticTrunk
     ? [
         label,
-        thread.slice ? (isSliceCircuitOpen(thread.slice) ? '已熔断' : formatSliceStageSummary(thread.slice, snapshot)) : null,
+        thread.slice ? (formatSliceStageSummary(thread.slice, snapshot)) : null,
         thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : null,
         thread.taskTitle && thread.taskTitle !== label ? thread.taskTitle : null,
         thread.nodes.length

@@ -13,7 +13,10 @@ export const CIRCUIT_UNLOCK_LIMIT = 2
 export const MIN_UNLOCK_REASON = 8
 export const MAX_UNLOCK_REASON = 512
 export const STAGES = ['Gate 1 / 规划', '实现 / 修复', 'Commit & Verify', '跨家族终审', 'PR & Watch-PR', 'Gate 2 / 放行'] as const
-export const CI_UNCONFIRMED_LABEL = 'CI 曾就绪，待核实'
+export const CI_UNCONFIRMED_LABEL = 'CI 结果待确认'
+export const RETRY_PAUSED_LABEL = '自动重试已暂停'
+export const ACCEPTANCE_INCOMPLETE_LABEL = '本版验收未完成'
+export const MERGE_READY_LABEL = '等你确认合并'
 export const CI_WAITING_LABEL = '等待 CI'
 
 export type Tier = 'L1' | 'L2' | 'L3'
@@ -33,6 +36,8 @@ export type ReviewRound = {
   round: number | null; head: string | null; status: string; verdict: string | null
   reasonCode: string | null; at: number | null
   attribution?: ReviewAttribution | null
+  processViolation?: string
+  rejectionReason?: string
 }
 export type CircuitReset = { reason: string | null; action: string | null; unlockNumber: number | null; forceHuman: boolean | null }
 export type VerifySummary = { name: string | null; exitCode: number | null; durationMs: number | null; head: string | null }
@@ -82,6 +87,8 @@ export type Slice = EvidenceSummary & {
   failures: number | null
   failuresLowerBound: number | null
   lastRound: ReviewRound | null
+  lastUnlockAt?: number
+  targetBranch?: string
   receiptHead: string | null
   verifyHead: string | null
   unlocksUsed: number | null
@@ -90,9 +97,20 @@ export type Slice = EvidenceSummary & {
   verify: Assessment
   crossReview: Assessment
   decisions: number
-  report: { verdict: 'pass' | 'fail' | 'invalid'; independent: boolean; decisions: boolean; gaps: boolean } | null
+  report: { verdict: 'pass' | 'fail' | 'invalid'; independent: boolean; decisions: boolean; gaps: boolean; processViolation?: string } | null
   unlockable: boolean
 }
+export function localAcceptanceGaps(slice: Slice): string[] {
+  return [
+    ...(slice.verify === 'pass' && slice.head ? [] : ['待本地检查']),
+    ...(slice.crossReview === 'pass' && !slice.reviewRestartRequired ? [] : ['待独立审查']),
+    ...(slice.baselineStatus === 'remote_unverified' ? ['待确认远端基线']
+      : slice.baselineStatus === 'base_behind' ? ['待同步目标分支']
+      : slice.baselineStatus === 'baseline_stale' ? ['目标分支有更新，待重新检查和审查'] : []),
+    ...slice.deliveryGaps
+  ]
+}
+
 export type ModelSettings = { engine: string | null; model: string | null; effort: string | null }
 export function sameEmbeddedModel(first: ModelSettings, second: ModelSettings): boolean {
   const embeds = (alias: ModelSettings, base: ModelSettings) =>
@@ -118,20 +136,39 @@ export type Member = {
   modelEvidence?: ModelEvidence
   state: AgentState
   since: number | null
+  observedAt?: number | null
+  offline?: true
   jump: 'terminal' | 'workspace' | null
 }
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
+export type TaskDeliveryEvent = {
+  kind: EventKind | 'dispatch' | 'report' | 'verify-start' | 'merged'
+  at: number
+  head?: string | null
+  round?: number | null
+  outcome?: 'succeeded' | 'failed'
+}
+export type TaskAttempt = {
+  dispatchId: string
+  worktreeKey: string
+  dispatchedAt?: number
+  events: TaskDeliveryEvent[]
+  previous: { taskId: string; dispatchId: string; outcome: 'succeeded' | 'failed' | 'unknown'; completedAt: number | null }[]
+  worktreeRecycled?: true
+}
 export type Decision = { slice: string; at: number; phase: string; decision: string; why: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
 export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' | 'unassigned-worktree' }
 export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
+  priorTaskIds?: string[]
   at: number | null; completedAt: number | null
   detail?: {
     sliceKey: string | null
     attemptMember: string | null
     runId?: string
+    attempt?: TaskAttempt
     goal: string
     report: string | null
     gateQuestion: string | null
@@ -161,6 +198,8 @@ export type BoardPost = {
   round: number | null; sliceKey: string | null; head: string | null
   tamperKind: string | null; unlock: CircuitReset | null
   attribution?: ReviewAttribution | null
+  processViolation?: string
+  rejectionReason?: string
   questionState?: 'open' | 'answered' | 'historical'
   taskOmitted?: true
 }

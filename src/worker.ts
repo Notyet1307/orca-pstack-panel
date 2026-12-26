@@ -11,7 +11,7 @@ import type { DispatchIdentity, ReadCli, WatchTarget } from './local.ts'
 import { memberModel, modelSettings } from './model-evidence.ts'
 import { agentState, githubRepository, matchesAgent, readOrchestration, readWorkerEvidence, sessionUuid, taskRole, watchPrReadiness, workerDetailTargets } from './orchestration.ts'
 import type { MemberObservation, Orchestration, RunObservation, WorkerDetail } from './orchestration.ts'
-import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, OPEN_CANVAS, recordList, timestamp, unlockQuotaAvailable } from './protocol.ts'
+import { asRecord, CANVAS, CANVAS_INTENT_TTL, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, emptyEvidence, emptySnapshot, isSwarmSurface, localAcceptanceGaps, OPEN_CANVAS, recordList, RETRY_PAUSED_LABEL, timestamp, unlockQuotaAvailable } from './protocol.ts'
 import type { Alert, AlertKind, CanvasIntent, CanvasNavigation, ExternalAlert, FocusResult, Member, PostDetail, ReportRef, RunScope, Slice, Snapshot, TimelineEvent } from './protocol.ts'
 import { redactText } from './redaction.ts'
 import type { RouteAuthor } from './routes.ts'
@@ -87,7 +87,8 @@ function inventory(raw: Record<string, unknown>, project: ProjectRow) {
 }
 
 function stageOf(slice: Slice, waitingGate1: boolean, pr: number | null, ready: boolean, hasCommit: boolean, started: boolean) {
-  if (ready) return 5
+  if (slice.circuitOpen) return 3
+  if (ready && !slice.explore && !slice.mergeRestriction && !localAcceptanceGaps(slice).length) return 5
   if (pr !== null) return 4
   if (waitingGate1) return 0
   if (slice.crossReview === 'fail') return 1
@@ -158,7 +159,7 @@ function summary(data: Snapshot, risks?: ProjectAlerts) {
   const circuitKnown = risks?.covered.circuit && data.slices.length > 0
   const health = { pass: '正常', fail: '异常', stale: '陈旧', unknown: '未知' }[data.health]
   return {
-    id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? '已熔断' : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}${unconfirmed ? ` · ${CI_UNCONFIRMED_LABEL} ${unconfirmed}` : ''}`,
+    id: 'pstack', text: `待 Gate ${complete ? gates : gates ? `≥${gates}` : '未知'} · ${circuit ? RETRY_PAUSED_LABEL : circuitKnown ? '未熔断' : '熔断未知'} · 主机${health}${unconfirmed ? ` · ${CI_UNCONFIRMED_LABEL} ${unconfirmed}` : ''}`,
     tone: circuit || data.health === 'fail' ? 'danger' as const : gates > 0 || unconfirmed > 0 ? 'warning' as const : 'neutral' as const,
     tooltip: `${data.projects.find((project) => project.key === data.project)?.label ?? '无聚焦项目'} · 本机健康 · 点击开合右侧栏，活动栏可选 Pstack Swarm`
   }
@@ -613,7 +614,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             implementation: null,
             review: consistent ? evidence?.review ?? null : null, failures: evidence?.failures ?? null,
             circuitOpen: evidence?.circuitOpen ?? false,
-            lastRound: evidence?.lastRound ?? null, receiptHead: evidence?.receiptHead ?? null,
+            lastRound: evidence?.lastRound ?? null, lastUnlockAt: evidence?.lastUnlockAt, receiptHead: evidence?.receiptHead ?? null,
             verifyHead: evidence?.verifyHead ?? null, unlocksUsed: evidence?.unlocksUsed ?? null, unlockLimit: CIRCUIT_UNLOCK_LIMIT,
             failuresLowerBound: evidence?.failuresLowerBound ?? null, runScope,
             verify: consistent ? evidence?.verify ?? 'unknown' : 'unknown',
@@ -628,6 +629,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             slice.verifyReusedFrom = evidence.verifyReusedFrom
             slice.reviewReusedFrom = evidence.reviewReusedFrom
             slice.baselineStatus = evidence.baselineStatus
+            if (evidence.targetBranch) slice.targetBranch = evidence.targetBranch
             if (evidence.reviewTargetStatus) slice.reviewTargetStatus = evidence.reviewTargetStatus
             slice.deliveryGaps = evidence.deliveryGaps
             slice.implicitDecisions = evidence.implicitDecisions
@@ -728,7 +730,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
               member: {
                 key: opaque(`${tree.id}:${terminalId ?? session ?? memberIndex}`), slice: key, role,
                 ...memberModel({ ...(projection && { observed: projection }), ...attached?.modelEvidence }),
-                state: agentState(agent.state), since: timestamp(agent.stateStartedAt), jump: terminalId ? 'terminal' : 'workspace'
+                state: agentState(agent.state), since: timestamp(agent.stateStartedAt),
+                ...(attached?.observedAt !== undefined && { observedAt: attached.observedAt }),
+                ...(attached?.offline && { offline: true as const }), jump: terminalId ? 'terminal' : 'workspace'
               },
               jump: { workspaceId: workspace, terminalId },
               rosterKey: attached ? rosterKey(opaque, attached) : undefined,
@@ -762,7 +766,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             reviewDispatches: evidence?.reviewDispatches,
             reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId,
             delivery: tree.active && workspace && checkout && dispatch ? {
-              dispatch, history: evidence?.dispatchHistory, slice,
+              dispatch, history: evidence?.dispatchHistory, slice, timeline,
+              exclusiveAttempt: !membersOfTree.some((member) => {
+                const role = roles.get(member)
+                return member.dispatch !== dispatch.dispatch && role !== 'main' && role !== 'reviewer' && role !== 'watch-pr' &&
+                  (!member.settled || !evidence?.dispatchHistory.some((past) =>
+                    past.dispatch === member.dispatch && past.run === member.run && past.task === member.task))
+              }),
               reviewUnstarted: consistent && !explore && slice.crossReview === 'unknown' &&
                 !slice.reviewRestartRequired && !slice.circuitOpen && evidence?.hasReviewHistory === false &&
                 slice.lastRound === null && slice.receiptHead === null && linked === null && !gate1

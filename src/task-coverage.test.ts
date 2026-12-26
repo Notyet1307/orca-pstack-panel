@@ -14,7 +14,20 @@ import type { WorktreeView } from './swarm.ts'
 
 const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 
-async function project(fixture: ReturnType<typeof taskCoverage>, selected: string | null, archived = false) {
+function linkedTree(workspace: string, active: { run_id: string; id: string; dispatch_id: string },
+  prior: readonly { run_id: string; id: string; dispatch_id: string }[]): WorktreeView {
+  const identity = (row: { run_id: string; id: string; dispatch_id: string }) =>
+    ({ run: row.run_id, task: row.id, dispatch: row.dispatch_id })
+  const slice: Slice = {
+    ...emptyEvidence(), key: key(workspace), label: '当前工作树', main: false, head: 'abcde123', pr: null,
+    tier: 'L2', stage: 1, verify: 'unknown', crossReview: 'unknown', implementation: 1, review: null,
+    failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null,
+    unlocksUsed: 0, unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false
+  }
+  return { path: null, label: slice.label, jump: null, runScope: 'current',
+    delivery: { dispatch: identity(active), history: prior.map(identity), reviewUnstarted: true, slice } }
+}
+async function project(fixture: ReturnType<typeof taskCoverage>, selected: string | null, archived = false, tree?: WorktreeView) {
   const { cli, workspace } = fixture
   const signal = new AbortController().signal
   const source = await readOrchestration(cli, fixture.project, signal)
@@ -23,7 +36,7 @@ async function project(fixture: ReturnType<typeof taskCoverage>, selected: strin
     inbox.set(id, (await readInbox(cli, id, signal))!)
   }
   const details = new Map<string, InboxPostSource>()
-  const view = swarmView(source, selected, archived ? new Map() : new Map([[workspace, { path: null, label: '当前工作树', jump: null }]]),
+  const view = swarmView(source, selected, archived ? new Map() : new Map([[workspace, tree ?? { path: null, label: '当前工作树', jump: null }]]),
     parseMetrics(null), inbox, key, true, details)
   return { view, details }
 }
@@ -93,7 +106,9 @@ test('history and answered questions stay closed when their tasks are omitted', 
       fixture.workers.push({ ...worker, dispatchId: 'ctx_replace', taskId: 'task_replacement',
         agentTerminalHandle: 'tty_replace', dispatchStatus: 'dispatched' })
     }
-    const { view, details } = await project(fixture, null)
+    const [prior, next] = fixture.input.olderTasks
+    const tree = state === 'failed' ? linkedTree(fixture.workspace, next, [prior]) : undefined
+    const { view, details } = await project(fixture, null, false, tree)
     assert.equal(view.tasks.length, 48)
     const question = view.board.find(({ subject }) => subject === '另一运行待答提问')
     assert.ok(question)
@@ -134,7 +149,7 @@ test('a completed replacement outranks its old failure, and archival stays visib
     agentTerminalHandle: 'tty_replacement', dispatchStatus: 'completed' })
   fixture.input.olderTasks = [prior, latest]
   fixture.input.tasks = fixture.history.slice(0, 47).map((task) => ({ ...task, status: 'running' }))
-  const all = (await project(fixture, null)).view
+  const all = (await project(fixture, null, false, linkedTree(fixture.workspace, latest, [prior]))).view
   assert.ok(all.tasks.some(({ title }) => title === '最近完成'))
   assert.ok(!all.tasks.some(({ title }) => title === '旧失败'))
 
@@ -334,7 +349,7 @@ test('a stopped or waiting delivery retains its exact current card ahead of comp
 })
 
 test('retry inference tolerates long unrelated history and requires ordered child attempts', async () => {
-  for (const mode of ['unrelated', 'sequential', 'cross-run', 'overlap', 'dependency', 'dependency-outside-cards', 'cancelled', 'main'] as const) {
+  for (const mode of ['unrelated', 'sequential', 'cross-run', 'no-link', 'overlap', 'dependency', 'dependency-outside-cards', 'cancelled', 'main'] as const) {
     const fixture = taskCoverage()
     const { at, active, input, newest, older, workspace, workers } = fixture
     const prior = { ...active, title: '旧失败', status: 'failed', created_at: at - 4_000, completed_at: at - 2_000 }
@@ -370,8 +385,10 @@ test('retry inference tolerates long unrelated history and requires ordered chil
     }
     const source = await readOrchestration(fixture.cli, fixture.project, new AbortController().signal)
     const tree: WorktreeView = { path: null, label: '工作树', jump: null }
+    const explicit = ['unrelated', 'sequential', 'cross-run'].includes(mode)
+    const deliveryTree = explicit ? linkedTree(workspace, next, [prior]) : tree
     const view = swarmView(source, moved ? null : newest,
-      new Map([[workspace, tree], ['demo::/fixture/unrelated', tree]]), parseMetrics(null),
+      new Map([[workspace, deliveryTree], ['demo::/fixture/unrelated', tree]]), parseMetrics(null),
       new Map([[newest, input.mail]]), key, true)
     const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
     const [question] = view.board
@@ -390,4 +407,50 @@ test('retry inference tolerates long unrelated history and requires ordered chil
       assert.ok(!threads.some((thread) => thread.openQuestionIds.includes(question.id)), mode)
     }
   }
+})
+
+test('same-worktree re-dispatch retains explicit previous failure and binds only the current attempt’s events', async () => {
+  const fixture = taskCoverage()
+  const { at, active, newest, workspace, workers } = fixture
+  const prior = { ...active, status: 'failed', created_at: at - 70_000, completed_at: at - 30_000 }
+  const latest = { ...active, dispatch_id: 'ctx_new_slice', created_at: at - 80_000, completed_at: at + 40_000, status: 'succeeded' }
+  fixture.input.tasks = [prior, latest]
+  fixture.input.mail = []
+  workers.splice(1)
+  workers[0].dispatchStatus = 'failed'
+  workers.push({ ...workers[0], dispatchId: latest.dispatch_id, agentTerminalHandle: 'tty_new_slice', dispatchStatus: 'completed' })
+
+  const slice = deliverySlice(workspace, { head: '1234abcd', stage: 5, pr: 2, verify: 'pass', crossReview: 'pass',
+    ci: { status: 'closed', at: at + 50_000, armedAt: at + 41_000, merged: true } })
+  const projectAttempt = async (linked: boolean, recycled = false, startKnown = true) => {
+    if (startKnown) Object.assign(workers[1], { dispatchedAt: at })
+    else Reflect.deleteProperty(workers[1], 'dispatchedAt')
+    const tree = linkedTree(workspace, latest, linked ? [prior] : [])
+    Object.assign(tree.delivery!, { exclusiveAttempt: linked, slice,
+      timeline: [
+        { kind: 'commit', at: at - 60_000, head: slice.head, slice: slice.key, round: null },
+        { kind: 'verify-fail', at: at - 40_000, head: slice.head, slice: slice.key, round: null },
+        { kind: 'commit', at: at + 1_000, head: slice.head, slice: slice.key, round: null },
+        { kind: 'verify-pass', at: at + 5_000, head: slice.head, slice: slice.key, round: null },
+        { kind: 'review-pass', at: at + 31_000, head: slice.head, slice: slice.key, round: 3 }
+      ] satisfies ReturnType<typeof emptySnapshot>['timeline'] })
+    fixture.input.tasks = recycled ? [latest] : [prior, latest]
+    return (await project(fixture, newest, recycled, tree)).view
+  }
+  const positive = await projectAttempt(true)
+  const actual = positive.tasks.find(({ id }) => id === key(`task:${newest}:${active.id}`))?.detail?.attempt
+  assert.equal(actual?.dispatchId, key(`dispatch:${newest}:${latest.dispatch_id}`))
+  assert.deepEqual(actual?.events.map(({ kind }) => kind), ['merged', 'review-pass', 'verify-pass', 'commit', 'dispatch'])
+  assert.deepEqual(actual?.previous.map(({ dispatchId, outcome, completedAt }) => [dispatchId, outcome, completedAt]),
+    [[key(`dispatch:${newest}:${prior.dispatch_id}`), 'failed', at - 30_000]])
+  const negative = (await projectAttempt(false)).tasks.find(({ id }) => id === key(`task:${newest}:${active.id}`))?.detail?.attempt
+  assert.deepEqual(negative?.previous, [])
+  assert.deepEqual(negative?.events.map(({ kind }) => kind), ['dispatch'])
+  const noStart = (await projectAttempt(true, false, false)).tasks
+    .find(({ id }) => id === key(`task:${newest}:${active.id}`))?.detail?.attempt
+  assert.deepEqual(noStart?.events, [], 'a task created before the prior failure does not prove the new attempt start')
+  assert.equal(noStart?.previous[0]?.outcome, 'failed')
+  const gone = (await projectAttempt(false, true)).tasks.find(({ id }) => id === key(`task:${newest}:${active.id}`))?.detail?.attempt
+  assert.equal(gone?.worktreeRecycled, true)
+  assert.doesNotMatch(JSON.stringify(gone), /merged|verify-pass/)
 })

@@ -17,14 +17,14 @@ const text = (selector) => page.evaluate((selector) => document.querySelector(se
 
 const explicitBaseProof = {}
 for (const [scenario, verify, review, label] of [
-  ['reviewing', true, 'is-run', '终审中'],
+  ['reviewing', true, 'is-run', '独立审查中'],
   ['complete', true, 'is-pass', '通过'],
-  ['old-review', true, 'is-wait', '终审回执的基线已过期'],
+  ['old-review', true, 'is-wait', '原记录与本版目标分支不符'],
   ['unresolved', false, 'is-wait', '无法核验目标基线'],
   ['changed', false, 'is-wait', '旧 HEAD'],
   ['remote', true, 'is-pass', '通过'],
   ['missing-pr', false, 'is-wait', '关联 PR 的目标基线待核验'],
-  ['standalone-review', false, 'is-pass', '未验证'],
+  ['standalone-review', false, 'is-pass', '检查未齐'],
   ['conflicting-review', true, 'is-wait', '需要复核终审回执的目标基线']
 ]) {
   await load('explicit-base-' + scenario, true)
@@ -50,9 +50,9 @@ for (const [scenario, verify, review, label] of [
   explicitBaseProof[scenario] = proof
 }
 for (const [scenario, label] of [
-  ['old-review', '终审回执的基线已过期'],
-  ['advanced', '基线已过期'],
-  ['behind', '落后于目标基线'],
+  ['old-review', '原记录与本版目标分支不符'],
+  ['advanced', '目标分支有更新'],
+  ['behind', '待同步目标分支'],
   ['changed', '旧 HEAD']
 ]) {
   await load('explicit-base-' + scenario)
@@ -98,7 +98,7 @@ assert(passed.includes('隐含决策沿用当前工作树归属。') && passed.i
 
 const applicabilityCases = [
   ['reuse', 'PASS', ['同树复用验证 · 11335577', '同树复用终审 · 11335577', '本地基线已核对（远端待联网确认）']],
-  ['delivery-gap', 'PASS', ['交付缺口', 'ENV_BLOCKED / NOT_RUN', '浏览器环境不可用。', '生产改动 · 新增 32 行']],
+  ['delivery-gap', 'PASS', ['交付条件未齐', 'ENV_BLOCKED / NOT_RUN', '浏览器环境不可用。', '生产改动 · 新增 32 行']],
   ['multi-failure', 'FAIL', ['退出码 1']],
   ['multi-running', 'RUNNING', []]
 ]
@@ -120,11 +120,11 @@ for (const [scenario, verifyStatus, expected] of applicabilityCases) {
   assert(card.includes('doctor · PASS') && card.includes('drive · ' + verifyStatus) &&
     expected.every((part) => card.includes(part)), scenario + ' evidence details')
   if (scenario === 'reuse') {
-    assert(!card.includes('旧 HEAD 曾通过'), 'the original round is applicable after amend')
+    assert(!card.includes('历史 · 审查通过'), 'the original round is applicable after amend')
     await page.click('.inspector-evidence-actions button:text-is("打开终审报告")')
     assert(await page.evaluate(() => window.proof.reports === 1), 'the original report opens after amend')
   } else {
-    assert(!card.includes('证据已齐备') && !card.includes('✓ 已验审'), scenario + ' cannot appear ready')
+    assert(!card.includes('本版检查、审查和交付条件均已满足') && !card.includes('✓ 已验审'), scenario + ' cannot appear ready')
   }
 }
 
@@ -139,13 +139,13 @@ for (const [scenario, gap, extra] of checkGapCases) {
     const cardSelector = '.progress-card[data-slice-key="slice-a"]'
     await page.waitForSelector(cardSelector + ' .delivery-tree')
     const proof = await text(cardSelector + ' .delivery-tree')
-    assert(proof.includes('未通过') && proof.includes('doctor 已通过') && proof.includes(gap) &&
+    assert(proof.includes('检查未齐') && proof.includes('doctor 已通过') && proof.includes(gap) &&
       (extra === undefined || proof.includes(extra)) && !proof.includes('已验审'), scenario + ' progress tree: ' + proof)
     await page.click(cardSelector + ' [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
     const card = await text('.inspector-evidence-card')
     assert(card.includes('doctor · PASS · 退出码 0') && card.split(gap).length === 2 &&
-      (extra === undefined || card.includes(extra)) && !card.includes('证据已齐备') &&
+      (extra === undefined || card.includes(extra)) && !card.includes('本版检查、审查和交付条件均已满足') &&
       !card.includes('MISSING_CHECKS=') && !card.includes('STALE_CHECKS=') &&
       !card.includes('Verification receipt status must be PASS') && !card.includes('cross-review receipt') &&
       !card.includes('Cross-review receipt'), scenario + ' evidence details')
@@ -208,17 +208,17 @@ assert(await page.evaluate(() => document.activeElement.dataset.action === 'open
 
 const scenarios = new Map([
   ['empty', '未聚焦本机 Git 项目'], ['non-pstack', '当前项目未启用 pstack'],
-  ['tree-only', '只读协调'], ['active', '实现中'], ['local', '待合并收口'],
-  ['gate1', 'Gate 1'], ['gate2', 'Gate 2'], ['failure', '退回'],
-  ['quota', '已熔断'], ['unknown-quota', '已熔断'], ['void', '演示工作树'],
+  ['tree-only', '只读协调'], ['active', '实现中'], ['local', '等你确认合并'],
+  ['gate1', 'Gate 1'], ['gate2', '等你确认合并'], ['failure', '退回'],
+  ['quota', '自动重试已暂停'], ['unknown-quota', '自动重试已暂停'], ['void', '演示工作树'],
   ['old-head', '旧 HEAD'], ['shared', 'issue-1a'], ['external', '外部提醒'],
   ['partial', '不完整'], ['long', '演示工作树'],
-  ['open-question', '待回复'], ['ci-unconfirmed', 'CI 曾就绪，待核实']
+  ['open-question', '待回复'], ['ci-unconfirmed', 'CI 结果待确认']
 ])
 for (const [scenario, expected] of scenarios) {
   await load(scenario)
   const body = await text('body')
-  assert(body.includes(expected), scenario + ' missing ' + expected)
+  assert(body.includes(expected), scenario + ' missing ' + expected + ': ' + body.slice(0, 1600))
   if (scenario === 'partial') {
     assert(await page.evaluate(() => document.querySelector('#source-notice')?.hidden === true),
       'partial scenario must keep #source-notice hidden and use compact #source-pill')
@@ -235,12 +235,12 @@ for (const [scenario, expected] of scenarios) {
   }
   if (scenario === 'ci-unconfirmed') {
     const proof = await text('.progress-card[data-slice-key="slice-ci-old"] .delivery-tree')
-    assert(proof.includes('CI 曾就绪，待核实') && !proof.includes('✓ 已验审') && !proof.includes('CI 已就绪'),
+    assert(proof.includes('CI 结果待确认') && !proof.includes('✓ 已验审') && !proof.includes('CI 已就绪'),
       'ci-unconfirmed progress tree must downgrade stale ready state: ' + proof)
     await page.click('.progress-card[data-slice-key="slice-ci-old"] [data-action="progress-inspect-evidence"]')
     await page.waitForSelector('.inspector-evidence-card')
     const card = await text('.inspector-evidence-card')
-    assert(card.includes('CI 曾就绪，待核实') && !card.includes('证据已齐备'),
+    assert(card.includes('CI 结果待确认') && !card.includes('本版检查、审查和交付条件均已满足'),
       'ci-unconfirmed evidence details must downgrade stale ready state: ' + card)
   }
   if (scenario === 'unknown-quota') {

@@ -833,7 +833,7 @@ switch (scenario) {
     break
   case 'local':
     noAlert()
-    snapshot.slices = [{ ...passed, tier:'L1', stage:5 }, { ...failed, ...ordinary, tier:'L2', stage:5, verify:'pass', crossReview:'pass' }]
+    snapshot.slices = [{ ...passed, tier:'L1', stage:5, pr:null }, { ...failed, ...ordinary, tier:'L2', stage:5, pr:null, verify:'pass', crossReview:'pass' }]
     break
   case 'gate2':
     snapshot.slices = [passed]
@@ -1050,7 +1050,7 @@ switch (scenario) {
       { id:'t-q', title:'确认旧版回调字段兼容', summary:'等待主管答复接口范围', state:'waiting', members:['m-q'], dependsOn:[], at:nowTs - 20 * 60_000, completedAt:null },
       { id:'t-unmapped', title:'预发镜像容器拉取受阻', summary:'预发镜像源返回 503', state:'blocked', members:[], dependsOn:[], at:nowTs - 15 * 60_000, completedAt:null },
       { id:'t-impl-1', title:'初版首页分层布局', summary:'窄栏校验未通过', state:'failed', members:['m-impl-1'], dependsOn:[], at:nowTs - 40 * 60_000, completedAt:nowTs - 30 * 60_000 },
-      { id:'t-impl', title:'首页分层布局与窄栏适配', summary:'正在完成紧凑进行中行与窄栏验证', state:'running', members:['m-impl'], dependsOn:[], at:nowTs - 25 * 60_000, completedAt:null },
+      { id:'t-impl', priorTaskIds:['t-impl-1'], title:'首页分层布局与窄栏适配', summary:'正在完成紧凑进行中行与窄栏验证', state:'running', members:['m-impl'], dependsOn:[], at:nowTs - 25 * 60_000, completedAt:null },
       { id:'t-rev', title:'跨家族终审核验', summary:'独立终审进行中', state:'running', members:['m-rev-live'], dependsOn:[], at:nowTs - 18 * 60_000, completedAt:null },
       { id:'t-done', title:'协议与证据底座收口', summary:'已完成本地验证与终审', state:'done', members:['m-done'], dependsOn:[], at:nowTs - 50 * 60_000, completedAt:nowTs - 40 * 60_000 }
     ]
@@ -1151,7 +1151,7 @@ switch (scenario) {
         detail:{ sliceKey:'slice-seq', attemptMember:'m-seq', goal:'在执行树稳定后补齐验证路线', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
       { id:'t-succ-1', title:'初版窄栏折叠尝试', summary:'首次尝试失败退出', state:'failed', members:['m-succ-1'], dependsOn:[], at:nowTs - 28 * 60_000, completedAt:nowTs - 20 * 60_000,
         detail:{ sliceKey:'slice-succ', attemptMember:'m-succ-1', goal:'初版窄栏折叠', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
-      { id:'t-succ-2', title:'补齐窄栏折叠交互', summary:'第 2 次执行中', state:'running', members:['m-succ-2'], dependsOn:[], at:nowTs - 9 * 60_000, completedAt:null,
+      { id:'t-succ-2', priorTaskIds:['t-succ-1'], title:'补齐窄栏折叠交互', summary:'第 2 次执行中', state:'running', members:['m-succ-2'], dependsOn:[], at:nowTs - 9 * 60_000, completedAt:null,
         detail:{ sliceKey:'slice-succ', attemptMember:'m-succ-2', goal:'补齐窄栏折叠交互', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },
       { id:'t-unc-1', title:'无依赖独立巡检 A', summary:'无共同上游关系', state:'running', members:['m-unc-1'], dependsOn:[], at:nowTs - 14 * 60_000, completedAt:null,
         detail:{ sliceKey:'slice-unc-1', attemptMember:'m-unc-1', goal:'独立巡检任务 A', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[] } },

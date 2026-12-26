@@ -3,7 +3,7 @@ import { normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, SwarmTask } from '../protocol.ts'
 import { openSituationTarget, renderNextPendingButton, situationActionLabel, situationActions } from './board.ts'
-import { deriveInspectorVisibility } from './lg-fusion-model.ts'
+import { deriveInspectorVisibility, deriveTaskExecution } from './lg-fusion-model.ts'
 import type { InspectorHeadComparison } from './lg-fusion-model.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
@@ -23,6 +23,7 @@ import {
   headerStatus,
   historicalPrMerge,
   iconSvg,
+  isCurrentDeliveryMerged,
   isReadOnlyMainSlice,
   earlyCircuitReason,
   isSliceCircuitOpen,
@@ -134,7 +135,7 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
     parts.push(`第 ${group.totalAttempts} 次尝试`, `接替第 ${prev.attemptNumber} 次（${prev.reasonLabel}）`)
   }
   if (group.badge.source === 'authoritative' && group.executionBadge.palette === 'submitted') {
-    parts.push('执行：已交卷')
+    parts.push('执行：执行者已回报')
   }
   if (group.ownedSlice?.explore && group.badge !== group.authoritativeBadge) {
     parts.push(formatSliceStageSummary(group.ownedSlice, ctx.snapshot))
@@ -147,7 +148,7 @@ function inspectorFocus(ctx: SwarmViewContext) {
   const entry = progress?.active
   const slice = progress ? entry?.slice ?? null : resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
   if (!slice) {
-    const empty = entry ? NO_WORKTREE_EVIDENCE : '当前筛选下没有待核对的任务。'
+    const empty = entry ? deriveTaskExecution(ctx.snapshot, entry).worktreeVisibility ?? NO_WORKTREE_EVIDENCE : '当前筛选下没有待核对的任务。'
     return { slice: null, empty: progress ? empty : null }
   }
   const stage = entry && deliveryStage(ctx.snapshot, entry)
@@ -697,6 +698,10 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   renderDetailRow(dl, '当前提交', (dd) => {
     dd.append(element('span', slice.head ?? '未知', 'mono'))
   })
+
+  if (slice.targetBranch && isCurrentDeliveryMerged(slice, ctx.snapshot)) {
+    renderDetailRow(dl, '目标分支', (dd) => dd.append(element('span', slice.targetBranch, 'mono')))
+  }
 
   if (!readOnly && vTone && rTone && rPalette) {
     renderDetailRow(dl, '本地验证', (dd) => {

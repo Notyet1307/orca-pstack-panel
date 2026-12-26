@@ -18,6 +18,8 @@ import {
   deriveMotionBudget,
   deriveOwnershipCapsules,
   deriveRootCauseModel,
+  deriveTaskExecution,
+  deriveOtherActiveTasks,
   deriveStageRulerModel,
   initialOnDemandInspectorState,
   isUnlockReasonVisiblyValid,
@@ -183,7 +185,7 @@ test('dirty worktree stays at development, shows check applicability, and requir
   assert.equal(ruler.currentStageIndex, 1)
   assert.equal(ruler.byKey.implementation?.state, 'wait')
   assert.equal(ruler.byKey.verification?.state, 'wait')
-  assert.ok(ruler.byKey.verification?.digest.lines.includes('有改动待重验'))
+  assert.ok(ruler.byKey.verification?.digest.lines.includes('有未提交改动'))
   assert.equal(ruler.byKey.review?.state, 'pending')
   assert.ok(ruler.byKey.review?.digest.lines.includes('提交验证后需重新终审'))
   assert.ok(ruler.byKey.verification?.digest.lines.some((line) => /drive · RUNNING.*原提交运行中/.test(line)))
@@ -316,12 +318,12 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
   assert.equal(ready.ruler.byKey.merge?.state, 'wait')
 
   const behind = inspect({ ...slice, verify: 'stale', crossReview: 'stale', baselineStatus: 'base_behind', verifyChecks: [check('doctor')] })
-  assert.match(assertKind(behind.cause, 'verify-issue').lines.join(' '), /目标基线/)
+  assert.match(assertKind(behind.cause, 'verify-issue').lines.join(' '), /待同步目标分支/)
   assert.equal(behind.ruler.currentStageIndex, 2)
   assert.equal(behind.ruler.byKey.merge?.state, 'pending')
 
   const edits = inspect({ ...slice, verify: 'invalid', crossReview: 'invalid', deliveryGaps: [DIRTY_GAP], verifyChecks: [check('doctor')] })
-  assert.equal(assertKind(edits.cause, 'verify-issue').summary, '有改动待重验')
+  assert.equal(assertKind(edits.cause, 'verify-issue').summary, '有未提交改动')
   assert.equal(edits.ruler.currentStageIndex, 1)
   assert.equal(edits.ruler.byKey.merge?.state, 'pending')
 
@@ -333,7 +335,8 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
 
   const newer = [{ slice: slice.key, head: HEAD, at: NOW - MINUTE, round: null, kind: 'commit' }] satisfies Snapshot['timeline']
   for (const unresolved of [inspect(slice, newer), inspect({ ...slice, ci: undefined })]) {
-    assert.match(assertKind(unresolved.cause, 'normal').summary, /CI.*待核对/)
+    assert.equal(assertKind(unresolved.cause, 'normal').summary, '本版验收未完成')
+    assert.match(unresolved.cause.nextStageHint ?? '', /CI 结果待确认/)
     assert.doesNotMatch(unresolved.cause.summary, /放行|合入/)
     assert.equal(unresolved.ruler.currentStageIndex, 4)
     assert.equal(unresolved.ruler.byKey.ci?.state, 'wait')
@@ -341,7 +344,8 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
   }
 
   const unverified = inspect({ ...slice, verify: 'unknown', verifyHead: null, crossReview: 'unknown', receiptHead: null })
-  assert.match(assertKind(unverified.cause, 'normal').summary, /验审.*待核对/)
+  assert.equal(assertKind(unverified.cause, 'normal').summary, '本版验收未完成')
+  assert.match(unverified.cause.nextStageHint ?? '', /待本地检查.*待独立审查/)
   assert.equal(unverified.ruler.currentStageIndex, 2)
   assert.equal(unverified.ruler.byKey.merge?.state, 'pending')
 
@@ -351,8 +355,8 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
     lastRound: { round: 2, head: HEAD, at: NOW - MINUTE, status: 'STARTED', verdict: 'PENDING', reasonCode: null }
   })
   const reviewingCause = assertKind(reviewingR2.cause, 'normal')
-  assert.equal(reviewingCause.summary, 'R2 · 终审中')
-  assert.equal(reviewingCause.nextStageHint, '等待独立终审完成并核对结果。')
+  assert.equal(reviewingCause.summary, '本版验收未完成')
+  assert.equal(reviewingCause.nextStageHint, '待独立审查')
   assert.equal(reviewingR2.ruler.byKey.review?.state, 'running')
   assert.equal(reviewingR2.ruler.byKey.merge?.state, 'pending')
 
@@ -361,7 +365,7 @@ test('watch-pr readiness triggers Gate 2 only with applicable local evidence and
     crossReview: 'pending',
     lastRound: { round: null, head: HEAD, at: NOW - MINUTE, status: 'STARTED', verdict: 'PENDING', reasonCode: null }
   })
-  assert.equal(assertKind(reviewingNoRound.cause, 'normal').summary, '终审中')
+  assert.equal(assertKind(reviewingNoRound.cause, 'normal').summary, '本版验收未完成')
 })
 
 function rejectionPosts(round: ReviewRound) {
@@ -647,7 +651,7 @@ test('verification issues preserve each result, recorded head, gaps, and exit co
   ])
   assert.match(cause.lines.join('\n'), /drive · FAIL · 退出码 17/)
   assert.match(cause.lines.join('\n'), /lint · FAIL · 退出码 3/)
-  assert.match(cause.lines.join('\n'), /routes · 缺结果/)
+  assert.match(cause.lines.join('\n'), /routes · 检查未齐/)
   assert.match(cause.lines.join('\n'), /过期检查 · lint/)
   assert.match(cause.lines.join('\n'), /ENV_BLOCKED · 缺运行环境/)
   const bareBlock = { ...slice, independentVerification: { kind: 'env-blocked', execution: 'ENV_BLOCKED', summary: '' } } satisfies Slice
@@ -659,7 +663,7 @@ test('verification issues preserve each result, recorded head, gaps, and exit co
   const editing = { ...invalid, stage: 2, deliveryGaps: [DIRTY_GAP],
     verifyChecks: [check('drive', { status: 'FAIL', exitCode: 2 }), check('doctor')] }
   const dirty = assertKind(deriveRootCauseModel(snapshot(editing), entry(editing)), 'verify-issue')
-  assert.equal(dirty.summary, '有改动待重验')
+  assert.equal(dirty.summary, '有未提交改动')
   assert.equal(dirty.dirtyWorktree, true)
   assert.equal(dirty.checks[0]?.status, 'FAIL')
   assert.match(dirty.lines.join('\n'), /退出码 2/)
@@ -727,7 +731,7 @@ test('dispatch-required check gaps stay visible during progress without taking o
   assert.equal(active.ruler.currentStageIndex, 1)
   assert.equal(active.ruler.byKey.implementation?.state, 'running')
   assert.equal(active.ruler.byKey.verification?.state, 'pending')
-  assert.ok(active.ruler.byKey.verification?.digest.lines.includes('drive · 缺结果'))
+  assert.ok(active.ruler.byKey.verification?.digest.lines.includes('drive · 检查未齐'))
   const stalledCoding = view(coding, NOW)
   assert.equal(assertKind(stalledCoding.cause, 'stall').stageKey, 'implementation')
   assert.equal(stalledCoding.ruler.currentStageIndex, 1)
@@ -748,7 +752,7 @@ test('dispatch-required check gaps stay visible during progress without taking o
   const activeCheck = view(checking, at + 5 * MINUTE)
   assert.equal(activeCheck.cause.kind, 'normal')
   assert.equal(activeCheck.ruler.byKey.verification?.state, 'running')
-  assert.ok(activeCheck.ruler.byKey.verification?.digest.lines.includes('drive · 缺结果'))
+  assert.ok(activeCheck.ruler.byKey.verification?.digest.lines.includes('drive · 检查未齐'))
   const stalledCheck = view(checking, NOW)
   assert.equal(assertKind(stalledCheck.cause, 'stall').stageKey, 'verification')
   assert.equal(stalledCheck.ruler.currentStageIndex, 2)
@@ -1130,4 +1134,72 @@ test('popover avoids protected controls even when both preferred placements are 
   assert.equal(intersects(large.rect, lower), false)
   const tiny = computePopoverPlacement({ triggerRect, viewport: { width: 0, height: 0 }, popoverSize })
   assert.ok(Object.values(tiny.morphFrom).every(Number.isFinite))
+})
+
+test('task execution separates selected work, owned events, observation and the 20-minute boundary', () => {
+  const dispatched = NOW - 43 * MINUTE
+  const first = task({ id: 'slice-1', title: '第一片', state: 'waiting', detail: taskDetail({ sliceKey: 'first' }) })
+  const second = task({ id: 'slice-2', title: '第二片', at: dispatched, members: ['second-worker'],
+    detail: taskDetail({ attemptMember: 'second-worker', attempt: {
+      dispatchId: 'attempt-2', worktreeKey: 'branch', events: [{ kind: 'dispatch', at: dispatched }], previous: []
+    } }) })
+  const slice = worktree({ head: HEAD })
+  const other = worktree({ key: 'first', head: HEAD, stage: 5, verify: 'pass', crossReview: 'pass' })
+  const resting = entry(other, { id: first.id, task: first, guidance: {
+    owner: '负责人', action: '等你确认合并', isWaitingOnHuman: true, decisionHeadline: '是否合并？', decisionKind: 'gate'
+  } })
+  const activity = entry(slice, { id: second.id, title: '第二片', task: second })
+  const observer = member({ key: 'second-worker', since: null, observedAt: NOW - 20 * MINUTE })
+  const snap = snapshot(slice, { slices: [other, slice], tasks: [first, second], roster: [observer] })
+  const resultAt = (minutes: number) => deriveTaskExecution({ ...snap, at: dispatched + minutes * MINUTE }, activity)
+  assert.equal(resultAt(19).stall, null)
+  assert.equal(resultAt(20).stall?.minutes, 20)
+  assert.equal(resultAt(43).stall?.label, '43 分钟没有新的推进记录')
+  assert.match(resultAt(43).recentLabel ?? '', /最近记录 · .*已派工，尚无新提交/)
+  assert.equal(resultAt(43).statusLabel, '执行者工作中')
+  assert.equal(resultAt(43).activityAt, null)
+
+  const refresh = { ...snap, roster: [{ ...observer, observedAt: NOW - 19 * MINUTE }],
+    timeline: [{ slice: other.key, kind: 'commit', head: HEAD, at: NOW - MINUTE, round: null }]
+  } satisfies Snapshot
+  const active = deriveOtherActiveTasks(refresh, resting, [resting, activity])
+  assert.deepEqual(active.map(({ taskId, entryId, title }) => [taskId, entryId, title]), [['slice-2', 'slice-2', '第二片']])
+  assert.equal(active[0]?.observedAt, NOW - 19 * MINUTE)
+  assert.equal(active[0]?.latest?.at, dispatched)
+  assert.equal(active[0]?.stall?.label, '43 分钟没有新的推进记录')
+  assert.equal(assertKind(deriveRootCauseModel(refresh, activity), 'stall').lastEventAt, dispatched)
+  for (const [state, label] of [['waiting', '等待中'], ['blocked', '已阻塞'], ['unknown', '状态无法确认']] as const) {
+    const model = deriveTaskExecution({ ...refresh, roster: [{ ...observer, state }] }, activity)
+    assert.equal(model.statusLabel, label)
+    assert.equal(model.stall, null)
+  }
+  assert.equal(deriveTaskExecution({ ...refresh, roster: [{ ...observer, offline: true }] }, activity).statusLabel, '已离线')
+
+  const ownProgress = (kind: 'commit' | 'verify-start' | 'review-start' | 'merged', nextSlice = slice) =>
+    deriveTaskExecution(refresh, { ...activity, slice: nextSlice, task: { ...second, detail: {
+      ...second.detail!, attempt: { ...second.detail!.attempt!, events: [
+        { kind, at: NOW - MINUTE, head: HEAD }, ...second.detail!.attempt!.events
+      ] }
+    } } })
+  assert.equal(ownProgress('commit').latest?.at, NOW - MINUTE)
+  assert.equal(ownProgress('commit').stall, null)
+  assert.equal(ownProgress('verify-start', { ...slice, verify: 'pending', verifyChecks: [check('drive', { status: 'RUNNING' })] }).phase, 'checking')
+  assert.equal(ownProgress('review-start', { ...slice, crossReview: 'pending' }).phase, 'reviewing')
+  assert.equal(deriveTaskExecution(refresh, { ...activity, slice: { ...slice, circuitOpen: true } }).phase, 'paused')
+  for (const evidence of [{ verify: 'fail' }, { crossReview: 'fail' }] satisfies Partial<Slice>[]) {
+    assert.equal(deriveTaskExecution(refresh, { ...activity, slice: { ...slice, ...evidence } }).stall, null)
+  }
+  assert.equal(ownProgress('merged').latest?.kind, 'merged')
+  const reportedFailure = { ...activity, task: { ...second, detail: {
+    ...second.detail!, attempt: { ...second.detail!.attempt!, events: [
+      { kind: 'report', at: NOW - 25 * MINUTE, outcome: 'failed' }, ...second.detail!.attempt!.events
+    ] }
+  } } } satisfies DeliveryEntry
+  assert.equal(deriveTaskExecution(refresh, reportedFailure).stall, null)
+  assert.deepEqual(deriveOtherActiveTasks(refresh, resting, [resting, reportedFailure]), [])
+  const recycled = deriveTaskExecution(refresh, { ...activity, ended: true, slice: null, task: { ...second, detail: {
+    ...second.detail!, attempt: { ...second.detail!.attempt!, worktreeRecycled: true }
+  } } })
+  assert.equal(recycled.statusLabel, '已结束')
+  assert.match(recycled.worktreeVisibility ?? '', /交付结果待确认/)
 })

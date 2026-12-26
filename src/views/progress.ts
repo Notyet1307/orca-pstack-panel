@@ -22,6 +22,7 @@ import {
   formatRoleEngineChip,
   formatSlicePr,
   formatSliceStageSummary,
+  formatTaskDeliveryEvent,
   hasBlockingDeliveryGap,
   iconSvg,
   isCiBoundToHead,
@@ -386,10 +387,11 @@ export function buildCausalChain(
     if (ev.kind === 'verify-pass' || ev.kind === 'verify-fail') {
       const status = ev.kind === 'verify-fail' ? 'FAIL' : 'PASS'
       const current = ev === currentVerifyEvent &&
-        slice.verify === (status === 'PASS' ? 'pass' : 'fail')
+        (slice.verify === (status === 'PASS' ? 'pass' : 'fail') || (status === 'FAIL' && slice.verify === 'invalid'))
       const previous = Boolean(slice.head && ev.head && ev.head !== slice.head)
       const rows = current ? verificationCheckViews(slice, snapshot).filter((row) => row.status === status &&
-        (row.applicability === 'current' || row.applicability === 'reused')) : []
+        (row.applicability === 'current' || row.applicability === 'reused' ||
+          (row.applicability === 'invalid' && row.check?.head === slice.head))) : []
       const summaryParts = rows.flatMap(({ check }) => check ? [[
         check.name, check.exitCode !== null ? `退出码 ${check.exitCode}` : null,
         check.durationMs !== null ? `${check.durationMs}ms` : null
@@ -421,7 +423,9 @@ export function buildCausalChain(
         kind: 'review',
         at: ev.at,
         tone: isFail ? 'danger' : isCurrentPass ? 'pass' : ev.kind === 'review-start' ? 'active' : 'neutral',
-        title: ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
+        title: ev.head && slice.head && ev.head !== slice.head && ev.kind !== 'review-start'
+          ? ev.kind === 'review-pass' ? '历史 · 审查通过' : `历史 · ${ev.round === null ? '审查' : `第 ${ev.round} 轮`}退回`
+          : ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
         reviewStarted: ev.kind === 'review-start',
         meta: ev.head,
         detail: null,
@@ -613,8 +617,8 @@ function formatActiveStageWithMeta(
   const { slice } = item
   const judgment = resolveSliceReviewJudgment(slice)
   let stage = formatCompactActiveStage(slice, snapshot)
-  if (stage === '终审中' && judgment.round !== null) {
-    stage = `终审中 R${judgment.round}`
+  if (judgment.kind === 'in-progress') {
+    stage = judgment.label
   }
 
   const assigned = latestGroup?.latest
@@ -735,14 +739,14 @@ function buildProgressSummary(
   ) {
     return clipPathLine(`阻塞项：${slice.blockingFindings[0]}`, 220)
   }
-  if (slice.verify === 'fail') {
+  if (slice.verify === 'fail' || slice.verify === 'invalid') {
     const failedCheck = chain.find((item) => item.kind === 'verify' && item.tone === 'danger' && item.head === slice.head)
     if (failedCheck?.detail) return clipPathLine(failedCheck.detail, 240)
     if (slice.deliveryGaps[0]) return clipPathLine(slice.deliveryGaps[0], 240)
     return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
   }
   if (hasBlockingDeliveryGap(slice) && slice.deliveryGaps[0]) {
-    return clipPathLine(`交付缺口：${slice.deliveryGaps[0]}`, 240)
+    return clipPathLine(`交付条件未齐：${slice.deliveryGaps[0]}`, 240)
   }
   if ((slice.tier === 'L3' && slice.stage === 0) || slice.stage === 5) {
     return clipPathLine(nextStepSuggestion(slice, snapshot), 240)
@@ -1021,7 +1025,7 @@ function renderSingleContextBar(
 }
 
 const CURRENT_FILTER_LABELS = {
-  all: '全部', pending: '待处理', active: '进行中', passed: '已通过 / 已交卷'
+  all: '全部', pending: '待处理', active: '进行中', passed: '已通过 / 执行者已回报'
 } as const
 const RETIRED_FILTER_LABELS = {
   all: '全部', reported: DELIVERY_RESULT_LABELS.reported, verified: DELIVERY_RESULT_LABELS.verified,
@@ -1184,9 +1188,9 @@ function renderDeliveryQueueRow(
         ? entry.result === 'verified'
           ? { label: '已验审', palette: 'pass', tone: 'pass' }
           : slice && hasBlockingDeliveryGap(slice)
-            ? { label: '有交付缺口', palette: 'warn', tone: 'warn' }
+            ? { label: '交付条件未齐', palette: 'warn', tone: 'warn' }
             : entry.result === 'reported'
-              ? { label: slice && (slice.tier !== null || slice.verify !== 'unknown') ? '已交卷（待验审）' : '已交卷', palette: 'submitted', tone: 'neutral' }
+              ? { label: slice && (slice.tier !== null || slice.verify !== 'unknown') ? '执行者已回报（待确认交付）' : '执行者已回报', palette: 'submitted', tone: 'neutral' }
               : null
         : null
   if (badgeSpec) {
@@ -1229,7 +1233,9 @@ function renderDeliveryQueueRow(
     const stageText = entry.task?.detail ? engine ? `${stageLabel} (${engine})` : stageLabel
       : formatActiveStageWithMeta(progress, latestGroup, ctx.snapshot)
     const prLabel = formatSlicePr(slice)
-    const microEvent = formatActiveMicroEvent(progress, ctx.snapshot)
+    const attempt = entry.task?.detail?.attempt
+    const latest = attempt?.events[0]
+    const microEvent = attempt ? (latest ? formatTaskDeliveryEvent(latest) : null) : formatActiveMicroEvent(progress, ctx.snapshot)
     const taskTitle = resolveActiveTaskTitle(progress, latestGroup, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
     if (!entry.task?.detail && taskTitle && taskTitle !== entry.title) metaParts.push(taskTitle)
     if (stageText) metaParts.push(stageText)
@@ -1732,7 +1738,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
     appendTier('pending', '待处理', pendingItems)
     appendTier('active', '进行中', activeItems)
-    appendTier('passed', '已通过 / 已交卷', passedItems)
+    appendTier('passed', '已通过 / 执行者已回报', passedItems)
     appendTier('archived', '已归档 / 历史', archivedPrimaryItems)
     if (hasArchivedBlock) queueBody.append(buildArchivedSection())
     queueWrap.append(queueBody)

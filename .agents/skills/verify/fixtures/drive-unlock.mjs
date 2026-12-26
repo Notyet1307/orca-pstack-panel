@@ -22,7 +22,7 @@ for (const theme of ['light', 'dark']) {
   }))
   assert(
     home.focusUnlockVisible && home.queueUnlockCount === 0 && home.stripHidden &&
-      home.cardText.includes('熔断 · 前提冲突') && home.width === 280,
+      home.cardText.includes('自动重试已暂停') && home.width === 280,
     'sidebar home must render focus-card unlock, zero queue-row unlock, and hide duplicate strip: ' + JSON.stringify(home)
   )
   // Direct confirmation unlock from focus root-cause bar

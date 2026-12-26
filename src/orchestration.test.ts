@@ -910,3 +910,22 @@ test('worker.md preamble task_title falls back to clean Markdown heading or sent
   ])
   assert.doesNotMatch(JSON.stringify(view), /worker\.md|before anything else|\/Users/)
 })
+
+test('worker liveness observation never becomes activity time', async () => {
+  const first = worker(run, main, 'working')
+  const next = worker(run, main, 'offline')
+  const cli = async (query: CliQuery) => {
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [
+      { ...first, projection: { ...first.projection, liveness: { observedAt: at } } },
+      { ...next, projection: { ...next.projection, liveness: { observedAt: at + 60_000, state: 'offline' } } }
+    ] }
+    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return null
+  }
+  const source = await readOrchestration(cli, project, signal)
+  assert.deepEqual(source.members.map(({ state, since, observedAt, offline }) => [state, since, observedAt, offline]),
+    [['working', null, at, undefined], ['working', null, at + 60_000, true]])
+})

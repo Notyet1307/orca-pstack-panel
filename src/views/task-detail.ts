@@ -1,9 +1,11 @@
 import { element } from '../frame.ts'
 import { normalizedRoster } from '../graph-state.ts'
-import { CIRCUIT_LIMIT, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
+import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { BoardPost, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
+  acceptanceDetail,
+  canConfirmMerge,
   circuitBadgeText,
   clipPathLine,
   currentTaskDispatch,
@@ -12,6 +14,7 @@ import {
   formatEngineModel,
   formatSlicePr,
   formatSliceStageSummary,
+  formatTaskDeliveryEvent,
   hasBlockingDeliveryGap,
   hasSliceLiveRunEvidence,
   historicalPrMerge,
@@ -24,6 +27,7 @@ import {
   isSliceCircuitOpen,
   isSliceVerifiedPass,
   isSuccessfulWorkReport,
+  mergeDecisionApplies,
   nextStepSuggestion,
   openInterventions,
   paletteToSemanticTone,
@@ -49,6 +53,7 @@ import {
   deriveOwnershipCapsules,
   deriveRootCauseModel,
   deriveStageRulerModel,
+  deriveTaskExecution,
   resolveInspectedStage
 } from './lg-fusion-model.ts'
 import type { InspectorHeadComparison, StageKey } from './lg-fusion-model.ts'
@@ -81,9 +86,9 @@ export type DeliveryAttention = 'human' | 'exception' | 'normal'
 type DeliveryResult = 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
 
 export const DELIVERY_RESULT_LABELS: Record<DeliveryResult, string> = {
-  reported: '已交卷',
+  reported: '执行者已回报',
   verified: '验审通过',
-  merged: 'PR 已合并',
+  merged: '已合并',
   unfinished: '已归档·未完成',
   unconfirmed: '无交付证据'
 }
@@ -274,7 +279,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       unmapped: null,
       task,
       intervention,
-      latestAt: item.latestAt ?? task?.completedAt ?? task?.at ?? null,
+      latestAt: task?.detail?.attempt ? task.detail.attempt.events[0]?.at ?? null
+        : item.latestAt ?? task?.completedAt ?? task?.at ?? null,
       waitingSince: ended ? null : item.waitingSince,
       ended,
       priority: lanePriority(lane)
@@ -346,7 +352,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       unmapped: null,
       task,
       intervention,
-      latestAt: task.completedAt ?? task.at ?? null,
+      latestAt: task.detail.attempt ? task.detail.attempt.events[0]?.at ?? null : task.completedAt ?? task.at ?? null,
       waitingSince: lane === 'pending' && intervention?.tone === 'warn' ? intervention.post.at : null,
       ended: isRetiredRun || lane === 'archived',
       priority: lanePriority(lane)
@@ -623,17 +629,14 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
       }
     }
     const gate1 = slice.stage === 0 && slice.tier === 'L3'
-    const readyAlert = snapshot.alerts.some((alert) => alert.kind === 'gate2' && alert.slice === slice.key)
-    const gate2 = slice.stage === 5 && isSliceVerifiedPass(slice) &&
-      (slice.ci ? slice.ci.status === 'ready' : slice.pr == null || readyAlert || entry.progress?.hasCiReady)
+    const gate2 = canConfirmMerge(slice, snapshot)
     if (gate1 || gate2) {
       return {
         owner: '负责人',
         action: nextStepSuggestion(slice, snapshot),
         isWaitingOnHuman: true,
         decisionHeadline: gate1 ? '等待 Gate 1 规划与范围边界确认。'
-          : slice.baselineStatus === 'remote_unverified' ? '放行前，请确认远端基线及交付门禁。'
-            : slice.pr ? `是否放行并合并 PR #${slice.pr}？` : '是否确认放行与收口？',
+          : slice.pr ? `是否合并 PR #${slice.pr}？` : MERGE_READY_LABEL,
         decisionKind: 'gate'
       }
     }
@@ -783,10 +786,10 @@ function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
   if (result === 'merged') return '已合并 · PR 已合并入目标分支'
   if (result === 'verified') return `已通过 · ${verifiedDeliveryConclusion(slice)}`
   if (result === 'reported') {
-    if (slice?.ci?.merged) return '任务回报 · 执行者已交卷，当前提交的合并范围待确认'
+    if (slice?.ci?.merged) return '任务回报 · 执行者已回报，当前提交的合并范围待确认'
     return ended
-      ? '任务回报 · 执行者已交卷，运行已结束且未见合并记录'
-      : '任务回报 · 执行者已交卷，尚无双验或合并记录'
+      ? '任务回报 · 执行者已回报，运行已结束且未见合并记录'
+      : '任务回报 · 执行者已回报，尚无双验或合并记录'
   }
   if (ended) return '已结束 · 已归档，未见交付完成记录'
   return null
@@ -881,7 +884,28 @@ function buildRecentProgressEvents(
   acknowledgment: BoardPost | null
 ) {
   const { task, progress, intervention } = entry
+  const attempt = task?.detail?.attempt
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
+  if (attempt) {
+    const recent = (task?.detail?.recentPosts ?? []).map((id) => posts.get(id)).filter((post) =>
+      post && task && post.taskId === task.id && post.dispatchId === attempt.dispatchId)
+    const items: RecentProgressEvent[] = []
+    for (const event of attempt.events) {
+      const post = recent.find((post) => post?.at === event.at &&
+        (event.kind === 'report' ? post.type === 'worker_done'
+          : event.kind === 'dispatch' && /^(?:dispatch|assignment|worker_start(?:ed)?)$/i.test(post.type))) ?? null
+      if (post && (post.id === acknowledgment?.id || post.id === heroReport?.id)) continue
+      items.push({
+        id: `${attempt.dispatchId}:${event.kind}:${event.at}:${event.round ?? ''}`, kind: event.kind,
+        head: event.head, round: event.round, at: event.at, label: formatTaskDeliveryEvent(event),
+        detail: post?.body ? clipPathLine(post.body, 110) : null,
+        tone: event.kind === 'review-fail' || event.kind === 'verify-fail' || event.outcome === 'failed' ? 'danger' : 'neutral',
+        post
+      })
+      if (items.length === 3) break
+    }
+    return { items }
+  }
   const sourcePosts = (task?.detail?.recentPosts ?? []).flatMap((id) => {
     const post = posts.get(id)
     return post && task && post.taskId === task.id && !postConflictsWithTaskAttempt(snapshot, post, task) ? [post] : []
@@ -967,8 +991,10 @@ export function analyzeDeliveryRelationships(
   }
 
   const groupBySlice = new Map<string, DispatchGroup>()
+  const groupByTask = new Map<string, DispatchGroup>()
   for (const group of dispatchGroups) {
     if (group.sliceKey && !groupBySlice.has(group.sliceKey)) groupBySlice.set(group.sliceKey, group)
+    for (const id of group.taskIds) groupByTask.set(id, group)
   }
 
   const roster = normalizedRoster(snapshot)
@@ -1089,7 +1115,7 @@ export function analyzeDeliveryRelationships(
 
   for (const entry of entries) {
     if (byEntryId.has(entry.id)) continue
-    const group = entry.slice ? groupBySlice.get(entry.slice.key) ?? null : null
+    const group = entry.task ? groupByTask.get(entry.task.id) : entry.slice ? groupBySlice.get(entry.slice.key) : undefined
     if (group && group.totalAttempts > 1 && group.priorAttempts.length > 0) {
       const prev = group.priorAttempts.at(-1)!
       byEntryId.set(entry.id, {
@@ -1169,8 +1195,8 @@ export function buildExecutionTree(
   let hasPriorRejection = false
   if (priorHead) {
     const priorRounds = detail.rounds.filter((r) => r.head === priorHead)
-    const priorFailed = priorRounds.find((r) => r.desc.countsForBreaker || r.desc.tone === 'danger')
-    const priorPassed = !priorFailed ? priorRounds.find((r) => r.desc.tone === 'pass' || r.desc.code === 'VERIFIED/PASS') : undefined
+    const priorFailed = priorRounds.find((r) => r.desc.countsForBreaker || r.desc.code === 'REJECTED')
+    const priorPassed = !priorFailed ? priorRounds.find((r) => r.desc.code === 'VERIFIED/PASS') : undefined
     hasPriorRejection = Boolean(priorFailed)
     const priorVerify = snapshot.timeline.some((ev) => ev.slice === slice.key && ev.head === priorHead && ev.kind === 'verify-pass')
     const { post: priorReasonPost, nextCommitAt } = findRejectedRoundPost(snapshot, entry, slice, priorHead, priorFailed)
@@ -1210,9 +1236,9 @@ export function buildExecutionTree(
       twigs.push({ id: `prev-rework:${priorHead}`, mark: 'past', label: '返工', status: '已接手返工', tone: 'muted' })
     }
     const historyResult = priorFailed
-      ? `${priorFailed.round !== null ? `R${priorFailed.round}` : '终审'} 曾退回`
+      ? `历史 · ${priorFailed.round !== null ? `第 ${priorFailed.round} 轮` : '审查'}退回`
       : priorPassed
-        ? `${priorPassed.round !== null ? `R${priorPassed.round}` : '终审'} 曾通过`
+        ? `历史 · ${priorPassed.round !== null ? `第 ${priorPassed.round} 轮` : '审查'}通过`
         : groupedChecks ? '检查回看' : `旧提交 ${priorHead}`
     nodes.push({
       id: stageId('history', priorHead),
@@ -1374,22 +1400,8 @@ export function buildExecutionTree(
         missCount ? `${missCount} 缺结果` : null
       ].filter(Boolean).join(' · ')
       verifyResult = tally || '验证中'
-    } else if (slice.verify === 'fail') {
-      verifyResult = '未通过'
-    } else if (slice.verify === 'invalid') {
-      verifyResult = '回执无效'
-    } else if (slice.verify === 'stale') {
-      verifyResult = slice.baselineStatus === 'base_behind'
-        ? '基线落后'
-        : slice.baselineStatus === 'baseline_stale'
-          ? '基线已过期'
-          : entry.attention === 'normal'
-            ? '待重验'
-            : '旧 HEAD'
-    } else if (slice.verify === 'pending') {
-      verifyResult = '待核验'
     } else {
-      verifyResult = '未验证'
+      verifyResult = verifyBadgeLabel(slice, snapshot)
     }
     const baselineNote = verificationBaselineNote(slice, snapshot)
     const previousReceipt = !groupedChecks && slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head
@@ -1443,7 +1455,7 @@ export function buildExecutionTree(
               : 'dim'
     const currentRound = review.kind !== 'stale' && review.kind !== 'not-started' ? review.round : null
     const reviewLabel = circuit
-      ? '终审熔断'
+      ? '独立审查'
       : currentRound !== null && currentRound >= 2
         ? `R${currentRound} 复审`
         : '独立终审'
@@ -1453,17 +1465,17 @@ export function buildExecutionTree(
     } else if (circuit) {
       reviewResult = circuitBadgeText(slice)
     } else if (review.kind === 'in-progress') {
-      reviewResult = currentRound === null ? '终审中' : currentRound > 1 ? '进行中' : `R${currentRound} · 终审中`
+      reviewResult = review.label
     } else if (isFailedReview(review)) {
       const count = slice.blockingFindings.length
-      reviewResult = currentRound !== null
+      reviewResult = review.processViolation ? review.label : currentRound !== null
         ? `R${currentRound} · ${count > 0 ? `${count} 项阻塞` : '未通过'}`
         : count > 0 ? `${count} 项阻塞` : '未通过'
     } else if (review.kind === 'pass') {
-      if (hasBlockingDeliveryGap(slice)) reviewResult = '有交付缺口'
+      if (hasBlockingDeliveryGap(slice)) reviewResult = '交付条件未齐'
       else if (detail.resolvedPriorBlocking) reviewResult = `R${currentRound ?? 2} 通过 · 解决 ${detail.resolvedPriorBlocking} 项`
       else if (detail.reviewReusedFrom) reviewResult = `同树复用 ${detail.reviewReusedFrom}`
-      else reviewResult = currentRound !== null ? `R${currentRound} 已通过` : '已通过'
+      else reviewResult = review.label
     } else {
       reviewResult = review.badgeLabel
     }
@@ -1475,17 +1487,15 @@ export function buildExecutionTree(
     if (!dirtyReviewRestart && review.kind !== 'not-started') {
       const reviewerStatus = review.kind === 'in-progress'
         ? (currentRound !== null && currentRound >= 2 ? '复核中' : '审查中')
-        : review.kind === 'pass'
-          ? '通过'
-          : reviewFail
-            ? '未通过'
-            : review.badgeLabel
+        : review.opinion === 'pass'
+          ? review.kind === 'pass' ? '通过' : '原审查意见通过'
+          : review.opinion === 'fail' ? '未通过' : review.badgeLabel
       twigs.push({
         id: `rev:actor:${currentRound ?? 'x'}:${review.kind}`,
-        mark: review.kind === 'in-progress' ? 'run' : review.kind === 'pass' ? 'pass' : reviewFail ? 'fail' : 'wait',
+        mark: review.kind === 'in-progress' ? 'run' : review.opinion === 'pass' ? 'pass' : review.opinion === 'fail' ? 'fail' : 'wait',
         label: reviewerName ?? '终审成员',
         status: reviewerName ? reviewerStatus : `归属未确认 · ${reviewerStatus}`,
-        tone: review.kind === 'in-progress' ? 'running' : review.kind === 'pass' ? 'pass' : reviewFail ? 'fail' : 'warn'
+        tone: review.kind === 'in-progress' ? 'running' : review.opinion === 'pass' ? 'pass' : review.opinion === 'fail' ? 'fail' : 'warn'
       })
     }
     if (!dirtyReviewRestart && detail.resolvedPriorBlocking) {
@@ -1570,10 +1580,10 @@ export function buildExecutionTree(
     if (entry.result === 'merged') {
       ciMark = 'pass'
       ciResult = '已合并'
-      ciNote = `${prLabel} 已合入目标分支。`
+      ciNote = `${prLabel} 已合入${slice.targetBranch ?? '目标分支'}。`
     } else if (dirtyDev) {
       ciMark = 'dim'
-      ciResult = mergeHistory ? '历史 PR 已合并' : '待新提交后更新'
+      ciResult = mergeHistory ? '合并范围待确认' : '待新提交后更新'
       ciNote = mergeHistory
         ? '提交改动后重新验证并核对关联 PR。'
         : '当前工作树有未提交改动，待提交验证并推送后同步更新 PR 检查。'
@@ -1583,11 +1593,11 @@ export function buildExecutionTree(
       ciNote = entry.intervention?.detail ?? null
     } else if (slice.mergeRestriction) {
       ciMark = 'wait'
-      ciResult = 'CI 通过 · 合并受限'
+      ciResult = '暂不能合并'
       ciNote = `合并条件受限：${slice.mergeRestriction}`
     } else if (slice.ci?.status === 'unconfirmed') {
       ciMark = 'wait'
-      ciResult = 'CI 曾就绪，待核实'
+      ciResult = 'CI 结果待确认'
       ciNote = '当前提交尚未确认新的 CI 监听回执，请复核后再放行。'
     } else if (slice.ci?.status === 'waiting') {
       ciMark = 'run'
@@ -1596,7 +1606,7 @@ export function buildExecutionTree(
         ? `正在监听 ${slice.head} 的 CI 检查结果。`
         : `${prLabel} 尚无 CI 结论，监听回执未确认对应本地提交。`
     } else if (slice.ci?.status === 'ready' || (!slice.ci && progress?.hasCiReady)) {
-      if (verifiedPass) {
+      if (canConfirmMerge(slice, snapshot)) {
         ciMark = 'pass'
         ciResult = 'CI 已就绪'
         ciNote = ciBoundToHead || (!slice.ci && progress?.hasCiReady && slice.head)
@@ -1604,12 +1614,12 @@ export function buildExecutionTree(
           : `${prLabel} 的 CI 检查已就绪。`
       } else {
         ciMark = 'wait'
-        ciResult = 'CI 就绪·未验审'
-        ciNote = 'CI 已就绪，但当前提交尚未完成本地验证与独立终审。'
+        ciResult = ACCEPTANCE_INCOMPLETE_LABEL
+        ciNote = acceptanceDetail(slice, snapshot)
       }
     } else if (slice.ci?.status === 'closed') {
       ciMark = 'dim'
-      ciResult = mergeHistory ? '历史 PR 已合并' : progress?.hasPr ? 'PR 已关联' : 'PR 已关闭或合并'
+      ciResult = mergeHistory ? '合并范围待确认' : progress?.hasPr ? 'PR 已关联' : 'PR 已关闭或合并'
       ciNote = mergeHistory ? null : '关联 PR 已关闭，尚无合并入主分支的记录。'
     } else {
       ciMark = 'dim'
@@ -1637,7 +1647,7 @@ export function buildExecutionTree(
       phase: 'release',
       mark: 'ask',
       label: 'Gate 2',
-      result: '待你放行',
+      result: MERGE_READY_LABEL,
       defaultOpen: false,
       twigs: [],
       note: '当前面板仅核对证据，请在原会话确认是否放行并合并。',
@@ -1682,6 +1692,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     : null
   return {
     attention: entry.attention,
+    execution: deriveTaskExecution(snapshot, entry),
     guidance,
     verification,
     previousHead,
@@ -1699,6 +1710,9 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
 }
 
 function checkTwigLabel(row: VerificationCheckView): string {
+  if (row.applicability === 'invalid' && row.status === 'FAIL' && row.check?.exitCode != null) {
+    return `${row.label}（退出码 ${row.check.exitCode}）`
+  }
   if (!row.check || row.applicability === 'current' || row.applicability === 'reused' ||
       row.applicability === 'edited' || row.applicability === 'invalid') return row.label
   if (row.status === 'FAIL') {
@@ -1814,9 +1828,14 @@ export type FocusCardCallbacks = {
 
 export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label: string; palette: BadgePalette } {
   const { slice, task, result } = entry
+  if (slice && isSliceCircuitOpen(slice)) return { label: RETRY_PAUSED_LABEL, palette: 'circuit' }
   if (entry.guidance.decisionKind === 'question' &&
       !(slice?.crossReview === 'invalid' && sliceBlockingKind(slice, snapshot))) {
     return { label: '待决定', palette: 'warn' }
+  }
+  if (slice && mergeDecisionApplies(slice) && !canConfirmMerge(slice, snapshot) && !isCurrentDeliveryMerged(slice, snapshot) &&
+      !sliceBlockingKind(slice, snapshot) && !slice.mergeRestriction) {
+    return { label: ACCEPTANCE_INCOMPLETE_LABEL, palette: 'warn' }
   }
   if (entry.ended && result) {
     const palette = result === 'merged' || result === 'verified' ? 'pass'
@@ -1825,19 +1844,19 @@ export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label
   }
   if (slice) {
     if (isDirtyWorktreeInProgress(slice, snapshot)) {
-      return { label: '开发中', palette: hasSliceLiveRunEvidence(snapshot, slice) ? 'active' : 'neutral' }
+      return { label: verifyBadgeLabel(slice, snapshot), palette: hasSliceLiveRunEvidence(snapshot, slice) ? 'active' : 'neutral' }
     }
     const judgment = resolveSliceReviewJudgment(slice)
     if (isFailedReview(judgment) && !isSliceCircuitOpen(slice)) {
       return repairAcknowledgment(snapshot, entry, judgment)
-        ? { label: '返工中', palette: 'active' }
-        : { label: judgment.round === null ? '终审退回' : `R${judgment.round} 退回`, palette: 'danger' }
+        ? { label: '正在修改', palette: 'active' }
+        : { label: judgment.label, palette: 'danger' }
     }
     if (entry.attention === 'normal') {
-      if (isRunningVerification(slice)) return { label: '验证中', palette: 'active' }
+      if (isRunningVerification(slice)) return { label: verifyBadgeLabel(slice, snapshot), palette: 'active' }
       if (slice.stage === 2 && slice.verify === 'stale' &&
           slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale') {
-        return { label: '待重验', palette: 'neutral' }
+        return { label: verifyBadgeLabel(slice, snapshot), palette: 'neutral' }
       }
     }
   }
@@ -1878,7 +1897,7 @@ function buildNormalCallout(
       const pr = formatSlicePr(slice)
       return {
         tone: 'pass',
-        headline: pr ? `${pr} 已合并入目标分支` : 'PR 已合并入目标分支',
+        headline: `${pr ?? 'PR'} 已合并入${slice.targetBranch ?? '目标分支'}`,
         body: rawReport && rawReport !== entry.title ? rawReport : null,
         sub: null,
         reportPost
@@ -1896,7 +1915,7 @@ function buildNormalCallout(
     if (entry.result === 'reported') {
       return {
         tone: 'neutral',
-        headline: slice?.ci?.merged ? '执行者已交卷，当前提交的合并范围待确认' : '执行者已交卷，尚无适用的验审或合并记录',
+        headline: slice?.ci?.merged ? '执行者已回报，当前提交的合并范围待确认' : '执行者已回报，尚无适用的验审或合并记录',
         body: rawReport && rawReport !== entry.title ? rawReport : null,
         sub: null,
         reportPost
@@ -1975,8 +1994,8 @@ function buildNormalCallout(
       return {
         tone: 'neutral',
         headline: previous
-          ? `新提交待重验，上轮 ${previous.rows.length} 项检查仅适用于 ${previous.head}`
-          : '本地验单待重验',
+          ? `新版待检查，上轮 ${previous.rows.length} 项检查仅适用于 ${previous.head}`
+          : '新版待检查',
         body: !previous && detail.verification.some((row) => row.check?.head === slice.head && row.status)
           && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale'
           ? '核对单项检查记录并更新当前提交的验单。' : guidance.action,
@@ -2417,10 +2436,10 @@ export function renderFocusDeliveryCard(
     const stripTag = isNewCommitReverify
       ? (slice && isRunningVerification(slice) ? '暂无需人工介入 · 返工重验中' : '暂无需人工介入 · 返工已提交')
       : isActiveRework
-        ? '暂无需人工介入 · 返工中'
+        ? '正在修改'
         : '终审退回 · 暂无需人工介入'
     const roundMeta = isNewCommitReverify
-      ? rootCause.rejectedRoundLabel.replace('退回', '曾退回')
+      ? rootCause.rejectedRound === null ? '历史 · 审查退回' : `历史 · 第 ${rootCause.rejectedRound} 轮退回`
       : rootCause.rejectedRoundLabel
     topStrip.append(
       element('span', stripTag, 'focus-rework-tag'),
@@ -2434,7 +2453,7 @@ export function renderFocusDeliveryCard(
       callout.append(
         element(
           'p',
-          `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于退回提交 ${oldHead} → 当前 ${curHead}`,
+          `新版待检查，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于退回提交 ${oldHead} → 当前 ${curHead}`,
           'focus-rework-heads muted'
         )
       )
@@ -2553,13 +2572,13 @@ export function renderFocusDeliveryCard(
       )
     } else if (isCompactPrev && delivery.previousChecks) {
       callout.append(
-        element('strong', `新提交待重验，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`, 'focus-callout-title'),
+        element('strong', `新版待检查，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`, 'focus-callout-title'),
         element('p', guidance.action, 'focus-callout-body')
       )
     } else {
       const staleVerifyTitle = slice && slice.stage === 2 && slice.verify === 'stale' &&
         slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale'
-        ? '本地验单待重验'
+        ? '新版待检查'
         : rootCause.summary
       callout.append(element('strong', staleVerifyTitle, 'focus-callout-title'))
       const uniqueLines = rootCause.lines.filter((line) => line !== staleVerifyTitle && line !== rootCause.summary).slice(0, 4)
@@ -2768,7 +2787,7 @@ export function renderFocusDeliveryCard(
     pathway.append(treeSection)
   } else if (!slice) {
     const noTreeNote = element('div', undefined, 'focus-section focus-converged')
-    noTreeNote.append(element('p', NO_WORKTREE_EVIDENCE, 'focus-meta-line muted'))
+    noTreeNote.append(element('p', delivery.execution.worktreeVisibility ?? NO_WORKTREE_EVIDENCE, 'focus-meta-line muted'))
     pathway.append(noTreeNote)
   }
 

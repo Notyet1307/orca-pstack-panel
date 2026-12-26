@@ -100,6 +100,8 @@ export {
   deriveInspectorVisibility,
   deriveMotionBudget,
   deriveOwnershipCapsules,
+  deriveTaskExecution,
+  deriveOtherActiveTasks,
   deriveRootCauseModel,
   deriveStageRulerModel,
   initialOnDemandInspectorState,

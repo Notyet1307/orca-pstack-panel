@@ -596,7 +596,7 @@ for (const theme of ['light', 'dark']) {
         { key: 'all', text: '全部2', pressed: 'true' },
         { key: 'pending', text: '待处理1', pressed: 'false' },
         { key: 'active', text: '进行中0', pressed: 'false' },
-        { key: 'passed', text: '已通过 / 已交卷1', pressed: 'false' }
+        { key: 'passed', text: '已通过 / 执行者已回报1', pressed: 'false' }
       ]) &&
       wideAudit.mainIndicatorText === 'main 主控在线' &&
       wideAudit.tierCountBubbles === 0 &&
@@ -648,6 +648,9 @@ for (const theme of ['light', 'dark']) {
     `Master-Detail click sync back to pending row failed (${theme})`
   )
 
+  await page.evaluate(() => {
+    document.querySelector('[data-action="inspector-back"]')?.scrollIntoView({ block: 'center' })
+  })
   await page.click('[data-action="inspector-back"]', { label: 'switch wide progress inspector back to dispatch list' })
   await page.waitForSelector('.inspector-task-row')
   const dispatchAudit = await page.evaluate(() => ({
@@ -666,10 +669,10 @@ for (const theme of ['light', 'dark']) {
     dispatchAudit.inspectorCount === '2 / 3 完成 · 1 需处理' &&
       dispatchAudit.dispatchRows.length === 3 &&
       dispatchAudit.dispatchRows[0]?.palette === 'pass' &&
-      dispatchAudit.dispatchRows[0]?.sub.includes('执行：已交卷') &&
+      dispatchAudit.dispatchRows[0]?.sub.includes('执行：执行者已回报') &&
       dispatchAudit.dispatchRows[1]?.palette === 'pass' &&
       dispatchAudit.dispatchRows[2]?.palette === 'circuit' &&
-      dispatchAudit.dispatchRows[2]?.badgeText === '熔断 3/3',
+      dispatchAudit.dispatchRows[2]?.badgeText === '自动重试已暂停',
     `inspector dispatch groups audit failed (${theme}): ${JSON.stringify(dispatchAudit)}`
   )
   if (theme === 'light') {
@@ -688,7 +691,7 @@ for (const theme of ['light', 'dark']) {
       ]
       rescue.tasks = [
         { id: 't-try-1', title: '首次尝试', summary: '熔断退出', state: 'failed', members: ['m-try-1'], dependsOn: [], at: base, completedAt: base + 10_000 },
-        { id: 't-try-2', title: '救援尝试', summary: '执行中', state: 'running', members: ['m-try-2'], dependsOn: [], at: base + 20_000, completedAt: null }
+        { id: 't-try-2', priorTaskIds: ['t-try-1'], title: '救援尝试', summary: '执行中', state: 'running', members: ['m-try-2'], dependsOn: [], at: base + 20_000, completedAt: null }
       ]
       snapshot.revision = rescue.revision
       listeners.get('swarm.snapshot')(rescue)
@@ -1185,7 +1188,7 @@ for (const theme of ['light', 'dark']) {
   })
   assert(
     JSON.stringify(canvasTransitions.map((x) => [x.label, x.tone])) ===
-      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['已交卷', 'done']]) &&
+      JSON.stringify([['工作中', 'working'], ['阻塞', 'blocked'], ['等待中', 'waiting'], ['执行者已回报', 'done']]) &&
       canvasTransitions[0]?.dotAnim === 'sw-live-dot' &&
       canvasTransitions[3]?.borderStyle === 'dashed' &&
       canvasTransitions[3]?.pillAnim === 'none' &&
@@ -1651,7 +1654,7 @@ for (const theme of ['light', 'dark']) {
     `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`
   )
   for (const c of sidebarBoardCheck.submittedOutcomes) {
-    assert(c.text === '◎ 已交卷', `expected ◎ 已交卷 on submitted outcome pill, got ${c.text}`)
+    assert(c.text === '◎ 执行者已回报', `expected ◎ 执行者已回报 on submitted outcome pill, got ${c.text}`)
     assert(c.borderStyle === 'dashed', `expected dashed border on submitted outcome pill, got ${c.borderStyle}`)
     assert(c.anim === 'none', `expected static submitted outcome pill, got anim ${c.anim}`)
     await assertNotGreenRgb(c.bg, `sidebar submitted outcome bg (${theme})`)
@@ -1809,7 +1812,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       { key: 'all', text: '全部8', pressed: 'true' },
       { key: 'pending', text: '待处理3', pressed: 'false' },
       { key: 'active', text: '进行中3', pressed: 'false' },
-      { key: 'passed', text: '已通过 / 已交卷1', pressed: 'false' }
+      { key: 'passed', text: '已通过 / 执行者已回报1', pressed: 'false' }
     ]) &&
       layeredWide.mainIndicator === 'main 主控在线' &&
       layeredWide.externalBtn === '! 外部提醒 2' &&
@@ -1821,7 +1824,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       layeredWide.activeJumpCount === 2 &&
       !layeredWide.activeHasTree &&
       layeredWide.activeTexts.some((t) => t.includes('issue-35-ui') && t.includes('首页分层布局与窄栏适配') && t.includes('实现中 (antigravity · 第2次) · 提交 ee55ff66 · 最近进展 3 分钟前')) &&
-      layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('跨家族终审核验') && t.includes('终审中 R2 (codex) · 验证通过 1122aabb · 已等待 18 分钟')) &&
+      layeredWide.activeTexts.some((t) => t.includes('issue-35-rev') && t.includes('跨家族终审核验') && t.includes('第 2 轮复审中 (codex) · 验证通过 1122aabb · 已等待 18 分钟')) &&
       layeredWide.activeTexts.some((t) => t.includes('issue-35-wait') && t.includes('等待 CI · PR #36 · 提交 3344ccdd · 已等待 26 分钟')),
     `layered canvas audit failed (${theme}): ${JSON.stringify(layeredWide)}`
   )
@@ -1835,9 +1838,9 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     return { text: card?.textContent ?? '', tree, evidence }
   })
   assert(
-    ciCheck.text.includes('CI 曾就绪，待核实') && ciCheck.text.includes('PR #35') &&
+    ciCheck.text.includes('CI 结果待确认') && ciCheck.text.includes('PR #35') &&
       ciCheck.text.includes('主要取舍') && ciCheck.text.includes('未查证') &&
-      ciCheck.tree.includes('CI 曾就绪，待核实') && !ciCheck.tree.includes('✓ 已验审') && !ciCheck.tree.includes('CI 已就绪') &&
+      ciCheck.tree.includes('CI 结果待确认') && !ciCheck.tree.includes('✓ 已验审') && !ciCheck.tree.includes('CI 已就绪') &&
       ciCheck.evidence.includes('issue-35-ci'),
     `layered ci-unconfirmed focus sync failed (${theme}): ${JSON.stringify(ciCheck)}`
   )
@@ -1860,7 +1863,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     await page.click('.progress-external-btn', { label: 'expand external alerts panel from baseline indicator' })
     const extPanelText = await page.evaluate(() => document.querySelector('.progress-external-panel')?.textContent ?? '')
     assert(extPanelText.includes('issue-39-ext') && extPanelText.includes('不属于本运行') &&
-      extPanelText.includes('独立验收工作树') && extPanelText.includes('已熔断（未关联运行）'),
+      extPanelText.includes('独立验收工作树') && extPanelText.includes('自动重试已暂停（未关联运行）'),
       `external alerts panel failed to expand: ${extPanelText}`)
     await page.click('[data-action="close-external-alerts"]', { label: 'collapse external alerts panel' })
     assert(await page.evaluate(() => !document.querySelector('.progress-external-panel')), 'external alerts panel should collapse')
@@ -1901,7 +1904,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
     assert(
       initialEvidence.tree.includes('实现') && initialEvidence.tree.includes('提交后运行本地验证') &&
         !initialEvidence.hasFutureReview &&
-        initialEvidence.inspector.includes('未验证') && initialEvidence.inspector.includes('未终审'),
+        initialEvidence.inspector.includes('提交后检查') && initialEvidence.inspector.includes('本版尚未送审'),
       `initial evidence labels: ${JSON.stringify(initialEvidence)}`
     )
 
@@ -2205,9 +2208,10 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await page.click('#tab-board', { label: 'open retired run handoffs' })
   await page.click('.board-mode-seg .seg-btn[data-mode="all"]', { label: 'show retired review events' })
   const events = await page.evaluate(() => document.querySelector('.board-feed')?.textContent ?? '')
-  assert(events.includes('历史回报') && events.includes('执行已交卷') && events.includes('修复已交卷') &&
-    events.includes('已发起独立跨家族终审轮次') &&
-    events.includes('已解除熔断') && events.includes('隔离复核完成'),
+  assert(events.includes('历史回报') && events.includes('执行已交卷初始实现已完成。') &&
+    events.includes('修复已交卷后续修复已完成。') && events.includes('执行者已回报') &&
+    events.includes('终审派发') && events.includes('已送审，等待审查结果。') &&
+    events.includes('历史 · 已解除暂停') && events.includes('隔离复核完成'),
     `${surface}: unexpected retired handoffs: ${events}`)
 }
 

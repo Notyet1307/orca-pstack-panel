@@ -190,7 +190,9 @@ export function reviewEvents(metrics: Metrics, root: string, roundById?: Readonl
     } : null
     const details: ReviewRound = {
       round, head: gitHash(row.head) ? row.head.slice(0, 8) : null, status, verdict, reasonCode: rule.reasonCode ?? null, at,
-      attribution: reviewAttribution(row)
+      attribution: reviewAttribution(row),
+      ...processViolation(row.review_process_violation, verdict),
+      ...(verdict === 'FAIL' && reason.text && { rejectionReason: reason.text })
     }
     return [{
       id, index, at, details, effect: rule.effect, subject: rule.subject, unlock,
@@ -326,6 +328,12 @@ function redactReportText(text: unknown, limit: number): string {
   return redact(text, limit).replace(/[`*]+/g, '').trim()
 }
 
+function processViolation(value: unknown, verdict: string | null): { processViolation?: string } {
+  if (verdict !== 'FAIL' || !activePremise(value)) return {}
+  const reason = redactReportText(value, 240)
+  return reason ? { processViolation: reason } : {}
+}
+
 function reportSummary(text: string) {
   const verdicts: string[] = []
   const legacy: string[] = []
@@ -348,7 +356,7 @@ function reportSummary(text: string) {
     const clean = raw.trim().replace(/^[-*]\s+/, '').replace(/^[`*]{1,2}|[`*]{1,2}$/g, '')
     const verdict = clean.match(/^CROSS_REVIEW_VERDICT:\s*(PASS|FAIL)\s*$/)?.[1]
     const oldVerdict = clean.match(/^VERDICT:\s*(PASS|FAIL)\s*$/)?.[1]
-    const field = clean.match(/^[`*]{0,2}(IMPLICIT_DECISIONS|NOT_COVERED_BY_TESTS|INDEPENDENT_VERIFICATION)[`*]{0,2}:[`*]{0,2}\s*(\S.*)$/)
+    const field = clean.match(/^[`*]{0,2}(IMPLICIT_DECISIONS|NOT_COVERED_BY_TESTS|INDEPENDENT_VERIFICATION|REVIEW_PROCESS_VIOLATION)[`*]{0,2}:[`*]{0,2}\s*(\S.*)$/)
     if (verdict) verdicts.push(verdict)
     if (oldVerdict) legacy.push(oldVerdict)
     if (field) fields.set(field[1].toLowerCase(), field[2])
@@ -362,9 +370,12 @@ function reportSummary(text: string) {
     }
   }
   const all = verdicts.length ? verdicts : legacy
+  const reviewAccessViolation = /^(?:审查员|审查者|审查代理)\s*(?:已|在本轮审查中)?\s*(?:越权读取|违反了?访问限制)|^(?:reviewer|review agent)\s+(?:violated (?:the )?(?:review )?access (?:restriction|boundary)|read (?:a )?restricted (?:file|input) without authori[sz]ation)\b/i
+  const violation = processViolation(fields.get('review_process_violation') ??
+    blockers.find((line) => reviewAccessViolation.test(line)), all.includes('FAIL') ? 'FAIL' : null)
   return {
     verdict: all.includes('FAIL') ? 'fail' : all.includes('PASS') ? 'pass' : 'invalid',
-    fields, blockers
+    fields, blockers, ...violation
   } as const
 }
 
@@ -694,6 +705,9 @@ export async function readEvidence(root: string, slice: string, head: string | n
     (app.target_branch.startsWith('refs/heads/') || app.target_branch === localBase?.slice('refs/heads/'.length))
   const missingPRTarget = options?.linkedPR && (receiptSelectedTarget || checkedLocalTarget)
   const ancestor = missingPRTarget ? 'unverifiable' : app.ancestor_status
+  const targetBranch = typeof app.target_branch === 'string' && app.target_branch.length <= 160 &&
+    gitRef(`refs/heads/${app.target_branch.replace(/^refs\/(?:heads|remotes)\//, '')}`) &&
+    options?.linkedPR && !missingPRTarget && !block ? publicLabel(app.target_branch, '') || undefined : undefined
   const unresolvedTarget = ancestor === 'unverifiable'
   const reviewBaselineStale = !unresolvedTarget && app.cross_review === 'baseline_stale'
   const runningChecks = head && !changed ? runs.filter((run) =>
@@ -824,6 +838,13 @@ export async function readEvidence(root: string, slice: string, head: string | n
     timeline.push({ slice, at: entry.at, kind: 'review-start', head: entry.short.slice(0, 8), round })
   }
   const events = reviewEvents(scoped, root, roundById)
+  if (latestCurrent && report?.verdict === 'fail') {
+    const violation = report.processViolation ? { processViolation: report.processViolation } : {}
+    const rejected = [...events].reverse().find((event) => event.id === latestCurrent.id &&
+      event.details.head === latestCurrent.head.slice(0, 8) && event.effect === 'fail')
+    if (rejected) Object.assign(rejected.details, violation,
+      report.blockers[0] ? { rejectionReason: report.blockers[0] } : {})
+  }
   const roundsById = new Map(rounds.map((round) => [round.id, round]))
   const settled = new Map<string, TimelineEvent>()
   for (const event of events) {
@@ -902,7 +923,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     verifySummary: summary ? { name: summary.name, exitCode: summary.exitCode, durationMs: summary.durationMs, head: summary.head } : null,
     verifyChecks: checks, verifyReusedFrom, reviewReusedFrom, baselineStatus, reviewTargetStatus,
     deliveryGaps: gaps,
-    baselineRefs,
+    baselineRefs, targetBranch,
     blockingFindings: crossReview === 'fail' || report?.verdict === 'fail' ? report?.blockers ?? [] : [],
     reportRef: head && latestCurrent && latestReportFile && (latestCurrent.head === head || crossReview === 'pass')
       ? { reviewId: latestCurrent.id, head, ...(latestCurrent.head === head ? {} : { anchorHead: latestCurrent.head }) }
@@ -917,13 +938,14 @@ export async function readEvidence(root: string, slice: string, head: string | n
     failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? tailStreak?.circuitOpen ?? false,
     verify, crossReview, timeline, decisions,
     lastRound, events,
+    lastUnlockAt: [...events].reverse().find((event) => event.effect === 'reset')?.at,
     receiptHead: receipt.verdict === 'PASS' && receipt.tree_unchanged === true && gitHash(receipt.head)
       ? receipt.head.slice(0, 8) : null,
     verifyHead: gitHash(verificationReceipt.product_head) ? verificationReceipt.product_head.slice(0, 8) : null,
     unlocksUsed: circuit ? countUnlocks(scopedMetrics) : null,
     failuresLowerBound: tailStreak?.failures ?? null,
     report: report ? {
-      verdict: report.verdict, independent: report.fields.has('independent_verification'),
+      verdict: report.verdict, ...(report.processViolation && { processViolation: report.processViolation }), independent: report.fields.has('independent_verification'),
       decisions: report.fields.has('implicit_decisions'), gaps: report.fields.has('not_covered_by_tests')
     } : null,
     reviewDispatches: new Map(rounds.flatMap(({ pre }) => {

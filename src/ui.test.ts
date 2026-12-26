@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { circuitFailures, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import { circuitFailures, circuitState, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
 import { watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
@@ -77,7 +77,7 @@ import { createPostDetailOpener } from './views/app.ts'
 import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
-import { buildPendingCandidates, renderSourceNotice } from './views/format.ts'
+import { buildPendingCandidates, historicalPrMerge, renderSourceNotice, verificationCheckViews, verificationStatus } from './views/format.ts'
 import {
   attachSlidingGlassLens,
   createGlassButtonGroup,
@@ -519,15 +519,15 @@ test('describeReviewState maps all 12 review states plus CIRCUIT_ACK with exact 
 
   const stalePass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'aaaaaaaa', currentHead: 'bbbbbbbb', currentAssessment: 'stale' })
   assert.equal(stalePass.tone, 'warn')
-  assert.ok(stalePass.detail.includes('旧提交 aaaaaaaa') && !stalePass.detail.includes('当前 HEAD 已通过'))
+  assert.ok(stalePass.detail.includes('版本 aaaaaaaa') && !stalePass.detail.includes('当前 HEAD 已通过'))
 
   const invalidPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'invalid' })
   assert.equal(invalidPass.tone, 'danger')
-  assert.ok(!invalidPass.detail.includes('当前 HEAD 已通过') && invalidPass.detail.includes('不一致'))
+  assert.ok(!invalidPass.detail.includes('当前 HEAD 已通过') && invalidPass.detail.includes('记录无法用于本版'))
 
   const currentPass = describeReviewState({ status: 'VERIFIED', verdict: 'PASS', head: 'bbbbbbbb', currentHead: 'bbbbbbbb', currentAssessment: 'pass' })
   assert.equal(currentPass.tone, 'pass')
-  assert.ok(currentPass.detail.includes('当前 HEAD 已通过'))
+  assert.ok(currentPass.detail.includes('覆盖当前版本'))
 })
 
 test('taskStateBadge and formatOutcome enforce neutral submitted semantics (never green)', () => {
@@ -535,16 +535,16 @@ test('taskStateBadge and formatOutcome enforce neutral submitted semantics (neve
   assert.deepEqual(taskStateBadge({ state: 'queued', completedAt: null }), { label: '待开始', tone: 'neutral', kind: 'pending' })
   assert.deepEqual(taskStateBadge({ state: 'running', completedAt: null }), { label: '进行中', tone: 'active', kind: 'active' })
   assert.deepEqual(taskStateBadge({ state: 'in_progress', completedAt: null }), { label: '进行中', tone: 'active', kind: 'active' })
-  assert.deepEqual(taskStateBadge({ state: 'done', completedAt: 1 }), { label: '已交卷', tone: 'neutral', kind: 'reported' })
-  assert.deepEqual(taskStateBadge({ state: 'completed', completedAt: 1 }), { label: '已交卷', tone: 'neutral', kind: 'reported' })
-  assert.deepEqual(taskStateBadge({ state: 'succeeded', completedAt: 1 }), { label: '已交卷', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'done', completedAt: 1 }), { label: '执行者已回报', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'completed', completedAt: 1 }), { label: '执行者已回报', tone: 'neutral', kind: 'reported' })
+  assert.deepEqual(taskStateBadge({ state: 'succeeded', completedAt: 1 }), { label: '执行者已回报', tone: 'neutral', kind: 'reported' })
   assert.deepEqual(taskStateBadge({ state: 'failed', completedAt: 1 }), { label: '受阻', tone: 'danger', kind: 'blocked' })
   assert.deepEqual(taskStateBadge({ state: 'blocked', completedAt: null }), { label: '受阻', tone: 'danger', kind: 'blocked' })
   assert.deepEqual(taskStateBadge({ state: 'cancelled', completedAt: 1 }), { label: '已放弃', tone: 'neutral', kind: 'cancelled' })
   assert.deepEqual(taskStateBadge({ state: 'abandoned', completedAt: 1 }), { label: '已放弃', tone: 'neutral', kind: 'cancelled' })
   assert.deepEqual(taskStateBadge({ state: 'mystery', completedAt: null }), { label: '状态未知', tone: 'neutral', kind: 'unknown' })
 
-  assert.deepEqual(formatOutcome('succeeded'), { label: '已交卷', tone: 'neutral' })
+  assert.deepEqual(formatOutcome('succeeded'), { label: '执行者已回报', tone: 'neutral' })
   assert.deepEqual(formatOutcome('failed'), { label: '失败', tone: 'danger' })
   assert.deepEqual(formatOutcome('blocked'), { label: '受阻', tone: 'danger' })
   assert.deepEqual(formatOutcome('PASS', { kind: 'review', type: 'VERIFIED' }), { label: '已通过', tone: 'pass' })
@@ -622,8 +622,8 @@ test('pickPrimarySituation follows pending priority and counts secondary items',
     })]
   }, now)
   assert.equal(invalidSameHead.kind, 'review-fail')
-  assert.equal(invalidSameHead.title, '终审证据不一致 · wt-inv')
-  assert.ok(!invalidSameHead.body.includes('已通过') && invalidSameHead.body.includes('不一致'))
+  assert.equal(invalidSameHead.title, '审查记录异常 · wt-inv')
+  assert.ok(!invalidSameHead.body.includes('已通过') && invalidSameHead.body.includes('记录无法用于本版'))
 
   const apiSlice = mkSlice({ key: 's-api', label: 'api', stage: 1, runScope: 'current' })
   const webSlice = mkSlice({ key: 's-web', label: 'web', stage: 1, runScope: 'current' })
@@ -767,32 +767,32 @@ test('normalizedRoster preserves live terminal focus in project view and avoids 
 
 test('sliceStatus and headerStatus emit Chinese semantic states without premature 6/6 Done', () => {
   const stage2Commit = sliceStatus(mkSlice({ stage: 2, verify: 'unknown', crossReview: 'unknown' }))
-  assert.equal(stage2Commit.label, '待验证')
+  assert.equal(stage2Commit.label, '检查未齐')
   assert.equal(stage2Commit.tone, 'idle')
   assert.equal(stage2Commit.done, 2)
 
   const stage3VerifiedOnly = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'unknown' }))
-  assert.equal(stage3VerifiedOnly.label, '待终审')
+  assert.equal(stage3VerifiedOnly.label, '新版待审查')
   assert.equal(stage3VerifiedOnly.tone, 'idle')
   assert.equal(stage3VerifiedOnly.done, 3)
 
   const stage3ReviewPending = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pending' }))
-  assert.equal(stage3ReviewPending.label, '终审中')
+  assert.equal(stage3ReviewPending.label, '独立审查中')
   assert.equal(stage3ReviewPending.tone, 'active')
   assert.equal(stage3ReviewPending.done, 3)
 
   const stage3Pass = sliceStatus(mkSlice({ stage: 3, verify: 'pass', crossReview: 'pass' }))
-  assert.equal(stage3Pass.label, '终审已通过')
+  assert.equal(stage3Pass.label, '独立审查通过')
   assert.equal(stage3Pass.tone, 'pass')
   assert.equal(stage3Pass.done, 4)
 
   const awaitingGate2 = sliceStatus(mkSlice({ stage: 5, verify: 'pass', crossReview: 'pass' }))
-  assert.equal(awaitingGate2.label, '待 Gate 2')
+  assert.equal(awaitingGate2.label, '等你确认合并')
   assert.equal(awaitingGate2.tone, 'warn')
   assert.equal(awaitingGate2.done, 5)
 
   const blocked = sliceStatus(mkSlice({ stage: 3, crossReview: 'fail', failures: 3, circuitOpen: true }))
-  assert.equal(blocked.label, '已熔断')
+  assert.equal(blocked.label, '自动重试已暂停')
   assert.equal(blocked.tone, 'blocked')
   assert.equal(blocked.done, 3)
 
@@ -856,7 +856,7 @@ test('memberStatusBadge surfaces working -> blocked -> waiting -> done and retir
     { label: '工作中', tone: 'working' },
     { label: '阻塞', tone: 'blocked' },
     { label: '等待中', tone: 'waiting' },
-    { label: '已交卷', tone: 'done' }
+    { label: '执行者已回报', tone: 'done' }
   ])
   assert.deepEqual(memberStatusBadge({ state: 'unknown', retired: false }), { label: '未知', tone: 'unknown' })
   assert.deepEqual(memberStatusBadge({ state: 'done', retired: true }), { label: '已退出', tone: 'retired' })
@@ -1325,9 +1325,9 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   const card1 = pickPrimarySituation(step1.snapshot, createdAt + 1_000)
   assert.equal(card1.kind, 'active')
   const views1 = renderSidebarViews(step1.snapshot, 'child')
-  assert.match(views1.evidenceText, /独立终审终审中/)
+  assert.match(views1.evidenceText, /独立终审独立审查中/)
   assert.match(views1.evidenceText, /等待终审结论/)
-  assert.match(views1.handoffText, /终审中/)
+  assert.match(views1.handoffText, /独立审查中/)
 
   await writeFile(
     reportPath,
@@ -1342,7 +1342,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
 
   const card2 = pickPrimarySituation(step2.snapshot, createdAt + 30_000)
   assert.equal(card2.kind, 'review-fail')
-  assert.equal(card2.title, '终审未通过 · issue-4b')
+  assert.equal(card2.title, '审查未通过 · issue-4b')
   assert.match(card2.body, /报告判定未通过，待核验入账/)
   assert.match(card2.body, /已对账连续 0 \/ 3 轮/)
   assert.doesNotMatch(card2.body, /等待终审结论|终审进行中/)
@@ -1369,7 +1369,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
     id: 'post-rejected',
     at: settledAt,
     type: 'REJECTED',
-    subject: '终审未通过',
+    subject: '审查未通过',
     outcome: 'FAIL',
     reasonCode: 'FAIL'
   }
@@ -1381,18 +1381,18 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
 
   const card3 = pickPrimarySituation(step3.snapshot, settledAt)
   assert.equal(card3.kind, 'review-fail')
-  assert.equal(card3.title, '终审未通过 · issue-4b')
-  assert.match(card3.body, /独立终审判定未通过，计入连续失败次数（连续 1 \/ 3 轮）/)
+  assert.equal(card3.title, '审查未通过 · issue-4b')
+  assert.match(card3.body, /审查未通过，需核对退回原因.*连续 1 \/ 3 轮/)
   assert.doesNotMatch(card3.body, /等待终审结论|终审进行中|待核验入账/)
 
   const views3 = renderSidebarViews(step3.snapshot, 'child')
   assert.match(views3.evidenceText, /独立终审未通过/)
-  assert.match(views3.evidenceText, /独立终审判定未通过，计入连续失败次数/)
+  assert.match(views3.evidenceText, /审查未通过，需核对退回原因/)
   assert.match(views3.evidenceText, /连续失败 1 \/ 3 轮/)
-  assert.equal(nextStepSuggestion(step3.slice), '根据终审意见修复代码并提交新 HEAD，重新运行验证后再发起独立终审。')
+  assert.equal(nextStepSuggestion(step3.slice), '审查未通过，需核对退回原因。 处理后重新检查和送审。')
   assert.doesNotMatch(views3.evidenceText, /等待终审结论|终审进行中|待核验入账/)
   assert.match(views3.handoffText, /终审派发/)
-  assert.match(views3.handoffText, /终审未通过/)
+  assert.match(views3.handoffText, /审查未通过/)
 }))
 
 test('re-signing verify receipt on same HEAD invalidates prior PASS receipt without misleading user to edit code', () => withAuditFixture(async (root) => {
@@ -1467,17 +1467,17 @@ test('re-signing verify receipt on same HEAD invalidates prior PASS receipt with
   const judgment = resolveSliceReviewJudgment(slice)
   assert.equal(judgment.kind, 'invalid-receipt')
   const card = pickPrimarySituation(snapshot, now)
-  assert.equal(card.title, '终审证据不一致 · issue-4b')
+  assert.equal(card.title, '审查记录异常 · issue-4b')
   assert.doesNotMatch(card.body, /当前 HEAD 已通过/)
 
   const suggestion = nextStepSuggestion(slice)
-  assert.equal(suggestion, '当前终审回执已失效，请核对验单与报告并基于当前 HEAD 重新发起独立终审。')
+  assert.equal(suggestion, '原审查意见通过，记录无法用于本版。请核对记录后重新送审。')
   assert.doesNotMatch(suggestion, /修复代码|提交新 HEAD/)
 
   const views = renderSidebarViews(snapshot, 'child')
-  assert.match(views.evidenceText, /独立终审证据不一致/)
-  assert.match(views.evidenceText, /终审回执已失效/)
-  assert.match(views.evidenceText, /重新发起独立终审/)
+  assert.match(views.evidenceText, /独立终审审查记录异常/)
+  assert.match(views.evidenceText, /审查记录异常/)
+  assert.match(views.evidenceText, /重新送审/)
   assert.doesNotMatch(views.evidenceText, /当前 HEAD 已通过|修复代码|提交新 HEAD/)
 }))
 
@@ -1494,10 +1494,10 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now }
   })
   assert.equal(resolveSliceReviewJudgment(passReportArrived).kind, 'unverified-pass')
-  assert.equal(sliceStatus(passReportArrived).label, '待核验')
+  assert.equal(sliceStatus(passReportArrived).label, '审查结果待确认')
   const passArrivedCard = pickPrimarySituation({ ...baseSnap, slices: [passReportArrived] }, now)
   assert.equal(passArrivedCard.kind, 'stale-head')
-  assert.match(passArrivedCard.title, /通过待核验/)
+  assert.match(passArrivedCard.title, /审查结果待确认/)
   assert.doesNotMatch(passArrivedCard.body, /等待终审结论|终审进行中/)
   assert.equal(nextStepSuggestion(passReportArrived), '运行终审核验命令签发当前 HEAD 的独立终审回执。')
 
@@ -1521,7 +1521,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     lastRound: { round: 1, head: '11112222', status: 'TAMPERED', verdict: null, reasonCode: 'TAMPERED', at: now }
   })
   assert.equal(resolveSliceReviewJudgment(tamperedPending).kind, 'settled-void')
-  assert.equal(sliceStatus(tamperedPending).label, '本轮作废')
+  assert.equal(sliceStatus(tamperedPending).label, '审查期间有改动')
   const tamperedViews = renderSidebarViews({ ...baseSnap, slices: [tamperedPending] }, 's-1')
   assert.doesNotMatch(tamperedViews.evidenceText, /等待终审结论|终审进行中/)
 
@@ -1534,7 +1534,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     lastRound: { round: 1, head: '11112222', status: 'REJECTED', verdict: 'MISSING_REPORT', reasonCode: 'MISSING_REPORT', at: now }
   })
   assert.equal(resolveSliceReviewJudgment(missingReportRejected).kind, 'settled-fail')
-  assert.equal(sliceStatus(missingReportRejected).label, '受阻')
+  assert.equal(sliceStatus(missingReportRejected).label, '终审缺少报告')
   assert.equal(pickPrimarySituation({ ...baseSnap, slices: [missingReportRejected] }, now).kind, 'review-fail')
 
   const staleOverStarted = mkSlice({
@@ -1547,7 +1547,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
   })
   assert.equal(resolveSliceReviewJudgment(staleOverStarted).kind, 'stale')
   const staleViews = renderSidebarViews({ ...baseSnap, slices: [staleOverStarted] }, 's-1')
-  assert.match(staleViews.evidenceText, /旧 HEAD/)
+  assert.match(staleViews.evidenceText, /本版尚未送审/)
   assert.match(staleViews.evidenceText, /11112222/)
   assert.doesNotMatch(staleViews.evidenceText, /等待终审结论|终审进行中/)
 
@@ -1563,16 +1563,16 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
   assert.equal(passJudgment.kind, 'pass')
   assert.equal(passJudgment.round, 1)
   const passViews = renderSidebarViews({ ...baseSnap, slices: [passWithForeignHistory] }, 's-1')
-  assert.match(passViews.evidenceText, /当前 HEAD 已通过/)
-  assert.doesNotMatch(passViews.evidenceText, /终审未通过/)
+  assert.match(passViews.evidenceText, /覆盖当前版本/)
+  assert.doesNotMatch(passViews.evidenceText, /审查未通过/)
 })
 
 test('canvas format helpers hide Gate 1/2 for L1/L2, fallback unknown engines, sort members, and disambiguate duplicate dispatches', () => {
   assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 0 })), '准备开始')
-  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass' })), '待合并收口')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 5, verify: 'pass', crossReview: 'pass' })), '等你确认合并')
   assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L2', stage: 3, verify: 'pass', crossReview: 'pass' })), '验审已通过')
   assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L3', stage: 0 })), 'Gate 1 / 规划')
-  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L3', stage: 5, verify: 'pass', crossReview: 'pass' })), '待 Gate 2 放行')
+  assert.equal(formatSliceStageSummary(mkSlice({ tier: 'L3', stage: 5, verify: 'pass', crossReview: 'pass' })), '等你确认合并')
 
   assert.equal(formatEngineModel({ engine: null, model: null }), '引擎未知')
   assert.equal(formatEngineModel({ engine: 'local', model: null }), '引擎未知')
@@ -1775,7 +1775,7 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     tasks: [
       { id: 't-main', title: '只读复核', summary: '完成复核', state: 'completed', members: ['m-main-review'], dependsOn: [], at: now, completedAt: now + 4_000 },
       { id: 't-4b-fail', title: '首次派工熔断', summary: '3 轮终审熔断退出', state: 'failed', members: ['m-4b-1'], dependsOn: [], at: now + 5_000, completedAt: now + 20_000 },
-      { id: 't-4b-rescue', title: '救援完成交付', summary: 'PR 合入并删树', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
+      { id: 't-4b-rescue', priorTaskIds: ['t-4b-fail'], title: '救援完成交付', summary: 'PR 合入并删树', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
     ]
   }
 
@@ -1799,7 +1799,7 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     tasks: [
       rescuedSnapshot.tasks[0],
       rescuedSnapshot.tasks[1],
-      { id: 't-4b-rescue', title: '救援进行中', summary: '', state: 'running', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: null }
+      { id: 't-4b-rescue', priorTaskIds: ['t-4b-fail'], title: '救援进行中', summary: '', state: 'running', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: null }
     ]
   }
   assert.deepEqual(
@@ -1819,7 +1819,7 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     tasks: [
       activeRescueSnapshot.tasks[0],
       activeRescueSnapshot.tasks[1],
-      { id: 't-4b-rescue', title: '救援完成交付', summary: '已修复', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
+      { id: 't-4b-rescue', priorTaskIds: ['t-4b-fail'], title: '救援完成交付', summary: '已修复', state: 'completed', members: ['m-4b-2'], dependsOn: [], at: now + 30_000, completedAt: now + 50_000 }
     ]
   }
   assert.deepEqual(
@@ -2050,7 +2050,7 @@ test('Progress Ledger groups pending/passed/archived work, requires verified pro
       { id: 't-rep', title: 'Reported task', summary: 'Reported summary', state: 'done', members: ['m-rep'], dependsOn: [], at: now - 40_000, completedAt: now - 10_000 }
     ],
     board: [
-      { ...postFields, id: 'p-rev', kind: 'review', round: 3, sliceKey: 's-blocked', head: 'aaaa1111', at: now - 2_000, type: 'REJECTED', subject: '终审未通过', body: 'FAIL', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' }
+      { ...postFields, id: 'p-rev', kind: 'review', round: 3, sliceKey: 's-blocked', head: 'aaaa1111', at: now - 2_000, type: 'REJECTED', subject: '审查未通过', body: 'FAIL', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' }
     ],
     timeline: [
       { slice: 's-blocked', at: now - 30_000, kind: 'commit', head: '11110001', round: null },
@@ -2089,10 +2089,10 @@ test('Progress Ledger groups pending/passed/archived work, requires verified pro
     renderProgress(ctx)
     const text = ctx.contentEl.textContent ?? ''
     assert.match(text, /待处理/)
-    assert.match(text, /已通过 \/ 已交卷/)
+    assert.match(text, /已通过 \/ 执行者已回报/)
     assert.match(text, /已归档 \/ 历史/)
     assert.match(text, /✓issue-12-pass.*已验审.*bbbb2222/)
-    assert.match(text, /Reported task已交卷（待验审）issue-12-reported|issue-12-reported.*已交卷（待验审）/)
+    assert.match(text, /Reported task执行者已回报（待确认交付）issue-12-reported|issue-12-reported.*执行者已回报（待确认交付）/)
     assert.match(text, /BLOCKING · 缺少工作树归属边界校验/)
     assert.match(text, /3 次提交（已折叠）/)
     assert.match(text, /打开报告/)
@@ -2161,8 +2161,8 @@ test('read-only main never steals focus, historical fail rounds omit bogus excer
     at: now,
     slices: [mainSlice, childSlice, emptyArchivedSlice],
     board: [
-      { ...postFields, id: 'p-r1', kind: 'review', round: 1, sliceKey: 's-child', head: '1111aaaa', at: now - 20_000, type: 'REJECTED', subject: '终审未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
-      { ...postFields, id: 'p-r2', kind: 'review', round: 2, sliceKey: 's-child', head: '2222bbbb', at: now - 1_000, type: 'REJECTED', subject: '终审未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+      { ...postFields, id: 'p-r1', kind: 'review', round: 1, sliceKey: 's-child', head: '1111aaaa', at: now - 20_000, type: 'REJECTED', subject: '审查未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
+      { ...postFields, id: 'p-r2', kind: 'review', round: 2, sliceKey: 's-child', head: '2222bbbb', at: now - 1_000, type: 'REJECTED', subject: '审查未通过', body: 'codex · gpt-6', from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL' },
       { ...postFields, id: 'p-inbox', kind: 'inbox', sequence: 1, sliceKey: 's-child', head: null, at: now - 10_000, type: 'worker_done', subject: 'Done', body: 'Finished', from: '@implementer', to: '@main', member: 'm-child', recipient: null, taskId: null, dispatchId: null, outcome: 'succeeded' }
     ],
     roster: [
@@ -2200,7 +2200,7 @@ test('read-only main never steals focus, historical fail rounds omit bogus excer
     const archivedRow = allNodes.find((n) => n.dataset.sliceKey === 's-empty-arch' && n.className.includes('progress-row-passed'))
     assert.ok(archivedRow, 'expanded archived slice row must exist')
     assert.match(archivedRow.textContent, /已归档/)
-    assert.doesNotMatch(archivedRow.textContent, /已交卷|已回报/)
+    assert.doesNotMatch(archivedRow.textContent, /执行者已回报|已回报/)
 
     const jumpBoardBtn = allNodes.find((n) => n.tagName.toLowerCase() === 'button' && n.textContent === '转到交接记录')
     assert.ok(jumpBoardBtn, 'jump to board button must exist')
@@ -2256,7 +2256,7 @@ test('shared attachment and dual-pass truth: offline coordinator shows unattache
   })
   const reviewPost: BoardPost = {
     ...postFields, id: 'p-pass', kind: 'review', round: 1, sliceKey: 's-1', head: '00000001',
-    at: now - 5_000, type: 'VERIFIED', subject: '终审已通过', body: 'codex · gpt-6',
+    at: now - 5_000, type: 'VERIFIED', subject: '独立审查通过', body: 'codex · gpt-6',
     from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'PASS'
   }
   const passSnap: Snapshot = {
@@ -2273,7 +2273,7 @@ test('shared attachment and dual-pass truth: offline coordinator shows unattache
 
   assert.equal(isSliceVerifiedPass(staleSlice), false)
   assert.equal(describeBoardReviewPost(staleSnap, reviewPost)?.tone, 'warn')
-  assert.equal(describeBoardReviewPost(staleSnap, reviewPost)?.label, '旧 HEAD 曾通过')
+  assert.equal(describeBoardReviewPost(staleSnap, reviewPost)?.label, '历史 · 审查通过')
 
   const singlePassSlice = mkSlice({
     key: 's-2', label: 'issue-single', head: 'abcdef01', verify: 'pass', crossReview: 'fail', failures: 1
@@ -2297,7 +2297,7 @@ test('shared attachment and dual-pass truth: offline coordinator shows unattache
       'stale HEAD review post on board must invalidate cached green glyph and pill'
     )
     assert.ok(nodes.some((n) => n.className.includes('post-status-glyph') && n.className.includes('is-warn')))
-    assert.match(ctx.contentEl.textContent ?? '', /旧 HEAD 曾通过/)
+    assert.match(ctx.contentEl.textContent ?? '', /历史 · 审查通过/)
   })
 })
 
@@ -2787,14 +2787,14 @@ test('BadgePalette, RoleChipVariant, and CSS contracts enforce 4-color + dashed 
   assert.equal(paletteToSemanticTone('submitted'), 'neutral')
   assert.equal(paletteToSemanticTone('neutral'), 'neutral')
 
-  assert.equal(resolveTaskBadgePalette({ label: '已交卷', tone: 'neutral', kind: 'reported' }), 'submitted')
+  assert.equal(resolveTaskBadgePalette({ label: '执行者已回报', tone: 'neutral', kind: 'reported' }), 'submitted')
   assert.equal(resolveTaskBadgePalette({ label: '进行中', tone: 'active', kind: 'active' }), 'active')
   assert.equal(resolveTaskBadgePalette({ label: '受阻', tone: 'danger', kind: 'blocked' }), 'danger')
   for (const kind of ['pending', 'superseded', 'archived-failed', 'cancelled', 'unknown'] as const) {
     assert.equal(resolveTaskBadgePalette({ label: '中性', tone: 'neutral', kind }), 'neutral')
   }
 
-  assert.deepEqual(resolveOutcomePalette('succeeded'), { label: '◎ 已交卷', tone: 'neutral', palette: 'submitted' })
+  assert.deepEqual(resolveOutcomePalette('succeeded'), { label: '◎ 执行者已回报', tone: 'neutral', palette: 'submitted' })
   assert.deepEqual(resolveOutcomePalette('PASS', { kind: 'review', type: 'VERIFIED' }), { label: '已通过', tone: 'pass', palette: 'pass' })
   assert.deepEqual(resolveOutcomePalette('PASS', { kind: 'review', type: 'UNVERIFIED_PASS' }), { label: '待核验', tone: 'warn', palette: 'warn' })
   assert.deepEqual(resolveOutcomePalette('failed'), { label: '失败', tone: 'danger', palette: 'danger' })
@@ -2827,14 +2827,14 @@ test('BadgePalette, RoleChipVariant, and CSS contracts enforce 4-color + dashed 
 
   const liveStarted = describeReviewState({ status: 'STARTED', verdict: 'PENDING', isLiveOpenRound: true })
   const settledStarted = describeReviewState({ status: 'STARTED', verdict: 'PENDING', isLiveOpenRound: false })
-  assert.equal(liveStarted.label, '终审中')
+  assert.equal(liveStarted.label, '独立审查中')
   assert.equal(settledStarted.label, '终审派发')
   assert.equal(resolveReviewDescPalette(liveStarted), 'active')
   assert.equal(resolveReviewDescPalette(settledStarted), 'neutral')
   const unlockDesc = describeReviewState({ status: 'CIRCUIT_UNLOCK' })
   const ackDesc = describeReviewState({ status: 'CIRCUIT_ACK' })
-  assert.equal(unlockDesc.label, '↺ 已解除熔断')
-  assert.equal(ackDesc.label, '↺ 已确认解除熔断')
+  assert.equal(unlockDesc.label, '可重新送审')
+  assert.equal(ackDesc.label, '可重新送审')
   assert.equal(resolveReviewDescPalette(unlockDesc), 'neutral')
   assert.equal(resolveReviewDescPalette(ackDesc), 'neutral')
   assert.equal(resolveReviewDescPalette(describeReviewState({ status: 'REJECTED', verdict: 'FAIL' }), false), 'danger')
@@ -3330,14 +3330,14 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
       assert.ok(walk(trunk).some((n) => hasClass(n, 'status-glyph') && hasClass(n, 'is-neutral')))
       assert.equal(walk(feed).filter((n) => hasClass(n, 'sb-badge')).length, 0)
       assert.equal(walk(feed).filter((n) => n.dataset.palette === 'circuit').length, 0)
-      assert.doesNotMatch(feed.textContent, /已熔断/)
+      assert.doesNotMatch(feed.textContent, /自动重试已暂停/)
 
       ctx.snapshot = allRunsSnap
       renderBoard(ctx)
       const allFeedNodes = walk(feed)
       const trunkBadges = allFeedNodes.filter((n) => hasClass(n, 'sb-badge'))
       assert.equal(trunkBadges.length, 1)
-      assert.equal(trunkBadges[0]!.textContent, '已熔断')
+      assert.equal(trunkBadges[0]!.textContent, '自动重试已暂停')
       assert.equal(trunkBadges[0]!.dataset.palette, 'circuit')
       assert.ok(allFeedNodes.filter((n) => n.dataset.palette === 'circuit').length >= 1)
 
@@ -3357,7 +3357,7 @@ test('shared-worktree board synthetic trunk and review post descriptions isolate
     head: 'aaaaaaaa',
     at: Date.parse('2026-12-16T09:50:00Z'),
     type: 'VERIFIED',
-    subject: '终审已通过',
+    subject: '独立审查通过',
     body: 'PASS',
     from: '@reviewer',
     to: '@main',
@@ -3397,7 +3397,7 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
     { key: 'm-2', slice: 's-20', label: 'issue-20', role: 'implementer' as const, engine: 'codex', model: 'gpt-6.3-astra', state: 'working' as const, since: base + 20_000, retired: false, jump: 'terminal' as const }
   ]
   const attempt1 = { id: 't-1', title: '首次尝试', summary: '3 轮终审熔断', state: 'failed', members: ['m-1'], dependsOn: [], at: base, completedAt: base + 15_000 }
-  const attempt2Running = { id: 't-2', title: '救援尝试', summary: '重新收敛边界', state: 'running', members: ['m-2'], dependsOn: [], at: base + 20_000, completedAt: null }
+  const attempt2Running = { id: 't-2', priorTaskIds: ['t-1'], title: '救援尝试', summary: '重新收敛边界', state: 'running', members: ['m-2'], dependsOn: [], at: base + 20_000, completedAt: null }
 
   const rescueRunningSnap: Snapshot = {
     ...emptySnapshot(),
@@ -3489,7 +3489,7 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
   const sharedGroups = buildDispatchGroups(sharedTreeSnap)
   assert.equal(sharedGroups[0]!.worktreeRemoved, false)
   assert.equal(sharedGroups[0]!.ownedSlice, null)
-  assert.equal(sharedGroups[0]!.badge.label, '◎ 已交卷')
+  assert.equal(sharedGroups[0]!.badge.label, '◎ 执行者已回报')
   assert.equal(sharedGroups[0]!.badge.palette, 'submitted')
 
   const pendingVerifySnap: Snapshot = {
@@ -3499,7 +3499,7 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
   const pendingGroups = buildDispatchGroups(pendingVerifySnap)
   assert.equal(pendingGroups[0]!.pendingVerify, true)
   assert.equal(pendingGroups[0]!.closed, false)
-  assert.equal(pendingGroups[0]!.badge.label, '◎ 已交卷')
+  assert.equal(pendingGroups[0]!.badge.label, '◎ 执行者已回报')
   assert.equal(formatDispatchHeaderCounter(pendingGroups), '0 / 1 完成 · 1 待验审 · 含 1 次接替')
 
   const openQuestionSnap: Snapshot = {
@@ -3556,7 +3556,7 @@ test('pickKeyHandoffs prunes healthy prior attempts, retains circuit triad + Q&A
   ]
   const tasks = [
     { id: 't-triad-1', title: '首次尝试失败', summary: '', state: 'failed', members: ['m-t1'], dependsOn: [], at: base, completedAt: base + 20_000 },
-    { id: 't-triad-2', title: '解锁后重做通过', summary: '', state: 'done', members: ['m-t2'], dependsOn: [], at: base + 30_000, completedAt: base + 60_000 },
+    { id: 't-triad-2', priorTaskIds: ['t-triad-1'], title: '解锁后重做通过', summary: '', state: 'done', members: ['m-t2'], dependsOn: [], at: base + 30_000, completedAt: base + 60_000 },
     { id: 't-qa', title: '问答任务', summary: '', state: 'done', members: ['m-qa'], dependsOn: [], at: base + 10_000, completedAt: base + 45_000 }
   ]
   const board: BoardPost[] = [
@@ -3634,7 +3634,7 @@ test('pickKeyHandoffs prunes healthy prior attempts, retains circuit triad + Q&A
     const keyText = keyCtx.contentEl.textContent ?? ''
     assert.match(keyText, /已折叠 1 次前序尝试/)
     assert.match(keyText, /已完成/)
-    assert.match(keyText, /↺ 已解除熔断/)
+    assert.match(keyText, /历史 · 已解除暂停/)
     assert.match(keyText, /拆分边界/)
     assert.match(keyText, /CI 就绪/)
     assert.match(keyText, /提问·已答/)
@@ -3947,7 +3947,7 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
     tasks: [
       { id: 't-a', title: '并行失败 A', summary: 'A 失败', state: 'failed', members: ['m-a'], dependsOn: [], at: base + 1_000, completedAt: base + 10_000 },
       { id: 't-b', title: '并行失败 B', summary: 'B 失败', state: 'failed', members: ['m-b'], dependsOn: [], at: base + 2_000, completedAt: base + 11_000 },
-      { id: 't-c', title: '接替 C', summary: '接替 B', state: 'running', members: ['m-c'], dependsOn: [], at: base + 12_000, completedAt: null }
+      { id: 't-c', priorTaskIds: ['t-b'], title: '接替 C', summary: '接替 B', state: 'running', members: ['m-c'], dependsOn: [], at: base + 12_000, completedAt: null }
     ],
     board: [
       { ...postFields, id: 'p-a-disp', sequence: 1, at: base + 1_000, type: 'dispatch', subject: '派发 A', body: '启动 A', from: '@main', to: '@implementer', member: 'm-main', recipient: 'm-a', taskId: 't-a', dispatchId: 'da', outcome: null },
@@ -4020,7 +4020,7 @@ test('round-2 review regressions: single rescue only supersedes its own chain, h
     assert.equal(postArticles.length, 5)
     const text = ctx.contentEl.textContent ?? ''
     assert.match(text, /完整交卷摘要：已完成全部测试与验单/, 'key mode must retain current worker_done body')
-    assert.match(text, /↺ 已解除熔断/, 'key mode must retain merged unlock summary')
+    assert.match(text, /历史 · 已解除暂停/, 'key mode must retain merged unlock summary')
     assert.match(text, /重构状态划分/, 'key mode must retain merged unlock body')
     const detailBtn = nodes.find((n) => n.tagName.toLowerCase() === 'button' && n.textContent === '已截断 · 查看完整内容')
     assert.ok(detailBtn, 'truncated worker_done must retain detail entry in key mode')
@@ -4282,11 +4282,11 @@ test('round-3 review regressions: lossless companion compaction preserves answer
     assert.match(text8, /请保留虚线边框/)
     assert.match(text8, /提问·已答/)
     assert.match(text8, /回复/)
-    assert.match(text8, /↺ 已解除熔断/)
+    assert.match(text8, /历史 · 已解除暂停/)
     assert.match(text8, /先无损合并再裁剪/)
     assert.match(text8, /R4/)
-    assert.match(text8, /已通过/)
-    assert.match(text8, /◎ 已交卷/)
+    assert.match(text8, /独立审查通过/)
+    assert.match(text8, /◎ 执行者已回报/)
     assert.match(text8, /交卷摘要：单测与验单全部通过/)
     assert.match(text8, /\[ready\] CI 全绿可合并/)
     assert.match(text8, /CI 就绪/)
@@ -4556,7 +4556,7 @@ test('round-5 review regressions: full-DAG analysis preserves fan-in [B,C]->D, s
     ],
     tasks: [
       ...failedCoPrereqSnap.tasks,
-      { id: 'cp-b2', title: '重跑单元测试', summary: '', state: 'running', members: ['m-cp-b2'], dependsOn: [], at: base + 55_000, completedAt: null }
+      { id: 'cp-b2', priorTaskIds: ['cp-b1'], title: '重跑单元测试', summary: '', state: 'running', members: ['m-cp-b2'], dependsOn: [], at: base + 55_000, completedAt: null }
     ]
   })
   assert.deepEqual(rescuedCoPrereqGroups.map((g) => g.taskIds), [['cp-b1', 'cp-b2'], ['cp-c'], ['cp-d']])
@@ -4662,11 +4662,11 @@ test('redline invariant (a) key handoffs cap healthy threads and preserve mandat
       ['dispatch', '派发', redlineDispatch.body],
       ['question', '提问·已答', question.body],
       ['reply', '回复', reply.body],
-      [verdict, verdict.toUpperCase(), '已通过'],
-      ['done', '已交卷', done.body]
+      [verdict, verdict.toUpperCase(), '独立审查通过'],
+      ['done', '执行者已回报', done.body]
     ]
     if (board.includes(ready)) expected.push(['ready', 'CI 就绪', ready.body])
-    if (hasUnlock) expected.push(['unlock', '↺ 已解除熔断', unlock.body])
+    if (hasUnlock) expected.push(['unlock', '历史 · 已解除暂停', unlock.body])
     for (const [id, ...fragments] of expected) {
       const post = redlineVisiblePost(thread, id)
       assert.ok(post, `${label} dropped ${id}`)
@@ -4844,7 +4844,7 @@ test('redline invariant (d) one rescue preserves a parallel failure and DAG prer
     tasks: [
       redlineTask('A', 'failed', { members: ['A'], at: redlineTime + 1_000, completedAt: redlineTime + 10_000 }),
       redlineTask('B', 'failed', { members: ['B'], at: redlineTime + 2_000, completedAt: redlineTime + 11_000 }),
-      redlineTask('C', 'running', { members: ['C'], at: redlineTime + 12_000, summary: '接替 B' })
+      redlineTask('C', 'running', { members: ['C'], at: redlineTime + 12_000, summary: '接替 B', priorTaskIds: ['B'] })
     ],
     board: [
       ...([['A', 1], ['B', 2], ['C', 12]] as const).map(([id, sequence]) => redlinePost(`dispatch-${id}`, 'dispatch', `启动 ${id}`, sequence, {
@@ -4956,7 +4956,7 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
   const mounted = new StubDomNode('aside')
   const inspector = mounted as unknown as HTMLElement
   renderCanvasInspector(ctx, inspector, null, null)
-  assert.match(mounted.textContent, /证据已齐备/)
+  assert.match(mounted.textContent, /本版检查、审查和交付条件均已满足/)
   const gap: Slice = { ...slice,
     verifyChecks: [...slice.verifyChecks, { name: 'drive', status: 'PASS', head: 'aaaa2222', exitCode: 0, durationMs: 60 }],
     independentVerification: { kind: 'env-blocked', summary: '', execution: 'ENV_BLOCKED', result: 'NOT_RUN' },
@@ -4965,11 +4965,11 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
   ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [gap] }
   renderCanvasInspector(ctx, inspector, null, null)
   assert.match(mounted.textContent, /drive · PASS/)
-  assert.match(mounted.textContent, /交付缺口.*ENV_BLOCKED/)
-  assert.doesNotMatch(mounted.textContent, /证据已齐备/)
+  assert.match(mounted.textContent, /交付条件未齐.*ENV_BLOCKED/)
+  assert.doesNotMatch(mounted.textContent, /本版检查、审查和交付条件均已满足/)
   assert.equal(isSliceVerifiedPass(gap), false)
   renderProgress(ctx)
-  assert.match(ctx.contentEl.textContent ?? '', /交付缺口/)
+  assert.match(ctx.contentEl.textContent ?? '', /交付条件未齐/)
   assert.doesNotMatch(ctx.contentEl.textContent ?? '', /✓ 已验审/)
   assert.equal(describeReviewState({
     status: 'VERIFIED', verdict: 'PASS', head: 'bbbb2222', currentHead: slice.head,
@@ -4978,7 +4978,7 @@ test('a mounted evidence inspector updates the named checks and withdraws readin
   assert.match(describeReviewState({
     status: 'VERIFIED', verdict: 'PASS', head: 'cccc2222', currentHead: slice.head,
     currentAssessment: 'pass', reusedFrom: 'bbbb2222', receiptHead: 'cccc2222'
-  }).detail, /同树复用终审 · bbbb2222/)
+  }).detail, /内容一致.*沿用版本 bbbb2222/)
   assert.match(describeReviewState({
     status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
     unlock: { action: 'continue', reason: '核对后继续收敛', unlockNumber: 1, forceHuman: false }
@@ -4996,7 +4996,7 @@ test('a pre-PR slice with a delivery gap appears as pending in both the ledger a
       })
       assert.equal(sliceStatus(slice).tone, 'warn')
       assert.equal(resolveSliceStagePalette(slice, snapshot), 'warn')
-      assert.match(formatSliceStageSummary(slice), /交付缺口/)
+      assert.match(formatSliceStageSummary(slice), /交付条件未齐/)
       const ledger = buildProgressLedger(snapshot)
       assert.equal(ledger.passed.length, 0)
       assert.equal(ledger.pending[0]?.tone, 'warn')
@@ -5035,15 +5035,15 @@ test('verification gaps stay visible while the completed check remains PASS', ()
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
   for (const gap of slice.deliveryGaps) assert.ok(inspector.textContent.includes(gap))
   assert.match(inspector.textContent, /doctor · PASS · 退出码 0/)
-  assert.doesNotMatch(inspector.textContent, /证据已齐备/)
+  assert.doesNotMatch(inspector.textContent, /本版检查、审查和交付条件均已满足/)
 
   renderProgress(ctx)
   const tree = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'delivery-tree'))?.textContent ?? ''
-  assert.match(tree, /本地验证 未通过/)
+  assert.match(tree, /本地验证 检查未齐/)
   assert.match(tree, /doctor 已通过/)
   for (const gap of slice.deliveryGaps) assert.ok(tree.includes(gap), `tree missing gap ${gap}: ${tree}`)
   assert.doesNotMatch(tree, /已验审/)
-  assert.equal(pickPrimarySituation(snapshot)?.body, '缺失检查 · drive')
+  assert.match(pickPrimarySituation(snapshot)?.body, /drive、unit.*本版检查结果/)
   const item = buildProgressLedger(snapshot).pending[0]
   assert.ok(item?.slice && 'chain' in item)
   assert.match(item.chain.find(({ kind }) => kind === 'verify')?.detail ?? '', /缺失检查 · drive/)
@@ -5051,7 +5051,7 @@ test('verification gaps stay visible while the completed check remains PASS', ()
 }))
 
 test('active review and pending verification keep their tree stage states', () => withStubDocument(() => {
-  for (const [verify, phase, label] of [['pass', 'review', 'R2 复审 进行中'], ['pending', 'verification', '待核验']] as const) {
+  for (const [verify, phase, label] of [['pass', 'review', 'R2 复审 第 2 轮复审中'], ['pending', 'verification', '检查未齐']] as const) {
     const slice: Slice = {
       ...redlineSlice, stage: 3, verify, crossReview: 'pending', deliveryGaps: ['缺失检查 · unit'],
       lastRound: { round: 2, head: redlineSlice.head, status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: redlineTime }
@@ -5059,18 +5059,18 @@ test('active review and pending verification keep their tree stage states', () =
     const snapshot = redlineSnapshot({ slices: [slice] })
     const ctx = makeStubCtx(snapshot)
     assert.equal(pickPrimarySituation(snapshot).tone, 'active')
-    assert.equal(formatSliceStageSummary(slice), '终审中')
+    assert.equal(formatSliceStageSummary(slice), '第 2 轮复审中')
     const ledger = buildProgressLedger(snapshot)
     assert.equal(ledger.pending.length, 0)
     assert.equal(ledger.active[0]?.waitingSince, redlineTime)
     renderProgress(ctx)
     const focusCard = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'focus-task-card'))
     assert.ok(focusCard, 'single active slice renders directly as focus delivery card without redundant selector')
-    assert.match(focusCard.textContent, /终审中/)
+    assert.match(focusCard.textContent, /第 2 轮复审中/)
     const stageRail = redlineNodes(focusCard).find((node) => redlineHasClass(node, 'tree-rail') && node.dataset.stagePhase === phase)
     assert.ok(stageRail, `expected ${phase} tree rail`)
     assert.match(stageRail.textContent, new RegExp(label))
-    if (verify === 'pending') assert.match(stageRail.textContent, /unit 缺结果/)
+    if (verify === 'pending') assert.match(stageRail.textContent, /unit 检查未齐/)
   }
 }))
 
@@ -5108,7 +5108,7 @@ test('exploration, dispatch restart, and blocked CI supply action-specific guida
   const restart = mkSlice({ verify: 'pass', reviewRestartRequired: true })
   assert.match(nextStepSuggestion(restart), /当前授权.*重新发起独立终审/)
   const blocked = mkSlice({ verify: 'pass', crossReview: 'pass', stage: 4, mergeRestriction: 'BLOCKED · 需评审' })
-  assert.match(sliceStatus(blocked).label, /合并受限/)
+  assert.match(sliceStatus(blocked).label, /暂不能合并/)
   assert.match(nextStepSuggestion(blocked), /CI 检查已通过.*BLOCKED.*需评审/)
   assert.doesNotMatch(nextStepSuggestion(blocked), /可.*合并|推送/)
 })
@@ -5142,13 +5142,13 @@ test('reported exploration stays visible outside formal delivery in Progress and
       verify, crossReview, deliveryGaps: crossReview === 'pass' ? ['探索轮次无法交付'] : [] }
     const snapshot = redlineSnapshot({
       slices: [slice], tasks: [redlineTask('task', 'succeeded', { completedAt })],
-      board: [redlineDispatch, redlinePost('reported', 'worker_done', '探索已交卷', 2, { outcome: 'succeeded' })]
+      board: [redlineDispatch, redlinePost('reported', 'worker_done', '探索执行者已回报', 2, { outcome: 'succeeded' })]
     })
     const ctx = makeStubCtx(snapshot)
     renderProgress(ctx)
     const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
     assert.match(row?.textContent ?? '', /探索模式 · 不参与正式交付/)
-    assert.doesNotMatch(row?.textContent ?? '', /待验审|有交付缺口/)
+    assert.doesNotMatch(row?.textContent ?? '', /待验审|交付条件未齐/)
     const [group] = buildDispatchGroups(snapshot)
     assert.equal(group.governed, false)
     assert.equal(group.pendingVerify, false)
@@ -5177,11 +5177,11 @@ test('reported PR with passing checks and restricted merge stays visible as a wa
   const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence'), inspectorSliceKey: slice.key })
   renderProgress(ctx)
   const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === slice.key)
-  assert.match(row?.textContent ?? '', /合并受限.*BLOCKED/)
+  assert.match(row?.textContent ?? '', /暂不能合并.*BLOCKED/)
   assert.doesNotMatch(row?.textContent ?? '', /✓ 已验审/)
   const [group] = buildDispatchGroups(snapshot)
   assert.equal(group.authoritativeBadge?.palette, 'warn')
-  assert.match(group.authoritativeBadge?.label ?? '', /合并受限/)
+  assert.match(group.authoritativeBadge?.label ?? '', /暂不能合并/)
   assert.equal(group.closed, false)
   assert.match(pickPrimarySituation(snapshot).body, /CI 检查已通过.*BLOCKED/)
   const inspector = new StubDomNode('aside')
@@ -5196,10 +5196,10 @@ test('a historical UNVERIFIED_PASS metric cannot override a required review rest
   }
   const snapshot = redlineSnapshot({ slices: [slice] })
   assert.equal(resolveSliceReviewJudgment(slice).kind, 'not-started')
-  assert.match(sliceStatus(slice).label, /重新终审/)
+  assert.match(sliceStatus(slice).label, /重新审查/)
   assert.match(pickPrimarySituation(snapshot).body, /按当前授权重新发起独立终审/)
   assert.doesNotMatch(nextStepSuggestion(slice), /核验命令/)
-  assert.match(sliceReviewHistory(snapshot, slice)[0]?.desc.label ?? '', /通过待核验/)
+  assert.match(sliceReviewHistory(snapshot, slice)[0]?.desc.label ?? '', /审查结果待确认/)
 })
 
 test('unanswered mail is actionable across dispatch, home, progress and both inspector modes', () => withStubDocument(() => {
@@ -5387,7 +5387,7 @@ test('situation deduplicates task and member signals while independent questions
 test('situation keeps live standalone worktrees in the overview and excludes archived attempts', () => {
   const runs = [{ id: 'archive', label: '已结束运行', at: redlineTime, retired: true }]
   const circuit = { ...redlineSlice, runScope: 'project', circuitOpen: true } satisfies Slice
-  const gate2 = { ...circuit, circuitOpen: false, stage: 5 }
+  const gate2 = { ...circuit, circuitOpen: false, stage: 5, verify: 'pass', crossReview: 'pass' } satisfies Slice
   for (const [slice, kind] of [[circuit, 'circuit'], [gate2, 'gate2']] as const) {
     const snapshot = redlineSnapshot({ runs, slices: [slice], roster: [],
       alerts: [{ kind, slice: slice.key }] })
@@ -5469,7 +5469,7 @@ test('current blockers outrank newer development while old evidence keeps its ap
       const withQuestion = { ...snapshot, board: [...snapshot.board, redlinePost('ask', 'ask', '下一步如何处理？', 3)] }
       const entry = buildDeliveryEntries(withQuestion, buildProgressLedger(withQuestion), 'all').all
         .find((entry) => entry.slice?.key === slice.key)!
-      assert.deepEqual(deliveryStage(withQuestion, entry), { label: '证据不一致', palette: 'danger' })
+      assert.deepEqual(deliveryStage(withQuestion, entry), { label: slice.report?.verdict === 'invalid' ? '审查未得出结论' : '审查记录异常', palette: 'danger' })
     }
   }
 })
@@ -5492,18 +5492,18 @@ test('CI states populate the four ledger sections with the same labels as home a
   assert.deepEqual(ledger.passed.map((item) => item.slice.key), [checked.key])
   assert.deepEqual(ledger.archived.map((item) => item.slice.key), [archived.key])
   assert.equal(isSliceVerifiedPass(unconfirmed), false)
-  assert.match(pickPrimarySituation(snapshot).title, /CI 曾就绪，待核实/)
+  assert.match(pickPrimarySituation(snapshot).title, /CI 结果待确认/)
   const member = redlineMember(unconfirmed, 'worker', 'done')
   const unconfirmedOnly = { ...snapshot, slices: [unconfirmed], alerts: [], timeline: [], roster: [member],
     tasks: [redlineTask('task', 'succeeded')] }
-  assert.deepEqual(headerStatus(unconfirmedOnly), { text: 'CI 曾就绪，待核实', tone: 'warn' })
-  assert.equal(buildDispatchGroups(unconfirmedOnly)[0]?.badge.label, 'CI 曾就绪，待核实')
+  assert.deepEqual(headerStatus(unconfirmedOnly), { text: 'CI 结果待确认', tone: 'warn' })
+  assert.equal(buildDispatchGroups(unconfirmedOnly)[0]?.badge.label, 'CI 结果待确认')
   const ctx = makeStubCtx(unconfirmedOnly, { inspectorSliceKey: unconfirmed.key, inspectorState: openedInspector('evidence') })
   const inspector = new StubDomNode('aside')
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
-  assert.match(inspector.textContent, /CI 曾就绪，待核实/)
+  assert.match(inspector.textContent, /CI 结果待确认/)
   renderProgress(ctx)
-  assert.match(ctx.contentEl.textContent ?? '', /CI 曾就绪，待核实/)
+  assert.match(ctx.contentEl.textContent ?? '', /CI 结果待确认/)
   assert.doesNotMatch(ctx.contentEl.textContent ?? '', /✓ 已验审|CI 就绪·待放行/)
 }))
 
@@ -5586,11 +5586,11 @@ test('unstarted checks use neutral evidence labels across progress, inspectors a
   assert.ok(redlineNodes(tree).some((node) => node.dataset.stagePhase === 'implementation' && redlineHasClass(node, 'is-dim')))
   assert.equal(redlineNodes(tree).some((node) => node.dataset.stagePhase === 'verification' || node.dataset.stagePhase === 'review'), false,
     'unstarted stage-1 slice does not stack premature future verification/review stages')
-  assert.match(progress.contentEl.textContent ?? '', /提交后运行本地验证/)
+  assert.match(progress.contentEl.textContent ?? '', /提交后运行本地检查/)
   const members = makeStubCtx(snapshot)
   renderMembers(members)
-  const meta = redlineNodes(members.contentEl).find((node) => redlineHasClass(node, 'worktree-meta-row') && node.textContent.includes('未验证'))
-  assert.match(meta?.textContent ?? '', /未验证.*未终审/)
+  const meta = redlineNodes(members.contentEl).find((node) => redlineHasClass(node, 'worktree-meta-row') && node.textContent.includes('提交后检查'))
+  assert.match(meta?.textContent ?? '', /提交后检查.*本版尚未送审/)
 
   for (const inspectorMode of ['default', 'evidence'] as const) {
     for (const head of [slice.head, null]) {
@@ -5601,19 +5601,19 @@ test('unstarted checks use neutral evidence labels across progress, inspectors a
       renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
       const labels = redlineNodes(inspector).filter((node) => node.dataset.palette === 'neutral').map((node) => node.textContent)
       if (head !== null) {
-        assert.ok(labels.includes('未验证') && labels.includes('未终审'), inspectorMode)
+        assert.ok(labels.includes('提交后检查') && labels.includes('本版尚未送审'), inspectorMode)
       } else {
         assert.equal(labels.filter((label) => label === '未知').length, 2, inspectorMode)
-        assert.ok(!labels.includes('未验证') && !labels.includes('未终审'))
+        assert.ok(!labels.includes('提交后检查') && !labels.includes('本版尚未送审'))
       }
     }
   }
-  assert.equal(resolveSliceReviewJudgment(slice).label, '尚未终审')
+  assert.equal(resolveSliceReviewJudgment(slice).label, '本版尚未送审')
   assert.equal(formatCompactActiveStage(slice), '实现中')
   const initial = { ...slice, stage: null }
   assert.equal(formatSliceStageSummary(initial), '准备开始')
   assert.equal(formatSliceStageSummary({ ...initial, tier: null, decisions: 1 }), '准备开始')
-  assert.equal(formatSliceStageSummary({ ...initial, verify: 'invalid' }), '阶段未知')
+  assert.equal(formatSliceStageSummary({ ...initial, verify: 'invalid' }), '检查记录异常')
   assert.equal(formatSliceStageSummary({ ...initial, head: null }), '阶段未知')
 }))
 
@@ -5740,7 +5740,7 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
       ['all', '全部10', 'true'],
       ['pending', '待处理4', 'false'],
       ['active', '进行中4', 'false'],
-      ['passed', '已通过 / 已交卷1', 'false']
+      ['passed', '已通过 / 执行者已回报1', 'false']
     ]
   )
   assert.equal(nodes.some((n) => redlineHasClass(n, 'progress-tier-count')), false,
@@ -5754,7 +5754,7 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   const unconfirmedFocus = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === pendingUnconfirmedSlice.key && redlineHasClass(n, 'focus-task-card'))
   assert.ok(unconfirmedFocus, 'selecting unconfirmed CI row renders its focus card')
   const unconfirmedTree = redlineNodes(unconfirmedFocus).find((n) => redlineHasClass(n, 'delivery-tree'))
-  assert.match(unconfirmedTree?.textContent ?? '', /CI 曾就绪，待核实/)
+  assert.match(unconfirmedTree?.textContent ?? '', /CI 结果待确认/)
   assert.doesNotMatch(unconfirmedTree?.textContent ?? '', /CI 就绪(?!·未验审)|✓ 已验审/)
 
   const restrictedRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === pendingRestrictedSlice.key && redlineHasClass(n, 'delivery-queue-row'))
@@ -5762,7 +5762,7 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   redlineNodes(restrictedRow).find((n) => n.dataset.action === 'select-progress-slice')!.click()
   const restrictedFocus = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === pendingRestrictedSlice.key && redlineHasClass(n, 'focus-task-card'))
   const restrictedTree = restrictedFocus ? redlineNodes(restrictedFocus).find((n) => redlineHasClass(n, 'delivery-tree')) : null
-  assert.match(restrictedTree?.textContent ?? '', /CI 通过 · 合并受限/)
+  assert.match(restrictedTree?.textContent ?? '', /暂不能合并/)
 
   const qRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === pendingQuestionSlice.key && redlineHasClass(n, 'delivery-queue-row'))
   assert.ok(qRow)
@@ -5793,7 +5793,7 @@ test('progress ledger summary bar, pending triage jumps, proof bar CI slots, and
   const ciWaitRow = currentNodes.find((n) => n.dataset.sliceKey === activeCiWaitSlice.key && redlineHasClass(n, 'progress-row-active'))
   const noTimeRow = currentNodes.find((n) => n.dataset.sliceKey === activeNoTimeSlice.key && redlineHasClass(n, 'progress-row-active'))
   assert.match(implRow?.textContent ?? '', /实现派工.*wt-impl.*实现中 \(codex\) · 提交 dddd4444 · 最近进展 3 分钟前/)
-  assert.match(revRow?.textContent ?? '', /wt-review.*终审中 R1 · 已等待 18 分钟/)
+  assert.match(revRow?.textContent ?? '', /wt-review.*独立审查中 · 已等待 18 分钟/)
   assert.match(ciWaitRow?.textContent ?? '', /wt-ci-wait.*等待 CI · 提交 ffff6666 · 已等待 26 分钟/)
   assert.match(noTimeRow?.textContent ?? '', /wt-notime.*实现中 \(codex\)/)
 
@@ -5938,9 +5938,9 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     tasks: [
       redlineTask('t-ask', 'waiting', { title: '确认窄栏行为', members: ['m-ask'], at: now - 15 * 60_000 }),
       redlineTask('t-r1', 'failed', { title: '初版实现', members: ['m-try1'], at: now - 25 * 60_000, completedAt: now - 20 * 60_000 }),
-      redlineTask('t-r2', 'running', { title: '接替实现紧凑微动态', members: ['m-try2'], at: now - 12 * 60_000 }),
+      redlineTask('t-r2', 'running', { priorTaskIds: ['t-r1'], title: '接替实现紧凑微动态', members: ['m-try2'], at: now - 12 * 60_000 }),
       redlineTask('t-i1', 'failed', { title: '初版样式', members: ['m-i1'], at: now - 22 * 60_000, completedAt: now - 18 * 60_000 }),
-      redlineTask('t-i2', 'running', { title: '二版样式收口', members: ['m-i2'], at: now - 8 * 60_000 })
+      redlineTask('t-i2', 'running', { priorTaskIds: ['t-i1'], title: '二版样式收口', members: ['m-i2'], at: now - 8 * 60_000 })
     ],
     board: [askPost],
     externalAlerts: [{ slice: 's-ext', kind: 'gate2', label: 'issue-99', reason: 'other-run' }]
@@ -6024,7 +6024,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const activeRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 's-active' && redlineHasClass(n, 'progress-row-active'))!
     assert.match(activeRow.textContent, /wt-rescue/)
     assert.match(activeRow.textContent, /接替实现紧凑微动态/)
-    assert.match(activeRow.textContent, /验证中 \(codex · 第2次\) · PR #41 · 运行中 drive · 已等待 4 分钟/)
+    assert.match(activeRow.textContent, /检查中 \(codex · 第2次\) · PR #41 · 运行中 drive · 已等待 4 分钟/)
 
     const activeImplRow = redlineNodes(ctx.contentEl).find((n) => n.dataset.sliceKey === 's-impl-rescue' && redlineHasClass(n, 'progress-row-active'))!
     assert.match(activeImplRow.textContent, /wt-impl-2/)
@@ -6075,7 +6075,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const extBtn = redlineNodes(summaryBar).find((n) => n.dataset.action === 'toggle-external-alerts')!
     assert.equal(extBtn.textContent, '! 外部提醒 1')
     extBtn.click()
-    assert.match(ctx.contentEl.textContent ?? '', /issue-99 · CI 已就绪，待 Gate 2 放行（不属于本运行）/)
+    assert.match(ctx.contentEl.textContent ?? '', /issue-99 · CI 已通过，交付条件待核对（不属于本运行）/)
 
     const passedFilter = redlineNodes(ctx.contentEl).find((n) => n.dataset.progressFilter === 'passed')!
     passedFilter.click()
@@ -6086,7 +6086,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const emptyPassedSnap = { ...snapshot, slices: [mainSlice, pendingBlocked] }
     ctx.snapshot = emptyPassedSnap
     renderProgress(ctx)
-    assert.match(ctx.contentEl.textContent ?? '', /当前筛选下暂无已通过 \/ 已交卷项/)
+    assert.match(ctx.contentEl.textContent ?? '', /当前筛选下暂无已通过 \/ 执行者已回报项/)
     const resetBtn = redlineNodes(ctx.contentEl).find((n) => n.dataset.action === 'reset-progress-filter')!
     resetBtn.click()
     assert.equal(ctx.progressFilter, 'all')
@@ -6138,7 +6138,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     const emptyExtBtn = redlineNodes(emptyExtCtx.contentEl).find((n) => n.dataset.action === 'toggle-external-alerts')!
     assert.equal(emptyExtBtn.textContent, '! 外部提醒 1')
     emptyExtBtn.click()
-    assert.match(emptyExtCtx.contentEl.textContent ?? '', /wt-blocked · 连续终审未通过已熔断（不属于本运行）/)
+    assert.match(emptyExtCtx.contentEl.textContent ?? '', /wt-blocked · 自动重试已暂停（不属于本运行）/)
 
     const askBlockedSlice = mkSlice({
       key: 's-ask-blocked', label: 'wt-ask-blocked', tier: 'L2', stage: 3, head: '55aa66bb', runScope: 'current',
@@ -6216,7 +6216,7 @@ test('Delivery Progress C: single-item focus card renders stage rail, named chec
   assert.match(focus.textContent, /收敛窄长侧栏交付视图/)
   assert.match(focus.textContent, /doctor 已通过/)
   assert.match(focus.textContent, /drive 运行中/)
-  assert.match(focus.textContent, /lint 缺结果/)
+  assert.match(focus.textContent, /lint 检查未齐/)
   assert.match(focus.textContent, /运行回报/)
   assert.match(focus.textContent, /启动配置有差异/)
   assert.match(focus.textContent, /预览预计终审/)
@@ -6375,7 +6375,7 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
     verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'bbbb2222' }]
   }))
   assert.doesNotMatch(staleBaseline.focus.textContent, /doctor 已通过/)
-  assert.match(staleBaseline.focus.textContent, /doctor 已过期/)
+  assert.match(staleBaseline.focus.textContent, /doctor 目标分支有更新/)
   assert.ok(staleBaseline.chips.every((c) => redlineHasClass(c, 'is-wait')))
 
   // 3. Invalid / dirty-tree receipt
@@ -6385,7 +6385,7 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
     verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'bbbb2222' }]
   }))
   assert.doesNotMatch(invalidReceipt.focus.textContent, /doctor 已通过/)
-  assert.match(invalidReceipt.focus.textContent, /doctor 回执无效/)
+  assert.match(invalidReceipt.focus.textContent, /doctor 检查记录异常/)
   assert.ok(invalidReceipt.chips.every((c) => redlineHasClass(c, 'is-wait')))
 
   // 4. Missing check.head when slice.head is known
@@ -6404,7 +6404,7 @@ test('Delivery Progress C: stale, invalid, or unanchored per-check receipts neve
     verify: 'pass', verifyReusedFrom: 'aaaa1111', crossReview: 'pass',
     verifyChecks: [{ name: 'doctor', status: 'PASS', exitCode: 0, durationMs: 42, head: 'aaaa1111' }]
   }))
-  assert.match(reused.focus.textContent, /doctor 已通过（复用 aaaa1111）/)
+  assert.match(reused.focus.textContent, /doctor 检查通过（沿用 aaaa1111）/)
   assert.ok(reused.chips.some((c) => redlineHasClass(c, 'is-pass')))
 }))
 
@@ -6656,7 +6656,7 @@ test('PR watch scope stays separate from locally verified commits in progress an
   const verified = render(previous, true)
   assert.deepEqual([verified.entry.result, verified.entry.ended], ['verified', false])
   assert.match(verified.hero, /本地验证与跨家族终审均通过，当前提交的合并范围待确认/)
-  assert.match(verified.tree, /历史 PR 已合并/)
+  assert.match(verified.tree, /合并范围待确认/)
   assert.doesNotMatch(verified.hero, /尚无合并记录/)
   assert.equal(render(head, true, redlineTime, '2026').entry.result, 'verified')
   const dirty = render(head, true, redlineTime, undefined, {
@@ -6664,23 +6664,23 @@ test('PR watch scope stays separate from locally verified commits in progress an
     deliveryGaps: ['工作树有未提交的产品改动，验审回执待重新核验']
   })
   assert.deepEqual([dirty.entry.result, dirty.entry.lane, dirty.entry.ended], [null, 'active', false])
-  assert.equal(dirty.stage.label, '开发中')
+  assert.equal(dirty.stage.label, '有未提交改动')
   assert.match(dirty.hero, /开发中.*有未提交改动/)
-  assert.match(dirty.tree, /历史 PR 已合并/)
+  assert.match(dirty.tree, /合并范围待确认/)
   assert.match(dirty.inspector, /PR 已合并，工作树仍有未提交改动/)
   assert.doesNotMatch(dirty.inspector, /尚未确认是否包含当前提交|已完成/)
   const reviewing = render(previous, true, redlineTime, undefined, {
     crossReview: 'pending', receiptHead: null,
     lastRound: { round: 1, head: head.slice(0, 8), status: 'STARTED', verdict: 'PENDING', reasonCode: null, at }
   })
-  assert.equal(reviewing.stage.label, '终审中')
+  assert.equal(reviewing.stage.label, '独立审查中')
   assert.equal(reviewing.entry.lane, 'active')
   assert.equal(reviewing.entry.guidance.owner, '终审成员')
-  assert.match(reviewing.tree, /历史 PR 已合并/)
+  assert.match(reviewing.tree, /合并范围待确认/)
   for (const view of outOfScope) {
     assert.match(view.hero, /熔断/)
     assert.match(view.inspector, /熔断/)
-    assert.match(view.tree, /PR 已合并，尚未确认是否包含当前提交/)
+    assert.match(view.tree, /合并范围待确认.*核对是否包含本版/)
     assert.doesNotMatch(view.hero + view.tree + view.inspector, /已完成|已验审|可合并/)
   }
 })
@@ -6709,11 +6709,17 @@ test('PR watch scope keeps a merged dispatch complete after main advances', () =
   assert.deepEqual([slice.baselineStatus, slice.verify, slice.crossReview], ['base_behind', 'stale', 'stale'])
   const view = renderDeliveryEvidence(snapshot)
   assert.equal(view.entry.result, 'merged')
-  assert.match(view.inspector, /基线已过期/)
+  assert.match(view.inspector, /待同步目标分支/)
   assert.doesNotMatch(view.tree + view.inspector, /需(?:更新后|同步后)?重新|待重验|旧 HEAD/)
+  const originalPass = redlinePost('original-review', 'VERIFIED', 'PASS', 1, {
+    kind: 'review', sliceKey: slice.key, head: slice.head, round: 1, outcome: 'PASS'
+  })
+  const history = renderDeliveryEvidence({ ...snapshot, board: [originalPass] })
+  assert.match(history.inspector, /历史 · 审查通过/)
+  assert.doesNotMatch(history.inspector, /需重新审查|需核对本版适用性/)
   const groups = buildDispatchGroups(snapshot)
   assert.equal(formatDispatchHeaderCounter(groups), '1 / 1 完成')
-  assert.deepEqual([groups[0]!.badge.label, groups[0]!.badge.palette], ['PR 已合并', 'pass'])
+  assert.deepEqual([groups[0]!.badge.label, groups[0]!.badge.palette], ['已合并', 'pass'])
   assert.deepEqual(buildPendingCandidates(snapshot), [])
   assert.equal(pickPrimarySituation(snapshot).title, '全部完成')
   assert.deepEqual(headerStatus(snapshot), { text: '空闲', tone: 'neutral' })
@@ -6726,12 +6732,12 @@ test('PR watch scope keeps a merged dispatch complete after main advances', () =
   for (const uncovered of controls) {
     assert.equal(formatDispatchHeaderCounter(buildDispatchGroups(uncovered)), '0 / 1 完成 · 1 需处理')
     assert.equal(pickPrimarySituation(uncovered).kind, 'stale-head')
-    assert.equal(headerStatus(uncovered).text, '待确认')
-    assert.match(renderDeliveryEvidence(uncovered).inspector, /需重新验证和终审/)
+    assert.equal(headerStatus(uncovered).text, '待同步目标分支')
+    assert.match(renderDeliveryEvidence(uncovered).inspector, /重新验证并发起独立终审/)
   }
   const circuit = { ...snapshot, slices: [{ ...slice, circuitOpen: true, failures: 3 }] }
   assert.equal(pickPrimarySituation(circuit).kind, 'circuit')
-  assert.match(renderDeliveryEvidence(circuit).inspector, /需重新验证和终审/)
+  assert.match(renderDeliveryEvidence(circuit).inspector, /自动重试已暂停.*核对原因与解锁额度/)
   const gated: Snapshot = { ...snapshot, alerts: [{ slice: slice.key, kind: 'gate1' }] }
   assert.equal(pickPrimarySituation(gated).kind, 'gate1')
   assert.equal(buildDispatchGroups(gated)[0]!.badge.label, '待 Gate 1')
@@ -6760,11 +6766,11 @@ test('The existing evidence inspector refreshes historical PR records without a 
     ctx.snapshot = { ...ctx.snapshot, revision: ctx.snapshot.revision + 1, slices: [{ ...slice, ci }] }
     renderProgress(ctx)
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
-    assert.match(inspector.textContent, /R1 退回/)
+    assert.match(inspector.textContent, /审查未通过/)
     return inspector.textContent
   }
   assert.doesNotMatch(refresh(waiting), /PR 记录/)
-  assert.match(refresh(historical), /PR 记录PR 已合并，尚未确认是否包含当前提交/)
+  assert.match(refresh(historical), /PR 记录合并范围待确认.*核对是否包含本版/)
   assert.doesNotMatch(refresh(waiting), /PR 记录/)
 }))
 
@@ -6802,26 +6808,26 @@ test('Editing during verification changes applicability, never the recorded chec
     if (slice === clean) {
       assert.match(view.tree, /doctor 已通过/)
     } else {
-      assert.match(view.tree, /有改动待重验.*doctor 原提交已通过/)
+      assert.match(view.tree, /有未提交改动.*doctor 上版检查通过/)
       assert.equal(view.check('doctor')!.dataset.checkTone, 'muted')
-      assert.match(view.inspector, /有改动待重验.*doctor · PASS.*原提交已通过/)
+      assert.match(view.inspector, /有未提交改动.*doctor · PASS.*上版检查通过/)
       assert.equal(view.entry.waitingSince, null)
     }
   }
   const onlyRunning = display(await read(true, [running]))
   assert.doesNotMatch(onlyRunning.tree + onlyRunning.inspector, /已通过|通过记录/)
   const missing = display(await read(false, [doctor, running], ['lint']))
-  assert.match(missing.tree, /lint 缺结果/)
+  assert.match(missing.tree, /lint 检查未齐/)
   const failed = display(await read(true, [doctor, { name: 'drive', status: 'FAIL', exit_code: 2 }]))
   assert.equal(failed.entry.attention, 'exception')
-  assert.match(failed.tree, /回执无效.*drive .*失败/)
+  assert.match(failed.tree, /检查报错.*drive 检查报错/)
   assert.match(failed.inspector, /drive · FAIL · 退出码 2/)
   const unrelated = display(await read(true, [
     { ...doctor, product_head: 'a'.repeat(40) }, { ...doctor, name: 'lint', product_head: 'unknown' }, running
   ]))
   assert.match(unrelated.tree, /doctor 旧 HEAD aaaaaaaa/)
   assert.match(unrelated.tree, /lint HEAD 未确认/)
-  assert.doesNotMatch(unrelated.tree + unrelated.inspector, /原提交已通过/)
+  assert.doesNotMatch(unrelated.tree + unrelated.inspector, /上版检查通过/)
 }))
 
 test('Delivery verification keeps a historical pass distinct from the current partial verification', () => {
@@ -6895,7 +6901,7 @@ test('Only confirmed passes from one previous commit are folded into its history
   ] satisfies [Slice['verifyChecks'][number], RegExp][]) {
     const mixed = renderDeliveryEvidence({ ...snapshot, slices: [{ ...snapshot.slices[0]!, verifyChecks: [doctor, check] }] })
     assert.doesNotMatch(mixed.hero, /上轮 2 项检查/)
-    assert.match(mixed.hero, /本地验单待重验/)
+    assert.match(mixed.hero, /新版待检查/)
     assert.match(mixed.tree, /总验单对应 abcd1234，当前提交待取得适用验单/)
     assert.doesNotMatch(mixed.hero + mixed.tree, /尚未重新验证|上次验证仅适用于/)
     assert.match(mixed.tree, /doctor 旧 HEAD abcd1234/)
@@ -6905,7 +6911,7 @@ test('Only confirmed passes from one previous commit are folded into its history
     ...snapshot, slices: [{ ...snapshot.slices[0]!, deliveryGaps: ['缺失检查 · lint'] }]
   })
   assert.doesNotMatch(incomplete.hero, /上轮 2 项检查/)
-  assert.match(incomplete.tree, /lint 缺结果/)
+  assert.match(incomplete.tree, /lint 检查未齐/)
 })
 
 test('Review summary explains the next action once; recent progress dates the launch', () => {
@@ -6946,7 +6952,7 @@ test('Delivery repair requires an acknowledgment from the bound attempt after th
   const returned = onlyEntry(snapshot)
   assert.equal(returned.guidance.isWaitingOnHuman, false)
   assert.match(returned.guidance.action, /接手未确认/)
-  assert.equal(deliveryStage(snapshot, returned).label, 'R1 退回')
+  assert.equal(deliveryStage(snapshot, returned).label, '审查未通过')
   assert.equal(buildDeliveryDetail(snapshot, returned).repair?.acknowledgment, null)
   assert.equal(returned.progress?.chain.some(({ post }) => post?.id === old.id || post?.id === retired.id), false)
 
@@ -6954,7 +6960,7 @@ test('Delivery repair requires an acknowledgment from the bound attempt after th
     ...snapshot, board: [...board, current], tasks: [{ ...task, detail: { ...task.detail!, recentPosts: [current.id, 'dispatch'] } }]
   }
   const acknowledged = onlyEntry(ackSnapshot)
-  assert.equal(deliveryStage(ackSnapshot, acknowledged).label, '返工中')
+  assert.equal(deliveryStage(ackSnapshot, acknowledged).label, '正在修改')
   assert.equal(buildDeliveryDetail(ackSnapshot, acknowledged).repair?.acknowledgment?.id, current.id)
   withStubDocument(() => {
     const opened: string[] = []
@@ -7076,7 +7082,7 @@ test('A failed worker report keeps its original record and the archive stays inc
     const detail = buildDeliveryDetail(snapshot, entry)
     assert.equal(entry.progress?.hasReportedEvidence, sliceKey ? false : undefined)
     assert.match(detail.conclusion ?? '', /已归档，未见交付完成记录/)
-    assert.doesNotMatch(detail.guidance.action, /已交卷/)
+    assert.doesNotMatch(detail.guidance.action, /执行者已回报/)
     assert.equal(detail.heroReportPost?.id, report.id)
     assert.ok(!detail.recent.items.some(({ post }) => post?.id === report.id))
   }
@@ -7143,7 +7149,7 @@ test('Delivery attention agrees across the summary, queue, selected detail and v
     renderProgress(single)
     const summary = redlineNodes(single.contentEl).find((node) => redlineHasClass(node, 'progress-summary-bar'))
     const label = attention === 'exception' ? /有异常/ : attention === 'human' ? /等你决定/
-      : slice.key === 'merged' ? /本次运行 · PR 已合并/ : /进行中/
+      : slice.key === 'merged' ? /本次运行 · 已合并/ : /进行中/
     assert.equal(summary?.dataset.attention, attention, slice.key)
     assert.match(summary?.textContent ?? '', label, slice.key)
   }
@@ -7322,7 +7328,7 @@ test('Dirty worktree during active re-dispatch shows 开发中 rather than 未�
   assert.equal(entry.guidance.owner, '工作树执行者', 'must not misattribute owner to PR 监听')
   assert.doesNotMatch(entry.guidance.action, /修复失败项/)
   assert.match(entry.guidance.action, /未提交改动/)
-  assert.equal(deliveryStage(snap, entry).label, '开发中')
+  assert.equal(deliveryStage(snap, entry).label, '有未提交改动')
   assert.equal(deliveryStage(snap, entry).palette, 'active')
 
   const dirtyTree = buildExecutionTree(snap, entry, buildDeliveryDetail(snap, entry))!
@@ -7332,16 +7338,16 @@ test('Dirty worktree during active re-dispatch shows 开发中 rather than 未�
   renderProgress(ctx)
   const card = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
   assert.match(card.textContent, /开发中/)
-  assert.match(card.textContent, /有改动待重验/)
-  assert.match(card.textContent, /原提交已通过/)
+  assert.match(card.textContent, /有未提交改动/)
+  assert.match(card.textContent, /上版检查通过/)
   assert.match(card.textContent, /提交验证后需重新终审/)
   assert.doesNotMatch(card.textContent, /上次提交|证据不一致|回执无效|修复失败项|Kickoff Bar/)
 
   const inspector = new StubDomNode('aside')
   ctx.inspectorState = reduceOnDemandInspector(ctx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
-  assert.match(inspector.textContent, /有改动待重验/)
-  assert.match(inspector.textContent, /原提交已通过（有未提交改动）/)
+  assert.match(inspector.textContent, /有未提交改动/)
+  assert.match(inspector.textContent, /上版检查通过（有未提交改动）/)
   assert.doesNotMatch(inspector.textContent, /证据不一致|修复失败项/)
 
   // Counter-cases that MUST stay danger / invalid
@@ -7588,14 +7594,14 @@ test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR
   renderProgress(preCtx)
   const preCard = redlineNodes(preCtx.contentEl).find((n) => redlineHasClass(n, 'focus-task-card'))!
   assert.match(preCard.textContent, /开发中/)
-  assert.match(preCard.textContent, /有改动待重验/)
-  assert.match(preCard.textContent, /原提交已通过/)
+  assert.match(preCard.textContent, /有未提交改动/)
+  assert.match(preCard.textContent, /上版检查通过/)
   assert.doesNotMatch(preCard.textContent, /回执无效|证据不一致|未通过/)
   const preInsp = new StubDomNode('aside')
   preCtx.inspectorState = reduceOnDemandInspector(preCtx.inspectorState, { type: 'open-evidence' })
   renderCanvasInspector(preCtx, preInsp as unknown as HTMLElement, null, null)
-  assert.match(preInsp.textContent, /有改动待重验/)
-  assert.match(preInsp.textContent, /原提交已通过（有未提交改动）/)
+  assert.match(preInsp.textContent, /有未提交改动/)
+  assert.match(preInsp.textContent, /上版检查通过（有未提交改动）/)
   assert.doesNotMatch(preInsp.textContent, /回执无效|证据不一致/)
   // Retired dirty worktree with reviewRestartRequired=false and no live worker remains invalid/danger
   const deadDirtySnap = redlineSnapshot({ slices: [preRevDirty], roster: [{ ...mPre, state: 'done', retired: true }] })
@@ -7638,7 +7644,7 @@ test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR
         title: '初版测试', members: ['m-s1'], at: redlineTime - 20_000, completedAt: redlineTime - 10_000,
         detail: { sliceKey: 's-succ', attemptMember: 'm-s1', goal: '初版', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
       }),
-      redlineTask('t-s2', 'running', {
+      redlineTask('t-s2', 'running', { priorTaskIds: ['t-s1'],
         title: '补齐测试', members: ['m-s2'], at: redlineTime,
         detail: { sliceKey: 's-succ', attemptMember: 'm-s2', goal: '补齐测试', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
       }),
@@ -7674,3 +7680,262 @@ test('Cross-review regression: R1 reviewer worker_done before REJECTED, stale PR
   assert.equal(verifyNode.label, '本地验证')
   assert.doesNotMatch(reuseTree.map((n) => `${n.label}:${n.result}`).join(' '), /返工提交/)
 }))
+
+test('Swarm conflict 09 — invalid receipt or actual check failure', () => {
+  for (const [verify, status, exitCode, label] of [
+    ['invalid', 'PASS', 0, '检查记录异常'],
+    ['invalid', 'FAIL', 2, '检查报错'],
+    ['fail', 'FAIL', 7, '检查未通过']
+  ] as const) {
+    const head = 'abcd1234'
+    const slice = mkSlice({ stage: 2, head, verify, verifyHead: head,
+      verifyChecks: [{ name: 'drive', status, head, exitCode, durationMs: 42 }] })
+    const snap = redlineSnapshot({ slices: [slice] })
+    const view = renderDeliveryEvidence(snap)
+    assert.equal(view.stage.label, label)
+    assert.match(view.inspector, new RegExp(`drive.*${status}.*退出码 ${exitCode}`))
+    const advice = nextStepSuggestion(slice, snap)
+    if (exitCode === 0) {
+      assert.match(advice, /核对记录/)
+      assert.doesNotMatch(advice + view.hero, /修复失败项/)
+    } else {
+      assert.match(advice, /重新检查/)
+    }
+  }
+})
+
+test('Swarm conflict 18 — original reviewer opinion survives receipt invalidation', () => {
+  const head = 'abcd1234'
+  const passed = mkSlice({ stage: 3, head, verify: 'pass', crossReview: 'invalid', receiptHead: head,
+    lastRound: { round: 2, at: redlineTime, head, status: 'VERIFIED', verdict: 'PASS', reasonCode: null } })
+  const snap = redlineSnapshot({ slices: [passed] })
+  const view = renderDeliveryEvidence(snap)
+  assert.equal(view.stage.label, '审查记录异常')
+  assert.match(view.inspector + view.hero, /(?:原审查意见|审查意见为)通过/)
+  assert.doesNotMatch(view.hero + view.tree + view.inspector, /审查员未通过/)
+  const failed = { ...passed, crossReview: 'fail', receiptHead: null,
+    lastRound: { ...passed.lastRound!, status: 'REJECTED', verdict: 'FAIL' } } satisfies Slice
+  assert.equal(resolveSliceReviewJudgment(failed).label, '审查未通过')
+})
+
+test('Swarm conflict 26 — paused retries use one status across task and project views', () => {
+  const slice = mkSlice({ stage: 1, verify: 'pass', crossReview: 'fail', failures: 2, circuitOpen: true })
+  const snap = redlineSnapshot({ slices: [slice] })
+  const view = renderDeliveryEvidence(snap)
+  const label = '自动重试已暂停'
+  assert.equal(sliceStatus(slice, snap).label, label)
+  assert.equal(formatSliceStageSummary(slice, snap), label)
+  assert.equal(view.stage.label, label)
+  for (const surface of [view.hero, view.tree, view.inspector]) assert.match(surface, new RegExp(label))
+  assert.notEqual(formatSliceStageSummary({ ...slice, circuitOpen: false }), label)
+})
+
+test('Swarm conflict 29 — history gives no current-version instructions', () => {
+  const head = '87cee8d7'
+  const old = redlinePost('historical-pass', 'VERIFIED', 'PASS', 1, {
+    kind: 'review', sliceKey: 's-1', head: '0b16c0da', round: 1, outcome: 'PASS', taskId: null, dispatchId: null
+  })
+  for (const props of [
+    { crossReview: 'stale' }, { crossReview: 'pending' }, { crossReview: 'pass' },
+    { crossReview: 'pass', stage: 5, ci: { status: 'closed', at: redlineTime + 2_000, armedAt: redlineTime, merged: true } }
+  ] satisfies Partial<Slice>[]) {
+    const slice = mkSlice({ key: 's-1', stage: 3, verify: 'pass', head, ...props })
+    const snap = redlineSnapshot({ slices: [slice], board: [old] })
+    const desc = describeBoardReviewPost(snap, old)
+    assert.equal(desc?.label, '历史 · 审查通过')
+    assert.match(desc!.detail, /0b16c0da.*当时通过/)
+    assert.doesNotMatch(desc!.detail, /重新|需重|当前 HEAD/)
+  }
+  assert.equal(resolveSliceReviewJudgment(mkSlice({ head, crossReview: 'stale', receiptHead: old.head, verify: 'pass' })).label,
+    '新版待审查')
+})
+
+test('Swarm conflict 30 — only a rejected round can appear as prior rework', () => {
+  const head = '87cee8d7'
+  const old = redlinePost('historical-round', 'VERIFIED', 'PASS', 1, {
+    kind: 'review', sliceKey: 's-1', head: '0b16c0da', round: 1, outcome: 'PASS', taskId: null, dispatchId: null
+  })
+  const slice = mkSlice({ key: 's-1', stage: 3, verify: 'pass', crossReview: 'invalid', receiptHead: head, head })
+  const render = (row: BoardPost) => renderDeliveryEvidence(redlineSnapshot({ slices: [slice], board: [row] }))
+  const passed = render(old)
+  assert.match(passed.tree, /历史 · 第 1 轮通过/)
+  assert.doesNotMatch(passed.tree + passed.hero, /曾退回|返工提交/)
+  const rejected = render({ ...old, type: 'REJECTED', outcome: 'FAIL', reasonCode: 'FAIL', rejectionReason: '边界校验失败' })
+  assert.match(rejected.tree, /历史 · 第 1 轮退回/)
+  assert.match(rejected.tree, /边界校验失败/)
+})
+
+test('Swarm conflict 36 — ready CI cannot stand in for current independent review', () => {
+  const slice = mkSlice({ stage: 5, pr: 2, verify: 'pass', crossReview: 'unknown',
+    ci: { status: 'ready', at: redlineTime, armedAt: redlineTime - 1_000 } })
+  const snap = redlineSnapshot({ slices: [slice] })
+  const view = renderDeliveryEvidence(snap)
+  assert.equal(view.stage.label, '本版验收未完成')
+  assert.match(view.hero + view.inspector, /待独立审查/)
+  assert.doesNotMatch(view.hero + view.inspector, /等你确认合并|待合并收口/)
+  const ready = { ...slice, crossReview: 'pass' } satisfies Slice
+  assert.equal(formatSliceStageSummary(ready, { ...snap, slices: [ready] }), '等你确认合并')
+})
+
+test('Swarm state copy matrix 01–40', async (t) => {
+  const head = '87cee8d7'
+  const old = '0b16c0da'
+  const pass = { status: 'VERIFIED', verdict: 'PASS', head, currentHead: head }
+  const reject = { status: 'REJECTED', verdict: 'FAIL' }
+  const review = (input: Parameters<typeof describeReviewState>[0]) => describeReviewState(input)
+  const judgment = (overrides: Partial<Slice>) => resolveSliceReviewJudgment(mkSlice({ head, ...overrides }))
+  const verify = (overrides: Partial<Slice>) => {
+    const slice = mkSlice({ head, stage: 2, ...overrides })
+    return verificationStatus(slice)
+  }
+  const check = { name: 'drive', head, status: 'PASS', exitCode: 0, durationMs: 20 } as const
+  const row = (overrides: Partial<Slice>, checks: Slice['verifyChecks'] = [check]) => {
+    const slice = mkSlice({ head, verifyChecks: checks, ...overrides })
+    return verificationCheckViews(slice, redlineSnapshot({ slices: [slice] }))[0]!
+  }
+  const ci = { status: 'ready', at: redlineTime, armedAt: redlineTime - 1_000 } as const
+  const sliceStage = (overrides: Partial<Slice>) => {
+    const slice = mkSlice({ head, ...overrides })
+    return { label: formatSliceStageSummary(slice), detail: nextStepSuggestion(slice) }
+  }
+  const dirty = { verify: 'invalid', verifyHead: head, reviewRestartRequired: true,
+    deliveryGaps: ['工作树有未提交的产品改动'] } as const
+  const dirtySlice: Partial<Slice> = { ...dirty, deliveryGaps: [...dirty.deliveryGaps] }
+  const rejection = { ...reject, processViolation: '审查报告明确记录越权读取受限输入' }
+  const historyResult = (rejected: boolean) => {
+    const slice = mkSlice({ key: 's-1', head, stage: 3, verify: 'pass', crossReview: 'invalid' })
+    const prior = redlinePost('prior-result', rejected ? 'REJECTED' : 'VERIFIED', '', 1, {
+      kind: 'review', sliceKey: slice.key, head: old, round: 1,
+      outcome: rejected ? 'FAIL' : 'PASS', taskId: null, dispatchId: null,
+      ...(rejected && { rejectionReason: '边界校验失败' })
+    })
+    const snap = redlineSnapshot({ slices: [slice], board: [prior] })
+    const view = renderDeliveryEvidence(snap)
+    const node = buildExecutionTree(snap, view.entry, buildDeliveryDetail(snap, view.entry)).find(({ phase }) => phase === 'history')
+    return { label: node?.result, detail: node?.note || node?.twigs.map(({ label }) => label).join(' ') }
+  }
+  const reworkMatrixRow = () => {
+    const slice = mkSlice({ stage: 3, head, verify: 'pass', crossReview: 'fail',
+      lastRound: { ...reject, head, round: 1, at: redlineTime + 4_000, reasonCode: 'FAIL' } })
+    const assigned = redlineTask('task', 'running', { members: ['worker'], detail: {
+      sliceKey: slice.key, attemptMember: 'worker', goal: '修复边界', report: null, gateQuestion: null,
+      canPreviewReview: false, recentPosts: ['dispatch']
+    } })
+    const pending = redlineSnapshot({ slices: [slice], tasks: [assigned], board: [redlineDispatch] })
+    const ack = redlinePost('worker-ack', 'reply', '已接手本轮返工。', 9, { sliceKey: slice.key })
+    const active = { ...pending, tasks: [{ ...assigned, detail: { ...assigned.detail!, recentPosts: ['dispatch', ack.id] } }],
+      board: [...pending.board, ack] }
+    return [renderDeliveryEvidence(active).stage.label, renderDeliveryEvidence(pending).entry.guidance.action] as const
+  }
+  const rows: [string | null | undefined, string | null | undefined, string, RegExp][] = [
+    [verify(dirtySlice).label, verify(dirtySlice).detail, '有未提交改动', /提交后需要重新检查/],
+    [row(dirtySlice).label, verify(dirtySlice).detail, '上版检查通过', /改动提交后/],
+    [verify({ verify: 'stale' }).label, verify({ verify: 'stale' }).detail, '新版待检查', /只覆盖旧版/],
+    [verify({ verify: 'stale', baselineStatus: 'baseline_stale' }).label, verify({ baselineStatus: 'baseline_stale' }).detail, '目标分支有更新', /按最新目标分支/],
+    [verify({ verify: 'stale', baselineStatus: 'base_behind' }).label, verify({ baselineStatus: 'base_behind' }).detail, '待同步目标分支', /同步最新改动/],
+    [verify({ verify: 'pending', verifyChecks: [{ ...check, status: 'RUNNING', exitCode: null }] }).label,
+      verify({ verify: 'pending', verifyChecks: [{ ...check, status: 'RUNNING' }] }).detail, '检查中', /正在运行drive/],
+    [verify({ verify: 'fail', deliveryGaps: ['缺失检查 · drive'] }).label,
+      verify({ verify: 'fail', deliveryGaps: ['缺失检查 · drive'] }).detail, '检查未齐', /drive/],
+    [verify({ verify: 'pending' }).label, verify({ verify: 'pending' }).detail, '检查结果待确认', /覆盖本版/],
+    [verify({ verify: 'invalid', verifyChecks: [check] }).label, verify({ verify: 'invalid' }).detail, '检查记录异常', /核对记录/],
+    [verify({ verify: 'invalid', verifyChecks: [{ ...check, status: 'FAIL', exitCode: 2 }] }).label,
+      verify({ verify: 'invalid', verifyChecks: [{ ...check, status: 'FAIL', exitCode: 2 }] }).detail, '检查报错', /drive报错.*重新检查/],
+    [verify({ verify: 'fail' }).label, verify({ verify: 'fail' }).detail, '检查未通过', /处理后重新检查/],
+    [verify({ verify: 'pass', verifyReusedFrom: old }).label, verify({ verify: 'pass', verifyReusedFrom: old }).detail, '检查通过', /两版内容一致/],
+    [judgment({ verify: 'pass', crossReview: 'stale', receiptHead: old }).label,
+      judgment({ verify: 'pass', crossReview: 'stale', receiptHead: old }).detail, '新版待审查', /本版检查已通过/],
+    [judgment({ crossReview: 'stale' }).label, judgment({ crossReview: 'stale' }).detail, '本版尚未送审', /最近一次审查针对旧版/],
+    [review({ status: 'STARTED' }).label, review({ status: 'STARTED' }).detail, '独立审查中', /等待审查结果/],
+    [review({ status: 'UNVERIFIED_PASS' }).label, review({ status: 'UNVERIFIED_PASS' }).detail, '审查结果待确认', /审查意见为通过/],
+    [judgment({ reviewRestartRequired: true }).label, judgment({ reviewRestartRequired: true }).detail, '需重新审查', /重新发起独立终审/],
+    [review({ ...pass, currentAssessment: 'invalid' }).label, review({ ...pass, currentAssessment: 'invalid' }).detail, '审查记录异常', /原审查意见通过.*无法用于本版/],
+    [review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).label, review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).detail, '审查未得出结论', /本轮作废/],
+    [review({ status: 'TAMPERED' }).label, review({ status: 'TAMPERED' }).detail, '审查期间有改动', /本轮作废/],
+    [review({ status: 'HEAD_MISMATCH' }).label, review({ status: 'HEAD_MISMATCH' }).detail, '送审版本已变更', /发生变化/],
+    [review(reject).label, review(reject).detail, '审查未通过', /核对退回原因/],
+    [review(rejection).label, review(rejection).detail, '审查过程违规', /核对审查过程与访问限制/],
+    [...reworkMatrixRow(), '正在修改', /接手未确认/],
+    [review({ status: 'STARTED', round: 2 }).label, review({ status: 'STARTED', round: 2 }).detail, '第 2 轮复审中', /已送审/],
+    [sliceStage({ circuitOpen: true, failures: 2 }).label, sliceStage({ circuitOpen: true, failures: 2 }).detail, '自动重试已暂停', /共享前提冲突/],
+    [review({ status: 'CIRCUIT_UNLOCK' }).label, review({ status: 'CIRCUIT_UNLOCK' }).detail, '可重新送审', /重新发起终审/],
+    [review({ ...pass, currentAssessment: 'pass' }).label, review({ ...pass, currentAssessment: 'pass' }).detail, '独立审查通过', /覆盖当前版本/],
+    [review({ ...pass, head: old }).label, review({ ...pass, head: old }).detail, '历史 · 审查通过', /0b16c0da 当时通过/],
+    [historyResult(true).label, historyResult(true).detail, '历史 · 第 1 轮退回', /边界校验失败/],
+    [historyResult(false).label, historyResult(false).detail, '历史 · 第 1 轮通过', /0b16c0da/],
+    [taskStateBadge(redlineTask('completed', 'succeeded')).label, formatOutcome('succeeded')?.tone, '执行者已回报', /neutral/],
+    [sliceStage({ verify: 'pass', crossReview: 'pass', deliveryGaps: ['缺独立运行证据'] }).label,
+      judgment({ verify: 'pass', crossReview: 'pass', deliveryGaps: ['缺独立运行证据'] }).detail, '交付条件未齐', /缺独立运行证据/],
+    [sliceStage({ ci: { ...ci, status: 'waiting' } }).label, sliceStage({ ci: { ...ci, status: 'waiting' } }).detail, '等待 CI', /等待当前提交/],
+    [sliceStage({ ci: { ...ci, status: 'unconfirmed' } }).label, sliceStage({ ci: { ...ci, status: 'unconfirmed' } }).detail, 'CI 结果待确认', /核对当前仓库.*提交/],
+    [sliceStage({ stage: 5, ci, verify: 'pass' }).label, sliceStage({ stage: 5, ci, verify: 'pass' }).detail, '本版验收未完成', /^待独立审查$/],
+    [sliceStage({ ci, mergeRestriction: '还缺必需审批' }).label, sliceStage({ ci, mergeRestriction: '还缺必需审批' }).detail, '暂不能合并', /还缺必需审批/],
+    [sliceStage({ stage: 5, ci, verify: 'pass', crossReview: 'pass' }).label, sliceStage({ stage: 5, ci, verify: 'pass', crossReview: 'pass' }).detail, '等你确认合并', /原会话/],
+    [sliceStage({ pr: 2, ci: { ...ci, status: 'closed', merged: true } }).label,
+      sliceStage({ pr: 2, ci: { ...ci, status: 'closed', merged: true } }).detail, '已合并', /保留.*记录/],
+    [sliceStage({ pr: 2, ci: { ...ci, at: null, status: 'closed', merged: true } }).label,
+      historicalPrMerge(mkSlice({ head, ci: { ...ci, at: null, status: 'closed', merged: true } })), '合并范围待确认', /核对是否包含本版/]
+  ]
+  assert.equal(rows.length, 40)
+  for (const [index, [label, detail, expected, reason]] of rows.entries()) {
+    await t.test(`${String(index + 1).padStart(2, '0')} ${expected}`, () => {
+      assert.equal(label, expected)
+      assert.match(detail ?? '', reason)
+    })
+  }
+})
+
+test('memory-doc-repo replay preserves two explicit process failures, unlock, R3 pass and PR #2 merge', () => {
+  const repo = '/fixture/memory-doc-repo'
+  const current = '87cee8d7'
+  const older = '0b16c0da'
+  const rejected = '9e4c658e'
+  const at = redlineTime + 25_000
+  const reason = '审查报告记录审查者越权读取受限输入。'
+  const metric = (status: string, verdict: string, revision: string, id: string, order: number, data = {}) => ({
+    repo, head: revision.repeat(5), review_id: id, verified_at: at + order * 1_000,
+    status, verdict, tree_unchanged: true, ...data
+  })
+  const records = [
+    metric('VERIFIED', 'PASS', older, '0'.repeat(12), 0),
+    metric('REJECTED', 'FAIL', rejected, '1'.repeat(12), 1, { review_process_violation: reason }),
+    metric('REJECTED', 'FAIL', rejected, '2'.repeat(12), 2, {
+      review_process_violation: reason, premise_suspect: '两轮采用相同的访问假设'
+    }),
+    metric('CIRCUIT_UNLOCK', 'RESET', rejected, '3'.repeat(12), 3, { reason: '重新核对访问边界', unlock_number: 1 }),
+    metric('VERIFIED', 'PASS', current, '4'.repeat(12), 4)
+  ]
+  const key = 's-replay'
+  const fixture = (count: number, overrides: Partial<Slice>) => {
+    const metrics = parseMetrics({ text: records.slice(0, count).map((row) => JSON.stringify(row)).join('\n'), partial: false })
+    const events = reviewEvents(metrics, repo, new Map([['4'.repeat(12), 3]]))
+    const board = events.map(({ details, unlock, subject, index, effect }) => redlinePost(`event-${index}`, details.status, '', index, {
+      at: details.at!, kind: effect === 'reset' ? 'unlock' : 'review', sliceKey: key, head: details.head, round: details.round,
+      outcome: details.verdict, processViolation: details.processViolation, reasonCode: details.reasonCode, unlock, subject,
+      taskId: null, dispatchId: null
+    }))
+    const lastRound = events.filter(({ effect }) => effect !== 'reset').at(-1)?.details ?? null
+    const slice = mkSlice({ key, label: 'memory-doc-repo', head: rejected, stage: 3, verify: 'pass',
+      failures: circuitFailures(metrics, repo), circuitOpen: circuitState(metrics)?.circuitOpen ?? false, lastRound, ...overrides })
+    const snap = redlineSnapshot({ slices: [slice], board, at: at + 10_000 })
+    return { slice, snap, view: renderDeliveryEvidence(snap) }
+  }
+  const paused = fixture(3, { crossReview: 'fail', unlocksUsed: 0 })
+  assert.equal(paused.slice.failures, 2)
+  assert.equal(paused.view.stage.label, '自动重试已暂停')
+  assert.match(paused.view.inspector, /审查过程违规|越权读取受限输入/)
+  assert.match(nextStepSuggestion(paused.slice, paused.snap), /共享前提冲突/)
+  assert.equal(fixture(4, { crossReview: 'fail', unlocksUsed: 1 }).slice.circuitOpen, false)
+  const ready = { head: current, crossReview: 'pass', stage: 5, pr: 2, unlocksUsed: 1 } satisfies Partial<Slice>
+  const candidate = fixture(5, { ...ready, ci: { status: 'ready', at: at + 6_000, armedAt: at + 5_000 } })
+  assert.equal(candidate.view.stage.label, '等你确认合并')
+  assert.match(candidate.view.tree + candidate.view.inspector, /第 3 轮复审通过/)
+  assert.match(candidate.view.tree, /历史 · 第 2 轮退回/)
+  assert.match(candidate.view.tree, /越权读取受限输入/)
+  assert.doesNotMatch(candidate.view.inspector + candidate.view.tree, /当前 HEAD 需重新终审|需重新审查|等待重新送审|处理后重新送审/)
+  const merged = fixture(5, { ...ready, targetBranch: 'main', ci: { status: 'closed', at: at + 9_000, armedAt: at + 5_000, merged: true } })
+  assert.equal(merged.view.stage.label, '已合并')
+  assert.equal(merged.view.entry.result, 'merged')
+  assert.match(merged.view.tree, /PR #2 已合并.*已合入main/)
+  assert.match(merged.view.inspector, /目标分支main/)
+})
