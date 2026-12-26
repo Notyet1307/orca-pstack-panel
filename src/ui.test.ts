@@ -5626,7 +5626,7 @@ test('progress indicator distinguishes attached main, Bot coordination and read-
   for (const [slices, members, label, online] of [
     [[main, child], [], 'main 只读', false],
     [[main, child, bot], [], 'Bot 托管', true],
-    [[main, child, bot], [attached], 'main 主控在线', true]
+    [[main, child, bot], [attached], 'main 主控执行中', true]
   ] as const) {
     const ctx = makeStubCtx(redlineSnapshot({ slices: [...slices], roster: [], members: [...members], selectedRun: 'selected' }))
     renderProgress(ctx)
@@ -6072,7 +6072,7 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     assert.match(inspector.textContent, /1 次前序尝试/)
 
     const summaryBar = redlineNodes(ctx.contentEl).find((n) => redlineHasClass(n, 'progress-summary-bar'))!
-    assert.match(summaryBar.textContent, /main 主控在线/)
+    assert.match(summaryBar.textContent, /main 主控会话可识别/)
     const extBtn = redlineNodes(summaryBar).find((n) => n.dataset.action === 'toggle-external-alerts')!
     assert.equal(extBtn.textContent, '! 外部提醒 1')
     extBtn.click()

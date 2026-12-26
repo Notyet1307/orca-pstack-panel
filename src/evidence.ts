@@ -933,6 +933,8 @@ export async function readEvidence(root: string, slice: string, head: string | n
       events.some((event) => event.effect !== 'reset'),
     tier: contextTier ?? latestCurrent?.tier ?? latest?.tier ?? null, review: latestCurrent ? roundById.get(latestCurrent.id) ?? null : null,
     dispatch: scopedContext?.current,
+    dispatchTier: scopedContext?.data.explore === true || scopedContext?.data.tier === 'explore'
+      ? 'explore' as const : contextTier,
     dispatchHistory: scopedContext?.history ?? [],
     issueRef: scopedContext?.issue,
     failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? tailStreak?.circuitOpen ?? false,

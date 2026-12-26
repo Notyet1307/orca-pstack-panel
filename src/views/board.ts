@@ -1,3 +1,4 @@
+import { isExecuting } from '../graph-state.ts'
 import { element } from '../frame.ts'
 import { replaceViewChildren } from './focus.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
@@ -1058,10 +1059,10 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     if (!allPosts.length) {
       const guide = element('div', undefined, 'surface-card board-empty-guide')
       const slices = visibleSlices(ctx.snapshot)
-      const activeMembers = roster.filter((m) => !m.retired).length
+      const activeMembers = roster.filter((m) => !m.retired && isExecuting(m)).length
       guide.append(
         element('h3', '当前运行暂无交接记录', 'empty-guide-title'),
-        element('p', `当前包含 ${slices.length} 棵工作树、${activeMembers} 位活跃成员。可先查看成员与工作树状态，或在右侧检查栏核对本地证据。`, 'empty-guide-body')
+        element('p', `当前包含 ${slices.length} 棵工作树、${activeMembers} 位执行中成员。可先查看成员与工作树状态，或在右侧检查栏核对本地证据。`, 'empty-guide-body')
       )
       const jumpBtn = element('button', '查看工作树与成员 →', 'toolbar-btn')
       jumpBtn.type = 'button'

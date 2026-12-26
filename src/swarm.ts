@@ -1,7 +1,7 @@
 import { basename, isAbsolute, normalize } from 'node:path'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
-import { INBOX_LIMIT, json } from './local.ts'
+import { INBOX_LIMIT, json, listIsIncomplete } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
 import { completionEvidence, memberModel, mergeModelEvidence, modelSettings, safeModel } from './model-evidence.ts'
 import { detailFor, idOrNull, parsePrRef, sessionUuid, taskTitle, taskWorkspaceIds } from './orchestration.ts'
@@ -52,7 +52,7 @@ const MAX_POSTS = 40
 const MAX_ROSTER = 64
 
 export const rosterKey = (key: Key, member: MemberObservation) => key(`roster:${member.run}:${member.dispatch}`)
-const taskKey = (key: Key, run: string, task: string) => key(`task:${run}:${task}`)
+export const taskKey = (key: Key, run: string, task: string) => key(`task:${run}:${task}`)
 const handle = (role: Role) => `@${role}`
 
 export function workspacePath(id: string): string | null {
@@ -87,11 +87,25 @@ function actorsFor(run: RunObservation) {
   return actors
 }
 
-export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal) {
+export type InboxRead = { rows: Record<string, unknown>[]; limited: boolean; incomplete: boolean }
+
+export async function readInbox(cli: ReadCli, run: string, signal: AbortSignal): Promise<InboxRead | null> {
   const page = await cli({ kind: 'inbox', id: run }, signal).catch(() => null)
-  return Array.isArray(page?.messages) && (page.runId == null || page.runId === run) &&
-    (page.run_id == null || page.run_id === run)
-    ? recordList(page.messages).slice(0, INBOX_LIMIT) : null
+  if (!Array.isArray(page?.messages) || (page.runId != null && page.runId !== run) ||
+      (page.run_id != null && page.run_id !== run)) return null
+  const rows = recordList(page.messages).slice(0, INBOX_LIMIT)
+    .filter((row) => Object.keys(row).length && [row.run_id, row.runId].every((value) => value == null || value === run))
+  const sequences = new Map<number, string>()
+  let disputed = false
+  for (const row of rows) {
+    if (typeof row.sequence !== 'number') continue
+    const identity = JSON.stringify([row.id, row.from_handle, row.to_handle, row.type, row.created_at, row.subject, row.body])
+    const previous = sequences.get(row.sequence)
+    if (previous && previous !== identity) disputed = true
+    sequences.set(row.sequence, identity)
+  }
+  const incomplete = disputed || rows.length !== page.messages.length || listIsIncomplete(page, rows.length)
+  return { rows, limited: incomplete || page.messages.length >= INBOX_LIMIT, incomplete }
 }
 
 function inboxEnvelope(run: RunObservation, row: Record<string, unknown>) {
@@ -681,15 +695,23 @@ function taskPriority(task: TaskCandidate, prior: ReadonlySet<string>, awaitingR
 
 export function swarmView(
   orchestration: Orchestration, selected: string | null, trees: Map<string, WorktreeView>, metrics: Metrics,
-  inbox: ReadonlyMap<string, Record<string, unknown>[] | null>, key: Key, completeInventory: boolean,
+  inbox: ReadonlyMap<string, InboxRead | Record<string, unknown>[] | null>, key: Key, completeInventory: boolean,
   detailSources?: Map<string, InboxPostSource>, pullRequests?: PullRequests,
   workerEvidence?: WorkerEvidence, reviewAuthors?: Map<string, RouteAuthor>
 ): SwarmView {
   const view = emptySwarm()
   const runs = orchestration.runs
   view.runCount = orchestration.runCount
+  if (orchestration.gateScope) {
+    view.runCoverage = {
+      identified: view.runCount, identifiedComplete: orchestration.membersKnown === true,
+      recent: orchestration.recentRuns ?? runs.length, gatesChecked: orchestration.gateScope.checked.size,
+      gatesComplete: orchestration.gateScope.complete
+    }
+  }
   view.runs = runs.map((run, index) => ({
     id: key(run.id), label: redact(run.goal, 100) || `运行 ${runs.length - index}`, at: run.at,
+    ...(run.coordinator && { coordinatorKnown: true as const }),
     retired: completeInventory && !run.members.some((member) => trees.has(member.workspace)) &&
       ![...run.taskWorkspaces].some((workspace) => trees.has(workspace))
   }))
@@ -700,9 +722,12 @@ export function swarmView(
   const visible = selectedRun ? [selectedRun] : runs
   const loadedRuns = visible.filter(({ id }) => !!inbox.get(id)).length
   const failedRuns = visible.filter(({ id }) => inbox.get(id) === null).length
-  const limitedRuns = visible.filter(({ id }) => inbox.get(id)?.length === INBOX_LIMIT).length
+  const limitedRuns = visible.filter(({ id }) => {
+    const source = inbox.get(id)
+    return Array.isArray(source) ? source.length === INBOX_LIMIT : source?.limited
+  }).length
   const inboxTotalKnown = !!selectedRun || orchestration.membersKnown !== false
-  view.inboxScope = { loadedRuns, totalRuns, truncated: loadedRuns < totalRuns || !inboxTotalKnown,
+  view.inboxScope = { loadedRuns, totalRuns, truncated: loadedRuns < totalRuns || !inboxTotalKnown || limitedRuns > 0,
     ...(!inboxTotalKnown && { totalKnown: false as const }),
     ...(failedRuns && { failedRuns }), ...(limitedRuns && { limitedRuns }) }
   const members = visible.flatMap((run) => run.members)
@@ -730,6 +755,7 @@ export function swarmView(
       key: id, slice: key(member.workspace), role, label: workspaceLabel(member.workspace, trees),
       ...memberModel(mergeModelEvidence(recorded, detailFor(member, workerEvidence)?.settings ?? {})),
       state: member.state, since: member.since,
+      ...(member.activityUnverified && { activityUnverified: true as const }),
       ...(member.observedAt !== undefined && { observedAt: member.observedAt }), ...(member.offline && { offline: true as const }),
       retired: historical || (completeInventory && !tree), jump: historical ? null : tree?.jump ?? null
     })
@@ -750,7 +776,8 @@ export function swarmView(
   for (const { run, owned, tasks } of projections) {
     const byId = new Map(tasks.map((task) => [task.id, task]))
     const retired = completeInventory && !run.members.some((member) => trees.has(member.workspace)) && tasks.every((task) => task.archived)
-    const { posts: runPosts, models, reportedModels } = inboxPosts(run, inbox.get(run.id) ?? [], new Set(owned.keys()),
+    const source = inbox.get(run.id)
+    const { posts: runPosts, models, reportedModels } = inboxPosts(run, Array.isArray(source) ? source : source?.rows ?? [], new Set(owned.keys()),
       trees, key, pullRequests, workerEvidence)
     pendingQuestions(runPosts, byId, prior, roster, retired, key)
     postsByRun.set(run, runPosts)

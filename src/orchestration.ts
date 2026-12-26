@@ -1,4 +1,4 @@
-import { dispatchId, gitHash, runId } from './local.ts'
+import { dispatchId, gitHash, limitCli, listIsIncomplete, readCursor, runId } from './local.ts'
 import type { DispatchIdentity, ReadCli } from './local.ts'
 import { launchEvidence, modelSettings } from './model-evidence.ts'
 import { asRecord, recordList, timestamp } from './protocol.ts'
@@ -15,6 +15,7 @@ export type MemberObservation = {
   handles: string[]
   since: number | null
   observedAt?: number | null
+  activityUnverified?: true
   dispatchedAt?: number
   offline?: true
   outcome?: 'succeeded' | 'failed'
@@ -49,7 +50,7 @@ export type RunObservation = {
   tasks: Record<string, unknown>[]
   members: MemberObservation[]
   taskWorkspaces: Set<string>
-  waitingGate1: { workspace: string; task: string; explicitL3: boolean; question?: string }[]
+  waitingGate1: { workspace: string; task: string; gate?: string; explicitL3: boolean; question?: string }[]
   detailKnown?: boolean
   tasksKnown?: boolean
   gatesKnown?: boolean
@@ -62,6 +63,12 @@ export type Orchestration = {
   runs: RunObservation[]
   runCount: number
   membersKnown?: boolean
+  recentRuns?: number
+  gateScope?: {
+    checked: ReadonlySet<string>; complete: boolean
+    pending: ReadonlyMap<string, RunObservation['waitingGate1']>
+  }
+  history?: HistoryScan
 }
 
 export function agentState(value: unknown): AgentState {
@@ -96,31 +103,76 @@ export function projectWorkspace(projectId: string, ...values: unknown[]): strin
     ids.every((value) => value === id) ? id : null
 }
 
-const MAX_RUNS = 16
+const RECENT_RUNS = 16
+const OLD_RUNS_PER_READ = 4
+const HISTORY_FRESHNESS = 120_000
+const MAX_SCAN_ROWS = 8_000
 const newestFirst = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1)
-type WorkerPages = { rows: Record<string, unknown>[]; state: Orchestration['state']; bound?: true }
+type Row = Record<string, unknown>
+type Page = { rows: Row[]; cursor: unknown; more: boolean; total: unknown; unverified: boolean }
+type PageScan = {
+  rows: Map<string, Row>; cursor: string; seen: Set<string>; unverified: boolean; total: unknown
+}
+type Pages = { rows: Row[]; state: Orchestration['state']; resume?: PageScan; resumed?: true }
+type HistoryCheck = {
+  at: number; fingerprint: string; known: boolean; pending: boolean
+  gates: RunObservation['waitingGate1']; owner?: 'project' | 'outside'
+}
+type HistoryScan = {
+  projectId: string; workers?: PageScan; runs?: PageScan; scoped: Map<string, PageScan>; checks: Map<string, HistoryCheck>
+  scopedChecks: Map<string, { at: number; page: Pages }>
+}
 
-async function workerPages(cli: ReadCli, signal: AbortSignal, id?: string): Promise<WorkerPages> {
-  const rows: Record<string, unknown>[] = []
-  const seen = new Set<string>()
-  let cursor: string | undefined
-  for (let index = 0; index < 5; index++) {
-    const page = await cli({ kind: 'workers', ...(id ? { id } : {}), ...(cursor ? { cursor } : {}) }, signal).catch(() => null)
-    const scope = asRecord(page?.scope)
-    if (!id && index === 0 && scope.source === 'bound') return { rows, state: 'unknown', bound: true }
-    if (!Array.isArray(page?.workers) || (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all')) break
-    const workers = recordList(page.workers)
-    if (id && workers.some((row) => row.runId !== id)) break
-    rows.push(...workers)
-    const paging = asRecord(page.page)
-    if (!paging.nextCursor) {
-      return { rows, state: paging.hasMore === true || Number(paging.total) > rows.length ? 'partial' : 'available' } as const
-    }
-    if (typeof paging.nextCursor !== 'string' || seen.has(paging.nextCursor)) break
-    cursor = paging.nextCursor
-    seen.add(cursor)
+function listPage(raw: Row, rows: Row[], nested: boolean, unverified: boolean): Page {
+  const page = nested ? asRecord(raw.page) : raw
+  return {
+    rows, cursor: page.nextCursor, total: page.total,
+    more: page.hasMore === true || raw.hasMore === true || page.truncated === true || raw.truncated === true, unverified
   }
-  return { rows, state: rows.length ? 'partial' : 'unknown' } as const
+}
+
+function workerScope(row: Row) {
+  const projection = asRecord(row.projection)
+  return [row.runId, row.dispatchId, row.taskId, asRecord(row.resource).worktreeId,
+    asRecord(projection.workspace).id, asRecord(projection.host).id]
+}
+
+function workerIdentity(row: Row) {
+  const resource = asRecord(row.resource)
+  return JSON.stringify([...workerScope(row), resource.endpointIncarnation, resource.terminalHandle, row.agentTerminalHandle])
+}
+
+async function readPages(read: (cursor?: string) => Promise<Page | null>, rowKey: (row: Row) => string,
+  budget: number, prior?: PageScan): Promise<Pages> {
+  const rows = new Map(prior?.rows)
+  const seen = new Set(prior?.seen)
+  let unverified = prior?.unverified ?? false
+  let total = prior?.total
+  let cursor = prior?.cursor
+  for (let count = 0; count < budget; count++) {
+    const page = await read(cursor)
+    if (!page) {
+      if (prior && count === 0) return readPages(read, rowKey, budget - 1)
+      return { rows: [...rows.values()], state: rows.size ? 'partial' : 'unknown' }
+    }
+    if (cursor) seen.add(cursor)
+    const size = rows.size
+    for (const row of page.rows) rows.set(rowKey(row), row)
+    unverified ||= page.unverified || (total != null && page.total != null && page.total !== total) ||
+      (size === rows.size && (page.rows.length > 0 || Boolean(page.cursor)))
+    total ??= page.total
+    if (!page.cursor) {
+      const complete = !unverified && !page.more && (total == null || total === rows.size)
+      return { rows: [...rows.values()], state: complete ? 'available' : 'partial', ...(prior && { resumed: true as const }) }
+    }
+    if (!readCursor(page.cursor) || seen.has(page.cursor) || rows.size >= MAX_SCAN_ROWS || seen.size >= 80) {
+      cursor = undefined
+      break
+    }
+    cursor = page.cursor
+  }
+  return { rows: [...rows.values()], state: 'partial',
+    ...(cursor && !seen.has(cursor) && { resume: { rows, cursor, seen, unverified, total } }) }
 }
 
 function workerHandles(row: Record<string, unknown>) {
@@ -146,14 +198,17 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
   const stage = asRecord(projection.stage)
   const provider = asRecord(projection.provider)
   const id = projectWorkspace(projectId, resource.worktreeId, asRecord(projection.workspace).id)
-  if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string') return null
+  if (!id || asRecord(projection.host).id !== 'local' || !runId(row.runId) || typeof row.dispatchId !== 'string' ||
+      ['runId', 'dispatchId', 'taskId'].some((key) => projection[key] != null && projection[key] !== row[key])) return null
   const handles = workerHandles(row)
   const stages = [row.dispatchStatus, stage.worker, stage.dispatch]
   const settled = stages.some((value) => typeof value === 'string' &&
     ['complete', 'completed', 'succeeded', 'failed', 'cancelled', 'stopped', 'released', 'abandoned'].includes(value))
   const activity = agentState(stage.activity)
+  const state = settled ? 'done' : activity === 'unknown' ? startingState(...stages) : activity
   const liveness = asRecord(projection.liveness)
-  const offline = liveness.state === 'offline' || liveness.status === 'offline'
+  const offline = [liveness.verdict, liveness.state, liveness.status].some((value) =>
+    value === 'offline' || value === 'exited' || value === 'absent')
   const failed = stages.some((value) => value === 'failed')
   const succeeded = stages.some((value) => value === 'succeeded' || value === 'completed')
   const observed = modelSettings({ agent: provider.id, model: provider.model })
@@ -166,13 +221,17 @@ function localWorker(row: Record<string, unknown>, projectId: string): MemberObs
     endpoint: idOrNull(resource.endpointIncarnation), owner: idOrNull(resource.ownerDispatchId),
     modelEvidence: observed ? { observed } : {},
     settled, ...(asRecord(projection.resource).state === 'transferred' && { transferred: true as const }),
-    state: settled ? 'done' : activity === 'unknown' ? startingState(...stages) : activity,
+    state, ...(state === 'working' && activity !== 'working' && { activityUnverified: true as const }),
     since: null,
     observedAt: timestamp(liveness.observedAt),
     ...(dispatchedAt !== null && { dispatchedAt }),
     ...(offline && !settled && { offline: true as const }),
     ...(settled && (failed || succeeded) && { outcome: failed ? 'failed' as const : 'succeeded' as const })
   }
+}
+
+function isActive(member: MemberObservation) {
+  return !member.offline && (member.state === 'working' || member.state === 'waiting' || member.state === 'blocked')
 }
 
 export function taskWorkspaceIds(task: Record<string, unknown>): unknown[] {
@@ -185,39 +244,117 @@ export function taskTitle(task: Record<string, unknown>) {
 }
 
 export async function readOrchestration(
-  cli: ReadCli, projectId: string, signal: AbortSignal,
-  dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>
+  source: ReadCli, projectId: string, signal: AbortSignal,
+  dispatches?: ReadonlyMap<string, readonly DispatchIdentity[]>,
+  options?: { history?: HistoryScan; selected?: string | null }
 ): Promise<Orchestration> {
+  const cli = limitCli(source)
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(7_000)])
+  const read = (query: Parameters<ReadCli>[0]) => cli(query, deadline).catch(() => null)
+  const prior = options?.history?.projectId === projectId ? options.history : undefined
+  let bound = false
+  const workersFor = (id?: string) => readPages(async (cursor) => {
+    const raw = await read({ kind: 'workers', ...(id && { id }), ...(cursor && { cursor }) })
+    const scope = asRecord(raw?.scope)
+    if (!id && !cursor && scope.source === 'bound') bound = true
+    if (!raw || !Array.isArray(raw.workers) ||
+        (id ? scope.source !== 'flag' || scope.run !== id : scope.source !== 'all' || scope.run != null)) return null
+    const rows = recordList(raw.workers).filter((row) => runId(row.runId) && typeof row.dispatchId === 'string')
+    if (id && rows.some((row) => row.runId !== id)) return null
+    return listPage(raw, rows, true, rows.length !== raw.workers.length)
+  }, workerIdentity, id ? 3 : 8, id ? prior?.scoped.get(id) : prior?.workers)
   const [globalPage, runPage] = await Promise.all([
-    workerPages(cli, signal),
-    cli({ kind: 'runs' }, signal).catch(() => null)
+    workersFor(),
+    readPages(async (cursor) => {
+      const raw = await read({ kind: 'runs', ...(cursor && { cursor }) })
+      if (!raw || !Array.isArray(raw.runs)) return null
+      const rows = recordList(raw.runs).filter((row) => runId(row.id))
+      return listPage(raw, rows, false, rows.length !== raw.runs.length)
+    }, (row) => String(row.id), 4, prior?.runs)
   ])
-  const listed = new Map(recordList(runPage?.runs).flatMap((row) => runId(row.id) ? [[row.id, row] as const] : []))
-  const discovered = new Set<string>()
-  if (globalPage.state === 'partial') {
-    for (const row of globalPage.rows) {
-      const member = localWorker(row, projectId)
-      if (member) discovered.add(member.run)
-    }
-  }
+  const listed = new Map(runPage.rows.map((row) => [String(row.id), row]))
+  const runListKnown = runPage.state === 'available'
   const ordered = (ids: string[]) => ids.sort((a, b) => newestFirst(
     timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
   ))
-  const scopeIds = ordered(globalPage.bound ? [...listed.keys()] :
-    [...new Set([...listed.keys(), ...discovered])].filter((id) => discovered.has(id)))
-  const scoped = await Promise.all(scopeIds.slice(0, MAX_RUNS).map(async (id) => ({ id, ...await workerPages(cli, signal, id) })))
-  const completeRuns = new Set(scoped.filter(({ state }) => state === 'available').map(({ id }) => id))
-  let state = globalPage.state
-  if (globalPage.bound && scopeIds.length) {
-    state = scopeIds.length === completeRuns.size ? 'available' : 'partial'
+  const admitted = new Set<string>()
+  for (const contexts of dispatches?.values() ?? []) {
+    for (const context of contexts) if (runId(context.run)) admitted.add(context.run)
+  }
+  const discovered = new Set<string>()
+  const activeSources = new Set<string>()
+  for (const row of globalPage.rows) {
+    const member = localWorker(row, projectId)
+    if (!member) continue
+    discovered.add(member.run)
+    if (isActive(member)) activeSources.add(member.run)
+  }
+  const singlePassGlobalInventory = globalPage.state === 'available' && !globalPage.resumed
+  const earlierPending = [...prior?.checks ?? []].flatMap(([id, check]) => check.pending ? [id] : [])
+  const preferences = [...new Set([...earlierPending, ...(options?.selected ? [options.selected] : [])])]
+    .filter((id) => !runListKnown || listed.has(id) || discovered.has(id) || admitted.has(id))
+  const scopeIds = ordered([...new Set([...(bound ? listed.keys() : discovered), ...admitted, ...preferences])])
+  const priority = (id: string) => Number(id === options?.selected) * 8 +
+    Number(prior?.checks.get(id)?.pending === true) * 4 + Number(activeSources.has(id)) * 2 + Number(admitted.has(id))
+  const now = Date.now()
+  const scopedChecks = new Map(bound ? [...prior?.scopedChecks ?? []].filter(([id, { at }]) =>
+    scopeIds.includes(id) && now - at < HISTORY_FRESHNESS) : [])
+  const toProbe = scopeIds.sort((a, b) => priority(b) - priority(a) ||
+    (scopedChecks.get(a)?.at ?? -1) - (scopedChecks.get(b)?.at ?? -1))
+  const probe = toProbe.slice(0, RECENT_RUNS)
+  if (!bound && !singlePassGlobalInventory) {
+    const recentIds = new Set(ordered([...discovered]).slice(0, RECENT_RUNS))
+    const oldest = toProbe.filter((id) => !recentIds.has(id) && !probe.includes(id))
+      .sort((a, b) => (prior?.checks.get(a)?.at ?? -1) - (prior?.checks.get(b)?.at ?? -1))
+    probe.push(...oldest.slice(0, OLD_RUNS_PER_READ))
+  }
+  const scoped = !singlePassGlobalInventory
+    ? await Promise.all(probe.map(async (id) => ({ id, ...await workersFor(id) })))
+    : []
+  if (bound) {
+    for (const { id, ...page } of scoped) scopedChecks.set(id, { at: now, page })
+  }
+  const scopedPages = bound ? [...scopedChecks].map(([id, { page }]) => ({ id, ...page })) : scoped
+  const completeRuns = new Set(scoped.filter(({ state, resumed }) => state === 'available' && !resumed).map(({ id }) => id))
+  const membershipComplete = bound ? scopedPages.length === scopeIds.length &&
+    scopedPages.every(({ state, resumed }) => state === 'available' && !resumed) : singlePassGlobalInventory
+  const state = bound ? (membershipComplete ? 'available' : 'partial')
+    : globalPage.state === 'unknown' && completeRuns.size ? 'partial' : globalPage.state
+  const history: HistoryScan = {
+    projectId, workers: globalPage.resume, runs: runPage.resume,
+    scoped: new Map(scopedPages.flatMap(({ id, resume }) => resume ? [[id, resume] as const] : [])),
+    checks: new Map(), scopedChecks
   }
   const workers = new Map<string, ListedWorker | null>()
   const grouped = new Map<string, MemberObservation[]>()
   const foreign = new Map<string, Record<string, unknown>[]>()
   const seen = new Set<string>()
-  for (const row of [...globalPage.rows, ...scoped.flatMap(({ rows }) => rows)]) {
+  const workerRows = [...globalPage.rows.filter((row) => !completeRuns.has(String(row.runId))),
+    ...scopedPages.flatMap(({ rows }) => rows)]
+  const claims = new Map<string, Set<string>>()
+  const addresses = new Map<string, Set<string>>()
+  const claimsKey = (row: Row) => JSON.stringify([row.runId, row.dispatchId])
+  for (const row of workerRows) {
+    const key = claimsKey(row)
+    const identities = claims.get(key) ?? new Set<string>()
+    identities.add(JSON.stringify(workerScope(row)))
+    claims.set(key, identities)
+    const locations = addresses.get(key) ?? new Set<string>()
+    locations.add(JSON.stringify(workerScope(row).slice(3)))
+    addresses.set(key, locations)
+  }
+  const disputes = new Set<string>()
+  for (const row of workerRows) {
     if (!runId(row.runId)) continue
-    const member = localWorker(row, projectId)
+    const disputed = claims.get(claimsKey(row))!.size > 1
+    if (disputed) disputes.add(row.runId)
+    const member = addresses.get(claimsKey(row))!.size > 1 ? null : localWorker(row, projectId)
+    if (member && disputed) {
+      member.task = null
+      const rows = foreign.get(row.runId) ?? []
+      rows.push(row)
+      foreign.set(row.runId, rows)
+    }
     if (!member) {
       if (dispatchId(row.dispatchId)) workers.set(row.dispatchId, null)
       const rows = foreign.get(row.runId) ?? []
@@ -237,7 +374,7 @@ export async function readOrchestration(
     workers.set(member.dispatch, identified ? { member, row } : null)
     const match = dispatches?.get(member.workspace)?.find(({ dispatch, run, task }) =>
       dispatch === member.dispatch && (!run || run === member.run) && (!task || !member.task || task === member.task))
-    member.task ??= match?.task ?? null
+    if (!disputed) member.task ??= match?.task ?? null
     if (match?.run === member.run && match.task && match.task === member.task) {
       const requested = modelSettings(match)
       if (requested) member.modelEvidence.requested = requested
@@ -246,21 +383,94 @@ export async function readOrchestration(
     members.push(member)
     grouped.set(member.run, members)
   }
-  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys()])].filter((id) => grouped.has(id)))
-  const runListKnown = Array.isArray(runPage?.runs) && !runPage.nextCursor
-  const result: Orchestration = {
-    state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length, membersKnown: state === 'available' && runListKnown
+  const memberKnown = (id: string) => !disputes.has(id) && (singlePassGlobalInventory || completeRuns.has(id))
+  const fingerprintOf = (id: string) => JSON.stringify([listed.get(id)?.updated_at, memberKnown(id),
+    (grouped.get(id) ?? []).map(({ workspace, dispatch, task, state }) => [workspace, dispatch, task, state]).sort(),
+    (foreign.get(id) ?? []).map(workerIdentity).sort()])
+  const previouslyIdentified = (id: string) => {
+    const previous = prior?.checks.get(id)
+    return previous?.owner === 'project' && now - previous.at < HISTORY_FRESHNESS &&
+      previous.fingerprint === fingerprintOf(id)
   }
-  const orderUnknown = ids.length > MAX_RUNS && ids.some((id) => timestamp(listed.get(id)?.created_at) === null)
-  let incomplete = !runListKnown || orderUnknown
-  result.runs = await Promise.all(ids.slice(0, MAX_RUNS).map(async (id): Promise<RunObservation> => {
+  const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...admitted])].filter((id) =>
+    grouped.has(id) || admitted.has(id) || (listed.has(id) && previouslyIdentified(id))))
+  const inventoriesKnown = membershipComplete && runListKnown && !disputes.size
+  const result: Orchestration = {
+    state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length,
+    history, recentRuns: Math.min(ids.length, RECENT_RUNS)
+  }
+  const recent = new Set(ids.slice(0, RECENT_RUNS))
+  const orderUnknown = ids.length > RECENT_RUNS && ids.some((id) => timestamp(listed.get(id)?.created_at) === null)
+  let incomplete = !runListKnown || orderUnknown || disputes.size > 0
+  const checked = new Set<string>()
+  const fingerprints = new Map<string, string>()
+  const identified = new Set(ids)
+  const candidates = [...new Set([...ids, ...[...listed.keys()].filter((id) => !foreign.has(id)), ...preferences])]
+  const active = (id: string) => grouped.get(id)?.some(isActive)
+  const pending = (id: string) => prior?.checks.get(id)?.pending === true
+  const pendingGates = new Map<string, RunObservation['waitingGate1']>()
+  for (const id of candidates) {
+    const fingerprint = fingerprintOf(id)
+    fingerprints.set(id, fingerprint)
+    const previous = prior?.checks.get(id)
+    if (previous?.fingerprint === fingerprint) history.checks.set(id, previous)
+    else if (previous?.pending) history.checks.set(id, {
+      at: previous.at, fingerprint, pending: true, known: false, gates: []
+    })
+  }
+  const ageOrder = (a: string, b: string) =>
+    (history.checks.get(a)?.at ?? -1) - (history.checks.get(b)?.at ?? -1) ||
+    newestFirst(timestamp(listed.get(b)?.created_at), timestamp(listed.get(a)?.created_at))
+  const old = candidates.filter((id) => !recent.has(id)).sort(ageOrder)
+  const rank = (id: string) => Number(id === options?.selected) * 4 + Number(pending(id)) * 2 + Number(active(id))
+  const prioritized = old.filter((id) => rank(id) > 0).sort((a, b) => rank(b) - rank(a))
+  const oldRead = new Set(prioritized.slice(0, OLD_RUNS_PER_READ - 1))
+  for (const id of old) {
+    if (oldRead.size === OLD_RUNS_PER_READ) break
+    oldRead.add(id)
+  }
+  const observations = await Promise.all([...recent, ...oldRead].map(async (id): Promise<RunObservation | null> => {
     const members = grouped.get(id) ?? []
     const others = foreign.get(id) ?? []
-    const [detail, gates, taskPage] = await Promise.all([
-      cli({ kind: 'run', id }, signal).catch(() => null),
-      cli({ kind: 'gates', id }, signal).catch(() => null),
-      cli({ kind: 'tasks', id }, signal).catch(() => null)
-    ])
+    const complete = memberKnown(id)
+    const gatePage = read({ kind: 'gates', id })
+    const expanded = recent.has(id) || id === options?.selected || active(id)
+    const details = () => Promise.all([read({ kind: 'run', id }), read({ kind: 'tasks', id })])
+    const [gates, parallelDetail] = await Promise.all([gatePage, expanded ? details() : null])
+    const belongsToRun = (row: Row) => [row.run_id, row.runId].every((value) => value == null || value === id)
+    const gateRows = gates?.runId === id ? recordList(gates.gates) : []
+    const gatePageKnown = gates?.runId === id && Array.isArray(gates.gates) &&
+      gateRows.every((gate) => belongsToRun(gate) && typeof gate.status === 'string' &&
+        (!['pending', 'open'].includes(gate.status) || typeof gate.question === 'string')) &&
+      !listIsIncomplete(gates, gateRows.length)
+    const gateKey = (gate: Row) => typeof gate.id === 'string' ? gate.id : JSON.stringify([gate.task_id, gate.question])
+    const gateClaims = new Map<string, string>()
+    const gateConflicts = new Set<string>()
+    for (const gate of gateRows) {
+      const key = gateKey(gate)
+      const claim = JSON.stringify([gate.run_id ?? id, gate.task_id, gate.question, gate.status])
+      const previous = gateClaims.get(key)
+      if (previous && previous !== claim) gateConflicts.add(key)
+      gateClaims.set(key, claim)
+    }
+    const pendingRows = gateRows.filter((gate) => belongsToRun(gate) &&
+      ['pending', 'open'].includes(String(gate.status)) && typeof gate.question === 'string' &&
+      /^(?:\[L3\]\s*)?Gate\s*1\b/i.test(gate.question.trim()))
+    const needsOwnership = !members.length && !admitted.has(id)
+    const remember = (known: boolean, gates: RunObservation['waitingGate1'] = [], possible = false,
+      owner?: HistoryCheck['owner']) => {
+      if (known) checked.add(id)
+      if (gates.length) pendingGates.set(id, gates)
+      history.checks.set(id, {
+        at: now, fingerprint: fingerprints.get(id)!, known, gates: known ? gates : [], owner,
+        pending: gates.length > 0 || !known && (possible || pending(id))
+      })
+    }
+    if (!expanded && !pendingRows.length && !needsOwnership) {
+      remember(complete && gatePageKnown && !gateConflicts.size)
+      return null
+    }
+    const [detail, taskPage] = parallelDetail ?? (pendingRows.length ? await details() : [null, await read({ kind: 'tasks', id })])
     const found = asRecord(detail?.run)
     const detailKnown = found.id === id
     const metadata = detailKnown ? found : listed.get(id)
@@ -268,16 +478,17 @@ export async function readOrchestration(
     const foreignTasks = new Set(others.map((row) => row.taskId))
     const taskIds = new Set(members.map((member) => member.task))
     const taskRows = taskPage?.runId === id ? recordList(taskPage.tasks) : []
-    const gateRows = gates?.runId === id ? recordList(gates.gates) : []
-    const belongsToRun = (row: Record<string, unknown>) => row.run_id == null || row.run_id === id
     const taskWorkspaces = new Set<string>()
     const tasks = taskRows.filter((task) => {
       if (typeof task.id !== 'string' || foreignTasks.has(task.id) || !belongsToRun(task)) return false
       const workspaces = taskWorkspaceIds(task)
-      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id)
+      return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id) ||
+        [...(dispatches?.values() ?? [])].some((contexts) => contexts.some((context) => context.run === id && context.task === task.id))
     })
-    const complete = globalPage.state === 'available' || completeRuns.has(id)
-    const exclusive = complete && others.length === 0 && !taskRows.some((task) => {
+    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) &&
+      taskRows.every((task) => belongsToRun(task) && typeof task.id === 'string') && !listIsIncomplete(taskPage, taskRows.length)
+    const exclusive = complete && others.length === 0 &&
+      (members.length > 0 || tasksKnown && taskRows.length === tasks.length) && !taskRows.some((task) => {
       const workspaces = taskWorkspaceIds(task)
       return workspaces.length && !projectWorkspace(projectId, ...workspaces)
     })
@@ -306,33 +517,85 @@ export async function readOrchestration(
           ? 'main' : taskRole(task && taskTitle(task))
       }
     }
-    const taskPaging = asRecord(taskPage?.page)
-    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskRows.every(belongsToRun) &&
-      !taskPage.nextCursor && !taskPaging.nextCursor && taskPage.hasMore !== true && taskPaging.hasMore !== true &&
-      !(Number(taskPage.total ?? taskPaging.total) > taskRows.length)
-    const gateInputsKnown = tasksKnown && gates?.runId === id && Array.isArray(gates.gates) && gateRows.every(belongsToRun)
-    if (!detailKnown || !gateInputsKnown) incomplete = true
+    if (expanded && (!detailKnown || !tasksKnown || !gatePageKnown)) incomplete = true
     const waitingGate1: RunObservation['waitingGate1'] = []
-    for (const gate of gateRows) {
-      const question = typeof gate.question === 'string' ? gate.question.trim() : ''
-      const task = tasks.find(({ id }) => id === gate.task_id)
-      if (!['pending', 'open'].includes(String(gate.status)) || typeof gate.task_id !== 'string' || !task ||
-          !belongsToRun(gate) ||
-          !/^(?:\[L3\]\s*)?Gate\s*1\b/i.test(question)) continue
-      const workspaces = new Set(members.filter((row) => row.task === gate.task_id).map((row) => row.workspace))
-      const taskWorkspace = projectWorkspace(projectId, ...taskWorkspaceIds(task))
-      if (taskWorkspace) workspaces.add(taskWorkspace)
-      if (workspaces.size === 1) for (const workspace of workspaces) {
-        waitingGate1.push({ workspace, task: gate.task_id, explicitL3: /\bL3\b/i.test(question), question })
+    let unresolvedOwner = gateConflicts.size > 0
+    const seenGates = new Set<string>()
+    for (const gate of pendingRows) {
+      const key = gateKey(gate)
+      if (gateConflicts.has(key) || seenGates.has(key)) continue
+      seenGates.add(key)
+      const question = String(gate.question).trim()
+      const task = typeof gate.task_id === 'string' ? gate.task_id : null
+      const matching = task ? byId.get(task) : undefined
+      const taskClaims = task ? taskRows.filter((row) => row.id === task) : []
+      const foreignClaim = taskClaims.some((row) => {
+        const workspaces = taskWorkspaceIds(row)
+        return !belongsToRun(row) || workspaces.length > 0 && !projectWorkspace(projectId, ...workspaces)
+      })
+      if (!task || !matching?.length || foreignClaim || (disputes.has(id) && foreignTasks.has(task))) {
+        const localClaim = !!task && (taskIds.has(task) || !!matching?.length)
+        if (localClaim || !task || !foreignTasks.has(task) && !foreignClaim) unresolvedOwner = true
+        continue
       }
+      const workspaces = new Set<string>()
+      for (const row of matching) {
+        const workspace = projectWorkspace(projectId, ...taskWorkspaceIds(row))
+        if (workspace) workspaces.add(workspace)
+      }
+      for (const [workspace, contexts] of dispatches ?? []) {
+        if (contexts.some((context) => context.run === id && context.task === task)) workspaces.add(workspace)
+      }
+      if (!complete && !workspaces.size) {
+        unresolvedOwner = true
+        continue
+      }
+      for (const member of members) if (member.task === task) workspaces.add(member.workspace)
+      if (workspaces.size !== 1) {
+        unresolvedOwner = true
+        continue
+      }
+      waitingGate1.push({ workspace: [...workspaces][0], task, explicitL3: /\bL3\b/i.test(question), question,
+        ...(typeof gate.id === 'string' && { gate: gate.id }) })
     }
+    const gatesKnown = complete && gatePageKnown && tasksKnown && !unresolvedOwner
+    const owner = !needsOwnership ? undefined : taskWorkspaces.size ? 'project'
+      : complete && tasksKnown && taskRows.length > 0 && taskRows.every((row) => {
+        const workspaces = taskWorkspaceIds(row)
+        return workspaces.length > 0 && workspaces.every((value) =>
+          typeof value === 'string' && value.includes('::') && !value.startsWith(`${projectId}::`))
+      }) ? 'outside' : undefined
+    remember(gatesKnown, waitingGate1, unresolvedOwner, owner)
+    if (needsOwnership && owner !== 'project') return null
+    if (!expanded && !waitingGate1.length) return null
     return {
-      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, detailKnown, tasksKnown: complete && tasksKnown, gatesKnown: complete && gateInputsKnown,
+      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, detailKnown, tasksKnown: complete && tasksKnown, gatesKnown,
       at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator, foreignHandles
     }
   }))
+  result.runs = observations.flatMap((run) => run ?? [])
+  for (const { id } of result.runs) identified.add(id)
+  for (const id of candidates) {
+    if (history.checks.get(id)?.owner === 'project') identified.add(id)
+  }
+  result.runCount = identified.size
+  for (const id of old) {
+    const previous = history.checks.get(id)
+    if (!oldRead.has(id) && previous?.known && now - previous.at < HISTORY_FRESHNESS && memberKnown(id)) {
+      checked.add(id)
+      if (previous.gates.length) pendingGates.set(id, previous.gates)
+    }
+  }
+  result.gateScope = {
+    checked: new Set([...checked].filter((id) => identified.has(id))),
+    complete: inventoriesKnown && candidates.every((id) => checked.has(id)), pending: pendingGates
+  }
+  result.membersKnown = inventoriesKnown && candidates.every((id) => {
+    const check = history.checks.get(id)
+    return identified.has(id) || check?.owner === 'outside' && now - check.at < HISTORY_FRESHNESS
+  })
   bindTerminalHistory(workers, new Set([...foreign.values()].flat().flatMap((row) => {
     const prior = asRecord(row.resource).priorOwnerDispatchIds
     return workerHandles(row).concat(Array.isArray(prior) ? prior : [])

@@ -308,7 +308,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   })
   function sourceDetailLines(snapshot: Snapshot): string[] {
     const { availability, orchestration, runs, runCount, selectedRun, tasks, taskScope } = snapshot
-    if (availability !== 'ready') return []
+    if (availability !== 'ready' || snapshot.runCoverage) return []
     const lines: string[] = []
     if (orchestration === 'available' && typeof runCount === 'number' && runs.length < runCount) {
       lines.push(`已加载最近 ${runs.length} / ${runCount} 次运行`)
@@ -329,9 +329,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       const lines = [...new Set([...extra, ...compact.popoverLines])]
       return {
         id: 'header-source-pill',
-        title: compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
+        title: compact.decisionCount ? `需要我处理 ${compact.decisionCount} 项`
+          : compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
         subtitle: compact.mainLabel,
-        tone: compact.hasPartialWarning ? 'warn' : 'pass',
+        tone: compact.decisionCount || compact.hasPartialWarning ? 'warn' : 'pass',
         lines
       }
     }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })
@@ -462,9 +463,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         if (popover.isOpen('header-source-pill')) popover.close(false)
       } else {
         if (sourcePillEl.hidden) sourcePillEl.hidden = false
-        const nextClass = `source-coverage-pill${pill.hasPartialWarning ? ' has-warning' : ''}`
+        const legacyWarning = pill.hasPartialWarning && !ctx.snapshot.runCoverage
+        const highlighted = pill.decisionCount > 0 || legacyWarning
+        const nextClass = `source-coverage-pill${highlighted ? ' has-warning' : ''}`
         if (sourcePillEl.className !== nextClass) sourcePillEl.className = nextClass
-        const detailSummary = [pill.summary, ...sourceDetailLines(ctx.snapshot)].filter(Boolean).join(' · ')
+        const details = ctx.snapshot.runCoverage ? pill.popoverLines : sourceDetailLines(ctx.snapshot)
+        const detailSummary = [pill.summary, ...details].filter(Boolean).join(' · ')
         if (sourcePillEl.getAttribute('aria-label') !== detailSummary) {
           sourcePillEl.setAttribute('aria-label', detailSummary)
         }
@@ -477,12 +481,15 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
           sourcePillEl.replaceChildren(dot, main, ratio, warn)
           sourcePillNodes = { dot, main, ratio, warn }
         }
-        const dotClass = `source-pill-dot${pill.hasPartialWarning ? ' is-warn' : pill.mainLabel === '主控在线' ? ' is-online' : ' is-idle'}`
+        const dotClass = `source-pill-dot${highlighted ? ' is-warn' : pill.mainWorking ? ' is-online' : ' is-idle'}`
         if (sourcePillNodes.dot.className !== dotClass) sourcePillNodes.dot.className = dotClass
         if (sourcePillNodes.main.textContent !== pill.mainLabel) sourcePillNodes.main.textContent = pill.mainLabel
         const ratioText = formatCompactCoverage(pill.runCoverage, pill.taskCoverage)
         if (sourcePillNodes.ratio.textContent !== ratioText) sourcePillNodes.ratio.textContent = ratioText
-        const warnHidden = !pill.hasPartialWarning
+        const warning = pill.decisionCount ? `需要我处理 ${pill.decisionCount}`
+          : legacyWarning ? '不完整' : ''
+        if (sourcePillNodes.warn.textContent !== warning) sourcePillNodes.warn.textContent = warning
+        const warnHidden = !warning
         if (sourcePillNodes.warn.hidden !== warnHidden) sourcePillNodes.warn.hidden = warnHidden
       }
     }

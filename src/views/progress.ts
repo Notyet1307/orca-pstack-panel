@@ -1,6 +1,6 @@
 import { element } from '../frame.ts'
 import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
-import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
+import { attachedMainMembers, displayHandle, isExecuting, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
@@ -1130,20 +1130,20 @@ function createMainIndicatorDom(): MainIndicatorDom {
 }
 
 function syncMainIndicator(ctx: SwarmViewContext, dom: MainIndicatorDom) {
-  const attachedMains = attachedMainMembers(ctx.snapshot)
+  const { members: attachedMains, working, label } = mainActivity(ctx.snapshot)
   const mainAttached = attachedMains.length > 0
   const botManaged = ctx.snapshot.slices.some((slice) => !slice.main && slice.botManaged) ||
     visibleSlices(ctx.snapshot).some((slice) => slice.botManaged)
-  const online = mainAttached || botManaged
+  const online = working || botManaged
   const nextClass = `progress-main-indicator${online ? ' is-online' : ''}`
   if (dom.el.className !== nextClass) dom.el.className = nextClass
   setProgressData(dom.el, 'mainAttached', String(mainAttached))
   const nextDotClass = `main-status-dot${online ? ' is-online' : ' is-unattached'}`
   if (dom.dot.className !== nextDotClass) dom.dot.className = nextDotClass
-  const nextLabel = mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读'
+  const nextLabel = mainAttached || label === '主控已结束' ? `main ${label}` : botManaged ? 'Bot 托管' : 'main 只读'
   if (dom.label.textContent !== nextLabel) dom.label.textContent = nextLabel
   const nextTitle = mainAttached
-    ? `main 主控在线 · ${formatEngineModel(attachedMains[0]!)}`
+    ? `main ${label} · ${formatEngineModel(attachedMains[0]!)}`
     : botManaged ? '由 Orca Bot 托管协调，main 保持只读' : 'main 只读协调'
   if (dom.el.title !== nextTitle) dom.el.title = nextTitle
 }
@@ -1797,21 +1797,23 @@ function renderWorktreesFold(
 ) {
   const foldModel = deriveIdleWorktreesFold(ctx.snapshot, allEntries)
   const roster = normalizedRoster(ctx.snapshot)
-  const activeCount = roster.filter((member) => !member.retired).length
-  const attachedMains = attachedMainMembers(ctx.snapshot)
-  const mainLabel = attachedMains.length
-    ? 'main 主控在线'
+  const activeCount = roster.filter((member) => !member.retired && isExecuting(member)).length
+  const completedCount = roster.filter((member) => member.state === 'done').length
+  const { members: attachedMains, working, label } = mainActivity(ctx.snapshot)
+  const mainLabel = attachedMains.length || label === '主控已结束'
+    ? `main ${label}`
     : foldModel.mainWorktrees.length
       ? 'main 只读协调'
       : '主控会话未附着'
 
-  const nextDotClass = `main-status-dot${attachedMains.length ? ' is-online' : ' is-unattached'}`
+  const nextDotClass = `main-status-dot${working ? ' is-online' : ' is-unattached'}`
   if (mount.worktreesMainDot.className !== nextDotClass) mount.worktreesMainDot.className = nextDotClass
   if (mount.worktreesMainEl.textContent !== mainLabel) mount.worktreesMainEl.textContent = mainLabel
 
   const metaParts = [
     `空闲工作树 ${foldModel.idleWorktrees.length}`,
-    `活跃成员 ${activeCount}`,
+    `执行中 ${activeCount}`,
+    completedCount ? `已结束 ${completedCount}` : null,
     foldModel.retiredMemberCount > 0 ? `已退出 ${foldModel.retiredMemberCount}` : null,
     foldModel.externalAlerts.length > 0 ? `外部提醒 ${foldModel.externalAlerts.length}` : null
   ].filter((part): part is string => Boolean(part))
