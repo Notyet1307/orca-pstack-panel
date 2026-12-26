@@ -2158,6 +2158,8 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   assert(original === await page.evaluate(() => document.querySelector('.focus-title')?.textContent), 'paging changed the selected delivery')
   await page.fill(search, 'fa71db451004')
   await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
+  const conclusion = await page.evaluate(() => document.querySelector('.focus-task-card').textContent)
+  assert(conclusion.includes('#101 已合并') && !conclusion.includes('未见交付完成记录'), 'archived card lost the confirmed merge')
   await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open archived delivery evidence' })
   await page.waitForFunction(() => {
     const check = document.querySelector('#inspector:not([hidden])')
@@ -2179,7 +2181,14 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   await page.waitForSelector('button:text-is("清除冲突筛选并定位")')
   await page.click('button:text-is("清除冲突筛选并定位")', { label: 'clear filter and locate' })
   await page.waitForSelector('#inspector:not([hidden]) [data-review-id="fa71db451004"][aria-current="true"]')
-  report.deliveryCatalog.push({ surface, width, selectedAfterPaging: true, idSearch: true, archivedEvidence: true, filterConflict: true })
+  await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-ci`)
+  await page.waitForFunction(() => document.querySelector('.focus-task-card')?.textContent.includes('build failed'))
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open blocked delivery evidence' })
+  await page.click('#inspector button:text-is("查看 CI 交接原文")', { label: 'read the CI handoff' })
+  await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.textContent.includes('build failed'))
+  await assertCleanLayout(`${surface}-delivery-ci`)
+  report.deliveryCatalog.push({ surface, width, selectedAfterPaging: true, idSearch: true, archivedEvidence: true,
+    filterConflict: true, ciHandoff: true })
 }
 
 await navigate(`${URL}canvas?scenario=delivery-navigation`)

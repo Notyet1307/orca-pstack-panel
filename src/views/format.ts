@@ -1,5 +1,6 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
 import { handoffFocus } from './focus.ts'
+import { currentAttempt, currentReception, deliveryIndex, sameVersion } from './delivery-state.ts'
 import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
@@ -534,9 +535,7 @@ export function resolveEffectiveTaskState(
   const taskMembers = memberKeys
     .map((id) => rosterByKey.get(id))
     .filter((m): m is RosterMember => Boolean(m))
-  const { priorTaskIds } = partitionTaskAttemptChains(tasks, roster, slices)
-
-  if (priorTaskIds.has(task.id)) {
+  if (task.detail?.history !== 'unlinked' && partitionTaskAttemptChains(tasks, roster, slices).priorTaskIds.has(task.id)) {
     return { label: '前序失败', tone: 'neutral', kind: 'superseded' }
   }
 
@@ -606,6 +605,8 @@ export function resolvePostActionPill(
   if (/^(dispatch|assignment|worker_start)/i.test(post.type)) return { label: '派发', palette: 'neutral' }
   if (/^(reply)$/i.test(post.type)) return { label: '回复', palette: 'neutral' }
   if (/^(handoff)$/i.test(post.type)) {
+    if (post.ciState === 'unconfirmed') return { label: 'CI 归属待核实', palette: 'warn' }
+    if (post.ciState === 'historical') return { label: '历史 CI', palette: 'neutral' }
     if (isHandoffWithPrefix(post, /^\[ready\]/i)) return { label: 'CI 就绪', palette: 'pass' }
     if (isHandoffWithPrefix(post, /^\[ci-blocked\]/i)) return { label: 'CI 受阻', palette: 'danger' }
     return { label: '交棒', palette: 'neutral' }
@@ -1661,7 +1662,10 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
 }
 
 export function visibleSlices(snapshot: Snapshot) {
-  return snapshot.selectedRun ? snapshot.slices.filter((slice) => slice.runScope === 'current') : snapshot.slices
+  const slices = snapshot.selectedRun ? snapshot.slices.filter((slice) => slice.runScope === 'current') : snapshot.slices
+  if (!snapshot.deliveryCatalog) return slices
+  const index = deliveryIndex(snapshot)
+  return slices.map((slice) => index.slices.get(slice.key) ?? slice)
 }
 
 export type SituationKind =
@@ -1725,8 +1729,12 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
 
   for (const slice of slices) {
     if (slice.explore) continue
+    const gate1 = gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)
+    const merged = isCurrentDeliveryMerged(slice, snapshot)
     const blocker = sliceBlockingKind(slice, snapshot)
-    if (blocker) {
+    if (merged) {
+      if (gate1) out.push({ priority: 5, kind: 'gate1', slice })
+    } else if (blocker) {
       out.push({ priority: { circuit: 1, 'review-fail': 2, 'verify-fail': 3 }[blocker], kind: blocker, slice })
     } else if (slice.ci?.status === 'unconfirmed') {
       out.push({ priority: 4, kind: 'ci-unconfirmed', slice })
@@ -1734,14 +1742,14 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
     } else if ((slice.verify === 'stale' || resolveSliceReviewJudgment(slice).pendingKind === 'stale-head') &&
         !isDirtyWorktreeInProgress(slice, snapshot) &&
-        !isCurrentDeliveryMerged(slice, snapshot) && !hasSliceLiveRunEvidence(snapshot, slice)) {
+        !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
-    } else if (gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)) {
+    } else if (gate1) {
       out.push({ priority: 5, kind: 'gate1', slice })
     } else if (gate2Alerts.has(slice.key) && canConfirmMerge(slice, snapshot)) {
       out.push({ priority: 7, kind: 'gate2', slice })
     } else if (mergeDecisionApplies(slice) && (slice.ci?.status === 'ready' || gate2Alerts.has(slice.key)) &&
-        !canConfirmMerge(slice, snapshot) && !isCurrentDeliveryMerged(slice, snapshot)) {
+        !canConfirmMerge(slice, snapshot)) {
       out.push({ priority: 8, kind: 'delivery-gap', slice })
     } else if (hasBlockingDeliveryGap(slice)) {
       out.push({ priority: 8, kind: 'delivery-gap', slice })
@@ -1898,7 +1906,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
   const liveRunningSlices = currentSlices.filter((s) => !s.main &&
     (resolveSliceReviewJudgment(s).kind === 'in-progress' || isRunningVerification(s)))
-  const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting')
+  const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting' && !isCurrentDeliveryMerged(s, snapshot))
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
   const hasRunContext = selectedRun !== null || snapshot.runs.length > 0
@@ -1913,7 +1921,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     pending.length === 0 &&
     snapshot.alerts.length === 0 &&
     openChildSlices.length === 0
-  const isRetiredRun = selectedRun?.retired === true ||
+  const isRetiredRun = selectedRun?.retired === true && !pending.length ||
     (snapshot.runs.length > 0 && snapshot.runs.every((r) => r.retired) && pending.length === 0 &&
       workingMembers.length === 0 && blockedMembers.length === 0 && activeTasks.length === 0) ||
     runConcluded
@@ -2356,12 +2364,19 @@ export function buildBoardThreads(
   const allSliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
   const ownedSliceByKey = new Map(visibleSlices(snapshot).map((s) => [s.key, s]))
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
-  const taskById = new Map(snapshot.tasks.map((t) => [t.id, t]))
-  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
+  const catalog = deliveryIndex(snapshot)
+  const { tasks: taskById, taskList } = catalog
+  const { priorTaskIds } = partitionTaskAttemptChains(taskList, roster, snapshot.slices)
   const effectiveTaskKind = new Map(
-    snapshot.tasks.map((t) => [t.id, resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind])
+    taskList.map((t) => [t.id, resolveEffectiveTaskState(t, taskList, roster, snapshot.slices).kind])
   )
   const isCurrentQuestion = (post: BoardPost) => {
+    if (post.ciState) {
+      const record = post.deliveryId && catalog.byId.get(post.deliveryId)
+      if (post.ciState !== 'blocked') return false
+      if (!record) return !post.taskId && !!post.sliceKey && ownedSliceByKey.has(post.sliceKey)
+      return !currentReception(record) && (!post.head || sameVersion(post.head, record.currentHead))
+    }
     const task = post.taskId ? taskById.get(post.taskId) : undefined
     if (!task) return true
     const kind = effectiveTaskKind.get(task.id)
@@ -2542,7 +2557,7 @@ export function buildBoardThreads(
     }
 
     const inferredOpenIds = openQuestions.flatMap(({ parent }) => {
-      if (parent.questionState !== undefined || !isCurrentQuestion(parent)) return []
+      if (parent.ciState || parent.questionState !== undefined || !isCurrentQuestion(parent)) return []
       if (/^escalation$/i.test(parent.type) && fullSorted.some((post) =>
         isSuccessfulWorkReport(post) && post.at > parent.at &&
         (parent.taskId ? post.taskId === parent.taskId :
@@ -2551,7 +2566,7 @@ export function buildBoardThreads(
       return [parent.id]
     })
     const openQuestionIds = [...inferredOpenIds,
-      ...fullSorted.filter((post) => post.questionState === 'open' && isCurrentQuestion(post)).map((post) => post.id)]
+      ...fullSorted.filter((post) => (post.questionState === 'open' || post.ciState === 'blocked') && isCurrentQuestion(post)).map((post) => post.id)]
 
     const isSupersededPost = (post: BoardPost): boolean =>
       Boolean(post.taskId && (priorTaskIds.has(post.taskId) || effectiveTaskKind.get(post.taskId) === 'superseded'))
@@ -2645,10 +2660,10 @@ const interventionsBySnapshot = new WeakMap<Snapshot, OpenIntervention[]>()
 export function openInterventions(snapshot: Snapshot): readonly OpenIntervention[] {
   const cached = interventionsBySnapshot.get(snapshot)
   if (cached) return cached
-  if (!snapshot.board.some(interventionPost) ||
-      snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)) return []
+  if (!snapshot.board.some(interventionPost)) return []
+  const retired = snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
   const roster = normalizedRoster(snapshot)
-  const tasks = new Map([...snapshot.tasks, ...snapshot.deliveryCatalog?.extraTasks ?? []].map((task) => [task.id, task]))
+  const { tasks, byTask } = deliveryIndex(snapshot)
   const members = new Map(roster.map((member) => [member.key, member]))
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
@@ -2656,13 +2671,17 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
     return thread.openQuestionIds.flatMap((id) => {
       const post = posts.get(id)!
       const task = post.taskId ? tasks.get(post.taskId) ?? null : null
-      const sliceKey = task?.detail ? task.detail.sliceKey : thread.sliceKey
+      const record = task && byTask.get(task.id)
+      if (record && currentReception(record)) return []
+      if (retired && post.ciState !== 'blocked') return []
+      const owner = record ? tasks.get(record.taskId) : task
+      const sliceKey = owner?.detail ? owner.detail.sliceKey : thread.sliceKey
       const slice = sliceKey ? ownedSlices.get(sliceKey) ?? null : null
       if (sliceKey && !slice && snapshot.slices.some((other) => other.key === sliceKey)) return []
       const sender = post.member ? members.get(post.member) : null
       if (!task && sender?.retired && post.questionState !== 'open') return []
       const ciBlocked = ciBlockedPost(post)
-      if (ciBlocked && slice?.ci?.status === 'ready') return []
+      if (ciBlocked && (slice?.ci?.status === 'ready' || (slice && isCurrentDeliveryMerged(slice, snapshot)))) return []
       const blockedTask = task && taskStateBadge(task).kind === 'blocked' ? task : null
       const blocked = ciBlocked || /^escalation$/i.test(post.type) || blockedTask !== null
       return [{ post, task, slice, label: ciBlocked ? 'CI 受阻' : blocked ? '受阻' : '待回复',
@@ -2999,6 +3018,10 @@ export function isCiBoundToHead(slice: Slice, snapshot?: Snapshot): boolean {
 }
 
 export function isCurrentDeliveryMerged(slice: Slice, snapshot?: Snapshot): boolean {
+  const index = snapshot?.deliveryCatalog && deliveryIndex(snapshot)
+  const record = index?.bySlice.get(slice.key)
+  slice = index?.slices.get(slice.key) ?? slice
+  if (currentReception(record) && !hasUncommittedProductChanges(slice) && !isSliceCircuitOpen(slice)) return true
   return slice.ci?.merged === true && isCiBoundToHead(slice, snapshot) &&
     !hasUncommittedProductChanges(slice) && !isSliceCircuitOpen(slice) && !slice.reviewRestartRequired &&
     !hasBlockingDeliveryGap(slice) &&
@@ -3028,7 +3051,9 @@ export function acceptanceGaps(slice: Slice, snapshot?: Snapshot): string[] {
 }
 
 export function canConfirmMerge(slice: Slice, snapshot?: Snapshot): boolean {
-  return mergeDecisionApplies(slice) && isSliceVerifiedPass(slice) && !acceptanceGaps(slice, snapshot).length
+  const current = snapshot?.deliveryCatalog ? deliveryIndex(snapshot).slices.get(slice.key) ?? slice : slice
+  return mergeDecisionApplies(current) && !isCurrentDeliveryMerged(current, snapshot) &&
+    isSliceVerifiedPass(current) && !acceptanceGaps(current, snapshot).length
 }
 
 export function acceptanceDetail(slice: Slice, snapshot?: Snapshot): string {
@@ -3287,7 +3312,7 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
   const mail = snapshot && openInterventions(snapshot).find((item) => item.slice?.key === slice.key)
   const status = sliceStatus(slice, snapshot)
   if (status.tone === 'blocked') return status.label
-  if (slice.ci?.merged) {
+  if (slice.ci?.merged || isCurrentDeliveryMerged(slice, snapshot)) {
     return mail && status.tone !== 'pass' ? mail.label : status.label
   }
   if (mail) return mail.label
@@ -3419,8 +3444,11 @@ export type SliceReviewEntry = {
 
 export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceReviewEntry[] {
   const merged = isCurrentDeliveryMerged(slice, snapshot)
-  const posts = newestBoard(snapshot).filter(
-    (p) => (p.kind === 'review' || p.kind === 'unlock') && p.sliceKey === slice.key
+  const record = deliveryIndex(snapshot).bySlice.get(slice.key)
+  const start = currentAttempt(record)?.startedAt
+  const posts = newestBoard(snapshot).filter((post) =>
+    (post.kind === 'review' || post.kind === 'unlock') && post.sliceKey === slice.key &&
+    (!record || (post.deliveryId ? post.deliveryId === record.id : post.at >= (start ?? Infinity)))
   )
   if (posts.length > 0) {
     return posts.map((post) => ({

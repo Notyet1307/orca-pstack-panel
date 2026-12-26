@@ -22,13 +22,13 @@ import {
   newestBoard,
   postConflictsWithTaskAttempt,
   resolveSliceReviewJudgment,
-  sliceReviewHistory,
   verificationBaselineNote,
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
 import type { SemanticTone, SliceReviewJudgment, VerificationCheckView } from './format.ts'
-import { describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
+import { currentAttempt, deliveryIndex } from './delivery-state.ts'
+import { deliveryReviewHistory, describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
 import type { buildDeliveryDetail, DeliveryEntry, ExecutionStageNode, ProvenanceRow } from './task-detail.ts'
 
 const STAGE_LABELS = {
@@ -114,13 +114,14 @@ function worktreeIsDirty(snapshot: Snapshot, slice: Slice): boolean {
 
 function entryIsFinished(snapshot: Snapshot, entry: DeliveryEntry): boolean {
   return entry.ended || entry.result === 'merged' || entry.lane === 'archived' ||
-    snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
+    !entry.delivery && snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
 }
 
 function currentReviewPost(snapshot: Snapshot, slice: Slice): BoardPost | null {
   const sourceHead = slice.reviewReusedFrom
+  const delivery = deliveryIndex(snapshot).bySlice.get(slice.key)
   return snapshot.board.find((post) => post.id === slice.reviewMessageId && post.kind === 'inbox' &&
-    post.from === '@reviewer' && (!post.sliceKey || post.sliceKey === slice.key) &&
+    post.from === '@reviewer' && (!delivery || post.deliveryId === delivery.id) && (!post.sliceKey || post.sliceKey === slice.key) &&
     (!post.head || post.head === slice.head || (slice.crossReview === 'pass' && post.head === sourceHead))) ?? null
 }
 
@@ -154,7 +155,7 @@ function findRework(
   const canBeReworking = dirtyWorktree || runningCheck || review.kind === 'stale' || review.kind === 'not-started'
   if (!currentFailed && (!canBeReworking || !slice.head)) return null
 
-  const rounds = detail?.rounds ?? sliceReviewHistory(snapshot, slice)
+  const rounds = detail?.rounds ?? deliveryReviewHistory(snapshot, entry)
   const previousHead = detail?.previousHead ?? rounds.find((round) =>
     round.kind === 'review' && round.head && round.head !== slice.head)?.head ??
     (last?.head !== slice.head ? last?.head : null)
@@ -200,7 +201,7 @@ function humanDecision(
   if (facts?.finished ?? entryIsFinished(snapshot, entry)) return null
   const { slice, task, intervention, guidance } = entry
   const gateQuestion = task?.detail?.gateQuestion?.trim()
-  const ciBlocked = facts?.ciBlocked ?? hasCiIntervention(entry)
+  const ciBlocked = !slice?.explore && (!!slice?.mergeRestriction || slice?.ci?.status === 'restricted')
   const question = gateQuestion || guidance.decisionKind === 'question' || (!hasCiIntervention(entry) && intervention?.tone === 'warn')
   const decision = ciBlocked ? 'ci-blocked' : question ? 'question' : facts?.gate1 ? 'gate1' : facts?.gate2Ready ? 'gate2' : null
   if (!decision) return null
@@ -463,6 +464,10 @@ function rootCause(
   }
   const decision = humanDecision(snapshot, entry, facts)
   if (decision) return decision
+  if (hasCiIntervention(entry) && entry.intervention) {
+    return { kind: 'normal', requiresHuman: false, summary: entry.intervention.detail,
+      post: entry.intervention.post, nextStageHint: entry.guidance.action }
+  }
 
   if (slice && facts && !facts.finished) {
     if (facts.rework) return facts.rework
@@ -499,6 +504,7 @@ function rootCause(
     }
   }
   const concluded = entry.result === 'merged' ? '已合并'
+    : entry.result === 'reviewed' ? '独审通过'
     : entry.result === 'verified' ? '验审通过'
     : entry.result === 'reported' ? '执行者已回报' : finished ? '已结束' : null
   return {
@@ -530,8 +536,26 @@ function stage(
 export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, detail?: LgFusionDeliveryDetail): StageRulerModel {
   const { slice, result } = entry
   if (!slice) {
-    const stages = STAGE_KEYS.map((key) => stage(key, result === 'merged' ? 'pass' : 'pending'))
-    return { stages, currentStageIndex: result === 'merged' ? 5 : 0 }
+    const record = entry.delivery
+    const review = record?.reviews.find((round) => round.applicability === 'current')
+    const attempt = currentAttempt(record)
+    const blocked = hasCiIntervention(entry)
+    const states: Record<StageKey, StageState> = {
+      dispatch: attempt ? 'pass' : 'pending',
+      implementation: attempt?.outcome === 'succeeded' ? 'pass' : 'pending',
+      verification: 'pending',
+      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework' : 'pending',
+      ci: blocked ? 'danger' : 'pending',
+      merge: result === 'merged' ? 'pass' : 'pending'
+    }
+    const stages = STAGE_KEYS.map((key) => {
+      const post = key === 'ci' && blocked ? entry.intervention?.post ?? null : null
+      const item = stage(key, states[key], [post?.body], key === 'dispatch' ? null : record?.currentHead?.slice(0, 8), post)
+      if (record && item.state === 'pending') item.digest.statusLabel = '待核实'
+      if (item.state === 'rework' && entry.ended) item.digest.statusLabel = '已退回'
+      return item
+    })
+    return { stages, currentStageIndex: result === 'merged' ? 5 : blocked ? 4 : review ? 3 : 0 }
   }
   const facts = inspectDelivery(snapshot, entry, slice, detail)
   const { finished, dirty, review, verification, runningCheck, working, rework, hasCommit, developing, issue,
@@ -572,7 +596,8 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     merge: slice.explore ? 'na' : gate2Ready ? 'wait' : 'pending'
   }
   if (result === 'merged' && !circuit) {
-    for (const key of STAGE_KEYS) if (states[key] !== 'na') states[key] = 'pass'
+    if (entry.delivery) states.merge = 'pass'
+    else for (const key of STAGE_KEYS) if (states[key] !== 'na') states[key] = 'pass'
   }
   if (cause.kind === 'stall') states[cause.stageKey] = 'stall'
 
@@ -590,7 +615,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       ...reworkLines, circuit ? cause.streakLabel : null
     ], hasReview ? slice.head : null, hasReview ? reviewPost : null, hasReview && canOpenReport),
     stage('ci', states.ci, [prLabel, ciBlocked && states.ci !== 'na' ? cause.summary : null],
-      states.ci === 'na' ? null : slice.head, decision === 'ci-blocked' && states.ci !== 'na' ? cause.post : null),
+      states.ci === 'na' ? null : slice.head, ciBlocked && states.ci !== 'na' ? entry.intervention?.post ?? cause.post : null),
     stage('merge', states.merge, [prLabel, decision === 'gate2' ? cause.summary
       : mergeDecisionApplies(slice) && !finished ? acceptanceDetail(slice, snapshot) : null],
       states.merge === 'na' ? null : slice.head, decision === 'gate2' ? cause.post : null)
@@ -598,7 +623,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   if (circuit) stages[3]!.digest.statusLabel = RETRY_PAUSED_LABEL
   if (verifyIssue) stages[2]!.digest.statusLabel = verifyBadgeLabel(slice, snapshot)
   if (!circuit && issue.invalidReview) stages[3]!.digest.statusLabel = review.label
-  const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0
+  const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0 : hasCiIntervention(entry) ? 4
     : dirty || states.implementation === 'stall' ? 1 : runningCheck || issue.hardVerifyFailure ? 2
     : gate2Ready ? 5 : localStage
   const currentStageIndex = stages.reduce((last, item, index) =>

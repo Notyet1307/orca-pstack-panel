@@ -136,7 +136,10 @@ async function archivedDeliveryFixture() {
   const other = navigation.task('task_running', '同时执行的交付', navigation.at + 20_000)
   other.status = 'running'
   navigation.input.rows.push(other)
-  return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view }
+  const blocked = deliveryCatalogFixture(55)
+  blocked.handoff('ci-blocked', blocked.head, null)
+  return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
+    'delivery-ci': (await blocked.projectView(true)).view }
 }
 
 async function modelFixtures() {
@@ -787,6 +790,7 @@ switch (scenario) {
     })
     break
   }
+  case 'delivery-ci':
   case 'delivery-navigation':
   case 'delivery-catalog': {
     Object.assign(snapshot, structuredClone(archivedDelivery[scenario]), {

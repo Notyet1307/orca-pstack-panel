@@ -9,6 +9,7 @@ import type { MemberObservation, RunObservation, WorkerEvidence } from './orches
 import { asRecord, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, DeliveryAcceptance, DeliveryAttempt, DeliveryRecord, DeliveryReview, SwarmTask } from './protocol.ts'
 import { redact } from './redaction.ts'
+import { atDeliveryHead, sameVersion } from './views/delivery-state.ts'
 
 type Row = Record<string, unknown>
 type Key = (value: string) => string
@@ -124,7 +125,8 @@ function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpe
     const start = detail?.startedAt ?? candidate.dispatchedAt ?? (candidate === parent.member ? parent.task.at : null)
     const end = detail?.completedAt ?? (candidate === parent.member ? parent.task.completedAt : null)
     const successorStart = detailFor(history.next, parent.workerEvidence)?.startedAt ?? history.next.dispatchedAt
-    return start !== null && end !== null && task.at >= start && task.at <= end &&
+    const latest = typeof row.created_at === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(row.created_at) ? task.at + 999 : task.at
+    return start !== null && end !== null && latest >= start && task.at <= end &&
       (successorStart === undefined || task.at < successorStart || (task.at === successorStart && input.creatorDispatch === candidate.dispatch))
   })
   if (authors.length !== 1) return null
@@ -190,7 +192,7 @@ function commitMentions(body: unknown) {
 function reportedVersions(body: unknown) {
   if (typeof body !== 'string') return new Set<string>()
   const declared = [...body.slice(0, 16 * 1024).matchAll(
-    /^(?:子树提交|交付提交|候选提交|(?:Candidate|Delivered) (?:HEAD|commit))\s*[:：]?\s*`?([a-f0-9]{7,64})\b/gim)]
+    /(?:^|[，。；、,.;\s])(?:子树提交|交付提交|候选提交|(?:Candidate|Delivered) (?:HEAD|commit))\s*[:：]?\s*`?([a-f0-9]{7,64})\b/gim)]
     .map((match) => match[1]!.toLowerCase())
   return declared.length ? new Set(declared) : commitMentions(body)
 }
@@ -289,6 +291,7 @@ export function resolveDeliveryReception(record: DeliveryRecord, proof: Receptio
   const attempt = record.attempts.find((item) => item.taskId === record.taskId && item.dispatchId === dispatchId)
   if (record.kind !== 'implementation' || taskId !== record.taskId || target !== history.target ||
       record.pr !== pr || record.currentAttemptId !== dispatchId || !attempt ||
+      (record.reportedHead && !sameVersion(record.reportedHead, sourceHead)) ||
       attempt.report.state !== 'delivered' || attempt.report.outcome !== 'succeeded' || timestamp(at) === null ||
       at + 1000 < attempt.report.at || ![before, after, sourceHead, sourceBase].every(gitHash)) return null
   const reception = history.rows.find(({ head }) => head === after)
@@ -336,9 +339,8 @@ export function applyDeliveryReceptions(records: DeliveryRecord[], claims: Reado
     }, history)
     if (!record.acceptance) continue
     record.gaps = record.gaps.filter((gap) => gap !== '目标分支接收记录待核实')
-    for (const review of record.reviews) {
-      review.applicability = review.head.startsWith(record.currentHead ?? sourceHead) && record.currentAttemptId === review.attemptId
-        ? 'current' : 'historical'
+    if (record.currentHead && sameVersion(record.currentHead, sourceHead)) {
+      Object.assign(record, atDeliveryHead(record, sourceHead))
     }
   }
 }
@@ -379,7 +381,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
   const predecessors = new Set(previous.values())
   const records = roots.filter((input) => !predecessors.has(input)).map((input): DeliveryRecord => {
     const chain = [input]
-    for (let prior = previous.get(input); prior && chain.length < REVIEW_READ_LIMIT && !chain.includes(prior); prior = previous.get(prior)) {
+    for (let prior = previous.get(input); prior && chain.length < roots.length; prior = previous.get(prior)) {
       chain.unshift(prior)
     }
     const currentAttemptId = input.member ? key(`dispatch:${input.run.id}:${input.member.dispatch}`) : null
@@ -387,16 +389,13 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
     if (pr) sources?.prClaims?.set(input.task.id, pr)
     const body = input.member && input.reports.get(input.member.dispatch)?.body
     const versions = reportedVersions(body)
-    const sameAttempt = reviews.filter(({ parent, spec, review }) => parent === input && review.attemptId === currentAttemptId && versions.size === 1 &&
-      spec.head.startsWith([...versions][0]!))
-    const current = input.currentHead ?? (sameAttempt.length === 1 ? sameAttempt[0]!.spec.head : null)
-    const rounds = reviews.filter(({ parent }) => chain.includes(parent))
-      .map(({ parent, review }): DeliveryReview => ({
-        ...review,
-        applicability: parent !== input || (currentAttemptId && review.attemptId !== currentAttemptId) || (current && !review.head.startsWith(current)) ? 'historical'
-          : current ? 'current' : 'unknown'
-      })).sort((a, b) => (b.round ?? -1) - (a.round ?? -1) ||
-        (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id))
+    const reportedHead = versions.size === 1 ? [...versions][0]! : null
+    const matchingHeads = new Set(reviews.flatMap(({ parent, review }) =>
+      parent === input && review.attemptId === currentAttemptId && sameVersion(review.head, reportedHead) ? [review.head] : []))
+    const current = input.task.detail?.sliceKey ? input.currentHead
+      : matchingHeads.size === 1 ? [...matchingHeads][0]! : matchingHeads.size ? null : reportedHead
+    const rounds = reviews.filter(({ parent }) => chain.includes(parent)).map(({ review }) => review)
+      .sort((a, b) => (b.round ?? -1) - (a.round ?? -1) || (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id))
     const orphan = !input.explore && (input.identityDisputed || taskRole(taskTitle(input.row)) === 'reviewer' ||
       reviewHeader.test(specText(input.row)))
     const orphanSpec = orphan ? specs.get(input) : undefined
@@ -408,14 +407,14 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       ...(pr ? ['目标分支接收记录待核实'] : []),
       ...(!pr && !input.currentHead && rounds.some(({ status }) => status === 'pass') ? ['本地验收或目标分支接收记录待核实'] : [])
     ]
-    return {
+    return atDeliveryHead({
       id: chain[0]!.task.id, taskId: input.task.id, runId: key(input.run.id),
       kind: input.explore ? 'explore' : orphan ? 'unresolved' : 'implementation',
       attempts: chain.flatMap((part) => part.members.map((member) => execution(part, member, key))),
       currentAttemptId,
       ...(orphanSpec && { unresolvedReview: { id: orphanSpec.id, head: orphanSpec.head, round: orphanSpec.round } }),
-      reviews: rounds, currentHead: current, pr: pr?.number ?? null, acceptance: null, gaps
-    }
+      reviews: rounds, currentHead: current, reportedHead, pr: pr?.number ?? null, acceptance: null, gaps
+    }, current)
   })
   return records
 }

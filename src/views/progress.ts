@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { deliveryIndex, reportedVersionApplies } from './delivery-state.ts'
 import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, isExecuting, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -386,7 +387,7 @@ function inboxBelongsToSlice(
 }
 
 function tasksForSlice(snapshot: Snapshot, slice: Slice, memberKeys: ReadonlySet<string>) {
-  return snapshot.tasks.filter((task) => task.detail
+  return deliveryIndex(snapshot).taskList.filter((task) => task.detail
     ? task.detail.sliceKey === slice.key
     : task.members.some((id) => memberKeys.has(id)))
 }
@@ -408,7 +409,7 @@ export function buildCausalChain(
   const raw: CausalChainItem[] = []
 
   for (const task of sliceTasks) {
-    const badge = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices)
+    const badge = resolveEffectiveTaskState(task, deliveryIndex(snapshot).taskList, roster, snapshot.slices)
     raw.push({
       id: `task:${task.id}`,
       kind: 'task',
@@ -424,7 +425,8 @@ export function buildCausalChain(
     })
   }
 
-  const posts = newestBoard(snapshot)
+  const record = deliveryIndex(snapshot).bySlice.get(slice.key)
+  const posts = newestBoard(snapshot).filter((post) => !record || !post.deliveryId || record.id === post.deliveryId)
   const sliceReviewDispatches = new Set(
     posts.flatMap((p) => p.kind === 'review' && p.sliceKey === slice.key && p.dispatchId ? [p.dispatchId] : [])
   )
@@ -928,7 +930,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
     const tasks = tasksForSlice(snapshot, slice, nonMainKeys)
-    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices).kind)
+    const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, deliveryIndex(snapshot).taskList, roster, snapshot.slices).kind)
     const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'waiting' || k === 'pending')
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
@@ -937,11 +939,13 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const hasWorkerDonePost = snapshot.board.some((p) =>
       isSuccessfulWorkReport(p) && inboxBelongsToSlice(snapshot, slice, p, tasks, nonMainKeys)
     )
-    const hasReportedEvidence = hasReportedTask || hasWorkerDonePost
+    const delivery = deliveryIndex(snapshot).bySlice.get(slice.key)
+    const hasReportedEvidence = (!delivery || reportedVersionApplies(delivery)) && (hasReportedTask || hasWorkerDonePost)
     const chain = buildCausalChain(snapshot, slice, roster)
     const sliceEvents = snapshot.timeline.filter((ev) => ev.slice === slice.key)
     const hasPr = Boolean(formatSlicePr(slice)) || sliceEvents.some((ev) => ev.kind === 'pr')
-    const hasCiReady = slice.head !== null && sliceEvents.some((ev) => ev.kind === 'ci-ready' && ev.head === slice.head)
+    const hasCiReady = slice.head !== null && (!delivery || slice.ci?.status === 'ready') &&
+      sliceEvents.some((ev) => ev.kind === 'ci-ready' && ev.head === slice.head)
 
     const blocked = taskKinds.includes('blocked') || members.some((member) => !member.retired && member.state === 'blocked')
     const needsIntervention = Boolean(candidate || intervention || blocked)
@@ -1205,7 +1209,7 @@ const CURRENT_FILTER_LABELS = {
   all: '全部', pending: '待处理', active: '进行中', passed: '已通过 / 执行者已回报'
 } as const
 const RETIRED_FILTER_LABELS = {
-  all: '全部', reported: DELIVERY_RESULT_LABELS.reported, verified: DELIVERY_RESULT_LABELS.verified,
+  all: '全部', pending: '待处理', reported: DELIVERY_RESULT_LABELS.reported, reviewed: DELIVERY_RESULT_LABELS.reviewed, verified: DELIVERY_RESULT_LABELS.verified,
   merged: DELIVERY_RESULT_LABELS.merged, unfinished: DELIVERY_RESULT_LABELS.unfinished,
   unconfirmed: DELIVERY_RESULT_LABELS.unconfirmed
 } as const
@@ -1442,8 +1446,8 @@ function syncDeliveryQueueRow(
           tone: rowStalled ? 'warn' : entry.tone
         }
       : entry.lane === 'passed'
-        ? entry.result === 'verified'
-          ? { label: '已验审', palette: 'pass', tone: 'pass' }
+        ? entry.result === 'verified' || entry.result === 'reviewed'
+          ? { label: entry.result === 'verified' ? '已验审' : stageLabel, palette: 'pass', tone: 'pass' }
           : slice && hasBlockingDeliveryGap(slice)
             ? { label: '交付条件未齐', palette: 'warn', tone: 'warn' }
             : entry.result === 'reported'

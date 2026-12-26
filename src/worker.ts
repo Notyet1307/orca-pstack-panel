@@ -17,7 +17,8 @@ import { redactText } from './redaction.ts'
 import type { RouteAuthor } from './routes.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
-import { canConfirmMerge } from './views/format.ts'
+import { canConfirmMerge, isCurrentDeliveryMerged } from './views/format.ts'
+import { deliveryIndex } from './views/delivery-state.ts'
 import { readInbox, rosterKey, swarmView, taskKey, watchPrHandoff } from './swarm.ts'
 import { applyDeliveryReceptions, readDeliveryHistory, readDeliverySources } from './deliveries.ts'
 import type { DeliverySources } from './deliveries.ts'
@@ -703,6 +704,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const reflog = checkout ? await readFile(checkout.common, join(checkout.dir, 'logs/HEAD'), 256 * 1024, true) : null
           const timeline = [...commits(reflog?.text ?? '', key),
             ...(evidence?.timeline.filter((event) => consistent || event.kind.startsWith('review-')) ?? [])]
+          slice.verifiedAt = timeline.find((event) => event.kind === 'verify-pass' || event.kind === 'verify-fail')?.at
           const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
           if (ready) timeline.push({ slice: key, at: readiness.at, kind: 'ci-ready', head: slice.head, round: null })
@@ -800,7 +802,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             reviewDispatches: evidence?.reviewDispatches,
             reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId,
             delivery: tree.active && workspace && checkout && dispatch ? {
-              dispatch, history: evidence?.dispatchHistory, slice, timeline,
+              dispatch, head: consistent ? head : null, history: evidence?.dispatchHistory, slice, timeline,
               exclusiveAttempt: !membersOfTree.some((member) => {
                 const role = roles.get(member)
                 return member.dispatch !== dispatch.dispatch && role !== 'main' && role !== 'reviewer' && role !== 'watch-pr' &&
@@ -821,6 +823,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
           return {
             id: tree.id, dispatch, watch, head, treeView, rosterJumps, slice, members, timeline, alerts,
+            blockedMail: readiness?.blockedSequence && watch?.candidates?.length === 1
+              ? opaque(`mail:${watch.candidates[0]!.id}:${readiness.blockedSequence}`) : null,
             facts: { gate2: gate2Covered, circuit: metrics.state === 'available' && slice.failures !== null },
             decisions: evidence?.decisions ?? [], targets: rowTargets, latestReview: consistent ? evidence?.latestReview : null
           }
@@ -848,25 +852,14 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
               reason: row?.slice.runScope === 'shared' ? 'shared-worktree' : row ? 'other-run' : 'unavailable-worktree' })
           }
         }
-        projectAlerts = {
-          active: [...gateAlerts, ...rows.flatMap(({ alerts }) => alerts)],
-          bySlice: new Map(rows.map(({ slice, facts }) => [slice.key, facts])),
-          inventoryComplete: !list.partial,
-          gatesKnown: knownGates,
-          allGatesKnown,
-          gate1: new Map([...gateFacts].map(([id, { runId }]) => [id, runId])),
-          covered: {
-            gate1: allGatesKnown,
-            gate2: !list.partial && rows.every(({ facts }) => facts.gate2),
-            circuit: !list.partial && rows.every(({ facts }) => facts.circuit)
-          }
-        }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const deliverySources: DeliverySources = { ...await readDeliverySources(homeDir, visibleRun ? [visibleRun] : orchestration.runs, metrics),
           prClaims: new Map() }
         if (!current()) return
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
-          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details, reviewAuthors, deliverySources)
+          { repository: prRepository, slices: rows.map(({ slice }) => slice),
+            blocked: new Map(rows.flatMap(({ slice, blockedMail }) => blockedMail ? [[blockedMail, slice.key]] : [])) },
+          memberCache?.details, reviewAuthors, deliverySources)
         if (view.deliveryCatalog && deliverySources.prClaims?.size && mainCheckout && prRepository &&
             githubRepository(project.id, configText, true) === prRepository) {
           const originHead = (await readFile(mainCheckout.common, join(mainCheckout.common, 'refs/remotes/origin/HEAD'), 4096))?.text.trim()
@@ -882,6 +875,28 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }
         if (!current()) return
         Object.assign(next, view)
+        next.slices = rows.map((row) => row.slice)
+        const gateSnapshot = { ...next, timeline: rows.flatMap((row) => row.timeline) }
+        const index = deliveryIndex(gateSnapshot)
+        for (const row of rows) {
+          const scoped = index.slices.get(row.slice.key)!
+          if (scoped.ci?.status !== 'ready' || isCurrentDeliveryMerged(scoped, gateSnapshot)) {
+            row.alerts = row.alerts.filter((alert) => alert.kind !== 'gate2')
+          }
+        }
+        projectAlerts = {
+          active: [...gateAlerts, ...rows.flatMap(({ alerts }) => alerts)],
+          bySlice: new Map(rows.map(({ slice, facts }) => [slice.key, facts])),
+          inventoryComplete: !list.partial,
+          gatesKnown: knownGates,
+          allGatesKnown,
+          gate1: new Map([...gateFacts].map(([id, { runId }]) => [id, runId])),
+          covered: {
+            gate1: allGatesKnown,
+            gate2: !list.partial && rows.every(({ facts }) => facts.gate2),
+            circuit: !list.partial && rows.every(({ facts }) => facts.circuit)
+          }
+        }
         if (next.runCoverage) {
           next.runCoverage.gatesComplete = allGatesKnown
           next.runCoverage.gatesChecked = knownGates.size
@@ -899,11 +914,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
                 post.from === '@reviewer' && post.dispatchId === dispatch && post.at >= round.at && post.body)?.id ?? null
             }
           }
-          next.slices.push(row.slice)
           targets.push(...row.targets)
           const scope = row.slice.runScope
           if (row.alerts.some((alert) => alert.kind === 'gate2') &&
-              canConfirmMerge(row.slice, { ...next, timeline: row.timeline })) {
+              canConfirmMerge(row.slice, gateSnapshot)) {
             const assignment = row.dispatch
             const owner = assignment?.run && orchestration.runs.find((run) => run.id === assignment.run &&
               run.members.some((member) => member.workspace === row.id && member.task === assignment.task &&

@@ -768,18 +768,22 @@ export type WatchPrHandoff = {
 
 type WatchPrInbox = { handoffs: readonly WatchPrHandoff[]; capped: boolean }
 
-function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
-  const shas = [handoff.subject, handoff.body].flatMap((value) => typeof value === 'string' ? [
+export function handoffHeads(handoff: Pick<WatchPrHandoff, 'subject' | 'body'>) {
+  return [handoff.subject, handoff.body].flatMap((value) => typeof value === 'string' ? [
     ...value.matchAll(/(?:\bHEAD|提交)\s*[:：=]?\s*`?\b([0-9a-f]{7,40})\b/gi),
     ...value.matchAll(/\b([0-9a-f]{40})\b/gi)
   ].map((match) => match[1].toLowerCase()) : [])
+}
+
+function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
+  const shas = handoffHeads(handoff)
   return head.length === 40 && shas.length > 0 && shas.every((sha) => head.startsWith(sha))
 }
 
 export function watchPrReadiness(
   receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string,
   inboxes?: readonly (WatchPrInbox | undefined)[]
-): NonNullable<Slice['ci']> & { mergeRestriction: string | null; needsHandoff?: true } {
+): NonNullable<Slice['ci']> & { mergeRestriction: string | null; needsHandoff?: true; blockedSequence?: number } {
   const row = receipt ?? {}
   const { generation, pr_ref, head_sha, status } = row
   const samePr = matchesPr(pr_ref, linked, repo)
@@ -820,6 +824,11 @@ export function watchPrReadiness(
       handoffs.push(...matches)
     }
     const latest = handoffs.sort((a, b) => b.at - a.at || b.sequence - a.sequence)[0]
+    const previous = handoffs[1]
+    if (latest?.tag === 'ci-blocked' && armedAt !== null && inboxes.length === 1 &&
+        (matchesHandoffHead(latest, head) || (!handoffHeads(latest).length && previous?.tag === 'ready' && matchesHandoffHead(previous, head)))) {
+      return { ...waiting, status: 'unconfirmed', blockedSequence: latest.sequence }
+    }
     return latest?.tag === 'ready' && matchesHandoffHead(latest, head)
       ? { ...waiting, status: 'ready', at: latest.at }
       : { ...waiting, status: 'unconfirmed' }

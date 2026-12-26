@@ -21,7 +21,7 @@ export type DrawerFocusTarget = {
   popoverKey: string | null
 }
 
-export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
+export type ProgressFilter = 'all' | 'pending' | 'active' | 'passed' | 'reported' | 'reviewed' | 'verified' | 'merged' | 'unfinished' | 'unconfirmed'
 
 export type SwarmViewContext = {
   readonly surface: SwarmSurfaceId

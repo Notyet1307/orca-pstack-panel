@@ -84,6 +84,18 @@ export function deliveryCatalogFixture(historyCount = 47) {
     { ...metric, status: 'STARTED', verdict: 'PENDING', verified_at: at + 1500 },
     { ...metric, status: 'VERIFIED', verdict: 'PASS', verified_at: at + 11_500 }
   ].map((row) => JSON.stringify(row)).join('\n') })
+  function handoff(tag: 'ci-blocked' | 'ready', version?: string, owner: typeof parent | null = parent, pr = 101) {
+    const sequence = input.mail.length + 1
+    const message = {
+      id: 'mail_' + sequence, run_id: run, created_at: at + 15_000 + sequence, sequence,
+      from_handle: owner ? worker(owner).agentTerminalHandle : 'tty_watch', to_handle: 'run:' + run,
+      type: 'handoff', subject: '[' + tag + '] ' + (owner ? 'PR ' : repository) + '#' + pr,
+      body: (version ? 'HEAD ' + version + ' ' : '') + (tag === 'ready' ? 'CI green' : 'build failed'),
+      payload: owner ? { taskId: owner.id, dispatchId: worker(owner).dispatchId } : null
+    }
+    input.mail.push(message)
+    return message
+  }
   async function cli(query: CliQuery): Promise<Record<string, unknown>> {
     if (query.kind === 'workers') return { scope: { source: 'all' }, workers: input.rows.map(worker) }
     if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }] }
@@ -111,7 +123,8 @@ export function deliveryCatalogFixture(historyCount = 47) {
     }
     return {}
   }
-  async function projectView(selected: boolean, active = false, proofs?: DeliverySources) {
+  async function projectView(selected: boolean, active = false, proofs?: DeliverySources,
+    owner = parent, liveHead = head.slice(0, 8)) {
     const signal = new AbortController().signal
     const source = await readOrchestration(cli, project, signal)
     const workerEvidence = await readWorkerEvidence(cli, workerDetailTargets(source.runs), signal)
@@ -121,18 +134,18 @@ export function deliveryCatalogFixture(historyCount = 47) {
     }
     const trees = new Map<string, WorktreeView>()
     if (active) {
-      const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: '交付树', main: false, head: head.slice(0, 8),
+      const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: '交付树', main: false, head: liveHead,
         tier: 'L2', stage: 3, verify: 'unknown', crossReview: 'unknown', implementation: 1, review: null,
         failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: 0,
         unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false }
       trees.set(workspace, { path: root, label: slice.label, jump: 'workspace', runScope: 'current',
-        delivery: { dispatch: { run, task: parent.id, dispatch: 'ctx_candidate' }, slice, reviewUnstarted: false } })
+        delivery: { dispatch: { run, task: owner.id, dispatch: worker(owner).dispatchId }, slice, reviewUnstarted: false } })
     }
     const view = swarmView(source, selected ? run : null, trees, metrics, new Map([[run, inbox]]),
       key, !input.incompleteInventory, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
     return { view, sources, slices: [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : []) }
   }
-  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView }
+  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff }
 }
 
 export function deliveryTransferFixture() {
@@ -152,10 +165,11 @@ export function deliveryResumptionFixture() {
   f.metrics.rows[1] = { ...f.metrics.rows[1], status: 'REJECTED', verdict: 'FAIL' }
   const proofs: DeliverySources = { reports: new Map(), prClaims: new Map() }
   const reports = new Map<string, 'pass' | 'fail'>([[`${f.head}:${f.reviewId}`, 'fail']])
-  const addReview = (parent: typeof f.parent, round: number, n: number, verdict: 'pass' | 'fail', prior?: string) => {
+  const addReview = (parent: typeof f.parent, round: number, n: number, verdict: 'pass' | 'fail', prior?: string,
+    head = String(n).repeat(40)) => {
     const title = f.review.task_title
     const row = f.task(`task_review_${n}`, title, parent.created_at + round * 1000)
-    const head = `${n}`.repeat(40), id = `b${n}`.repeat(6)
+    const id = `b${n}`.repeat(6)
     const path = `cross-review-report-${head.slice(0, 12)}-${id}.md`
     row.parent_id = parent.id
     row.created_by_terminal_handle = `tty_${parent.id.slice(5)}`
@@ -186,5 +200,5 @@ export function deliveryResumptionFixture() {
   const final = addReview(rescue, 3, 5, 'pass', rejected.path)
   const secondPr = ['https:', '', 'github.com', 'demo/change', 'pull', '102'].join('/')
   f.report(rescue, `完成 ${final.head}，${secondPr}`)
-  return { ...f, firstPass, rescue, final, proofs: { ...proofs, reports } }
+  return { ...f, firstPass, rescue, final, addReview, proofs: { ...proofs, reports } }
 }

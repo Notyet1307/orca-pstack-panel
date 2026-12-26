@@ -604,11 +604,13 @@ test('ambiguous attribution and unverified delivery reports are retained without
 })
 
 test('reception verifies the task, dispatch, target transition and exact rewritten range for each method', async () => {
-  const { view } = await deliveryCatalogFixture(0).projectView(true)
-  const entry = view.deliveryCatalog!.records[0]!
-  const [attempt] = entry.attempts
   const id = (token: string) => token.repeat(40)
   const before = id('1'), orig1 = id('2'), orig2 = id('3'), out1 = id('4'), out2 = id('5')
+  const f = deliveryCatalogFixture(0)
+  f.input.mail[0]!.body = '基线 ' + before + '。候选提交 ' + orig2 + '。' + String(f.input.mail[0]!.body).split('。')[1]
+  const entry = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
+  const [attempt] = entry.attempts
+  assert.equal(entry.reportedHead, orig2)
   const at = attempt!.completedAt! + 1000
   const target = 'refs/remotes/origin/main'
   const row = (head: string, ...parents: string[]) => ({ head, parents, at, subject: '合入' })
@@ -631,6 +633,11 @@ test('reception verifies the task, dispatch, target transition and exact rewritt
   assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, { ...original, target: local })?.targetHead, orig2)
   assert.equal(resolveDeliveryReception({ ...entry, pr: null }, { ...ff, taskId: 'wrong' }, { ...original, target: local }), null)
   assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, original), null)
+  const wrong = { ...entry, reportedHead: f.head }
+  assert.equal(resolveDeliveryReception(wrong, { ...proof, method: 'merge' }, mergeHistory), null)
+  assert.equal(resolveDeliveryReception(wrong, { ...proof, method: 'squash', original }, squashHistory), null)
+  assert.equal(resolveDeliveryReception(wrong, rebase, rebaseHistory), null)
+  assert.equal(resolveDeliveryReception({ ...wrong, pr: null }, ff, { ...original, target: local }), null)
 })
 
 test('archive replay keeps two deliveries, three attempts and five reviews before and after reclamation', async () => {
@@ -692,6 +699,11 @@ test('terminal transfer preserves reviews created by the prior owner within its 
   f.input.disputedTransfer = false
   f.parent.completed_at = f.at + 500
   assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.parent.created_at = f.at + 300
+  Object.assign(f.review, { created_at: '2025-01-01 00:00:00' })
+  assert.equal((await f.projectView(true)).view.deliveryCatalog!.records[0]!.reviews[0]?.id, f.reviewId)
+  f.review.created_at = f.at
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
 })
 
 test('open review questions stay on the current delivery exactly once', async () => {
@@ -713,6 +725,10 @@ test('open review questions stay on the current delivery exactly once', async ()
   assert.equal(all[0]?.id, all[0]?.delivery?.id)
   assert.equal(all[0]?.task?.title, fixture.title)
   assert.equal(all[0]?.lane, 'pending')
+  const live = deliveryList(await fixture.projectView(true, true))
+  assert.equal(live.entries.all[0]?.waitingSince, fixture.at + 3000)
+  const moved = deliveryList(await fixture.projectView(true, true, undefined, fixture.parent, 'b'.repeat(8)))
+  assert.equal(moved.entries.all[0]?.intervention, null)
   assert.deepEqual(all[0]?.linkedInterventions?.map(({ post }) => post.subject), ['范围确认 3', '范围确认 2'])
   fixture.metrics.rows.push({
     ...fixture.metrics.rows[0], status: 'REJECTED', verdict: 'FAIL', verified_at: fixture.at + 6000
@@ -738,4 +754,129 @@ test('merged delivery and review applicability are independent when the received
   assert.equal(view.deliveryCatalog!.records[0]?.acceptance?.sourceHead, newHead)
   assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.status, 'pass')
   assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.applicability, 'historical')
+})
+
+function deliveryList({ view, slices }: Awaited<ReturnType<ReturnType<typeof deliveryCatalogFixture>['projectView']>>) {
+  const snapshot = { ...emptySnapshot(), ...view, slices, availability: 'ready' as const }
+  const ledger = buildProgressLedger(snapshot)
+  const entries = buildDeliveryEntries(snapshot, ledger, 'all')
+  return { snapshot, ledger, entries }
+}
+
+test('post-report CI follows one delivery across the activity limit, both orders and run scopes', async () => {
+  for (const selected of [true, false]) for (const unrelated of [46, 47, 48, 55]) for (const swapped of [true, false]) {
+    const f = deliveryCatalogFixture(unrelated)
+    f.input.incompleteInventory = true
+    for (const item of f.input.rows.slice(0, unrelated)) Object.assign(item, { status: 'running', completed_at: null })
+    if (swapped) f.input.rows.splice(unrelated, 2, f.review, f.parent)
+    f.handoff('ci-blocked')
+    const latest = f.handoff('ci-blocked')
+    const { snapshot, ledger, entries } = deliveryList(await f.projectView(selected))
+    const matches = entries.all.filter((entry) => entry.title === f.title)
+    assert.equal(matches.length, 1)
+    const [entry] = matches
+    assert.equal(entry!.delivery?.reviews.length, 1)
+    assert.equal(ledger.pending.filter((row) => !row.slice && row.label === 'CI 受阻').length, 1)
+    assert.equal(entry!.intervention?.post.sequence, latest.sequence)
+    assert.equal(entry!.intervention?.post.taskId, entry!.task?.id)
+    assert.equal(entry!.linkedInterventions?.length, 1)
+    assert.equal(deliveryStage(snapshot, entry!).label, 'CI 受阻')
+    assert.deepEqual([entry!.lane, entry!.attention, entry!.guidance.isWaitingOnHuman], ['pending', 'exception', false])
+    assert.equal(entries.all.length, unrelated + 1)
+  }
+})
+
+test('watch handoffs bind a unique run, PR and version without task IDs and retain unresolved mail', async () => {
+  for (const selected of [true, false]) for (const active of [true, false]) {
+    const f = deliveryCatalogFixture(0)
+    const mail = f.handoff('ci-blocked', f.head, null)
+    const inspect = async () => deliveryList(await f.projectView(selected, active))
+    const first = await inspect()
+    assert.equal(first.entries.all.length, 1)
+    const [blocked] = first.entries.all
+    assert.equal(blocked?.intervention?.post.sequence, mail.sequence)
+    assert.equal(blocked?.attention, 'exception')
+    f.handoff('ready', 'f'.repeat(40), null)
+    f.handoff('ready', f.head, null, 102)
+    assert.equal((await inspect()).entries.all[0]?.intervention?.post.sequence, mail.sequence)
+    f.handoff('ready', f.head, null)
+    assert.equal((await inspect()).entries.all[0]?.intervention, null)
+    f.handoff('ci-blocked', 'f'.repeat(40), null)
+    const unknown = f.handoff('ci-blocked', undefined, null)
+    const last = await inspect()
+    assert.equal(last.entries.all[0]?.intervention, null)
+    assert.equal(last.entries.all.length, 1)
+    assert.equal(last.snapshot.board.find((p) => p.sequence === unknown.sequence)?.ciState, 'unconfirmed')
+  }
+})
+
+test('a late CI handoff survives the board window without reviving settled questions or unrelated work', async () => {
+  const f = deliveryCatalogFixture(55)
+  const closed = f.handoff('ci-blocked')
+  Object.assign(closed, { created_at: f.at + 3_000, type: 'question', subject: '早前提问' })
+  const blocked = f.handoff('ci-blocked', f.head, null)
+  const other = f.input.rows[0]!
+  f.handoff('ready', f.head, other)
+  for (let i = 0; i < 45; i++) Object.assign(f.handoff('ready', undefined, other), { type: 'message', subject: '执行中' })
+  const { snapshot, entries } = deliveryList(await f.projectView(true))
+  assert.equal(snapshot.inboxScope.postsLimited, true)
+  assert.equal(entries.all.filter((item) => item.intervention).length, 1)
+  const [entry] = entries.all
+  assert.equal(entry?.title, f.title)
+  assert.deepEqual(entry?.linkedInterventions?.map(({ post }) => post.sequence), [blocked.sequence])
+  assert.equal(entry?.delivery?.attempts[0]?.ended, true)
+  assert.equal(entry?.delivery?.attempts[0]?.report.state, 'delivered')
+})
+
+test('concurrent current CI failures are not trimmed as ordinary activity', async () => {
+  const f = deliveryCatalogFixture(41)
+  for (const [i, owner] of f.input.rows.slice(0, 41).entries()) {
+    const number = 200 + i
+    f.report(owner, '交付提交 ' + f.head + ' ' + ['https:', '', 'github.com', 'demo/change', 'pull', number].join('/'))
+    f.handoff('ci-blocked', f.head, null, number)
+  }
+  const { entries } = deliveryList(await f.projectView(true))
+  const pending = entries.all.filter((entry) => entry.intervention)
+  assert.equal(pending.length, 41)
+  assert.equal(new Set(pending.map((entry) => entry.intervention?.post.id)).size, 41)
+  assert.ok(pending.every((entry) => !entry.guidance.isWaitingOnHuman))
+})
+
+test('multiple rounds on one version retain applicability and the most recent verdict', async () => {
+  const f = deliveryResumptionFixture()
+  f.addReview(f.parent, 3, 6, 'fail', undefined, f.firstPass.head)
+  const { entries } = deliveryList(await f.projectView(true, false, f.proofs))
+  const entry = entries.all.find((item) => item.title === f.title)!
+  assert.equal(entry.delivery?.currentHead, f.firstPass.head)
+  assert.deepEqual(entry.delivery?.reviews.map((r) => [r.status, r.applicability]),
+    [['fail', 'current'], ['pass', 'current'], ['fail', 'historical']])
+  assert.notEqual(entry.result, 'reviewed')
+  assert.equal(entry.guidance.isWaitingOnHuman, false)
+})
+
+test('a live dispatch can report a blocker before its first known commit without proving a version', async () => {
+  const f = deliveryCatalogFixture(0)
+  f.input.incompleteInventory = true
+  Object.assign(f.parent, { status: 'running', completed_at: null })
+  const mail = f.handoff('ci-blocked')
+  mail.subject = '[ci-blocked] CI check failed on PR #101'
+  const { entries } = deliveryList(await f.projectView(true))
+  assert.equal(entries.all[0]?.intervention?.post.sequence, mail.sequence)
+  assert.equal(entries.all[0]?.intervention?.post.head, null)
+  assert.equal(entries.all[0]?.guidance.isWaitingOnHuman, false)
+})
+
+test('two tasks claiming one PR and commit leave the watcher message unassigned', async () => {
+  const f = deliveryCatalogFixture(0)
+  const other = f.task('task_other', '另一次派工')
+  f.input.rows.push(other)
+  f.report(other, String(f.input.mail[0]!.body))
+  const blocked = f.handoff('ci-blocked', f.head, null)
+  const { entries, snapshot } = deliveryList(await f.projectView(true))
+  const post = snapshot.board.find((item) => item.sequence === blocked.sequence)
+  assert.equal(entries.all.length, 2)
+  assert.ok(entries.all.every((entry) => !entry.intervention))
+  assert.equal(post?.ciState, 'unconfirmed')
+  assert.equal(post?.taskId, null)
+  assert.match(post!.body, /build failed/)
 })

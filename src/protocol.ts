@@ -91,6 +91,7 @@ export type Slice = EvidenceSummary & {
   targetBranch?: string
   receiptHead: string | null
   verifyHead: string | null
+  verifiedAt?: number | null
   unlocksUsed: number | null
   unlockLimit: number
   runScope: RunScope
@@ -206,6 +207,7 @@ export type DeliveryRecord = {
   reviews: DeliveryReview[]
   unresolvedReview?: { id: string; head: string; round: number | null }
   currentHead: string | null
+  reportedHead?: string | null
   pr: number | null
   acceptance: DeliveryAcceptance | null
   gaps: string[]
@@ -270,6 +272,7 @@ export type BoardPost = {
   processViolation?: string
   rejectionReason?: string
   questionState?: 'open' | 'answered' | 'historical'
+  ciState?: 'blocked' | 'ready' | 'historical' | 'unconfirmed'
   taskOmitted?: true
   deliveryId?: string
   reviewId?: string
