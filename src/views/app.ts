@@ -7,7 +7,7 @@ import {
 } from '../graph-state.ts'
 import type { TabId, UiAction } from '../graph-state.ts'
 import { emptySnapshot } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, PostDetail, Snapshot } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, PostDetail, ProjectDecision, Snapshot } from '../protocol.ts'
 import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
@@ -21,10 +21,12 @@ import {
 import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import {
   deriveHeaderSourceModel,
+  decisionBelongsToEntry,
   deriveInspectorVisibility,
   deriveRootCauseModel,
   initialOnDemandInspectorState,
   normalizePrimaryTab,
+  personalDecisions,
   reduceOnDemandInspector
 } from './lg-fusion-model.ts'
 import type { InspectorHeadComparison, InspectorScope, OnDemandInspectorAction, OnDemandInspectorState } from './lg-fusion-model.ts'
@@ -226,6 +228,8 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const titleEl = document.querySelector<HTMLElement>('#swarm-title')
   const statusPill = document.querySelector<HTMLElement>('#live-pill')!
   const sourcePillEl = document.querySelector<HTMLButtonElement>('#source-pill')
+  const decisionButton = document.querySelector<HTMLButtonElement>('#personal-decisions')
+  const worktreesButton = document.querySelector<HTMLButtonElement>('#worktrees-toggle')
   const popoverShellEl = document.querySelector<HTMLElement>('#lg-popover')
   const snapshotTimeEl = document.querySelector<HTMLElement>('#snapshot-time')
   const projectSelect = document.querySelector<HTMLSelectElement>('#project')
@@ -306,6 +310,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (inspectorState.kind === 'routes' && !inspectorState.previewTaskId) closeRoutes(true)
     else ctx.openRoutes(undefined, routesBtn)
   })
+  worktreesButton?.addEventListener('click', () => {
+    if (ctx.ui.tab === 'progress' && ctx.worktreesFoldOpen) {
+      ctx.worktreesFoldOpen = false
+      renderActiveTab()
+    } else {
+      openWorktreesFold()
+    }
+  })
   function sourceDetailLines(snapshot: Snapshot): string[] {
     const { availability, orchestration, runs, runCount, selectedRun, tasks, taskScope } = snapshot
     if (availability !== 'ready' || snapshot.runCoverage) return []
@@ -329,13 +341,57 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       const lines = [...new Set([...extra, ...compact.popoverLines])]
       return {
         id: 'header-source-pill',
-        title: compact.decisionCount ? `需要我处理 ${compact.decisionCount} 项`
-          : compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
+        title: compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
         subtitle: compact.mainLabel,
-        tone: compact.decisionCount || compact.hasPartialWarning ? 'warn' : 'pass',
+        tone: compact.hasPartialWarning ? 'warn' : 'neutral',
         lines
       }
     }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })
+  }
+
+  function decisionEntry(decision: ProjectDecision) {
+    const { snapshot } = ctx
+    return buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all
+      .find((entry) => !entry.ended && decisionBelongsToEntry(decision, entry))
+  }
+
+  async function locateDecision(id: string) {
+    const { project, stream, selectedRun, runs } = ctx.snapshot
+    const decision = personalDecisions(ctx.snapshot).find((item) => item.id === id)
+    if (!decision) return
+    if (!decisionEntry(decision) && decision.runId !== selectedRun && runs.some((run) => run.id === decision.runId)) {
+      await request(() => orca.plugin.request('swarm.selectRun', { runId: decision.runId }))
+    }
+    if (ctx.snapshot.project !== project || ctx.snapshot.stream !== stream) return
+    const current = personalDecisions(ctx.snapshot).find((item) => item.id === id)
+    const entry = current && decisionEntry(current)
+    if (entry) {
+      dispatch({ type: 'switchTab', tab: 'progress' }, true)
+      locateDelivery(ctx, entry.id)
+    } else {
+      beginAction('focus').status('该审批来源仍可查看，当前无法定位到交付。')
+    }
+  }
+
+  if (decisionButton) {
+    popover.wireTrigger(decisionButton, () => {
+      const items = personalDecisions(ctx.snapshot)
+      if (!items.length) return null
+      return {
+        id: 'personal-decisions',
+        title: `需要我处理 ${items.length} 项`,
+        tone: 'warn',
+        lines: items.flatMap((item) => {
+          const run = ctx.snapshot.runs.find(({ id }) => id === item.runId)
+          const source = run?.label ?? (item.runId ? '历史运行 · 当前列表未展开' : '运行归属待核')
+          return [`${item.kind === 'gate1' ? '待 Gate 1' : '待 Gate 2'} · ${item.label} · ${source}`,
+            ...(item.question ? [item.question] : [])]
+        }),
+        actions: items.filter((item) => decisionEntry(item) || ctx.snapshot.runs.some(({ id }) => id === item.runId))
+          .map((item) => ({ label: `定位 ${item.label}`, action: 'locate-personal-decision',
+            onClick: () => void locateDecision(item.id) }))
+      }
+    }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'personal-decisions' })
   }
 
   function syncFeedbackEl() {
@@ -438,6 +494,25 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function syncSourceNotice() {
     const headerSource = deriveHeaderSourceModel(ctx.snapshot)
     document.body.classList.toggle('is-source-frozen', headerSource.freezeWriteAndMotion)
+    document.body.classList.toggle('has-delivery-catalog', Boolean(ctx.snapshot.deliveryCatalog))
+    if (worktreesButton) {
+      const visible = Boolean(ctx.snapshot.deliveryCatalog)
+      const expanded = String(ctx.ui.tab === 'progress' && ctx.worktreesFoldOpen === true)
+      if (worktreesButton.hidden === visible) worktreesButton.hidden = !visible
+      if (worktreesButton.getAttribute('aria-expanded') !== expanded) worktreesButton.setAttribute('aria-expanded', expanded)
+    }
+    if (decisionButton) {
+      const count = headerSource.compactPill?.decisionCount ?? 0
+      if (!count && !decisionButton.hidden) {
+        const open = popover.isOpen('personal-decisions')
+        const restoreFocus = document.activeElement === decisionButton || open && popoverShellEl?.contains(document.activeElement)
+        if (open) popover.close(false)
+        if (restoreFocus) sourcePillEl?.focus({ preventScroll: true })
+      }
+      if (decisionButton.hidden !== !count) decisionButton.hidden = !count
+      const label = count ? `需要我处理 ${count}` : ''
+      if (decisionButton.textContent !== label) decisionButton.textContent = label
+    }
 
     if (sourceNoticeEl) {
       if (headerSource.showUnavailableBanner && headerSource.unavailableText) {
@@ -464,7 +539,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       } else {
         if (sourcePillEl.hidden) sourcePillEl.hidden = false
         const legacyWarning = pill.hasPartialWarning && !ctx.snapshot.runCoverage
-        const highlighted = pill.decisionCount > 0 || legacyWarning
+        const highlighted = legacyWarning
         const nextClass = `source-coverage-pill${highlighted ? ' has-warning' : ''}`
         if (sourcePillEl.className !== nextClass) sourcePillEl.className = nextClass
         const details = ctx.snapshot.runCoverage ? pill.popoverLines : sourceDetailLines(ctx.snapshot)
@@ -483,10 +558,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         }
         const dotClass = `source-pill-dot${highlighted ? ' is-warn' : pill.mainWorking ? ' is-online' : ' is-idle'}`
         if (sourcePillNodes.dot.className !== dotClass) sourcePillNodes.dot.className = dotClass
-        if (sourcePillNodes.main.textContent !== pill.mainLabel) sourcePillNodes.main.textContent = pill.mainLabel
-        const ratioText = formatCompactCoverage(pill.runCoverage, pill.taskCoverage)
+        const sourceLabel = ctx.snapshot.runCoverage ? '来源' : pill.mainLabel
+        if (sourcePillNodes.main.textContent !== sourceLabel) sourcePillNodes.main.textContent = sourceLabel
+        const ratioText = ctx.snapshot.runCoverage ? `近 ${pill.runCoverage.loaded} 次` : formatCompactCoverage(pill.runCoverage, pill.taskCoverage)
         if (sourcePillNodes.ratio.textContent !== ratioText) sourcePillNodes.ratio.textContent = ratioText
-        const warning = pill.decisionCount ? `需要我处理 ${pill.decisionCount}`
+        const warning = ctx.snapshot.runCoverage && !ctx.snapshot.runCoverage.gatesComplete ? '待办范围待核'
           : legacyWarning ? '不完整' : ''
         if (sourcePillNodes.warn.textContent !== warning) sourcePillNodes.warn.textContent = warning
         const warnHidden = !warning
@@ -669,7 +745,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const savedFocus = routesReturnFocus ?? drawerReturnFocus
     updateInspector({ type: 'close' })
     renderInspector()
-    if (restoreFocus) resolveDrawerReturnFocus(savedFocus)?.focus()
+    if (restoreFocus) {
+      const control = resolveDrawerReturnFocus(savedFocus)
+      control?.focus()
+      control?.closest('.delivery-queue-row')?.scrollIntoView?.({ block: 'center' })
+    }
   }
 
   function dismissInspector() {
@@ -1077,12 +1157,19 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   let lastDrawerViewport = isDrawerBreakpoint()
   const syncDrawerBreakpoint = () => {
+    if (headerEl && innerEl) {
+      const offset = `${headerEl.offsetHeight}px`
+      if (innerEl.style.getPropertyValue('--swarm-header-height') !== offset) {
+        innerEl.style.setProperty('--swarm-header-height', offset)
+      }
+    }
     const drawerViewport = isDrawerBreakpoint()
     if (drawerViewport === lastDrawerViewport) return
     lastDrawerViewport = drawerViewport
     popover.close(false)
     if (ctx.snapshot.availability !== 'ready') return
     const focusedListClose = activeControl()?.matches('.inspector-drawer-bar .drawer-close-btn')
+    if (ctx.snapshot.deliveryCatalog && ctx.ui.tab === 'progress' && ctx.progressMount) renderProgress(ctx)
     renderInspector()
     if (!drawerViewport && focusedListClose && !inspectorState.open) focusInspectorControl('.inspector-task-row')
     if (ctx.inspectorDrawerOpen && !inspectorEl?.contains(document.activeElement) && !document.querySelector('dialog[open]')) {
@@ -1093,6 +1180,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   if (shellEl && typeof ResizeObserver !== 'undefined') {
     const resizeObserver = new ResizeObserver(syncDrawerBreakpoint)
     resizeObserver.observe(shellEl)
+    if (headerEl) resizeObserver.observe(headerEl)
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('resize', syncDrawerBreakpoint)

@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { focusWorkspace, replaceViewChildren } from './focus.ts'
+import { WORKSPACE_TARGET_ICON, focusWorkspace, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -48,7 +48,14 @@ import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
 import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
 import { locateDelivery } from './progress.ts'
-import { deliveryIndex } from './task-detail.ts'
+import { deliveryIndex, isMemberWorking } from './delivery-state.ts'
+
+function liveMemberBadge(snapshot: SwarmViewContext['snapshot'], member: RosterMember) {
+  if (!member.retired && member.state === 'working' && !isMemberWorking(snapshot, member)) {
+    return { label: member.offline ? '已离线' : '活动未核实', tone: 'unknown' as const }
+  }
+  return memberStatusBadge(member)
+}
 
 function memberDelivery(snapshot: SwarmViewContext['snapshot'], key: string) {
   const index = deliveryIndex(snapshot)
@@ -105,12 +112,13 @@ export function renderMembers(ctx: SwarmViewContext) {
   renderMembersInto(ctx, ctx.contentEl)
 }
 
-function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
+function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string, workspace = false): HTMLButtonElement | null {
   if (!member.jump || member.retired) return null
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
-  const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', cls)
+  const key = workspace ? member.workspaceJumpKey : member.key
+  if (!key) return null
+  const focusBtn = element('button', !workspace && member.jump === 'terminal' ? '定位终端' : '定位工作区', cls)
   focusBtn.type = 'button'
-  const key = member.key
   focusBtn.addEventListener('click', (event) => {
     event?.stopPropagation()
     void focusWorkspace(ctx, key, focusBtn)
@@ -128,7 +136,7 @@ function makeMemberRow(
   row.dataset.memberKey = member.key
 
   const { task, target } = memberDelivery(ctx.snapshot, member.key)
-  const status = memberStatusBadge(member)
+  const status = liveMemberBadge(ctx.snapshot, member)
   const statusPalette = resolveMemberStatePalette(status.tone)
   const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
@@ -218,10 +226,12 @@ function makeMemberRow(
       button: focusBtn,
       iconPath: member.jump === 'terminal'
         ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
+        : WORKSPACE_TARGET_ICON,
       iconSize: 12
     })
   }
+  const workspaceBtn = makeJumpButton(ctx, member, undefined, true)
+  if (workspaceBtn) actionItems.push({ button: workspaceBtn, iconPath: WORKSPACE_TARGET_ICON, iconSize: 12 })
 
   const actions = createGlassButtonGroup({
     ariaLabel: '成员操作',
@@ -305,7 +315,7 @@ function renderMainRootCard(
   const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice, ctx.snapshot) : 'neutral'
   const stageTone = paletteToSemanticTone(stagePalette)
   const attachedMain = allAttachedMain[0] ?? null
-  const headTone: SemanticTone = attachedMain?.state === 'working'
+  const headTone: SemanticTone = attachedMain && isMemberWorking(ctx.snapshot, attachedMain)
     ? 'active'
     : attachedMain?.state === 'blocked'
       ? 'danger'
@@ -333,7 +343,7 @@ function renderMainRootCard(
   if (readOnly) {
     if (mainSlice?.head) metaRow.append(document.createTextNode(' · '))
     if (attachedMain) {
-      const status = memberStatusBadge(attachedMain)
+      const status = liveMemberBadge(ctx.snapshot, attachedMain)
       const mainStatePalette = resolveMemberStatePalette(status.tone)
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
       const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
@@ -350,7 +360,7 @@ function renderMainRootCard(
       metaRow.append(element('span', '主控会话未附着', 'muted'))
     }
   } else if (mainSlice) {
-    const judgment = resolveSliceReviewJudgment(mainSlice)
+    const judgment = resolveSliceReviewJudgment(mainSlice, ctx.snapshot)
     const vTone = verifyBadgeTone(mainSlice, ctx.snapshot)
     const rPalette = resolveReviewBadgePalette(mainSlice, ctx.snapshot)
     const verifyLabel = verifyBadgeLabel(mainSlice, ctx.snapshot)
@@ -610,7 +620,7 @@ function memberRowSignature(
   newestPosts: BoardPost[]
 ): string {
   const { task, target } = memberDelivery(ctx.snapshot, member.key)
-  const status = memberStatusBadge(member)
+  const status = liveMemberBadge(ctx.snapshot, member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
   const completion = member.state === 'done'
     ? newestPosts.find((p) => p.member === member.key && p.type === 'worker_done') : undefined
@@ -626,6 +636,7 @@ function memberRowSignature(
     member.retired,
     member.offline ?? false,
     member.jump,
+    member.workspaceJumpKey,
     member.engine,
     member.model,
     member.modelEvidence ?? null,
@@ -687,7 +698,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   const matchesMember = (member: RosterMember) => {
     if (!needle) return true
     const { task, target } = memberDelivery(ctx.snapshot, member.key)
-    const status = memberStatusBadge(member)
+    const status = liveMemberBadge(ctx.snapshot, member)
     const label = memberLabels.get(member.key) ?? displayHandle(member)
     const model = member.modelEvidence ? formatModelEvidence(member.modelEvidence).join(' ') : formatEngineModel(member)
     const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${model} ${task?.title ?? ''} ${target?.reviewId ?? ''}`.toLowerCase()

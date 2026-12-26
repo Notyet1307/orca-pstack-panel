@@ -853,7 +853,17 @@ test('history coverage and a finished coordinator do not produce a pending decis
     id: 'old-gate', kind: 'gate1', runId: 'older', taskId: 'old-task', sliceKey: null, label: '历史工作树'
   }] }).compactPill!
   assert.equal(open.decisionCount, 1)
-  assert.match(open.summary, /需要我处理 1 项/)
+  assert.doesNotMatch(open.summary, /需要我处理/)
+
+  const slice = worktree({ tier: 'L3' })
+  const currentGate = {
+    ...source, slices: [slice],
+    tasks: [task({ detail: taskDetail({ sliceKey: slice.key, gateQuestion: '等待范围确认' }) })]
+  }
+  assert.equal(deriveHeaderSourceModel(currentGate).compactPill?.decisionCount, 0)
+  const corroborated: Snapshot = { ...currentGate, alerts: [{ slice: slice.key, kind: 'gate1' }] }
+  assert.equal(deriveHeaderSourceModel(corroborated).compactPill?.decisionCount, 1)
+  assert.equal(deriveHeaderSourceModel({ ...corroborated, projectDecisions: [] }).compactPill?.decisionCount, 0)
 })
 
 test('ownership rejects historical attempts and preserves explicit role and review preview', () => {

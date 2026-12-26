@@ -141,6 +141,7 @@ export type Member = {
   activityUnverified?: true
   offline?: true
   jump: 'terminal' | 'workspace' | null
+  workspaceJumpKey?: string
 }
 export type TimelineEvent = { slice: string; at: number | null; kind: EventKind; head: string | null; round: number | null }
 export type TaskDeliveryEvent = {
@@ -184,6 +185,7 @@ export type DeliveryReview = {
   applicability: 'current' | 'historical' | 'unknown'
   postId: string | null
   reason: string | null
+  reportSummary?: string
 }
 export type DeliveryAcceptance = {
   method: 'merge' | 'squash' | 'rebase' | 'fast-forward'
