@@ -29,9 +29,9 @@ import {
 } from './lg-fusion-model.ts'
 import type { InspectorHeadComparison, InspectorScope, OnDemandInspectorAction, OnDemandInspectorState } from './lg-fusion-model.ts'
 import { createPopoverController } from './popover.ts'
-import { buildProgressLedger, renderProgress, targetWorktree } from './progress.ts'
+import { buildProgressLedger, locateDelivery, renderProgress, targetWorktree } from './progress.ts'
 import { createRoutesController } from './routes.ts'
-import { buildDeliveryEntries, isRetiredDeliveryRun, progressScope, resolveDeliverySelection } from './task-detail.ts'
+import { buildDeliveryEntries, deliveryIndex, isRetiredDeliveryRun, progressScope, resolveDeliverySelection } from './task-detail.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
@@ -816,6 +816,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       postDetail.invalidate()
       updateInspector({ type: 'close' })
       popover.close(false)
+      ctx.deliveryPage = 0
+      ctx.deliveryQuery = ''
+      ctx.deliveryLocate = undefined
+      ctx.deliveryReviewId = null
     }
     if (next.project !== ctx.snapshot.project && next.availability !== 'loading') {
       ctx.expandedSlices.clear()
@@ -923,12 +927,15 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       }
       if (stream !== ctx.snapshot.stream || project !== ctx.snapshot.project ||
           revision !== ctx.snapshot.revision || navigation.expiresAt <= Date.now()) return
-      const task = ctx.snapshot.tasks.find((item) => item.id === intent.taskId)
+      const index = deliveryIndex(ctx.snapshot)
+      const task = intent.taskId ? index.tasks.get(intent.taskId) : undefined
+      const delivery = task ? index.byTask.get(task.id) : undefined
       const slice = ctx.snapshot.slices.find((item) => item.key === intent.sliceKey)
       if ((intent.taskId && !task) || (intent.sliceKey && !slice)) return
       if (task) {
         const matchedGroup = buildDispatchGroups(ctx.snapshot).find((g) => g.latest.id === task.id)
-        ctx.boardTaskFilter = { ids: matchedGroup ? [...matchedGroup.taskIds] : [task.id], label: task.title }
+        ctx.boardTaskFilter = { ids: delivery ? [...new Set([delivery.taskId, ...delivery.attempts.map(({ taskId }) => taskId),
+          ...delivery.reviews.map(({ taskId }) => taskId)])] : matchedGroup ? [...matchedGroup.taskIds] : [task.id], label: task.title }
         ctx.boardMemberFilter = null
         ctx.boardKindFilter = 'all'
         ctx.boardQuery = ''
@@ -941,7 +948,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         if (normalized.expandWorktreesFold) ctx.worktreesFoldOpen = true
         dispatch({ type: 'switchTab', tab: normalized.tab }, true)
       }
-      if (intent.detail && slice) ctx.inspectSliceEvidence(slice.key)
+      if (ctx.ui.tab === 'progress' && delivery) {
+        const review = delivery.reviews.find(({ taskId }) => taskId === task?.id)
+        const found = locateDelivery(ctx, delivery.id, intent.detail ? review?.id ?? null : null)
+        if (found && intent.detail && !review) ctx.inspectSliceEvidence(slice?.key ?? ctx.progressMount?.active?.slice?.key ?? null)
+      } else if (intent.detail && slice) ctx.inspectSliceEvidence(slice.key)
       else if (intent.detail === false) {
         if (slice) targetWorktree(ctx, slice.key)
         else ctx.inspectorSliceKey = null

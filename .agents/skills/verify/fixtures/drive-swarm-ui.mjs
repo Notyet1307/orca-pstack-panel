@@ -2146,6 +2146,64 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   }
 }
 
+report.deliveryCatalog = []
+for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
+  await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-catalog`)
+  const scale = await setViewport(width, 850)
+  const search = 'input[aria-label="搜索交付"]'
+  await page.waitForSelector(search)
+  const original = await page.evaluate(() => document.querySelector('.focus-title')?.textContent)
+  await page.click('button:text-is("下一页")', { label: 'advance the delivery page' })
+  await page.waitForFunction(() => document.querySelector('.progress-filter-group [role="status"]')?.textContent.includes('第 2 / 6 页'))
+  assert(original === await page.evaluate(() => document.querySelector('.focus-title')?.textContent), 'paging changed the selected delivery')
+  await page.fill(search, 'fa71db451004')
+  await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
+  const conclusion = await page.evaluate(() => document.querySelector('.focus-task-card').textContent)
+  assert(conclusion.includes('#101 已合并') && !conclusion.includes('未见交付完成记录'), 'archived card lost the confirmed merge')
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open archived delivery evidence' })
+  await page.waitForFunction(() => {
+    const check = document.querySelector('#inspector:not([hidden])')
+    return check?.textContent.includes('#101 已合并') && check.querySelector('[data-review-id="fa71db451004"]')?.textContent.includes('R1 · 通过')
+  })
+  await assertCleanLayout(`${surface}-delivery-catalog`)
+  await capture(`${surface}-delivery-catalog`, width, 850, scale)
+  await page.keyboard.press('Escape')
+  await page.fill(search, '普通归档记录')
+  if (!await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open)) {
+    await page.click('#overview-worktrees-fold > summary', { label: 'open worktrees and members' })
+  }
+  const retired = '#overview-worktrees-fold [data-action="toggle-retired"]'
+  if (!await page.evaluate((selector) => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', retired)) {
+    await page.click(retired, { label: 'show retired delivery members' })
+  }
+  await page.click('#overview-worktrees-fold [data-action="locate-delivery"][data-review-id="fa71db451004"]',
+    { label: 'locate the archived review' })
+  await page.waitForSelector('button:text-is("清除冲突筛选并定位")')
+  await page.click('button:text-is("清除冲突筛选并定位")', { label: 'clear filter and locate' })
+  await page.waitForSelector('#inspector:not([hidden]) [data-review-id="fa71db451004"][aria-current="true"]')
+  await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-ci`)
+  await page.waitForFunction(() => document.querySelector('.focus-task-card')?.textContent.includes('build failed'))
+  await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open blocked delivery evidence' })
+  await page.click('#inspector button:text-is("查看 CI 交接原文")', { label: 'read the CI handoff' })
+  await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.textContent.includes('build failed'))
+  await assertCleanLayout(`${surface}-delivery-ci`)
+  report.deliveryCatalog.push({ surface, width, selectedAfterPaging: true, idSearch: true, archivedEvidence: true,
+    filterConflict: true, ciHandoff: true })
+}
+
+await navigate(`${URL}canvas?scenario=delivery-navigation`)
+await setViewport(1440, 850)
+const deliverySearch = 'input[aria-label="搜索交付"]'
+await page.fill(deliverySearch, '查无此项')
+await page.click('[data-action="reset-progress-filter"]', { label: 'clear empty delivery search' })
+await page.waitForFunction(() => document.querySelector('input[aria-label="搜索交付"]')?.value === '' &&
+  !document.querySelector('.progress-filter-empty') && Boolean(document.querySelector('.focus-task-card')))
+await page.fill(deliverySearch, '边界交付候选')
+await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
+await page.click('.other-active-pill', { label: 'switch to concurrent delivery' })
+await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('同时执行的交付'))
+report.deliveryNavigation = { emptyReset: true, otherActiveSwitch: true }
+
 report.modelHistory = []
 for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)

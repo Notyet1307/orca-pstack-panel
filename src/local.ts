@@ -197,6 +197,7 @@ export function normalizeIssueRef(value: unknown): string {
 
 export type DispatchIdentity = {
   run: string | null; task: string | null; dispatch: string | null; agent?: unknown; model?: unknown; effort?: unknown
+  rescue?: boolean
 }
 
 function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | null {
@@ -207,7 +208,8 @@ function dispatchIdentity(data: Record<string, unknown>): DispatchIdentity | nul
       (dispatch_id != null && dispatch_id !== '' && !validId(dispatch_id))) return null
   return {
     run: runId(run_id) ? run_id : null, task: validId(task_id) ? task_id : null,
-    dispatch: validId(dispatch_id) ? dispatch_id : null, agent: data.agent, model: data.model, effort: data.effort
+    dispatch: validId(dispatch_id) ? dispatch_id : null, agent: data.agent, model: data.model, effort: data.effort,
+    ...(data.task_kind === 'rescue' && { rescue: true })
   }
 }
 
@@ -398,5 +400,5 @@ export async function readHead(checkout: NonNullable<Awaited<ReturnType<typeof g
       }
     }
   }
-  return { head, targets }
+  return { head, ref: gitRef(ref) ? ref : null, targets }
 }

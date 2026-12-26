@@ -91,6 +91,7 @@ export type Slice = EvidenceSummary & {
   targetBranch?: string
   receiptHead: string | null
   verifyHead: string | null
+  verifiedAt?: number | null
   unlocksUsed: number | null
   unlockLimit: number
   runScope: RunScope
@@ -157,6 +158,65 @@ export type TaskAttempt = {
   previous: { taskId: string; dispatchId: string; outcome: 'succeeded' | 'failed' | 'unknown'; completedAt: number | null }[]
   worktreeRecycled?: true
 }
+export type DeliveryAttempt = {
+  taskId: string
+  title: string
+  dispatchId: string
+  member: string
+  startedAt: number | null
+  completedAt: number | null
+  ended: boolean
+  heads: string[]
+  outcome: 'succeeded' | 'failed' | 'unknown'
+  report: { state: 'pending' | 'unconfirmed' } |
+    { state: 'delivered'; postId: string; at: number; summary: string; outcome: 'succeeded' | 'failed' }
+}
+export type DeliveryReview = {
+  id: string
+  taskId: string
+  dispatchId: string
+  member: string
+  attemptId: string | null
+  head: string
+  round: number | null
+  at: number | null
+  status: 'pending' | 'pass' | 'fail' | 'unconfirmed'
+  applicability: 'current' | 'historical' | 'unknown'
+  postId: string | null
+  reason: string | null
+}
+export type DeliveryAcceptance = {
+  method: 'merge' | 'squash' | 'rebase' | 'fast-forward'
+  pr: number | null
+  target: string
+  sourceHead: string
+  acceptedHead: string
+  targetHead: string
+  at: number
+  sourceBase?: string
+  targetBase?: string
+  rewritten?: { from: string; to: string }[]
+}
+export type DeliveryRecord = {
+  id: string
+  taskId: string
+  runId: string
+  kind: 'implementation' | 'explore' | 'unresolved'
+  attempts: DeliveryAttempt[]
+  currentAttemptId: string | null
+  reviews: DeliveryReview[]
+  unresolvedReview?: { id: string; head: string; round: number | null }
+  currentHead: string | null
+  reportedHead?: string | null
+  pr: number | null
+  acceptance: DeliveryAcceptance | null
+  gaps: string[]
+}
+export type DeliveryCatalog = {
+  extraTasks: SwarmTask[]
+  records: DeliveryRecord[]
+  scope: { raw: number; known: boolean; limited: boolean }
+}
 export type Decision = { slice: string; at: number; phase: string; decision: string; why: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
 export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' | 'unassigned-worktree' | 'unavailable-worktree' }
@@ -172,6 +232,7 @@ export type SwarmRunSummary = { id: string; label: string; at: number | null; re
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   priorTaskIds?: string[]
+  parentId?: string | null
   at: number | null; completedAt: number | null
   detail?: {
     sliceKey: string | null
@@ -211,7 +272,10 @@ export type BoardPost = {
   processViolation?: string
   rejectionReason?: string
   questionState?: 'open' | 'answered' | 'historical'
+  ciState?: 'blocked' | 'ready' | 'historical' | 'unconfirmed'
   taskOmitted?: true
+  deliveryId?: string
+  reviewId?: string
 }
 export type RosterMember = Member & { retired: boolean; label: string }
 export type SwarmGraph = {
@@ -233,6 +297,7 @@ export type SwarmView = {
   workerDetailFailures?: number
   goal: string | null
   tasks: SwarmTask[]
+  deliveryCatalog?: DeliveryCatalog
   threads: SwarmThread[]
   board: BoardPost[]
   roster: RosterMember[]

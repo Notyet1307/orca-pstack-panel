@@ -29,7 +29,7 @@ export type MemberObservation = {
   state: AgentState
 }
 
-export type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number }
+export type WorkerDetail = { settings: ModelEvidence; startedAt?: number; completedAt?: number; creatorDispatch?: string }
 export type WorkerEvidence = ReadonlyMap<MemberObservation, WorkerDetail | null>
 
 // A contradiction on any later hop breaks the chain. An unread hop is not a contradiction.
@@ -48,6 +48,7 @@ export type RunObservation = {
   coordinator: string | null
   foreignHandles: Set<string>
   tasks: Record<string, unknown>[]
+  rawTaskCount?: number
   members: MemberObservation[]
   taskWorkspaces: Set<string>
   waitingGate1: { workspace: string; task: string; gate?: string; explicitL3: boolean; question?: string }[]
@@ -107,6 +108,7 @@ const RECENT_RUNS = 16
 const OLD_RUNS_PER_READ = 4
 const HISTORY_FRESHNESS = 120_000
 const MAX_SCAN_ROWS = 8_000
+const MAX_TASK_ROWS = 384
 const newestFirst = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1)
 type Row = Record<string, unknown>
 type Page = { rows: Row[]; cursor: unknown; more: boolean; total: unknown; unverified: boolean }
@@ -485,7 +487,7 @@ export async function readOrchestration(
       return workspaces.length ? projectWorkspace(projectId, ...workspaces) !== null : taskIds.has(task.id) ||
         [...(dispatches?.values() ?? [])].some((contexts) => contexts.some((context) => context.run === id && context.task === task.id))
     })
-    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) &&
+    const tasksKnown = taskPage?.runId === id && Array.isArray(taskPage.tasks) && taskPage.tasks.length === taskRows.length &&
       taskRows.every((task) => belongsToRun(task) && typeof task.id === 'string') && !listIsIncomplete(taskPage, taskRows.length)
     const exclusive = complete && others.length === 0 &&
       (members.length > 0 || tasksKnown && taskRows.length === tasks.length) && !taskRows.some((task) => {
@@ -568,8 +570,13 @@ export async function readOrchestration(
     remember(gatesKnown, waitingGate1, unresolvedOwner, owner)
     if (needsOwnership && owner !== 'project') return null
     if (!expanded && !waitingGate1.length) return null
+    const gateTaskIds = new Set(waitingGate1.map(({ task }) => task))
+    const visibleTasks = tasks.length > MAX_TASK_ROWS
+      ? [...tasks.filter((task) => gateTaskIds.has(String(task.id))), ...tasks.filter((task) => !gateTaskIds.has(String(task.id)))]
+        .slice(0, MAX_TASK_ROWS) : tasks
     return {
-      id, members, exclusive, tasks, taskWorkspaces, waitingGate1, detailKnown, tasksKnown: complete && tasksKnown, gatesKnown,
+      id, members, exclusive, tasks: visibleTasks, rawTaskCount: tasks.length, taskWorkspaces, waitingGate1, detailKnown,
+      tasksKnown: complete && tasksKnown && visibleTasks.length === tasks.length, gatesKnown,
       at: timestamp(metadata?.created_at),
       goal: exclusive ? metadata?.objective : null,
       coordinator, foreignHandles
@@ -706,14 +713,16 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   const settings = launchEvidence(worker.startOptions)
   const startedAt = timestamp(dispatch.dispatchedAt)
   const completedAt = timestamp(dispatch.completedAt)
+  const creator = dispatchId(dispatch.creatorDispatchId) ? { creatorDispatch: dispatch.creatorDispatchId } : {}
   if (!member.transferred) return { settings,
+    ...creator,
     ...(startedAt !== null && { startedAt }),
     ...(completedAt !== null && (startedAt === null || completedAt >= startedAt) && { completedAt })
   }
   if (!history?.next || result.handedOnTo !== history.next.dispatch || worker.stage !== 'settled' ||
       (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
       startedAt === null || completedAt === null || completedAt < startedAt) return null
-  return { settings, startedAt, completedAt }
+  return { settings, ...creator, startedAt, completedAt }
 }
 
 export function parsePrRef(value: unknown) {
@@ -724,9 +733,9 @@ export function parsePrRef(value: unknown) {
   return Number.isSafeInteger(number) ? { repo: (ref[1] ?? ref[3]).toLowerCase(), number } : null
 }
 
-export function githubRepository(projectId: string, config: string): string | null {
+export function githubRepository(projectId: string, config: string, originOnly = false): string | null {
   const project = /^github:([\w.-]+\/[\w.-]+)$/i.exec(projectId)
-  if (project) return project[1].toLowerCase()
+  if (project && !originOnly) return project[1].toLowerCase()
   const remotes = new Map<string, Set<string>>()
   let name = ''
   for (const line of config.split('\n')) {
@@ -738,8 +747,9 @@ export function githubRepository(projectId: string, config: string): string | nu
       remotes.set(name, repos)
     }
   }
-  const repositories = remotes.get('origin') ?? new Set([...remotes.values()].flatMap((repos) => [...repos]))
-  return repositories.size === 1 ? repositories.values().next().value ?? null : null
+  const repositories = remotes.get('origin') ?? new Set(originOnly ? [] : [...remotes.values()].flatMap((repos) => [...repos]))
+  const found = repositories.size === 1 ? repositories.values().next().value ?? null : null
+  return project && found !== project[1].toLowerCase() ? null : found
 }
 
 function matchesPr(value: unknown, linked: number, repo: string | null) {
@@ -758,18 +768,22 @@ export type WatchPrHandoff = {
 
 type WatchPrInbox = { handoffs: readonly WatchPrHandoff[]; capped: boolean }
 
-function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
-  const shas = [handoff.subject, handoff.body].flatMap((value) => typeof value === 'string' ? [
+export function handoffHeads(handoff: Pick<WatchPrHandoff, 'subject' | 'body'>) {
+  return [handoff.subject, handoff.body].flatMap((value) => typeof value === 'string' ? [
     ...value.matchAll(/(?:\bHEAD|提交)\s*[:：=]?\s*`?\b([0-9a-f]{7,40})\b/gi),
     ...value.matchAll(/\b([0-9a-f]{40})\b/gi)
   ].map((match) => match[1].toLowerCase()) : [])
+}
+
+function matchesHandoffHead(handoff: WatchPrHandoff, head: string) {
+  const shas = handoffHeads(handoff)
   return head.length === 40 && shas.length > 0 && shas.every((sha) => head.startsWith(sha))
 }
 
 export function watchPrReadiness(
   receipt: Record<string, unknown> | null, comment: unknown, linked: number, repo: string | null, head: string,
   inboxes?: readonly (WatchPrInbox | undefined)[]
-): NonNullable<Slice['ci']> & { mergeRestriction: string | null; needsHandoff?: true } {
+): NonNullable<Slice['ci']> & { mergeRestriction: string | null; needsHandoff?: true; blockedSequence?: number } {
   const row = receipt ?? {}
   const { generation, pr_ref, head_sha, status } = row
   const samePr = matchesPr(pr_ref, linked, repo)
@@ -810,6 +824,11 @@ export function watchPrReadiness(
       handoffs.push(...matches)
     }
     const latest = handoffs.sort((a, b) => b.at - a.at || b.sequence - a.sequence)[0]
+    const previous = handoffs[1]
+    if (latest?.tag === 'ci-blocked' && armedAt !== null && inboxes.length === 1 &&
+        (matchesHandoffHead(latest, head) || (!handoffHeads(latest).length && previous?.tag === 'ready' && matchesHandoffHead(previous, head)))) {
+      return { ...waiting, status: 'unconfirmed', blockedSequence: latest.sequence }
+    }
     return latest?.tag === 'ready' && matchesHandoffHead(latest, head)
       ? { ...waiting, status: 'ready', at: latest.at }
       : { ...waiting, status: 'unconfirmed' }
