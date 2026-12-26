@@ -137,6 +137,7 @@ export type Member = {
   state: AgentState
   since: number | null
   observedAt?: number | null
+  activityUnverified?: true
   offline?: true
   jump: 'terminal' | 'workspace' | null
 }
@@ -158,8 +159,16 @@ export type TaskAttempt = {
 }
 export type Decision = { slice: string; at: number; phase: string; decision: string; why: string; result: string }
 export type Alert = { slice: string; kind: AlertKind }
-export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' | 'unassigned-worktree' }
-export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean }
+export type ExternalAlert = Alert & { label: string; reason: 'other-run' | 'shared-worktree' | 'unassigned-worktree' | 'unavailable-worktree' }
+export type ProjectDecision = {
+  id: string; kind: 'gate1' | 'gate2'; runId: string | null; taskId: string | null
+  sliceKey: string | null; label: string; question?: string
+}
+export type RunCoverage = {
+  identified: number; identifiedComplete: boolean; recent: number
+  gatesChecked: number; gatesComplete: boolean
+}
+export type SwarmRunSummary = { id: string; label: string; at: number | null; retired: boolean; coordinatorKnown?: true }
 export type SwarmTask = {
   id: string; title: string; summary: string; state: string; members: string[]; dependsOn: string[]
   priorTaskIds?: string[]
@@ -214,6 +223,7 @@ export type SwarmGraph = {
 export type SwarmView = {
   runs: SwarmRunSummary[]
   runCount: number
+  runCoverage?: RunCoverage
   selectedRun: string | null
   taskScope: { limit: number; total: number | null; readFailures: number } | null
   inboxScope: {
@@ -247,6 +257,7 @@ export type Snapshot = SwarmView & {
   decisions: Decision[]
   alerts: Alert[]
   externalAlerts: ExternalAlert[]
+  projectDecisions?: ProjectDecision[]
 }
 
 export type FocusInput = { revision: number; key: string }

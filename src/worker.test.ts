@@ -13,7 +13,7 @@ import { readEvidence } from './evidence.ts'
 import { createApplicabilityReader, createRouteReader, SANDBOX } from './kit.ts'
 import type { KitProcess } from './kit.ts'
 import { attachedMainMembers, normalizedRoster } from './graph-state.ts'
-import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL } from './protocol.ts'
+import { asRecord, CANVAS, CANVAS_INTENT_TTL, OPEN_CANVAS, PANEL, recordList } from './protocol.ts'
 import { attachWatchers, ignoreReposPath } from './local.ts'
 import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
@@ -350,7 +350,7 @@ test('project-bound Gate 1, PR readiness and an early premise-conflict breaker p
     assert.equal(snapshot.members[0].jump, 'terminal')
     assert.ok(snapshot.members[0].since !== null)
     assert.deepEqual(snapshot.timeline.map((event) => event.kind), ['pr', 'ci-ready'])
-    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate 2 · 自动重试已暂停 · 主机未知/)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /待 Gate ≥2 · 自动重试已暂停 · 主机未知/)
     assert.ok(!JSON.stringify(snapshot).includes(session))
     assert.ok(!JSON.stringify(snapshot).match(/task_synthetic|run_fixture|demo\/alpha/))
     assert.deepEqual(worker.refusals, [])
@@ -885,19 +885,22 @@ test('run history coverage is project-wide and independent of orchestration read
         assert.equal(snapshot.runCount, count)
         assert.equal(snapshot.runs.length, 16)
         assert.deepEqual(snapshot.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false })
-        assert.match(host.callsOf('statusBar.update').at(-1).text, count === 16 ? /待 Gate 0/ : /待 Gate 未知/)
+        assert.match(lastStatus(host).text, /待 Gate 0/)
+        assert.deepEqual(snapshot.runCoverage, { identified: count, identifiedComplete: true, recent: 16,
+          gatesChecked: count, gatesComplete: true })
       }
 
       calls.length = 0
       const latest: Snapshot = await worker.request('swarm.refresh', undefined, caller)
-      for (const kind of ['run', 'tasks', 'gates'] as const) {
+      for (const kind of ['run', 'tasks'] as const) {
         assert.deepEqual(calls.flatMap((query) => query.kind === kind ? [query.id] : []), input.newest.slice(0, 16))
       }
+      assert.deepEqual(new Set(calls.flatMap((query) => query.kind === 'gates' ? [query.id] : [])), new Set(input.newest))
       assert.equal(calls.filter((query) => query.kind === 'workers').length, 1)
       const selected: Snapshot = await worker.request('swarm.selectRun', { runId: latest.runs[1].id }, caller)
       assert.equal(selected.selectedRun, latest.runs[1].id)
       assert.equal(selected.runCount, 18)
-      assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
+      assert.match(lastStatus(host).text, /待 Gate 0/)
       const all: Snapshot = await worker.request('swarm.selectRun', { runId: null }, caller)
       assert.equal(all.runCount, 18)
       assert.deepEqual(all.inboxScope, { loadedRuns: 4, totalRuns: 18, truncated: true })
@@ -909,11 +912,8 @@ test('run history coverage is project-wide and independent of orchestration read
         assert.equal(snapshot.orchestration, 'partial', fault)
         assert.equal(snapshot.runCount, 18, fault)
         assert.equal(snapshot.runs.length, 16, fault)
-        assert.match(host.callsOf('statusBar.update').at(-1).text, /待 Gate 未知/)
-        if (fault === 'run-list') {
-          const queried = calls.flatMap((query) => query.kind === 'run' ? [query.id] : [])
-          assert.deepEqual(queried, input.newest.slice(2).reverse())
-        }
+        assert.match(lastStatus(host).text, fault === 'run-detail' || fault === 'run-order' ? /待 Gate 0/ : /待 Gate 未知/, fault)
+        assert.equal(snapshot.runCoverage?.gatesComplete, fault === 'run-detail' || fault === 'run-order', fault)
       }
 
       input = runHistory(18, trees[0].id, trees[1].id)
@@ -936,6 +936,230 @@ function lastStatus(host: MockHost) {
   assert.ok(typeof text === 'string')
   return { text, tone }
 }
+
+test('a waiting Gate 1 survives a seventeenth run and worktree removal', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repo = project('old-gate', alpha, '甲')
+    const main = workspace('identity:main', repo)
+    const archived = `${repo.id}::${join(home, 'retired')}`
+    const oldest = 'run_history_0'
+    let count = 16
+    let pending = true
+    let readFailure = false
+    let retired = false
+    let noWorker = false
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': { workspaces: [main], truncated: false },
+      'workspace.readContext': context(main.id), 'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }, 'notifications.show': { ok: true },
+      'settings.get': { settings: { notifyOnAlert: true } }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        const tree = { ...cliWorktree(main), isMainWorktree: true }
+        if (query.kind === 'trees') return reply([tree])
+        const rows = runHistory(count, tree.id, bravo)
+        if (query.kind === 'workers') {
+          const page = await rows.cli(query)
+          return { ...page, workers: recordList(page.workers).filter((row) => !noWorker || row.runId !== oldest).map((row) => row.runId === oldest ? {
+            ...row, taskId: 'task_old', dispatchStatus: retired ? 'released' : 'waiting',
+            resource: { worktreeId: retired ? archived : tree.id },
+            projection: { host: { id: local }, workspace: { id: retired ? archived : tree.id } }
+          } : row) }
+        }
+        if (query.kind === 'tasks' && query.id === oldest) return { runId: oldest, tasks: [
+          { id: 'task_old', worktreeId: retired ? archived : tree.id, title: '旧交付' }
+        ] }
+        if (query.kind === 'gates' && query.id === oldest) {
+          if (readFailure) throw new Error('temporary')
+          return { runId: oldest, gates: pending ? [{ id: 'gate_old', task_id: 'task_old',
+            question: '[L3] Gate 1 等待确认', status: 'pending' }] : [] }
+        }
+        return rows.cli(query)
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const refresh = (): Promise<Snapshot> => worker.request('swarm.refresh', undefined, caller)
+      const first = await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 1/)
+      count++
+      const next = await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 1/, 'new settled run cannot displace the pending gate')
+      assert.equal(next.runCount, 17)
+      await worker.request('swarm.selectRun', { runId: first.runs[0].id }, caller)
+      assert.match(lastStatus(host).text, /待 Gate 1/, 'current run does not hide a project decision')
+      retired = true
+      await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 1/, 'the retired worktree does not resolve the gate')
+      const detached = await refresh()
+      assert.equal(detached.projectDecisions?.[0]?.id, first.projectDecisions?.[0]?.id)
+      assert.equal(detached.projectDecisions?.[0]?.sliceKey, null)
+      assert.ok(detached.projectDecisions?.[0]?.taskId)
+      noWorker = true
+      assert.equal((await refresh()).projectDecisions?.[0]?.id, detached.projectDecisions?.[0]?.id,
+        'a scoped task workspace can prove the old gate without any member row')
+      readFailure = true
+      await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 未知/)
+      readFailure = false
+      await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 1/)
+      assert.equal(host.callsOf('notifications.show').length, 0)
+      pending = false
+      await refresh()
+      assert.match(lastStatus(host).text, /待 Gate 0/)
+    } finally {
+      await worker.deactivate()
+    }
+  }))
+
+test('complete six-page discovery keeps history, task and message coverage independent', () =>
+  fixture(async (home, alpha, bravo) => {
+    const repos = [project('paged-alpha', alpha, '甲'), project('paged-bravo', bravo, '乙')]
+    const spaces = repos.map((repo) => workspace(`identity:paged-${repo.id}`, repo))
+    const trees = spaces.map((space) => ({ ...cliWorktree(space), isMainWorktree: true }))
+    const now = Date.now() - 30_000
+    const runs = Array.from({ length: 20 }, (_, i) => ({ id: `run_paged_${i}`, created_at: now + i * 1000 }))
+    const foreignRun = { id: 'run_foreign_page', created_at: now }
+    const oldest = runs[0].id
+    const latest = runs.at(-1)!.id
+    const sizes = [108, 100, 100, 100, 100, 83]
+    const toWorker = (runId: string, i: number, projectIndex: number) => {
+      const id = trees[projectIndex].id
+      return {
+        runId, taskId: `task_${i}`, dispatchId: `ctx_${runId}_${i}`, dispatchStatus: 'released',
+        resource: { worktreeId: id }, projection: { host: { id: local }, workspace: { id },
+          role: runId === latest && i === 0 ? 'coordinator' : 'worker', stage: { activity: 'done' } }
+      }
+    }
+    const own = runs.flatMap(({ id }, i) =>
+      Array.from({ length: i < 4 ? [6, 6, 6, 5][i] : id === latest ? 4 : 1 }, (_, n) => toWorker(id, n, 0)))
+    assert.equal(own.filter(({ runId }) => runs.slice(0, 4).some(({ id }) => id === runId)).length, 23)
+    let late = false
+    let cutPage = false
+    let oldGate = false
+    let anotherGate = false
+    let failGate = false
+    let clippedInbox = false
+    let count = 0
+    let peak = 0
+    const calls: CliQuery[] = []
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: repos, truncated: false },
+      'workspace.list': { workspaces: spaces, truncated: false },
+      'workspace.readContext': context(spaces[0].id), 'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }, 'notifications.show': { ok: true },
+      'settings.get': { settings: { notifyOnAlert: true } }
+    } })
+    const worker = await mountWorker({
+      default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
+        calls.push(query)
+        peak = Math.max(peak, ++count)
+        try {
+          await Promise.resolve()
+          if (query.kind === 'trees') return reply(trees.filter(({ path }) => path === query.projectPath))
+          if (query.kind === 'runs') return query.cursor ? { runs: [...runs.slice(0, 7), foreignRun] }
+            : { runs: [...runs.slice(7)].reverse(), nextCursor: 'earlier' }
+          if (query.kind === 'workers') {
+            if (query.id) return { scope: { source: 'flag', run: query.id },
+              workers: own.filter(({ runId }) => runId === query.id && (!late || runId !== oldest)) }
+            const pageIndex = Number(query.cursor ?? 0)
+            const firstIndex = sizes.slice(0, pageIndex).reduce((sum, size) => sum + size, 0)
+            if (pageIndex === 5 && cutPage) return { scope: { source: 'all' }, workers: [],
+              page: { total: 591, hasMore: true } }
+            const workers = Array.from({ length: sizes[pageIndex] }, (_, i) => toWorker(foreignRun.id, i + firstIndex, 1))
+            const atStart = late ? own.filter(({ runId }) => runId !== oldest) : own
+            if (pageIndex === 0) workers.splice(0, atStart.length, ...atStart)
+            if (pageIndex === 5 && late) workers.splice(0, 6, ...own.filter(({ runId }) => runId === oldest))
+            return { scope: { source: 'all' }, workers, page: { total: 591, hasMore: pageIndex < 5,
+              nextCursor: pageIndex < 5 ? String(pageIndex + 1) : null } }
+          }
+          if (query.kind === 'run') return { run: runs.find(({ id }) => id === query.id) ?? foreignRun }
+          if (query.kind === 'tasks') return { runId: query.id,
+            tasks: Array.from({ length: query.id === latest ? 3 : 1 }, (_, i) => ({
+              id: `task_${i}`, ...(query.id !== oldest && { worktreeId: query.id === foreignRun.id ? trees[1].id : trees[0].id }),
+              status: 'done'
+            })) }
+          if (query.kind === 'gates') {
+            if (failGate && query.id === oldest) throw new Error('gate read failed')
+            const open = oldGate && query.id === oldest || anotherGate && query.id === latest || query.id === foreignRun.id
+            return { runId: query.id, gates: open ? [{ id: 'gate_fixture', task_id: 'task_0',
+              status: 'pending', question: '[L3] Gate 1 待确认' }] : [] }
+          }
+          if (query.kind === 'inbox') {
+            const message = { sequence: 1, run_id: query.id, created_at: now, type: 'message',
+              from_handle: `run:${query.id}`, to_handle: `dispatch:ctx_${query.id}_0`, body: '当前消息' }
+            return clippedInbox ? { count: 2, messages: [message], truncated: true } : { count: 2, messages: [
+              message, { ...message, sequence: 2 }
+            ] }
+          }
+          return {}
+        } finally {
+          count--
+        }
+      } }) },
+      deactivate: () => stopWorker?.()
+    }, { host })
+    try {
+      const refresh = (): Promise<Snapshot> => worker.request('swarm.refresh', undefined, caller)
+      const initial = await refresh()
+      const coldCalls = calls.splice(0)
+      assert.deepEqual(coldCalls.filter((q) => q.kind === 'workers').map((q) => q.cursor),
+        [undefined, '1', '2', '3', '4', '5'])
+      assert.equal(coldCalls.filter((q) => q.kind === 'run').length, 16)
+      assert.equal(coldCalls.filter((q) => q.kind === 'gates').length, 20)
+      assert.equal(coldCalls.filter((q) => q.kind === 'inbox').length, 1)
+      assert.ok(peak <= 4)
+      assert.deepEqual(initial.runCoverage, { identified: 20, identifiedComplete: true, recent: 16,
+        gatesChecked: 20, gatesComplete: true })
+      assert.deepEqual(initial.taskScope, { limit: 48, total: 3, readFailures: 0 })
+      assert.equal(initial.tasks.length, 3)
+      assert.equal(initial.board.length, 2)
+      assert.deepEqual(initial.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: false })
+      assert.equal(initial.roster.length, 4)
+      assert.ok(initial.roster.every(({ state }) => state === 'done'))
+      assert.deepEqual(initial.projectDecisions, [])
+      await worker.request('swarm.refresh', { force: false }, caller)
+      assert.deepEqual(calls, [], 'hot read makes no CLI calls')
+
+      late = cutPage = oldGate = true
+      const partial = await refresh()
+      assert.equal(partial.runCount, 19)
+      assert.equal(partial.runCoverage?.identifiedComplete, false)
+      assert.equal(partial.runCoverage?.gatesComplete, false)
+      assert.match(lastStatus(host).text, /待 Gate 未知/)
+      assert.deepEqual(partial.projectDecisions, [])
+      cutPage = false
+      const recovered = await refresh()
+      assert.equal(recovered.runCount, 20)
+      assert.equal(recovered.runCoverage?.recent, 16)
+      assert.equal(recovered.projectDecisions?.length, 1)
+      assert.match(lastStatus(host).text, /待 Gate 1/)
+      assert.equal(host.callsOf('notifications.show').length, 0, 'first coverage of the old gate is quiet')
+      await worker.request('swarm.selectRun', { runId: initial.runs[0].id }, caller)
+      assert.match(lastStatus(host).text, /待 Gate 1/)
+      clippedInbox = failGate = anotherGate = true
+      const withKnown = await refresh()
+      assert.deepEqual(withKnown.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: true, limitedRuns: 1 })
+      assert.equal(withKnown.projectDecisions?.length, 1)
+      assert.match(lastStatus(host).text, /待 Gate ≥1/)
+      assert.equal(host.callsOf('notifications.show').length, 1, 'another, previously checked gate can notify')
+      clippedInbox = failGate = false
+      assert.equal((await refresh()).projectDecisions?.length, 2)
+      assert.equal(host.callsOf('notifications.show').length, 1)
+      oldGate = anotherGate = false
+      assert.deepEqual((await refresh()).projectDecisions, [])
+      assert.match(lastStatus(host).text, /待 Gate 0/)
+
+      await worker.request('swarm.select', { key: initial.projects[1].key }, caller)
+      assert.match(lastStatus(host).text, /待 Gate 1/)
+      assert.equal(host.callsOf('notifications.show').length, 1, 'first observation in the other project is quiet')
+    } finally {
+      await worker.deactivate()
+    }
+  }))
 
 test('project alerts and notifications use the same facts across run and project selections', () =>
   fixture(async (home, alpha, bravo) => {
@@ -1023,13 +1247,16 @@ test('project alerts and notifications use the same facts across run and project
               resource: { worktreeId: id }, projection: { host: { id: local }, workspace: { id }, stage: { activity: 'working' } } }
           })
           if (query.id) return { scope: { source: 'flag', run: query.id }, page: { total: 1 },
-            workers: workers.filter(({ runId }) => runId === query.id) }
+            workers: workers.filter(({ runId }) => runId === query.id && (!missingB || runId !== runB)) }
           return { scope: { source: 'all' }, page: { total: workers.length },
             workers: missingB ? workers.filter(({ runId }) => runId !== runB) : workers }
         }
         if (query.kind === 'run') return { run: { id: query.id, created_at: at - runIds.indexOf(query.id) } }
-        if (query.kind === 'tasks') return { runId: query.id, tasks: query.id === runB || query.id === additionalGateRun
-          ? [{ id: `task_${runIds.indexOf(query.id)}`, worktreeId: trees[0].id, title: '实现' }] : [] }
+        if (query.kind === 'tasks') {
+          if (missingB && query.id === runB) throw new Error('B ownership unavailable')
+          return { runId: query.id, tasks: query.id === runB || query.id === additionalGateRun
+            ? [{ id: `task_${runIds.indexOf(query.id)}`, worktreeId: trees[0].id, title: '实现' }] : [] }
+        }
         if (query.kind === 'gates') return { runId: query.id, gates: (query.id === runB && gate1Open) ||
           (query.id === additionalGateRun && additionalGateOpen)
           ? [{ task_id: `task_${runIds.indexOf(query.id)}`, status: 'pending', question: '[L3] Gate 1 等待确认' }] : [] }
@@ -1122,7 +1349,7 @@ test('project alerts and notifications use the same facts across run and project
       assert.match(status(), /待 Gate 2/)
       assert.equal(notices().length, 2, '恢复同一份回执没有新增告警')
 
-      const expectUnconfirmed = async (gates = 1) => {
+      const expectUnconfirmed = async (gates: number | string = 1) => {
         assert.equal((await refresh()).slices.find(({ pr }) => pr === 30)?.ci?.status, 'unconfirmed')
         assert.ok(status().startsWith(`待 Gate ${gates} ·`), status())
       }
@@ -1131,7 +1358,7 @@ test('project alerts and notifications use the same facts across run and project
       messages[1] = mail(2, 'watch-timeout')
       await expectUnconfirmed()
       messages = [mail(1, 'ready', 'demo/bravo#30'), mail(2, 'ready', ref, `HEAD: ${head}`, 'run_a')]
-      await expectUnconfirmed()
+      await expectUnconfirmed('≥1')
       messages = [mail(1, 'ready')]
       await writeFile(join(alpha, '.git/worktrees/alert-0/HEAD'), 'b'.repeat(40))
       await expectUnconfirmed()
@@ -1170,7 +1397,8 @@ test('project alerts and notifications use the same facts across run and project
         gate1Open = open
         const snapshot = await refresh()
         assert.equal(snapshot.externalAlerts.some(({ kind }) => kind === 'gate1'), open)
-        assert.match(status(), open ? /待 Gate ≥1/ : /待 Gate 未知/)
+        const known = snapshot.runCoverage?.gatesComplete
+        assert.match(status(), open ? /待 Gate ≥?1/ : known ? /待 Gate 0/ : /待 Gate 未知/)
         assert.equal(notices().length, noticesExpected)
       }
 
@@ -1379,10 +1607,10 @@ test('project alerts check coordinator uniqueness and each candidate inbox befor
       assert.equal(host.callsOf('notifications.show').length, 1)
       await watch({ notify_target: 'run:run_b' })
       missingDetail = 'run_a'
-      await check('ready', '≥1', 2)
+      await check('ready', '1', 2)
       await watch({ head_sha: head })
       missingDetail = 'run_b'
-      await check('ready', '≥1', 2)
+      await check('ready', '1', 2)
       assert.deepEqual(host.refusals, [])
     } finally {
       await worker.deactivate()

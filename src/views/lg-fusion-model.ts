@@ -1,4 +1,4 @@
-import { attachedMainMembers, normalizedRoster } from '../graph-state.ts'
+import { mainActivity, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, RETRY_PAUSED_LABEL, CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
 import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
 import {
@@ -633,7 +633,9 @@ export type HeaderSourceModel = {
   unavailableText: string | null
   freezeWriteAndMotion: boolean
   compactPill: {
-    mainLabel: '主控在线' | '主控会话未附着'
+    mainLabel: string
+    mainWorking: boolean
+    decisionCount: number
     runCoverage: SourceCoverage
     taskCoverage: SourceCoverage
     hasPartialWarning: boolean
@@ -656,38 +658,52 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
   }
   if (snapshot.availability !== 'ready') return { ...model, compactPill: null }
 
-  const mains = attachedMainMembers(snapshot)
-  const mainLabel = mains.length ? '主控在线' : '主控会话未附着'
+  const { members: mains, working: mainWorking, label: mainLabel } = mainActivity(snapshot)
+  const scope = snapshot.runCoverage
+  const decisions = snapshot.projectDecisions ?? []
+  const decisionCount = decisions.length
   const runTotal = typeof snapshot.runCount === 'number' && Number.isFinite(snapshot.runCount)
     ? snapshot.runCount
     : snapshot.runs.length
-  const runCoverage = coverage(snapshot.runs.length, runTotal)
+  const runCoverage = scope && !scope.identifiedComplete
+    ? { loaded: scope.recent, total: null, label: `最近 ${scope.recent}` }
+    : coverage(scope?.recent ?? snapshot.runs.length, scope?.identified ?? runTotal)
   const taskCoverage = coverage(snapshot.tasks.length, snapshot.taskScope?.total ?? null)
   const { inboxScope, taskScope } = snapshot
   const warnings = [
     snapshot.orchestration !== 'available' ? '编排来源覆盖不全' : null,
-    snapshot.metrics !== 'available' ? '指标来源覆盖不全' : null,
+    snapshot.metricsReason === 'malformed' ? '指标含无效行' : snapshot.metricsReason === 'size-limit' ? '指标超出上限'
+      : snapshot.metrics !== 'available' ? '指标来源覆盖不全' : null,
     snapshot.inventoryTruncated ? '工作树清单已截断' : null,
-    runCoverage.loaded < runTotal ? '运行列表已截断' : null,
-    taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
-    taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
+    !scope && runCoverage.loaded < runTotal ? '运行列表已截断' : null,
+    !scope && taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
+    !scope && taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
     taskScope?.readFailures ? `${taskScope.readFailures} 次运行任务读取不全` : null,
-    inboxScope.truncated || inboxScope.totalKnown === false ? '运行消息覆盖不全' : null,
+    !scope && (inboxScope.truncated || inboxScope.totalKnown === false) ? '运行消息覆盖不全' : null,
     inboxScope.failedRuns ? `${inboxScope.failedRuns} 次运行消息读取失败` : null,
-    inboxScope.limitedRuns || inboxScope.postsLimited ? '部分消息触及展示上限' : null,
+    inboxScope.limitedRuns ? `${inboxScope.limitedRuns} 次运行消息读取范围有限` : null,
+    !scope && inboxScope.postsLimited ? '部分消息触及展示上限' : null,
     snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
   ].filter((line): line is string => line !== null)
   const hasPartialWarning = warnings.length > 0
-  const summary = [mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
+  const summary = [decisionCount ? `需要我处理 ${decisionCount} 项` : null,
+    mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
     hasPartialWarning ? '数据不完整' : null].filter(Boolean).join(' · ')
   return {
     ...model,
     compactPill: {
-      mainLabel, runCoverage, taskCoverage, hasPartialWarning, summary,
+      mainLabel, mainWorking, decisionCount, runCoverage, taskCoverage, hasPartialWarning, summary,
       popoverLines: [
         mains.length ? `${mainLabel} · ${mains.map((member) => member.label).join('、')}` : mainLabel,
-        `运行列表 · ${runCoverage.label}`, `任务窗口 · ${taskCoverage.label}`,
-        `运行消息 · ${coverage(inboxScope.loadedRuns, inboxScope.totalKnown === false ? null : inboxScope.totalRuns).label}`,
+        ...(scope ? [
+          `已展开最近 ${scope.recent} 次运行 · 项目已识别 ${scope.identified} 次${scope.identifiedComplete ? '' : '，识别范围待核对'}`,
+          `项目关卡已核查 ${scope.gatesChecked} 次运行${scope.gatesComplete ? '' : '，待办范围未核全'}`,
+          taskScope ? `${snapshot.selectedRun ? '当前运行' : '全部运行'}任务 ${taskCoverage.loaded}${taskCoverage.total === null
+            ? ' 项，总数待核对' : ` / ${taskCoverage.total}`}（上限 ${taskScope.limit}）` : '任务范围待核对'
+        ] : [`运行列表 · ${runCoverage.label}`, `任务窗口 · ${taskCoverage.label}`]),
+        `运行消息 · ${inboxScope.loadedRuns}${inboxScope.totalKnown === false ? ' 次运行已读取，范围待核对'
+          : `/${inboxScope.totalRuns} 次运行`}`,
+        ...decisions.map((decision) => `${decision.kind === 'gate1' ? '待 Gate 1' : '待 Gate 2'} · ${decision.label}${decision.question ? ` · ${decision.question}` : ''}`),
         ...(hasPartialWarning ? ['数据不完整', ...warnings] : [])
       ]
     }

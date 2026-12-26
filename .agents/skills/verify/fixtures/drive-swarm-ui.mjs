@@ -598,7 +598,7 @@ for (const theme of ['light', 'dark']) {
         { key: 'active', text: '进行中0', pressed: 'false' },
         { key: 'passed', text: '已通过 / 执行者已回报1', pressed: 'false' }
       ]) &&
-      wideAudit.mainIndicatorText === 'main 主控在线' &&
+      wideAudit.mainIndicatorText === 'main 主控会话可识别' &&
       wideAudit.tierCountBubbles === 0 &&
       wideAudit.pendingRows === 1 && wideAudit.pendingRowSelected &&
       wideAudit.pendingCardText.includes('PR #38') && wideAudit.pendingCardText.includes('（共 2 项阻塞）') &&
@@ -1814,7 +1814,7 @@ for (const theme of ['light', 'dark', 'light-warm']) {
       { key: 'active', text: '进行中3', pressed: 'false' },
       { key: 'passed', text: '已通过 / 执行者已回报1', pressed: 'false' }
     ]) &&
-      layeredWide.mainIndicator === 'main 主控在线' &&
+      layeredWide.mainIndicator === 'main 主控会话可识别' &&
       layeredWide.externalBtn === '! 外部提醒 2' &&
       layeredWide.tierCountBubbles === 0 &&
       layeredWide.pendingCount === 3 && layeredWide.activeCount === 3 && layeredWide.passedCount === 1 &&
@@ -2039,17 +2039,18 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   const scale = await setViewport(width, 760)
   await page.waitForFunction(() => document.querySelector('#run')?.value === 'active')
   for (const [scenario, expectedRatio, expectedLine, warning] of [
-    ['16', '16/16', '', ''],
-    ['17', '16/17', '已加载最近 16 / 17 次运行', ''],
-    ['18', '16/18', '已加载最近 16 / 18 次运行', ''],
-    ['fault', '16/18', '', '数据不完整：编排部分可见 · 1 次运行任务读取不全'],
-    ['paged', null, '', '数据不完整：编排部分可见'],
-    ['missing-list', null, '', '数据不完整：编排部分可见'],
-    ['worker-page', null, '', '数据不完整：编排部分可见'],
-    ['sources', '16/18', '已加载最近 16 / 18 次运行', '数据不完整：工作树清单不完整 · 指标含无效行'],
-    ['all', '16/18', '已加载最近 16 / 18 次运行', '数据不完整：仅载入 4 / 18 次运行消息'],
+    ['16', '16/16', '已展开最近 16 次运行 · 项目已识别 16 次', ''],
+    ['17', '16/17', '已展开最近 16 次运行 · 项目已识别 17 次', ''],
+    ['18', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', ''],
+    ['fault', '16/18', '待办范围未核全', '1 次运行任务读取不全'],
+    ['paged', '最近 16', '识别范围待核对', '待办范围未核全'],
+    ['missing-list', '最近 16', '识别范围待核对', '待办范围未核全'],
+    ['worker-page', '最近 16', '识别范围待核对', '待办范围未核全'],
+    ['sources', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', '工作树清单已截断'],
+    ['all', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', '运行消息 · 4/18 次运行'],
+    ['old-decision', '16/17', '需要我处理 1 项', '待 Gate 1 · 历史工作树'],
     ['other', null, '', ''],
-    ['18', '16/18', '已加载最近 16 / 18 次运行', ''],
+    ['18', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', ''],
     ['16', '16/16', '', '']
   ]) {
     const result = await page.evaluate((name) => {
@@ -2070,15 +2071,16 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     const label = `${surface}-run-history-${scenario}`
     assert(!result.hasLegacyCoverage && result.noticeHidden && !result.noticeText,
       `${label}: #run-coverage must be removed and #source-notice must stay hidden in ready state: ${JSON.stringify(result)}`)
-    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === expectedRatio : /^\d+\/\d+$/.test(result.pillRatio)) && result.pillWarn === Boolean(warning || expectedLine),
+    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === expectedRatio : /^\d+\/\d+$/.test(result.pillRatio)) && result.pillWarn === (scenario === 'old-decision'),
       `${label}: unexpected #source-pill state ${JSON.stringify(result)}`)
+    assert(result.pillText.includes('需要我处理') === (scenario === 'old-decision'), `${label}: decision highlight`)
     if (expectedLine) assert(result.pillAria.includes(expectedLine), `${label}: aria missing ${expectedLine}: ${result.pillAria}`)
     if (warning) assert(result.pillAria.includes(warning), `${label}: aria missing ${warning}: ${result.pillAria}`)
-    if (['18', 'missing-list', 'sources', 'all'].includes(scenario)) {
+    if (['18', 'missing-list', 'sources', 'all', 'old-decision'].includes(scenario)) {
       await page.click('#source-pill')
       await page.waitForSelector('#lg-popover:not([hidden])')
       const popText = await page.evaluate(() => document.querySelector('#lg-popover')?.textContent ?? '')
-      if (expectedLine) assert(popText.includes(expectedLine), `${label}: popover missing ${expectedLine}: ${popText}`)
+      if (expectedLine && scenario !== 'old-decision') assert(popText.includes(expectedLine), `${label}: popover missing ${expectedLine}: ${popText}`)
       if (warning) assert(popText.includes(warning), `${label}: popover missing ${warning}: ${popText}`)
       if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
       await page.keyboard.press('Escape')
