@@ -51,6 +51,8 @@ async function phase(name) {
       lead: document.querySelector('[data-focus-entry-id="replay-lead"]')?.textContent,
       sibling: document.querySelector('[data-focus-entry-id="replay-sibling"]')?.textContent,
       stage: selected?.querySelector('[data-current-stage="true"]')?.dataset.stageKey,
+      reviewStage: selected?.querySelector('.lg-stage-seg[data-stage-key="review"]')?.dataset.stageState,
+      hero: selected?.querySelector('.focus-callout-title')?.textContent,
       motion: [...(selected?.querySelectorAll('.lg-stage-seg.is-glow') ?? [])].map((node) => node.dataset.stageKey),
       current: selected?.querySelector('.delivery-round-comparison')?.textContent,
       decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? ''
@@ -82,9 +84,18 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   const reviewing = await phase('review-1')
   assert(reviewing.stage === 'review' && reviewing.motion.length === 1, JSON.stringify(reviewing))
   if (width === 340 || width === 1440) await capture('d11-review-' + key, width, height, scale)
+  await page.evaluate(async () => {
+    const snapshot = await window.orca.plugin.request('swarm.get')
+    snapshot.roster.find(({ key }) => key === 'm-lc-rev-1').activityUnverified = true
+    window.replaySnapshot(snapshot)
+  })
+  await page.waitForFunction(() => document.querySelector('.focus-callout-title')?.textContent.includes('等待独审推进') &&
+    document.querySelector('.focus-task-card .lg-stage-seg[data-stage-key="review"]')?.dataset.stageState === 'wait' &&
+    !document.querySelector('.focus-task-card .lg-stage-seg.is-glow'))
 
   const reported = await phase('reported')
-  assert(reported.lead.includes('待核对') && reported.motion.length === 0, JSON.stringify(reported))
+  assert(reported.lead.includes('待核对') && reported.motion.length === 0 &&
+    reported.reviewStage !== 'running' && reported.hero?.includes('已收到'), JSON.stringify(reported))
   const returned = await phase('returned')
   assert(returned.lead.includes('退回') && returned.motion.length === 0, JSON.stringify(returned))
   await clickVisible(round(1))
@@ -118,11 +129,62 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
     document.querySelector('.focus-task-card').textContent.includes('#74 已合并')), 'merge left a decision or lost its evidence')
   await noOverflow()
   await page.evaluate(() => document.querySelector('.canvas-inner').scrollTo(0, 0))
-  await page.fill(`${controls} input`, '找不到的交付')
+  const search = `${controls} input`
+  await page.focus(search)
+  for (const key of ['x', 'y', 'z']) await page.keyboard.press(key)
   assert(await page.evaluate(() => !document.querySelector('.focus-task-card') &&
-    document.querySelector('.progress-filter-empty')), 'empty result kept stale detail')
+    document.querySelector('.progress-filter-empty') && document.activeElement?.value === 'xyz' &&
+    document.activeElement?.matches('.delivery-search-controls input')), 'empty search lost focus, keystrokes or detail')
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Backspace')
+  assert(await page.evaluate(() => document.querySelector('.focus-task-card') &&
+    document.activeElement?.matches('.delivery-search-controls input') && document.activeElement.value === ''),
+    'clearing the empty search lost focus or failed to restore results')
+  const filter = `${controls} select`
+  await page.focus(filter)
+  await page.selectOption(filter, 'unfinished')
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-controls select') &&
+    document.querySelector('.progress-filter-empty')), 'empty filter lost focus')
+  await page.selectOption(filter, 'all')
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-controls select') &&
+    document.querySelector('.focus-task-card')), 'restoring results lost filter focus')
   results.push({ width, height, theme, developing, review, reviewing, reported, returned, repair, rereview, ci, gate })
 }
+
+await viewport(1440, 820)
+await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
+const collapse = `${card} [data-action="collapse-task-detail"]`
+await page.waitForSelector(collapse)
+await phase('review-1')
+await clickVisible(`${card} .lg-stage-seg[data-stage-key="dispatch"]`)
+await page.waitForSelector('.lg-stage-inspect-bar')
+await viewport(340, 820)
+await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes('返回列表') &&
+  !document.querySelector('.lg-stage-inspect-bar'), collapse)
+await viewport(1440, 820)
+await page.waitForFunction((selector) => document.querySelector(selector)?.textContent === '收起详情' &&
+  document.querySelector('.lg-stage-inspect-bar'), collapse)
+
+await page.evaluate(async () => {
+  const snapshot = await window.orca.plugin.request('swarm.get')
+  snapshot.slices.find(({ key }) => key === 'slice-lc').explore = true
+  window.replaySnapshot(snapshot)
+})
+const marks = await page.evaluate(() => {
+  const stages = [...document.querySelectorAll('.focus-task-card .lg-stage-seg')]
+  return {
+    count: stages.length,
+    stray: stages.some((node) => {
+      const dot = node.querySelector('.lg-stage-current-dot')
+      return dot && getComputedStyle(dot).display !== 'none'
+    }),
+    na: stages.filter((node) => node.dataset.stageState === 'na').map((node) => {
+      const bar = getComputedStyle(node.querySelector('.lg-stage-bar'))
+      return [bar.borderTopStyle, bar.height]
+    })
+  }
+})
+assert(marks.count === 6 && !marks.stray && marks.na.length > 0 &&
+  marks.na.every(([border, height]) => border === 'none' && height === '1px'), JSON.stringify(marks))
 
 await viewport(960, 720)
 await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
@@ -209,6 +271,10 @@ await page.waitForFunction(() => document.querySelector('#project')?.value === '
   !document.querySelector('.focus-task-card') && document.querySelector('#swarm-title')?.textContent === '独立项目')
 await page.click('#worktrees-toggle')
 await page.waitForSelector('#overview-worktrees-fold[open]')
+await page.focus('#overview-worktrees-fold > summary')
+await page.keyboard.press('Enter')
+await page.waitForFunction(() => !document.querySelector('#overview-worktrees-fold').open &&
+  document.activeElement?.id === 'worktrees-toggle')
 
 await viewport(320, 780)
 await navigate(`${URL}?scenario=delivery-49&theme=dark`)
@@ -221,4 +287,4 @@ await page.waitForFunction(() => document.querySelector('#lg-popover:not([hidden
 await page.keyboard.press('Escape')
 
 await writeFile(OUTPUT + '/delivery-drive.json',
-  JSON.stringify({ results, requests, menus, projectFence: true, source49: true }, null, 2) + '\n')
+  JSON.stringify({ results, requests, menus, marks, responsiveControls: true, projectFence: true, source49: true }, null, 2) + '\n')

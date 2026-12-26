@@ -27,7 +27,7 @@ import {
   verifyBadgeLabel
 } from './format.ts'
 import type { SemanticTone, SliceReviewJudgment, VerificationCheckView } from './format.ts'
-import { currentAttempt, deliveryIndex } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, deliveryIndex, isDeliveryReviewExecuting } from './delivery-state.ts'
 import { deliveryReviewHistory, describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
 import type { buildDeliveryDetail, DeliveryEntry, ExecutionStageNode, ProvenanceRow } from './task-detail.ts'
 
@@ -537,17 +537,17 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const { slice, result } = entry
   if (!slice) {
     const record = entry.delivery
-    const review = record?.reviews.find((round) => round.applicability === 'current')
+    const review = currentDeliveryReview(record)
     const attempt = currentAttempt(record)
     const blocked = hasCiIntervention(entry)
     const working = !entry.ended && record?.kind !== 'unresolved' && deriveTaskExecution(snapshot, entry).status === 'working'
-    const activeReview = review?.status === 'pending' && normalizedRoster(snapshot).some((member) =>
-      member.key === review.member && !member.retired && member.state === 'working' && !member.offline)
+    const activeReview = !entry.ended && isDeliveryReviewExecuting(snapshot, review)
     const states: Record<StageKey, StageState> = {
       dispatch: attempt ? 'pass' : 'pending',
       implementation: attempt?.outcome === 'succeeded' ? 'pass' : working && !activeReview ? 'running' : 'pending',
       verification: 'pending',
-      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework' : activeReview ? 'running' : 'pending',
+      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework'
+        : activeReview ? 'running' : review ? 'wait' : 'pending',
       ci: blocked ? 'danger' : 'pending',
       merge: result === 'merged' ? 'pass' : 'pending'
     }
@@ -555,6 +555,10 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       const post = key === 'ci' && blocked ? entry.intervention?.post ?? null : null
       const item = stage(key, states[key], [post?.body], key === 'dispatch' ? null : record?.currentHead?.slice(0, 8), post)
       if (record && item.state === 'pending') item.digest.statusLabel = '待核实'
+      if (key === 'review' && item.state === 'wait' && review) {
+        item.digest.statusLabel = review.status === 'unconfirmed' || review.postId ? '待核对' : '等待审查'
+        if (review.postId) item.digest.lines.push('独审报告已收到，结论待核对。')
+      }
       if (item.state === 'rework' && entry.ended) item.digest.statusLabel = '已退回'
       return item
     })
@@ -579,7 +583,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const reviewRunning = !dirty && !finished && review.kind === 'in-progress'
   const receiptStage = !localVerifyReady ? 2 : !localReviewReady ? 3 : 4
   const localStage = reached >= 4 || ciBlocked ? receiptStage
-    : currentRejectedHead || reviewRunning || issue.invalidReview ? 3
+    : currentRejectedHead || reviewRunning || review.kind === 'awaiting-review-evidence' || issue.invalidReview ? 3
     : verifyIssue ? 2 : reached
   const states: Record<StageKey, StageState> = {
     dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
@@ -626,6 +630,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   if (circuit) stages[3]!.digest.statusLabel = RETRY_PAUSED_LABEL
   if (verifyIssue) stages[2]!.digest.statusLabel = verifyBadgeLabel(slice, snapshot)
   if (!circuit && issue.invalidReview) stages[3]!.digest.statusLabel = review.label
+  if (states.review === 'wait' && review.kind === 'awaiting-review-evidence') stages[3]!.digest.statusLabel = review.badgeLabel
   const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0 : hasCiIntervention(entry) ? 4
     : dirty || states.implementation === 'stall' ? 1 : runningCheck || issue.hardVerifyFailure ? 2
     : gate2Ready ? 5 : localStage

@@ -1514,10 +1514,13 @@ function syncDeliveryQueueRow(
     metaParts.push(resolveEffectiveTaskState(entry.task, deliveryIndex(ctx.snapshot).taskList, roster, ctx.snapshot.slices).label)
   }
   const record = entry.delivery
-  const review = record && deliveryReviewLabel(record)
+  const review = deliveryReviewLabel(ctx.snapshot, entry)
   if (record) {
     const owner = entry.participants.implementer ?? entry.participants.member
-    if (owner) metaParts.unshift(displayHandle(owner))
+    if (owner) {
+      const name = displayHandle(owner)
+      if (name !== entry.worktreeLabel && name !== entry.title) metaParts.unshift(name)
+    }
     if (entry.ended && !slice && record.pr !== null) metaParts.push(`PR #${record.pr}`)
     if (entry.ended && !slice && record.currentHead) metaParts.push(record.currentHead.slice(0, 8))
     if (record.attempts.length) metaParts.push(`派工 ${record.attempts.length} · 独审 ${record.reviews.length}`)
@@ -1625,6 +1628,7 @@ function syncDeliveryQueueRow(
   dom.ctx = ctx
   dom.onSelect = onSelect
   dom.openReview = () => {
+    ctx.popover.close(false)
     selectDirectDelivery(ctx, buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all'), entry)
     ctx.renderActiveTab()
     const heading = ctx.progressMount?.focusCard?.reviewHeading
@@ -1971,6 +1975,27 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   mount.active = focusEntry ?? collapsedTarget
   renderWorktreesFold(ctx, mount, allDelivery.all)
 
+  if (query) {
+    if (mount.deliverySearch.value !== (ctx.deliveryQuery ?? '')) mount.deliverySearch.value = ctx.deliveryQuery ?? ''
+    reconcileSelectOptions(mount.deliveryFilter, Object.entries(DELIVERY_FILTER_LABELS)
+      .filter(([key]) => key !== 'active' || !allDelivery.retired)
+      .map(([value, label]) => ({ value, label })), ctx.progressFilter)
+    const { attempts, rounds } = query.matches.reduce((total, { delivery }) => ({
+      attempts: total.attempts + (delivery?.attempts.length ?? 0), rounds: total.rounds + (delivery?.reviews.length ?? 0)
+    }), { attempts: 0, rounds: 0 })
+    const count = [
+      `${query.total} 项交付`,
+      attempts ? `${attempts} 次派工` : null,
+      rounds ? `${rounds} 轮独审` : null,
+      query.pages > 1 ? `第 ${query.page + 1} / ${query.pages} 页` : null
+    ].filter(Boolean).join(' · ')
+    if (mount.deliveryPageText.textContent !== count) mount.deliveryPageText.textContent = count
+    mount.previousDeliveryPage.hidden = mount.nextDeliveryPage.hidden = query.pages === 1
+    mount.previousDeliveryPage.disabled = query.page === 0
+    mount.nextDeliveryPage.disabled = query.page + 1 >= query.pages
+    mount.clearDeliveryFilter.hidden = !ctx.deliveryLocate
+  }
+
   if (allDelivery.all.length === 0) {
     host.classList.remove('has-multi-layout')
     const desiredTop: HTMLElement[] = []
@@ -1992,12 +2017,17 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         const empty = element('div', undefined, 'surface-card board-empty-guide')
         empty.append(
           element('h3', '当前运行暂无交付线程', 'empty-guide-title'),
-          element('p', '尚未发现子工作树或交付任务。可在下方工作树与成员折叠区或交接与审计页签查看全局状态。', 'empty-guide-body')
+          element('p', '尚未发现子工作树或交付任务。可打开「工作树与成员」或「交接与审计」查看全局状态。', 'empty-guide-body')
         )
         replaceViewChildren(mount.emptyHost, empty)
       }
     }
-    desiredTop.push(mount.emptyHost)
+    if (query) {
+      reconcileKeyedChildren(mount.queueCol, [mount.deliveryControls, mount.emptyHost])
+      desiredTop.push(mount.queueCol)
+    } else {
+      desiredTop.push(mount.emptyHost)
+    }
     reconcileKeyedChildren(host, desiredTop)
     return
   }
@@ -2013,27 +2043,6 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     topChildren.push(mount.summaryBar)
   }
   if (syncExternalAlertsPanel(ctx, mount)) topChildren.push(mount.extPanel)
-  if (query) {
-    if (mount.deliverySearch.value !== (ctx.deliveryQuery ?? '')) mount.deliverySearch.value = ctx.deliveryQuery ?? ''
-    reconcileSelectOptions(mount.deliveryFilter, Object.entries(DELIVERY_FILTER_LABELS)
-      .filter(([key]) => key !== 'active' || !allDelivery.retired)
-      .map(([value, label]) => ({ value, label })), ctx.progressFilter)
-    const { attempts, rounds } = query.matches.reduce((total, { delivery }) => ({
-      attempts: total.attempts + (delivery?.attempts.length ?? 0), rounds: total.rounds + (delivery?.reviews.length ?? 0)
-    }), { attempts: 0, rounds: 0 })
-    const count = [
-      `${query.total} 项交付`,
-      attempts ? `${attempts} 次派工` : null,
-      rounds ? `${rounds} 轮独审` : null,
-      query.pages > 1 ? `第 ${query.page + 1} / ${query.pages} 页` : null
-    ].filter(Boolean).join(' · ')
-    if (mount.deliveryPageText.textContent !== count) mount.deliveryPageText.textContent = count
-    mount.previousDeliveryPage.hidden = mount.nextDeliveryPage.hidden = query.pages === 1
-    mount.previousDeliveryPage.disabled = query.page === 0
-    mount.nextDeliveryPage.disabled = query.page + 1 >= query.pages
-    mount.clearDeliveryFilter.hidden = !ctx.deliveryLocate
-    if (!query.total) topChildren.push(mount.deliveryControls)
-  }
 
   if (query ? query.total === 0 : filteredDelivery.primary.length === 0 && filteredDelivery.archived.length === 0) {
     host.classList.remove('has-multi-layout')
@@ -2044,7 +2053,12 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
       ? '已读取范围内无匹配交付，来源覆盖不全。'
       : `当前筛选下暂无${emptyLabels[ctx.progressFilter] ?? ''}项。`
     if (mount.filterEmptyText.textContent !== nextText) mount.filterEmptyText.textContent = nextText
-    topChildren.push(mount.filterEmptyBox)
+    if (query) {
+      reconcileKeyedChildren(mount.queueCol, [mount.deliveryControls, mount.filterEmptyBox])
+      topChildren.push(mount.queueCol)
+    } else {
+      topChildren.push(mount.filterEmptyBox)
+    }
     reconcileKeyedChildren(host, topChildren)
     return
   }
@@ -2359,6 +2373,15 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
   worktreesSummary.append(summaryLeft, summaryRight)
 
   worktreesFold.append(worktreesSummary, worktreesBody)
+  worktreesSummary.addEventListener('click', (event) => {
+    if (!worktreesFold.open || !ctx.snapshot.deliveryCatalog) return
+    const trigger = document.querySelector<HTMLButtonElement>('#worktrees-toggle')
+    if (!trigger) return
+    event.preventDefault()
+    trigger.focus({ preventScroll: true })
+    ctx.worktreesFoldOpen = false
+    ctx.renderActiveTab()
+  })
   worktreesFold.addEventListener('toggle', () => {
     if (worktreesFold.dataset.syncing === 'true') return
     ctx.worktreesFoldOpen = worktreesFold.open

@@ -57,8 +57,6 @@ export function projectDeliveryReplay(snapshot, scene, postDefaults) {
     if (round.status === 'pending' && scene !== 'reported') continue
     if (scene === 'reported' && round.status === 'pending') {
       round.status = 'unconfirmed'
-      work.lastRound = null
-      work.crossReview = 'unknown'
       const reviewer = snapshot.roster.find(({ key }) => key === round.member)
       if (reviewer) reviewer.state = 'done'
     }

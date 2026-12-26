@@ -1,6 +1,6 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
 import { handoffFocus } from './focus.ts'
-import { currentAttempt, currentReception, deliveryIndex, sameVersion } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, isDeliveryReviewExecuting, sameVersion } from './delivery-state.ts'
 import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
@@ -1032,6 +1032,7 @@ export type SliceReviewJudgmentKind =
   | 'settled-void'
   | 'stale'
   | 'in-progress'
+  | 'awaiting-review-evidence'
   | 'not-started'
 
 export type SliceReviewJudgment = {
@@ -1251,7 +1252,9 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
     }
   }
 
-  if (slice.crossReview === 'pending') {
+  const delivery = snapshot && deliveryIndex(snapshot).bySlice.get(slice.key)
+  const currentReview = currentDeliveryReview(delivery)
+  if (slice.crossReview === 'pending' || (slice.crossReview === 'unknown' && currentReview?.status === 'unconfirmed')) {
     if (slice.reviewTargetStatus === 'pending') return unverifiedPass(true)
     if (currentRoundEvent?.countsForBreaker) {
       const streak = formatSettledStreak(slice, false)
@@ -1292,7 +1295,23 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
         cardBody: `${currentRoundEvent.detail}，请重新发起独立终审。`
       }
     }
-    const label = currentRoundNum !== null && currentRoundNum >= 2 ? `第 ${currentRoundNum} 轮复审中` : '独立审查中'
+    if (snapshot && delivery && !isDeliveryReviewExecuting(snapshot, currentReview)) {
+      const reported = Boolean(currentReview?.postId)
+      const waiting = currentReview?.status === 'pending' && !reported
+      const round = currentReview?.round ?? currentRoundNum
+      const badgeLabel = waiting ? '等待审查' : '待核对'
+      const label = reported ? '独审报告已收到，结论待核对' : waiting ? '等待独审推进' : '独审结论待核对'
+      const detail = reported ? '核对当轮回报、送审提交和独审结论。'
+        : waiting ? '已派发独审，当前未见成员执行。' : '核对当前送审与回报记录。'
+      return {
+        kind: 'awaiting-review-evidence', tone: 'neutral', badgeLabel, label, detail,
+        note: `${roundPrefix(round)}${label}：${detail}`,
+        round, at: currentReview?.at ?? currentAt, sourceHead: slice.head, sourceLabel: roundSource(round),
+        pendingKind: null, cardTitle: null, cardBody: null
+      }
+    }
+    const round = currentReview?.round ?? currentRoundNum
+    const label = round !== null && round >= 2 ? `第 ${round} 轮复审中` : '独立审查中'
     const detail = '已派发独立终审，等待终审结论'
     return {
       kind: 'in-progress',
@@ -1300,11 +1319,11 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
       badgeLabel: label,
       label,
       detail,
-      note: `${roundPrefix(currentRoundNum)}${label}：${detail}`,
-      round: currentRoundNum,
-      at: currentAt,
+      note: `${roundPrefix(round)}${label}：${detail}`,
+      round,
+      at: currentReview?.at ?? currentAt,
       sourceHead: slice.head,
-      sourceLabel: roundSource(currentRoundNum),
+      sourceLabel: roundSource(round),
       pendingKind: null,
       cardTitle: null,
       cardBody: null
@@ -1461,13 +1480,13 @@ export function verifyBadgeLabel(slice: Slice, snapshot?: Snapshot): string {
 
 export function reviewBadgeTone(slice: Slice, snapshot?: Snapshot): SemanticTone {
   if (isDirtyWorktreeInProgress(slice, snapshot) && slice.reviewRestartRequired) return 'neutral'
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   return judgment.tone === 'pass' && !isSliceVerifiedPass(slice) ? 'neutral' : judgment.tone
 }
 
 export function resolveReviewBadgePalette(slice: Slice, snapshot?: Snapshot): BadgePalette {
   if (isDirtyWorktreeInProgress(slice, snapshot) && slice.reviewRestartRequired) return 'neutral'
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (judgment.kind === 'in-progress') return 'active'
   return reviewBadgeTone(slice, snapshot)
 }
@@ -1500,7 +1519,7 @@ export function hasSliceLiveRunEvidence(
   roster: readonly RosterMember[] = normalizedRoster(snapshot)
 ): boolean {
   if (isReadOnlyMainSlice(slice)) return false
-  if (isRunningVerification(slice) || resolveSliceReviewJudgment(slice).kind === 'in-progress') return true
+  if (isRunningVerification(slice) || resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress') return true
   if (roster.some((m) => !m.retired && m.slice === slice.key && m.state === 'working')) return true
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
@@ -1543,7 +1562,9 @@ export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): Bad
 export function isLiveOpenStartedReview(snapshot: Snapshot, slice: Slice | null, post: BoardPost): boolean {
   if (post.kind !== 'review' || post.type.trim().toUpperCase() !== 'STARTED') return false
   if (!slice) return false
-  if (resolveSliceReviewJudgment(slice).kind !== 'in-progress') return false
+  if (resolveSliceReviewJudgment(slice, snapshot).kind !== 'in-progress') return false
+  const delivery = deliveryIndex(snapshot).bySlice.get(slice.key)
+  if (delivery && (post.deliveryId !== delivery.id || post.reviewId !== currentDeliveryReview(delivery)?.id)) return false
   if (slice.head && post.head && post.head !== slice.head) return false
   const sliceReviewPosts = snapshot.board.filter(
     (entry) => (entry.kind === 'review' || entry.kind === 'unlock') && entry.sliceKey === post.sliceKey
@@ -1630,6 +1651,7 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
   if (judgment.kind === 'unverified-pass') {
     return { label: judgment.label, tone: 'warn', done: Math.min(total - 1, Math.max(3, slice.stage ?? 3)), total }
   }
+  if (judgment.kind === 'awaiting-review-evidence') return { label: judgment.label, tone: 'idle', done: 3, total }
   if (judgment.kind === 'settled-void') {
     return { label: judgment.label, tone: 'warn', done: Math.min(total - 1, Math.max(0, slice.stage ?? 3)), total }
   }
@@ -3136,6 +3158,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
   if (judgment.kind === 'in-progress') {
     return '收到报告后核验本轮终审结论。'
   }
+  if (judgment.kind === 'awaiting-review-evidence') return judgment.detail
   if (slice.tier === 'L3' && slice.stage === 0) {
     return '与负责人对齐 L3 三行边界并完成 Gate 1 确认后再开始实现。'
   }
@@ -3329,7 +3352,8 @@ export function formatSliceStageSummary(slice: Slice, snapshot?: Snapshot): stri
   if (slice.ci?.status === 'closed') return 'PR 已关闭或合并'
   const review = resolveSliceReviewJudgment(slice, snapshot)
   if (mergeDecisionApplies(slice)) return canConfirmMerge(slice, snapshot) ? MERGE_READY_LABEL : ACCEPTANCE_INCOMPLETE_LABEL
-  if (review.kind === 'in-progress' || review.kind === 'unverified-pass' || review.kind === 'settled-void') return review.label
+  if (review.kind === 'in-progress' || review.kind === 'awaiting-review-evidence' ||
+      review.kind === 'unverified-pass' || review.kind === 'settled-void') return review.label
   if (slice.verify === 'stale' || slice.verify === 'pending' || slice.verify === 'fail' || slice.stage === 2) {
     return verifyBadgeLabel(slice, snapshot)
   }

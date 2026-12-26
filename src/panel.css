@@ -8047,7 +8047,7 @@ body.is-source-frozen *::after {
 }
 
 .is-delivery-catalog .lg-stage-ruler > .glass-sliding-lens,
-.is-delivery-catalog .lg-stage-current-dot {
+.is-delivery-catalog .lg-stage-seg[data-current-stage="true"] .lg-stage-current-dot {
   display: none;
 }
 
@@ -8084,6 +8084,11 @@ body.is-source-frozen *::after {
   overflow: visible;
   border: 0;
   border-radius: 0;
+  background: var(--sw-border-strong);
+}
+
+.is-delivery-catalog .lg-stage-seg.is-na .lg-stage-bar {
+  border: 0;
   background: var(--sw-border-strong);
 }
 

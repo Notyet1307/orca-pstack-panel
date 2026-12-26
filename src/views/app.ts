@@ -1169,6 +1169,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     popover.close(false)
     if (ctx.snapshot.availability !== 'ready') return
     const focusedListClose = activeControl()?.matches('.inspector-drawer-bar .drawer-close-btn')
+    if (ctx.snapshot.deliveryCatalog && ctx.ui.tab === 'progress' && ctx.progressMount) renderProgress(ctx)
     renderInspector()
     if (!drawerViewport && focusedListClose && !inspectorState.open) focusInspectorControl('.inspector-task-row')
     if (ctx.inspectorDrawerOpen && !inspectorEl?.contains(document.activeElement) && !document.querySelector('dialog[open]')) {

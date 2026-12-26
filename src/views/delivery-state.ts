@@ -1,4 +1,5 @@
-import type { DeliveryRecord, Slice, Snapshot } from '../protocol.ts'
+import { isExecuting, normalizedRoster } from '../graph-state.ts'
+import type { DeliveryRecord, DeliveryReview, Slice, Snapshot } from '../protocol.ts'
 
 export function sameVersion(a?: string | null, b?: string | null) {
   return !!a && !!b && Math.min(a.length, b.length) >= 7 && (a.startsWith(b) || b.startsWith(a))
@@ -14,6 +15,16 @@ export function atDeliveryHead(record: DeliveryRecord, head: string | null): Del
 
 export function currentAttempt(record?: DeliveryRecord) {
   return record?.attempts.find((item) => item.dispatchId === record.currentAttemptId)
+}
+
+export function currentDeliveryReview(record?: DeliveryRecord) {
+  const attempt = record?.currentAttemptId
+  return attempt ? record?.reviews.find((round) => round.attemptId === attempt && round.applicability === 'current') : undefined
+}
+
+export function isDeliveryReviewExecuting(snapshot: Snapshot, review?: DeliveryReview) {
+  return snapshot.availability === 'ready' && review?.applicability === 'current' && review.status === 'pending' &&
+    !review.postId && normalizedRoster(snapshot).some((member) => member.key === review.member && !member.retired && isExecuting(member))
 }
 
 export function currentReception(record?: DeliveryRecord) {

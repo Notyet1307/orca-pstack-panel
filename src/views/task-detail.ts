@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { currentAttempt, currentReception, deliveryIndex, reportedVersionApplies } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
@@ -761,6 +761,15 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
       return {
         owner: '工作树执行者',
         action: nextStepSuggestion(slice, snapshot),
+        isWaitingOnHuman: false,
+        decisionHeadline: null,
+        decisionKind: null
+      }
+    }
+    if (judgment.kind === 'awaiting-review-evidence') {
+      return {
+        owner: '主控',
+        action: judgment.detail,
         isWaitingOnHuman: false,
         decisionHeadline: null,
         decisionKind: null
@@ -1577,7 +1586,8 @@ export function buildExecutionTree(
           ? 'run'
           : review.kind === 'pass' && !hasBlockingDeliveryGap(slice)
             ? 'pass'
-            : review.kind === 'unverified-pass' || review.kind === 'settled-void' || review.kind === 'stale' || hasBlockingDeliveryGap(slice)
+            : review.kind === 'awaiting-review-evidence' || review.kind === 'unverified-pass' ||
+              review.kind === 'settled-void' || review.kind === 'stale' || hasBlockingDeliveryGap(slice)
               ? 'wait'
               : 'dim'
     const currentRound = review.kind !== 'stale' && review.kind !== 'not-started' ? review.round : null
@@ -1800,15 +1810,23 @@ function roundReport(snapshot: Snapshot, review: DeliveryReview) {
     post.taskId === review.taskId && post.dispatchId === review.dispatchId)
 }
 
-export function deliveryReviewLabel(record: DeliveryRecord) {
-  const round = record.reviews.find((review) =>
-    review.applicability === 'current' ||
-    (review.attemptId === record.currentAttemptId && review.applicability !== 'historical'))
+export function deliveryReviewLabel(snapshot: Snapshot, entry: DeliveryEntry) {
+  const record = entry.delivery
+  if (!record) return null
+  const current = currentDeliveryReview(record)
+  const round = current ?? record.reviews.find((review) =>
+    review.attemptId === record.currentAttemptId && review.applicability !== 'historical')
   if (!round) return record.reviews.length ? { text: '历史独审', tone: 'neutral' } : null
   const prefix = round.round === null ? '独审' : `第 ${round.round} 轮`
+  const executing = !entry.ended && isDeliveryReviewExecuting(snapshot, current) &&
+    (!entry.slice || !isSliceCircuitOpen(entry.slice) && !isDirtyWorktreeInProgress(entry.slice, snapshot))
+  const state = round.postId && round.status === 'pending' ? 'unconfirmed'
+    : !current && round.status === 'pass' ? 'unconfirmed'
+    : round.status === 'pending' && !executing ? 'waiting' : round.status
   const [status, tone] = {
-    pass: ['通过', 'pass'], fail: ['退回', 'rework'], pending: ['审查中', 'active'], unconfirmed: ['待核对', 'neutral']
-  }[round.applicability !== 'current' && round.status === 'pass' ? 'unconfirmed' : round.status]
+    pass: ['通过', 'pass'], fail: ['退回', 'rework'], pending: ['审查中', 'active'], unconfirmed: ['待核对', 'neutral'],
+    waiting: ['等待审查', 'neutral']
+  }[state]
   return { text: `${prefix} · ${status}`, tone }
 }
 
@@ -1821,6 +1839,8 @@ export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry):
     roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
   })
   if (!delivery) return live.map(liveRound)
+  const current = currentDeliveryReview(delivery)
+  const executing = !entry.ended && isDeliveryReviewExecuting(snapshot, current)
 
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const history = live.filter((item) => {
@@ -1843,7 +1863,7 @@ export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry):
       report, reportSummary: round.reportSummary || report?.body,
       desc: exceptional ? metric.desc : describeReviewState({ status, verdict, round: round.round, head,
         currentHead: delivery.currentHead?.slice(0, 8) ?? null, historical: round.applicability === 'historical',
-        rejectionReason: round.reason ?? undefined }, entry.result === 'merged')
+        rejectionReason: round.reason ?? undefined, isLiveOpenRound: round === current && executing }, entry.result === 'merged')
     })
   }
   return history.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
@@ -1869,14 +1889,14 @@ function syncDeliveryReviewSection(
   const record = entry.delivery!
   const rounds = history.filter((item) => item.reviewId !== undefined).reverse()
   const selected = rounds.find((item) => item.reviewId === ctx.deliveryReviewId)
-  const signature = JSON.stringify([entry.id, selected?.reviewId, deliveryReviewLabel(record), rounds,
+  const current = deliveryReviewLabel(ctx.snapshot, entry)
+  const signature = JSON.stringify([entry.id, selected?.reviewId, current, rounds,
     record.attempts.map(({ dispatchId }) => dispatchId)])
   if (signature === mount.reviewSig) return
   mount.reviewSig = signature
   const children: HTMLElement[] = [mount.reviewHeading]
   mount.reviewHeading.textContent = `独审记录（${rounds.length} 轮）`
   if (selected) {
-    const current = deliveryReviewLabel(record)
     const comparison = element('div', undefined, 'delivery-round-comparison')
     comparison.append(element('span',
       `查看第 ${selected.round ?? '—'} 轮 · ${selected.head ?? '提交待核'} · 当前 ${current?.text ?? '结论待核'}`))
@@ -2008,8 +2028,11 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
   }
   if (attempts.childNodes.length) root.append(attempts)
   const rounds = element('ol')
+  const currentReview = currentDeliveryReview(record)
   for (const review of includeReviews ? record.reviews : []) {
-    const outcome = { pass: '通过', fail: '退回', pending: '审查中', unconfirmed: '待核实' }[review.status]
+    const pendingLabel = !entry.ended && review === currentReview && isDeliveryReviewExecuting(ctx.snapshot, review) ? '审查中'
+      : review.postId ? '待核实' : '等待审查'
+    const outcome = { pass: '通过', fail: '退回', pending: pendingLabel, unconfirmed: '待核实' }[review.status]
     const applicability = { current: '覆盖当前版本', historical: '历史版本', unknown: '适用性待核' }[review.applicability]
     const item = element('li', `独审${review.round === null ? '' : ` R${review.round}`} · ${outcome} · ${applicability}`)
     item.dataset.reviewId = review.id
@@ -2253,7 +2276,7 @@ function buildNormalCallout(
       tone: passed ? 'pass' : 'neutral',
       headline,
       body: body && body !== headline && body !== entry.title ? body : null,
-      sub: subject ? detail.conclusion : entry.delivery ? deliveryReviewLabel(entry.delivery)?.text ?? null : null,
+      sub: subject ? detail.conclusion : deliveryReviewLabel(snapshot, entry)?.text ?? null,
       reportPost
     }
   }
@@ -2303,6 +2326,9 @@ function buildNormalCallout(
         sub: '暂不需要你答复。',
         reportPost: null
       }
+    }
+    if (review.kind === 'awaiting-review-evidence') {
+      return { tone: 'neutral', headline: review.label, body: guidance.action, sub: null, reportPost: null }
     }
     if (slice.ci?.status === 'waiting') {
       const pr = formatSlicePr(slice)
@@ -3555,6 +3581,7 @@ export function syncFocusDeliveryCard(
     }
   } else {
     mount.onInspectReset = null
+    handoffFocus(mount.inspectBar, mount.stageSegs[inspectedStage.inspectedStageIndex]?.btn)
   }
   reconcileKeyedChildren(mount.rulerWrap, rulerWrapChildren)
   heroChildren.push(mount.rulerWrap)
@@ -3579,8 +3606,8 @@ export function syncFocusDeliveryCard(
     pathwayChildren.push(mount.reviewSection)
   }
   if (delivery.record) {
-    const signature = JSON.stringify([delivery.record, entry.linkedInterventions,
-      ctx.snapshot.board.filter((post) => post.deliveryId === delivery.record?.id && post.type === 'worker_done')])
+    const signature = JSON.stringify([delivery.record, Boolean(slice), entry.linkedInterventions,
+      ctx.snapshot.board.filter((post) => post.deliveryId === delivery.record?.id && post.type.toLowerCase() === 'worker_done')])
     if (mount.deliveryEvidenceSig !== signature) {
       mount.deliveryEvidenceSig = signature
       const evidence = renderDeliveryEvidence(ctx, entry, false, true)
