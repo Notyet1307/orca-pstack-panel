@@ -32,6 +32,7 @@ import {
   openInterventions,
   paletteToSemanticTone,
   postConflictsWithTaskAttempt,
+  reconcileKeyedChildren,
   renderStatusBadge,
   resolveEffectiveTaskState,
   resolveRoleChipVariant,
@@ -46,8 +47,8 @@ import {
   verifyBadgeLabel
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, SliceReviewEntry, TaskStateKind, VerificationCheckView } from './format.ts'
-import { attachSlidingGlassLens, createGlassButtonGroup } from './glass.ts'
-import type { GlassButtonGroupItem, SlidingLensHandle } from './glass.ts'
+import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
+import type { SlidingLensHandle, ToolbarNavigationHandle } from './glass.ts'
 import {
   deriveMotionBudget,
   deriveOwnershipCapsules,
@@ -1855,7 +1856,7 @@ export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label
     if (isDirtyWorktreeInProgress(slice, snapshot)) {
       return { label: verifyBadgeLabel(slice, snapshot), palette: hasSliceLiveRunEvidence(snapshot, slice) ? 'active' : 'neutral' }
     }
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, snapshot)
     if (isFailedReview(judgment) && !isSliceCircuitOpen(slice)) {
       return repairAcknowledgment(snapshot, entry, judgment)
         ? { label: '正在修改', palette: 'active' }
@@ -2056,302 +2057,367 @@ const STAGE_TO_PHASE: Record<StageKey, ExecutionStageNode['phase']> = {
   merge: 'release'
 }
 
-export function renderFocusDeliveryCard(
-  ctx: SwarmViewContext,
-  entry: DeliveryEntry,
-  cb: FocusCardCallbacks
-): HTMLElement {
-  const { slice, progress, task, intervention } = entry
-  const detail = task?.detail
-  const delivery = buildDeliveryDetail(ctx.snapshot, entry)
-  const { attention, guidance, participants, repair } = delivery
-  const treeNodes = buildExecutionTree(ctx.snapshot, entry, delivery)
-  const rootCause = deriveRootCauseModel(ctx.snapshot, entry, delivery, ctx.snapshot.at ?? NaN)
-  const rulerModel = deriveStageRulerModel(ctx.snapshot, entry, delivery)
-  const motionBudget = deriveMotionBudget(ctx.snapshot, entry, treeNodes ?? [], rootCause)
-  const ownershipCapsules = deriveOwnershipCapsules(ctx.snapshot, entry)
-  const scope = progressScope(ctx.snapshot)
-  const inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage)
-  ctx.inspectedStage = inspectedStage
-  const reworkHeadCmp: InspectorHeadComparison | null = rootCause.kind === 'rework'
-    ? { rejectedHead: rootCause.rejectedHead, currentHead: rootCause.currentHead, dirtyWorktree: rootCause.dirtyWorktree }
-    : null
-  const needsDecision = attention === 'human'
-  const showCardSelected = cb.isSelected && !cb.isMultiItem
+const FIXED_STAGE_KEYS: readonly StageKey[] = ['dispatch', 'implementation', 'verification', 'review', 'ci', 'merge']
 
-  const card = element(
-    'article',
-    undefined,
-    `surface-card progress-card focus-task-card is-${entry.tone}${!cb.isMultiItem ? ' is-wide-single' : ''}${showCardSelected ? ' is-selected' : ''}`
-  )
+function setDataAttr(el: HTMLElement, key: string, value: string | null | undefined) {
+  if (value === null || value === undefined) {
+    if (el.dataset[key] !== undefined) delete el.dataset[key]
+  } else if (el.dataset[key] !== value) {
+    el.dataset[key] = value
+  }
+}
+
+function setAttr(el: HTMLElement, name: string, value: string | null) {
+  if (value === null) {
+    el.removeAttribute(name)
+  } else if (typeof el.getAttribute !== 'function' || el.getAttribute(name) !== value) {
+    el.setAttribute(name, value)
+  }
+}
+
+type OwnershipCapsuleDom = {
+  btn: HTMLButtonElement
+  roleEl: HTMLElement
+  sepEl: HTMLElement
+  summaryEl: HTMLElement
+  flagEl: HTMLElement | null
+  getPayload: () => LgPopoverPayload
+}
+
+type StageSegDom = {
+  key: StageKey
+  btn: HTMLButtonElement
+  bar: HTMLElement
+  label: HTMLElement
+  currentDot: HTMLElement
+  getPayload: () => LgPopoverPayload
+  onActivate: () => void
+  onKeydown: (event: KeyboardEvent) => void
+}
+
+type TreeRailDom = {
+  rail: HTMLElement
+  bar: HTMLButtonElement
+  markSlot: HTMLElement
+  labelEl: HTMLElement
+  resultWrap: HTMLElement
+  chevronEl: SVGSVGElement
+  twigbox: HTMLElement
+  nodeId: string
+  mark: TreeMarkKind
+  hasDetails: boolean
+  resultSig: string
+  twigsSig: string
+  explainSig: string
+  onToggle: () => void
+}
+
+type FooterBtnDom = {
+  key: string
+  btn: HTMLButtonElement
+  iconEl: SVGSVGElement | null
+  labelEl: HTMLElement
+  iconKey: string
+  onClick: (event: MouseEvent, btn: HTMLButtonElement) => void
+}
+
+export type FocusCardMount = {
+  card: HTMLElement
+  cardBody: HTMLElement
+  pathway: HTMLElement
+  support: HTMLElement
+  hero: HTMLElement
+  head: HTMLElement
+  titleRow: HTMLElement
+  glyphEl: HTMLElement
+  worktreeEl: HTMLElement
+  tierEl: HTMLElement
+  prEl: HTMLElement
+  stageBadgeEl: HTMLSpanElement
+  headRight: HTMLElement
+  timeEl: HTMLElement
+  collapseBtn: HTMLButtonElement
+  onCollapse: (() => void) | null
+  titleEl: HTMLElement
+  metaRow: HTMLElement
+  commitTag: HTMLElement
+  commitText: Text
+  diffTag: HTMLElement
+  goalP: HTMLElement
+  goalText: Text
+  execStrip: HTMLElement
+  execState: HTMLElement
+  execDot: HTMLElement
+  execStateText: HTMLElement
+  execRecent: HTMLElement
+  capsuleBar: HTMLElement
+  capsules: Map<string, OwnershipCapsuleDom>
+  rulerWrap: HTMLElement
+  rulerEl: HTMLElement
+  rulerLens: SlidingLensHandle
+  stageSegs: StageSegDom[]
+  inspectBar: HTMLElement
+  inspectNote: HTMLElement
+  inspectResetBtn: HTMLButtonElement
+  onInspectReset: (() => void) | null
+  calloutEl: HTMLElement | null
+  calloutSig: string
+  treeSection: HTMLElement
+  treeEl: HTMLElement
+  treeRails: Map<string, TreeRailDom>
+  treeHintP: HTMLElement
+  treeHintText: Text
+  noTreeNote: HTMLElement
+  noTreeLine: HTMLElement
+  visibilityNote: HTMLElement
+  visibilityLine: HTMLElement
+  assignmentSection: HTMLElement
+  assignmentSig: string
+  eventsSection: HTMLElement
+  eventsSig: string
+  priorSection: HTMLElement
+  priorSig: string
+  footer: HTMLElement
+  headTagEl: HTMLElement
+  actionsGroup: HTMLElement
+  actionsToolbar: ToolbarNavigationHandle
+  footerButtons: Map<string, FooterBtnDom>
+  footerSeps: HTMLElement[]
+  chainWrap: HTMLElement
+  chainSig: string
+  lastEntryId: string | null
+  cleanup: () => void
+}
+
+function createFocusCardMount(): FocusCardMount {
+  const card = element('article', undefined, 'surface-card progress-card focus-task-card')
   card.setAttribute('aria-label', '任务详情')
-  if (slice) card.dataset.sliceKey = slice.key
-  if (task) card.dataset.taskId = task.id
-  if (entry.unmapped) card.dataset.postId = entry.unmapped.post.id
-  card.dataset.progressTier = entry.lane
-  card.dataset.tone = entry.tone
-  card.dataset.focusEntryId = entry.id
-  card.dataset.attention = attention
 
   const cardBody = element('div', undefined, 'focus-card-body')
   const pathway = element('div', undefined, 'focus-pathway')
   const support = element('div', undefined, 'focus-support')
+  cardBody.append(pathway)
 
-  const hero = element('div', undefined, `focus-section focus-hero${needsDecision ? ' is-decide' : ''}`)
+  const hero = element('div', undefined, 'focus-section focus-hero')
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const isStalled = rootCause.kind === 'stall'
-  if (isStalled) card.dataset.stalled = 'true'
-  const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
-  const effectiveStagePalette: BadgePalette = isStalled && stagePalette === 'active' ? 'warn' : stagePalette
-  const stageTone = paletteToSemanticTone(effectiveStagePalette)
-  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
-    ? 'pass'
-    : progress?.reportedOnly
-      ? 'submitted'
-      : effectiveStagePalette
-  const glyph = element('span', statusGlyphForPalette(glyphPalette), `status-glyph is-${glyphPalette}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  titleRow.append(glyph)
-
-  if (entry.worktreeLabel) {
-    titleRow.append(element('span', entry.worktreeLabel, 'focus-worktree mono'))
-  }
-  if (slice?.tier) {
-    titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
-  }
-  const prLabel = slice ? formatSlicePr(slice) : null
-  if (prLabel) {
-    titleRow.append(element('span', prLabel, 'pr-tag mono'))
-  }
-  titleRow.append(renderStatusBadge({ label: badgeLabel, palette: effectiveStagePalette, tone: stageTone }))
-
+  const glyphEl = element('span', '', 'status-glyph')
+  glyphEl.setAttribute('aria-hidden', 'true')
+  const worktreeEl = element('span', '', 'focus-worktree mono')
+  const tierEl = element('span', '', 'tier-pill')
+  const prEl = element('span', '', 'pr-tag mono')
+  const stageBadgeEl = renderStatusBadge({ label: '', palette: 'neutral' })
   const headRight = element('div', undefined, 'progress-head-right')
-  const timeText = cb.formatTime(entry.latestAt, entry.waitingSince)
-  if (timeText) headRight.append(element('span', timeText, 'progress-time muted'))
-  if (cb.isMultiItem && cb.onCollapse) {
-    const collapseBtn = element('button', '收起详情', 'link-btn progress-collapse-btn')
-    collapseBtn.type = 'button'
-    collapseBtn.dataset.action = 'collapse-task-detail'
-    collapseBtn.addEventListener('click', cb.onCollapse)
-    headRight.append(collapseBtn)
-  }
+  const timeEl = element('span', '', 'progress-time muted')
+  const collapseBtn = element('button', '收起详情', 'link-btn progress-collapse-btn')
+  collapseBtn.type = 'button'
+  collapseBtn.dataset.action = 'collapse-task-detail'
   head.append(titleRow, headRight)
-  hero.append(head)
 
-  hero.append(element('h2', entry.title, 'focus-title'))
+  const titleEl = element('h2', '', 'focus-title')
 
-  const rawGoal = taskHeading(detail?.goal)
-  if (slice?.head || slice?.diffScope) {
-    const metaRow = element('div', undefined, 'focus-meta-row muted')
-    if (slice.head) {
-      const commitTag = element('span', undefined, 'focus-commit-inline mono')
-      commitTag.append(treeIcon('commit', 12), document.createTextNode(slice.head))
-      metaRow.append(commitTag)
-    }
-    if (slice.diffScope) {
-      metaRow.append(element('span', `改动 · ${slice.diffScope.files} 个文件 · 新增 ${slice.diffScope.added} 行`, 'focus-diff-inline'))
-    }
-    hero.append(metaRow)
-  }
-  if (rawGoal && rawGoal !== entry.title && rawGoal !== guidance.decisionHeadline && rawGoal !== guidance.action && !entry.ended) {
-    const goalP = element('p', undefined, 'focus-goal')
-    goalP.append(element('span', '目标 · ', 'focus-meta-key muted'), document.createTextNode(rawGoal))
-    hero.append(goalP)
-  }
+  const metaRow = element('div', undefined, 'focus-meta-row muted')
+  const commitTag = element('span', undefined, 'focus-commit-inline mono')
+  const commitText = document.createTextNode('')
+  commitTag.append(treeIcon('commit', 12), commitText)
+  const diffTag = element('span', '', 'focus-diff-inline')
 
-  if (ownershipCapsules.length > 0) {
-    const capsuleBar = element('div', undefined, 'ownership-capsule-bar')
-    capsuleBar.setAttribute('role', 'group')
-    capsuleBar.setAttribute('aria-label', entry.ended ? '当时分工' : '本次分工')
-    for (const capsule of ownershipCapsules) {
-      const btn = element('button', undefined, `ownership-capsule is-${capsule.provenanceState}`)
-      btn.type = 'button'
-      btn.dataset.action = 'ownership-capsule'
-      btn.dataset.role = capsule.role
-      btn.dataset.provenanceState = capsule.provenanceState
-      btn.setAttribute('aria-expanded', 'false')
-      btn.setAttribute('aria-controls', 'lg-popover')
-      btn.append(
-        element('span', capsule.label, 'ownership-capsule-role'),
-        element('span', '·', 'ownership-capsule-sep'),
-        element('span', capsule.summary, 'ownership-capsule-summary')
-      )
-      if (capsule.provenanceState === 'mismatch') {
-        const flag = element('span', '!', 'ownership-capsule-flag')
-        flag.setAttribute('aria-hidden', 'true')
-        btn.append(flag)
-      }
-      ctx.popover.wireTrigger(btn, (): LgPopoverPayload => {
-        const actions: LgPopoverAction[] = []
-        if (capsule.previewTaskId) {
-          actions.push({
-            label: '预览预计终审',
-            action: 'popover-preview-review',
-            primary: true,
-            onClick: () => ctx.openRoutes(capsule.previewTaskId!, btn)
-          })
-        }
-        if (ctx.snapshot.availability === 'ready') {
-          actions.push({
-            label: '模型路由',
-            action: 'popover-open-routes',
-            onClick: () => ctx.openRoutes(undefined, btn)
-          })
-        }
-        return {
-          id: `ownership:${entry.id}:${capsule.role}`,
-          title: `${capsule.label} · 模型来源`,
-          subtitle: capsule.summary,
-          tone: capsule.provenanceState === 'mismatch'
-            ? 'warn'
-            : capsule.provenanceState === 'confirmed'
-              ? 'pass'
-              : 'neutral',
-          rows: capsule.popoverRows.map((row) => ({
-            sourceLabel: row.sourceLabel,
-            sourceKind: row.sourceKind,
-            detail: [row.cli, row.model, row.effort].filter(Boolean).join(' · ') || '未确认'
-          })),
-          lines: capsule.popoverRows.length ? undefined : [capsule.summary],
-          actions
-        }
-      }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: `ownership:${entry.id}:${capsule.role}` })
-      capsuleBar.append(btn)
-    }
-    hero.append(capsuleBar)
-  }
+  const goalP = element('p', undefined, 'focus-goal')
+  const goalText = document.createTextNode('')
+  goalP.append(element('span', '目标 · ', 'focus-meta-key muted'), goalText)
+
+  const execStrip = element('div', undefined, 'focus-execution-strip')
+  const execState = element('span', undefined, 'focus-exec-state')
+  const execDot = element('span', undefined, 'focus-exec-dot')
+  execDot.setAttribute('aria-hidden', 'true')
+  const execStateText = element('span', '', 'focus-exec-state-label')
+  execState.append(execDot, execStateText)
+  const execRecent = element('span', '', 'focus-exec-recent muted')
+  execStrip.append(execState, execRecent)
+
+  const capsuleBar = element('div', undefined, 'ownership-capsule-bar')
+  capsuleBar.setAttribute('role', 'group')
 
   const rulerWrap = element('div', undefined, 'lg-stage-ruler-wrap')
   const rulerEl = element('div', undefined, 'lg-stage-ruler')
   rulerEl.setAttribute('role', 'tablist')
   rulerEl.setAttribute('aria-label', '交付阶段标尺')
-  const segButtons: HTMLButtonElement[] = []
-  rulerModel.stages.forEach((stage, idx) => {
-    const isCurrent = idx === rulerModel.currentStageIndex
-    const isSelected = idx === inspectedStage.inspectedStageIndex
-    const isGlow = motionBudget.glowStageKey === stage.key
-    const segBtn = element(
-      'button',
-      undefined,
-      `lg-stage-seg is-${stage.state}${isGlow ? ' is-glow' : ''}`
-    )
-    segBtn.type = 'button'
-    segBtn.setAttribute('role', 'tab')
-    segBtn.dataset.action = 'inspect-stage'
-    segBtn.dataset.stageKey = stage.key
-    segBtn.dataset.stageState = stage.state
-    segBtn.dataset.stageIndex = String(idx)
-    segBtn.dataset.currentStage = String(isCurrent)
-    segBtn.setAttribute('aria-selected', String(isSelected))
-    segBtn.tabIndex = isSelected ? 0 : -1
-
+  const stageSegs: StageSegDom[] = FIXED_STAGE_KEYS.map((key, idx) => {
+    const btn = element('button', undefined, 'lg-stage-seg')
+    btn.type = 'button'
+    btn.setAttribute('role', 'tab')
+    btn.dataset.action = 'inspect-stage'
+    btn.dataset.stageKey = key
+    btn.dataset.stageIndex = String(idx)
     const bar = element('span', undefined, 'lg-stage-bar')
     bar.setAttribute('aria-hidden', 'true')
-    const label = element('span', stage.label, 'lg-stage-label')
+    const label = element('span', '', 'lg-stage-label')
     const currentDot = element('span', undefined, 'lg-stage-current-dot')
     currentDot.setAttribute('aria-hidden', 'true')
-    segBtn.append(bar, label, currentDot)
-
-    const buildStagePayload = (): LgPopoverPayload => {
-      const actions: LgPopoverAction[] = []
-      if (stage.digest.canOpenReport && slice) {
-        actions.push({
-          label: '打开终审报告',
-          action: 'popover-open-report',
-          onClick: () => void ctx.openReport(slice.key)
-        })
-      }
-      if (stage.digest.post) {
-        const stagePost = stage.digest.post
-        actions.push({
-          label: '查看原文',
-          action: 'popover-open-post',
-          onClick: () => void ctx.openPostDetail(stagePost, reworkHeadCmp, segBtn)
-        })
-      }
-      return {
-        id: `stage:${entry.id}:${stage.key}`,
-        title: stage.digest.title,
-        subtitle: [stage.digest.statusLabel, stage.digest.head].filter(Boolean).join(' · '),
-        tone: stage.digest.tone,
-        lines: stage.digest.lines.length ? stage.digest.lines : [stage.digest.statusLabel],
-        actions
-      }
+    btn.append(bar, label, currentDot)
+    rulerEl.append(btn)
+    const seg: StageSegDom = {
+      key,
+      btn,
+      bar,
+      label,
+      currentDot,
+      getPayload: () => ({ id: '', title: '' }),
+      onActivate: () => {},
+      onKeydown: () => {}
     }
-
-    ctx.popover.wireTrigger(segBtn, buildStagePayload, {
-      toggleOnClick: false,
-      setAriaExpanded: false,
-      popoverKey: `stage:${entry.id}:${stage.key}`
-    })
-
-    const activateStage = () => {
-      if (!ctx.isDrawerViewport()) {
-        ctx.popover.close(false)
-        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
-          type: 'inspect',
-          stageIndex: idx
-        })
-        const matchingNode = treeNodes?.find((node) => node.phase === STAGE_TO_PHASE[stage.key])
-        if (matchingNode) ctx.stageToggleOverrides.set(matchingNode.id, true)
-        cb.onRerender()
-      } else {
-        ctx.popover.toggle(segBtn, buildStagePayload())
-      }
-    }
-
-    segBtn.addEventListener('click', activateStage)
-    segBtn.addEventListener('keydown', (event) => {
-      const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
-      const targetIdx = event.key === 'Home' ? 0
-        : event.key === 'End' ? segButtons.length - 1
-          : offset ? (idx + offset + segButtons.length) % segButtons.length : -1
-      if (targetIdx < 0) return
-      event.preventDefault()
-      segButtons[targetIdx]?.focus()
-      if (!ctx.isDrawerViewport()) {
-        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
-          type: 'inspect',
-          stageIndex: targetIdx
-        })
-        cb.onRerender()
-      }
-    })
-
-    segButtons.push(segBtn)
-    rulerEl.append(segBtn)
+    btn.addEventListener('click', () => seg.onActivate())
+    btn.addEventListener('keydown', (event) => seg.onKeydown(event as KeyboardEvent))
+    return seg
   })
   const rulerLens = attachSlidingGlassLens(rulerEl, '.lg-stage-seg')
-  cb.onRegisterRulerLens?.(rulerLens)
   rulerWrap.append(rulerEl)
 
-  if (inspectedStage.isInspectingOther && !ctx.isDrawerViewport()) {
-    const inspectedObj = rulerModel.stages[inspectedStage.inspectedStageIndex]
-    if (inspectedObj) {
-      const inspectBar = element('div', undefined, 'lg-stage-inspect-bar')
-      const digestPreview = inspectedObj.digest.lines[0]
-      const noteText = [
-        `正在查看「${inspectedObj.label}」· ${inspectedObj.digest.statusLabel}`,
-        digestPreview && digestPreview !== inspectedObj.digest.statusLabel ? clipPathLine(digestPreview, 80) : null
-      ].filter(Boolean).join(' · ')
-      inspectBar.append(element('span', noteText, 'lg-stage-inspect-note muted'))
-      const resetBtn = element('button', '返回当前阶段', 'link-btn lg-stage-reset-btn')
-      resetBtn.type = 'button'
-      resetBtn.dataset.action = 'reset-inspected-stage'
-      resetBtn.addEventListener('click', () => {
-        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, { type: 'reset' })
-        cb.onRerender()
-      })
-      inspectBar.append(resetBtn)
-      rulerWrap.append(inspectBar)
+  const inspectBar = element('div', undefined, 'lg-stage-inspect-bar')
+  const inspectNote = element('span', '', 'lg-stage-inspect-note muted')
+  const inspectResetBtn = element('button', '返回当前阶段', 'link-btn lg-stage-reset-btn')
+  inspectResetBtn.type = 'button'
+  inspectResetBtn.dataset.action = 'reset-inspected-stage'
+  inspectBar.append(inspectNote, inspectResetBtn)
+
+  const treeSection = element('div', undefined, 'focus-section focus-tree-section')
+  const treeEl = element('div', undefined, 'delivery-tree')
+  treeEl.setAttribute('role', 'list')
+  treeEl.setAttribute('aria-label', '执行进展树')
+  const treeHintP = element('p', undefined, 'tree-next-hint muted')
+  const treeHintText = document.createTextNode('')
+  treeHintP.append(element('span', '接下来 · ', 'tree-next-key'), treeHintText)
+  treeSection.append(treeEl)
+
+  const noTreeNote = element('div', undefined, 'focus-section focus-converged')
+  const noTreeLine = element('p', '', 'focus-meta-line muted')
+  noTreeNote.append(noTreeLine)
+
+  const visibilityNote = element('div', undefined, 'focus-section focus-worktree-visibility')
+  const visibilityLine = element('p', '', 'focus-meta-line muted')
+  visibilityNote.append(visibilityLine)
+
+  const assignmentSection = element('div', undefined, 'focus-section focus-assignment')
+  const eventsSection = element('div', undefined, 'focus-section focus-events')
+  const priorSection = element('div', undefined, 'focus-section focus-prior-attempts')
+
+  const footer = element('div', undefined, 'focus-section focus-footer')
+  const headTagEl = element('span', '', 'focus-head-tag mono muted')
+  const actionsGroup = element('div', undefined, 'glass-btn-group progress-card-actions')
+  actionsGroup.setAttribute('role', 'toolbar')
+  actionsGroup.setAttribute('aria-label', '工作树操作')
+  const actionsToolbar = wireGlassToolbarNavigation(actionsGroup)
+
+  const chainWrap = element('div', undefined, 'focus-section focus-chain-wrap')
+
+  const mount: FocusCardMount = {
+    card,
+    cardBody,
+    pathway,
+    support,
+    hero,
+    head,
+    titleRow,
+    glyphEl,
+    worktreeEl,
+    tierEl,
+    prEl,
+    stageBadgeEl,
+    headRight,
+    timeEl,
+    collapseBtn,
+    onCollapse: null,
+    titleEl,
+    metaRow,
+    commitTag,
+    commitText,
+    diffTag,
+    goalP,
+    goalText,
+    execStrip,
+    execState,
+    execDot,
+    execStateText,
+    execRecent,
+    capsuleBar,
+    capsules: new Map(),
+    rulerWrap,
+    rulerEl,
+    rulerLens,
+    stageSegs,
+    inspectBar,
+    inspectNote,
+    inspectResetBtn,
+    onInspectReset: null,
+    calloutEl: null,
+    calloutSig: '',
+    treeSection,
+    treeEl,
+    treeRails: new Map(),
+    treeHintP,
+    treeHintText,
+    noTreeNote,
+    noTreeLine,
+    visibilityNote,
+    visibilityLine,
+    assignmentSection,
+    assignmentSig: '',
+    eventsSection,
+    eventsSig: '',
+    priorSection,
+    priorSig: '',
+    footer,
+    headTagEl,
+    actionsGroup,
+    actionsToolbar,
+    footerButtons: new Map(),
+    footerSeps: [],
+    chainWrap,
+    chainSig: '',
+    lastEntryId: null,
+    cleanup() {
+      rulerLens.disconnect()
     }
   }
-  hero.append(rulerWrap)
 
-  let calloutSig = ''
+  collapseBtn.addEventListener('click', () => mount.onCollapse?.())
+  inspectResetBtn.addEventListener('click', () => mount.onInspectReset?.())
+
+  card.append(cardBody)
+  return mount
+}
+
+function buildCalloutElement(
+  ctx: SwarmViewContext,
+  entry: DeliveryEntry,
+  delivery: ReturnType<typeof buildDeliveryDetail>,
+  rootCause: ReturnType<typeof deriveRootCauseModel>,
+  reworkHeadCmp: InspectorHeadComparison | null
+): { el: HTMLElement | null; sig: string } {
+  const { slice, intervention } = entry
+  const { attention, guidance, repair } = delivery
+  const needsDecision = attention === 'human'
   const blockerSuffix = slice && slice.blockingFindings.length > 1 ? `（共 ${slice.blockingFindings.length} 项阻塞）` : ''
+  const hasScopedAttempt = Boolean(entry.task?.detail?.attempt)
+
   if (rootCause.kind === 'circuit') {
+    const sig = JSON.stringify([
+      'circuit',
+      entry.id,
+      rootCause.summary,
+      blockerSuffix,
+      rootCause.circuitReason,
+      rootCause.streakLabel,
+      rootCause.unlockQuotaLabel,
+      rootCause.canOfferUnlock,
+      slice?.unlockable ?? false,
+      slice?.unlocksUsed ?? null,
+      slice?.unlockLimit ?? null,
+      ctx.snapshot.availability,
+      guidance.owner,
+      guidance.action,
+      rootCause.post?.id ?? null
+    ])
     const callout = element('div', undefined, 'focus-callout focus-root-cause focus-decision is-danger is-circuit-cause')
     callout.dataset.causeKind = 'circuit'
     const headlineP = element('p', undefined, 'focus-decision-text')
@@ -2380,10 +2446,26 @@ export function renderFocusDeliveryCard(
     }
     if (actionRow.childNodes.length) callout.append(actionRow)
     callout.append(element('p', '核对完整证据后，可直接按确认流程申请解锁。', 'focus-boundary-note muted'))
-    calloutSig = JSON.stringify(['circuit', rootCause.summary, rootCause.streakLabel, rootCause.canOfferUnlock])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else if (rootCause.kind === 'human-decision') {
+    callout.dataset.calloutSig = JSON.stringify(['circuit', rootCause.summary, rootCause.streakLabel, rootCause.canOfferUnlock])
+    return { el: callout, sig }
+  }
+
+  if (rootCause.kind === 'human-decision') {
+    const post = rootCause.post ?? intervention?.post ?? null
+    const sig = JSON.stringify([
+      'human-decision',
+      entry.id,
+      rootCause.decision,
+      rootCause.summary,
+      blockerSuffix,
+      rootCause.implicitDecisions,
+      rootCause.notCovered,
+      slice?.independentVerification ?? null,
+      rootCause.action,
+      guidance.owner,
+      needsDecision,
+      post?.id ?? null
+    ])
     const calloutTone = rootCause.decision === 'ci-blocked' ? 'danger' : 'warn'
     const callout = element('div', undefined, `focus-callout focus-root-cause focus-decision is-${calloutTone}`)
     callout.dataset.causeKind = 'human-decision'
@@ -2398,7 +2480,6 @@ export function renderFocusDeliveryCard(
       document.createTextNode(`${rootCause.summary}${rootCause.decision === 'question' ? '' : blockerSuffix}`)
     )
     callout.append(headlineP)
-
     if (rootCause.implicitDecisions.length > 0) {
       const p = element('p', undefined, 'focus-audit-line')
       p.append(element('strong', '主要取舍 · '), document.createTextNode(rootCause.implicitDecisions.join('；')))
@@ -2423,22 +2504,48 @@ export function renderFocusDeliveryCard(
       nextP.append(element('strong', `下一步 · ${guidance.owner}`, 'focus-next-owner'), document.createTextNode(` · ${rootCause.action}`))
       callout.append(nextP)
     }
-    const post = rootCause.post ?? intervention?.post ?? null
     if (post) {
       callout.append(sourceLink(ctx, post, 'focus-open-post-detail', '查看交接原文 ›'))
     }
     if (rootCause.decision !== 'ci-blocked') {
       callout.append(element('p', '请在原会话确认决策，面板仅核对证据。', 'focus-boundary-note muted'))
     }
-    calloutSig = JSON.stringify(['human-decision', rootCause.decision, rootCause.summary, rootCause.action])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else if (rootCause.kind === 'rework') {
+    callout.dataset.calloutSig = JSON.stringify(['human-decision', rootCause.decision, rootCause.summary, rootCause.action])
+    return { el: callout, sig }
+  }
+
+  if (rootCause.kind === 'rework') {
     const isNewCommitReverify = Boolean(
       rootCause.rejectedHead && rootCause.currentHead &&
       rootCause.rejectedHead !== rootCause.currentHead && !rootCause.dirtyWorktree
     )
     const isActiveRework = !isNewCommitReverify && (Boolean(rootCause.reworkAck) || rootCause.dirtyWorktree)
+    const nextActionText = repair && !rootCause.reworkAck && guidance.action.includes('接手未确认')
+      ? guidance.action
+      : rootCause.action
+    const sig = JSON.stringify([
+      'rework',
+      entry.id,
+      isNewCommitReverify,
+      isActiveRework,
+      slice ? isRunningVerification(slice) : false,
+      rootCause.rejectedRound,
+      rootCause.rejectedRoundLabel,
+      rootCause.streakLabel,
+      rootCause.rejectedHead,
+      rootCause.currentHead,
+      rootCause.dirtyWorktree,
+      delivery.previousChecks?.head ?? null,
+      delivery.previousChecks?.rows.length ?? 0,
+      rootCause.summary,
+      blockerSuffix,
+      rootCause.post?.id ?? null,
+      slice?.implicitDecisions ?? [],
+      slice?.notCovered ?? [],
+      nextActionText,
+      guidance.owner,
+      rootCause.reworkAck ? [rootCause.reworkAck.actor, rootCause.reworkAck.at, rootCause.reworkAck.post.id] : null
+    ])
     const callout = element('div', undefined, 'focus-callout focus-root-cause focus-decision is-warn is-rework-cause')
     callout.dataset.causeKind = 'rework'
     const topStrip = element('div', undefined, 'focus-rework-strip')
@@ -2502,9 +2609,6 @@ export function renderFocusDeliveryCard(
       if (audit.childNodes.length) callout.append(audit)
     }
 
-    const nextActionText = repair && !rootCause.reworkAck && guidance.action.includes('接手未确认')
-      ? guidance.action
-      : rootCause.action
     if (nextActionText) {
       const nextP = element('p', undefined, 'focus-next')
       nextP.append(
@@ -2525,29 +2629,42 @@ export function renderFocusDeliveryCard(
       callout.append(ackLine)
     }
 
-    calloutSig = JSON.stringify(['rework', isNewCommitReverify, isActiveRework, rootCause.rejectedRoundLabel, rootCause.rejectedHead, rootCause.currentHead, rootCause.summary, rootCause.reworkAck?.post.id ?? null])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else if (rootCause.kind === 'stall') {
+    callout.dataset.calloutSig = JSON.stringify(['rework', isNewCommitReverify, isActiveRework, rootCause.rejectedRoundLabel, rootCause.rejectedHead, rootCause.currentHead, rootCause.summary, rootCause.reworkAck?.post.id ?? null])
+    return { el: callout, sig }
+  }
+
+  if (rootCause.kind === 'stall') {
+    const durationText = hasScopedAttempt
+      ? `未见新推进 ${rootCause.stalledMinutesLabel}`
+      : `停滞 ${rootCause.stalledMinutesLabel}`
+    const sig = JSON.stringify([
+      'stall',
+      entry.id,
+      rootCause.stageKey,
+      rootCause.summary,
+      durationText,
+      rootCause.disclaimer,
+      rootCause.canLocateTerminal,
+      entry.jumpMember?.key ?? null
+    ])
     const callout = element('div', undefined, 'focus-callout focus-root-cause is-warn is-stall-cause')
     callout.dataset.causeKind = 'stall'
     const stallHead = element('div', undefined, 'focus-stall-head')
     stallHead.append(
       treeIcon('clock', 14, 'stall-clock-icon'),
       element('strong', rootCause.summary, 'focus-callout-title'),
-      element('span', `停滞 ${rootCause.stalledMinutesLabel}`, 'focus-stall-duration mono')
+      element('span', durationText, 'focus-stall-duration mono')
     )
     callout.append(stallHead, element('p', rootCause.disclaimer, 'focus-callout-body'))
     if (rootCause.canLocateTerminal && entry.jumpMember) {
-      const jumpMember = entry.jumpMember
-      const revision = ctx.snapshot.revision
+      const jumpKey = entry.jumpMember.key
       const locateBtn = element('button', '定位终端', 'toolbar-btn')
       locateBtn.type = 'button'
       locateBtn.dataset.action = 'stall-locate-terminal'
       locateBtn.addEventListener('click', async () => {
         locateBtn.disabled = true
         try {
-          const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
+          const res = await orca.plugin.request('swarm.focus', { revision: ctx.snapshot.revision, key: jumpKey })
           ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
         } catch {
           ctx.setStatus('定位失败。终端或工作区不可用。')
@@ -2559,12 +2676,31 @@ export function renderFocusDeliveryCard(
       actionRow.append(locateBtn)
       callout.append(actionRow)
     }
-    calloutSig = JSON.stringify(['stall', rootCause.stageKey, rootCause.stalledMinutesLabel])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else if (rootCause.kind === 'verify-issue') {
+    callout.dataset.calloutSig = JSON.stringify(['stall', rootCause.stageKey, rootCause.stalledMinutesLabel])
+    return { el: callout, sig }
+  }
+
+  if (rootCause.kind === 'verify-issue') {
     const isDirtyActive = rootCause.dirtyWorktree && slice !== null && isDirtyWorktreeInProgress(slice, ctx.snapshot)
     const isCompactPrev = !rootCause.dirtyWorktree && Boolean(delivery.previousChecks)
+    const implName = entry.participants.implementer?.engine?.trim() || null
+    const sig = JSON.stringify([
+      'verify-issue',
+      entry.id,
+      isDirtyActive,
+      isCompactPrev,
+      entry.tone,
+      implName,
+      delivery.previousChecks?.head ?? null,
+      delivery.previousChecks?.rows.length ?? 0,
+      slice?.stage ?? null,
+      slice?.verify ?? null,
+      slice?.baselineStatus ?? null,
+      rootCause.summary,
+      rootCause.lines.slice(0, 4),
+      guidance.action,
+      intervention?.post.id ?? null
+    ])
     const toneClass = isDirtyActive
       ? (entry.tone === 'active' ? 'is-run' : 'is-neutral')
       : isCompactPrev
@@ -2573,7 +2709,6 @@ export function renderFocusDeliveryCard(
     const callout = element('div', undefined, `focus-callout focus-root-cause ${toneClass} is-verify-cause`)
     callout.dataset.causeKind = 'verify-issue'
     if (isDirtyActive) {
-      const implName = entry.participants.implementer?.engine?.trim() || null
       callout.append(
         element('strong', implName ? `${implName} 开发中` : '开发中', 'focus-callout-title'),
         element('p', `${rootCause.summary} · ${guidance.action}`, 'focus-callout-body'),
@@ -2601,11 +2736,24 @@ export function renderFocusDeliveryCard(
     if (intervention?.post) {
       callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
     }
-    calloutSig = JSON.stringify(['verify-issue', rootCause.summary, rootCause.lines.slice(0, 2)])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else if (guidance.decisionHeadline) {
+    callout.dataset.calloutSig = JSON.stringify(['verify-issue', rootCause.summary, rootCause.lines.slice(0, 2)])
+    return { el: callout, sig }
+  }
+
+  if (guidance.decisionHeadline) {
     const calloutTone = entry.tone === 'danger' || guidance.decisionKind === 'ci-blocked' ? 'danger' : 'warn'
+    const sig = JSON.stringify([
+      'blocker',
+      entry.id,
+      calloutTone,
+      guidance.decisionHeadline,
+      blockerSuffix,
+      slice?.implicitDecisions ?? [],
+      slice?.notCovered ?? [],
+      guidance.owner,
+      guidance.action,
+      intervention?.post.id ?? null
+    ])
     const callout = element('div', undefined, `focus-callout focus-root-cause focus-decision is-${calloutTone}`)
     callout.dataset.causeKind = 'normal'
     const headlineP = element('p', undefined, 'focus-decision-text')
@@ -2636,234 +2784,731 @@ export function renderFocusDeliveryCard(
     if (intervention?.post) {
       callout.append(sourceLink(ctx, intervention.post, 'focus-open-post-detail', '查看交接原文 ›'))
     }
-    calloutSig = JSON.stringify(['blocker', calloutTone, guidance.decisionHeadline, guidance.action])
-    callout.dataset.calloutSig = calloutSig
-    hero.append(callout)
-  } else {
-    const summary = buildNormalCallout(ctx.snapshot, entry, delivery)
-    if (summary) {
-      const callout = element('div', undefined, `focus-callout focus-root-cause is-${summary.tone}`)
-      callout.dataset.causeKind = 'normal'
-      callout.append(element('strong', summary.headline, 'focus-callout-title'))
-      if (summary.body) callout.append(element('p', summary.body, 'focus-callout-body'))
-      if (summary.sub) callout.append(element('p', summary.sub, 'focus-callout-sub muted'))
-      const upcoming = !entry.ended ? (nextStageHint(ctx.snapshot, slice, entry, delivery) ?? rootCause.nextStageHint) : null
-      if (upcoming && upcoming !== summary.body && upcoming !== summary.sub && upcoming !== summary.headline) {
-        callout.append(element('p', `预计后续 · ${upcoming}`, 'focus-callout-sub muted'))
-      }
-      if (summary.reportPost) {
-        const post = summary.reportPost
-        const inline = element('div', undefined, 'focus-callout-inline muted')
-        const sourceName = post.type.toLowerCase() === 'worker_done'
-          ? '执行回报'
-          : post.from === '@reviewer'
-            ? '终审消息'
-            : '交付记录'
-        inline.append(
-          treeIcon('clock', 12),
-          element('span', formatClock(post.at), 'focus-report-time mono'),
-          document.createTextNode(` · ${sourceName}`)
-        )
-        inline.append(sourceLink(ctx, post, 'focus-open-report-post'))
-        callout.append(inline)
-      }
-      calloutSig = JSON.stringify(['normal', summary.tone, summary.headline, summary.body, summary.sub])
-      callout.dataset.calloutSig = calloutSig
-      hero.append(callout)
-    }
+    callout.dataset.calloutSig = JSON.stringify(['blocker', calloutTone, guidance.decisionHeadline, guidance.action])
+    return { el: callout, sig }
   }
 
-  pathway.append(hero)
+  const summary = buildNormalCallout(ctx.snapshot, entry, delivery)
+  if (!summary) return { el: null, sig: '' }
+  const upcoming = !entry.ended ? (nextStageHint(ctx.snapshot, slice, entry, delivery) ?? rootCause.nextStageHint) : null
+  const sig = JSON.stringify([
+    'normal',
+    entry.id,
+    summary.tone,
+    summary.headline,
+    summary.body,
+    summary.sub,
+    upcoming,
+    summary.reportPost ? [summary.reportPost.id, summary.reportPost.at, summary.reportPost.type, summary.reportPost.from] : null
+  ])
+  const callout = element('div', undefined, `focus-callout focus-root-cause is-${summary.tone}`)
+  callout.dataset.causeKind = 'normal'
+  callout.append(element('strong', summary.headline, 'focus-callout-title'))
+  if (summary.body) callout.append(element('p', summary.body, 'focus-callout-body'))
+  if (summary.sub) callout.append(element('p', summary.sub, 'focus-callout-sub muted'))
+  if (upcoming && upcoming !== summary.body && upcoming !== summary.sub && upcoming !== summary.headline) {
+    callout.append(element('p', `预计后续 · ${upcoming}`, 'focus-callout-sub muted'))
+  }
+  if (summary.reportPost) {
+    const post = summary.reportPost
+    const inline = element('div', undefined, 'focus-callout-inline muted')
+    const sourceName = post.type.toLowerCase() === 'worker_done'
+      ? '执行回报'
+      : post.from === '@reviewer'
+        ? '终审消息'
+        : '交付记录'
+    inline.append(
+      treeIcon('clock', 12),
+      element('span', formatClock(post.at), 'focus-report-time mono'),
+      document.createTextNode(` · ${sourceName}`)
+    )
+    inline.append(sourceLink(ctx, post, 'focus-open-report-post'))
+    callout.append(inline)
+  }
+  callout.dataset.calloutSig = JSON.stringify(['normal', summary.tone, summary.headline, summary.body, summary.sub])
+  return { el: callout, sig }
+}
+
+function syncFooterButton(
+  mount: FocusCardMount,
+  spec: {
+    key: string
+    label: string
+    iconPath: string
+    iconSize?: number
+    className: string
+    disabled?: boolean
+    ariaExpanded?: boolean
+    onClick: (event: MouseEvent, btn: HTMLButtonElement) => void
+  }
+): HTMLButtonElement {
+  let dom = mount.footerButtons.get(spec.key)
+  const iconKey = `${spec.iconPath}:${spec.iconSize ?? 13}`
+  if (!dom) {
+    const btn = element('button', undefined, `${spec.className} glass-group-item`)
+    btn.type = 'button'
+    btn.dataset.action = spec.key
+    const iconEl = iconSvg(spec.iconPath, spec.iconSize ?? 13)
+    const labelEl = element('span', spec.label, 'glass-item-label')
+    btn.append(iconEl, labelEl)
+    dom = { key: spec.key, btn, iconEl, labelEl, iconKey, onClick: spec.onClick }
+    const ref = dom
+    btn.addEventListener('click', (event) => ref.onClick(event as MouseEvent, ref.btn))
+    mount.footerButtons.set(spec.key, dom)
+  }
+  dom.onClick = spec.onClick
+  const nextClass = `${spec.className} glass-group-item`
+  if (dom.btn.className !== nextClass) dom.btn.className = nextClass
+  if (dom.iconKey !== iconKey) {
+    const nextIcon = iconSvg(spec.iconPath, spec.iconSize ?? 13)
+    dom.iconEl?.remove()
+    dom.btn.insertBefore(nextIcon, dom.labelEl)
+    dom.iconEl = nextIcon
+    dom.iconKey = iconKey
+  }
+  if (dom.labelEl.textContent !== spec.label) dom.labelEl.textContent = spec.label
+  const nextDisabled = Boolean(spec.disabled)
+  if (dom.btn.disabled !== nextDisabled) dom.btn.disabled = nextDisabled
+  if (spec.ariaExpanded !== undefined) setAttr(dom.btn, 'aria-expanded', String(spec.ariaExpanded))
+  else setAttr(dom.btn, 'aria-expanded', null)
+  return dom.btn
+}
+
+export function syncFocusDeliveryCard(
+  existing: FocusCardMount | null,
+  ctx: SwarmViewContext,
+  entry: DeliveryEntry,
+  cb: FocusCardCallbacks
+): FocusCardMount {
+  const mount = existing ?? createFocusCardMount()
+  const entryChanged = mount.lastEntryId !== entry.id
+  mount.lastEntryId = entry.id
+  cb.onRegisterRulerLens?.(mount.rulerLens)
+
+  const { slice, progress, task, intervention } = entry
+  const detail = task?.detail
+  const delivery = buildDeliveryDetail(ctx.snapshot, entry)
+  const { attention, execution, guidance, participants } = delivery
+  const treeNodes = buildExecutionTree(ctx.snapshot, entry, delivery)
+  const rootCause = deriveRootCauseModel(ctx.snapshot, entry, delivery, ctx.snapshot.at ?? NaN)
+  const rulerModel = deriveStageRulerModel(ctx.snapshot, entry, delivery)
+  const motionBudget = deriveMotionBudget(ctx.snapshot, entry, treeNodes ?? [], rootCause)
+  const ownershipCapsules = deriveOwnershipCapsules(ctx.snapshot, entry)
+  const scope = progressScope(ctx.snapshot)
+  const inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage)
+  ctx.inspectedStage = inspectedStage
+  const reworkHeadCmp: InspectorHeadComparison | null = rootCause.kind === 'rework'
+    ? { rejectedHead: rootCause.rejectedHead, currentHead: rootCause.currentHead, dirtyWorktree: rootCause.dirtyWorktree }
+    : null
+  const needsDecision = attention === 'human'
+  const showCardSelected = cb.isSelected && !cb.isMultiItem
+  const isStalled = rootCause.kind === 'stall'
+
+  const nextCardClass = `surface-card progress-card focus-task-card is-${entry.tone}${!cb.isMultiItem ? ' is-wide-single' : ''}${showCardSelected ? ' is-selected' : ''}`
+  if (mount.card.className !== nextCardClass) mount.card.className = nextCardClass
+  setDataAttr(mount.card, 'sliceKey', slice?.key ?? null)
+  setDataAttr(mount.card, 'taskId', task?.id ?? null)
+  setDataAttr(mount.card, 'postId', entry.unmapped?.post.id ?? null)
+  setDataAttr(mount.card, 'progressTier', entry.lane)
+  setDataAttr(mount.card, 'tone', entry.tone)
+  setDataAttr(mount.card, 'focusEntryId', entry.id)
+  setDataAttr(mount.card, 'attention', attention)
+  setDataAttr(mount.card, 'stalled', isStalled ? 'true' : null)
+
+  const nextHeroClass = `focus-section focus-hero${needsDecision ? ' is-decide' : ''}`
+  if (mount.hero.className !== nextHeroClass) mount.hero.className = nextHeroClass
+
+  const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
+  const effectiveStagePalette: BadgePalette = isStalled && stagePalette === 'active' ? 'warn' : stagePalette
+  const stageTone = paletteToSemanticTone(effectiveStagePalette)
+  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
+    ? 'pass'
+    : progress?.reportedOnly
+      ? 'submitted'
+      : effectiveStagePalette
+
+  const nextGlyphText = statusGlyphForPalette(glyphPalette)
+  const nextGlyphClass = `status-glyph is-${glyphPalette}`
+  if (mount.glyphEl.textContent !== nextGlyphText) mount.glyphEl.textContent = nextGlyphText
+  if (mount.glyphEl.className !== nextGlyphClass) mount.glyphEl.className = nextGlyphClass
+
+  const titleChildren: HTMLElement[] = [mount.glyphEl]
+  if (entry.worktreeLabel) {
+    if (mount.worktreeEl.textContent !== entry.worktreeLabel) mount.worktreeEl.textContent = entry.worktreeLabel
+    titleChildren.push(mount.worktreeEl)
+  }
+  if (slice?.tier) {
+    const nextTierClass = `tier-pill tier-${slice.tier.toLowerCase()}`
+    if (mount.tierEl.textContent !== slice.tier) mount.tierEl.textContent = slice.tier
+    if (mount.tierEl.className !== nextTierClass) mount.tierEl.className = nextTierClass
+    titleChildren.push(mount.tierEl)
+  }
+  const prLabel = slice ? formatSlicePr(slice) : null
+  if (prLabel) {
+    if (mount.prEl.textContent !== prLabel) mount.prEl.textContent = prLabel
+    titleChildren.push(mount.prEl)
+  }
+  if (
+    mount.stageBadgeEl.textContent !== badgeLabel ||
+    mount.stageBadgeEl.dataset.palette !== effectiveStagePalette ||
+    mount.stageBadgeEl.dataset.tone !== stageTone
+  ) {
+    renderStatusBadge({ label: badgeLabel, palette: effectiveStagePalette, tone: stageTone, target: mount.stageBadgeEl })
+  }
+  titleChildren.push(mount.stageBadgeEl)
+  reconcileKeyedChildren(mount.titleRow, titleChildren)
+
+  const headRightChildren: HTMLElement[] = []
+  const timeText = cb.formatTime(entry.latestAt, entry.waitingSince)
+  if (timeText) {
+    if (mount.timeEl.textContent !== timeText) mount.timeEl.textContent = timeText
+    headRightChildren.push(mount.timeEl)
+  }
+  mount.onCollapse = cb.isMultiItem && cb.onCollapse ? cb.onCollapse : null
+  if (mount.onCollapse) headRightChildren.push(mount.collapseBtn)
+  reconcileKeyedChildren(mount.headRight, headRightChildren)
+
+  if (mount.titleEl.textContent !== entry.title) mount.titleEl.textContent = entry.title
+
+  const heroChildren: HTMLElement[] = [mount.head, mount.titleEl]
+
+  if (slice?.head || slice?.diffScope) {
+    const metaChildren: HTMLElement[] = []
+    if (slice.head) {
+      if (mount.commitText.textContent !== slice.head) mount.commitText.textContent = slice.head
+      metaChildren.push(mount.commitTag)
+    }
+    if (slice.diffScope) {
+      const diffText = `改动 · ${slice.diffScope.files} 个文件 · 新增 ${slice.diffScope.added} 行`
+      if (mount.diffTag.textContent !== diffText) mount.diffTag.textContent = diffText
+      metaChildren.push(mount.diffTag)
+    }
+    reconcileKeyedChildren(mount.metaRow, metaChildren)
+    heroChildren.push(mount.metaRow)
+  }
+
+  const rawGoal = taskHeading(detail?.goal)
+  if (rawGoal && rawGoal !== entry.title && rawGoal !== guidance.decisionHeadline && rawGoal !== guidance.action && !entry.ended) {
+    if (mount.goalText.textContent !== rawGoal) mount.goalText.textContent = rawGoal
+    heroChildren.push(mount.goalP)
+  }
+
+  const showExecStrip = Boolean(
+    detail?.attempt ||
+    execution.worktreeVisibility ||
+    (detail && !entry.ended && !entry.guidance.isWaitingOnHuman &&
+      (execution.status === 'working' || execution.status === 'offline' || execution.status === 'blocked' || execution.status === 'waiting'))
+  )
+  if (showExecStrip) {
+    setDataAttr(mount.execStrip, 'execStatus', execution.status)
+    setDataAttr(mount.execStrip, 'execPhase', execution.phase)
+    const nextStateClass = `focus-exec-state is-${execution.status}`
+    if (mount.execState.className !== nextStateClass) mount.execState.className = nextStateClass
+    const nextDotClass = `focus-exec-dot is-${execution.status}`
+    if (mount.execDot.className !== nextDotClass) mount.execDot.className = nextDotClass
+    if (mount.execStateText.textContent !== execution.statusLabel) mount.execStateText.textContent = execution.statusLabel
+    const execChildren: HTMLElement[] = [mount.execState]
+    if (execution.recentLabel) {
+      if (mount.execRecent.textContent !== execution.recentLabel) mount.execRecent.textContent = execution.recentLabel
+      execChildren.push(mount.execRecent)
+    }
+    reconcileKeyedChildren(mount.execStrip, execChildren)
+    heroChildren.push(mount.execStrip)
+  }
+
+  if (ownershipCapsules.length > 0) {
+    setAttr(mount.capsuleBar, 'aria-label', entry.ended ? '当时分工' : '本次分工')
+    const activeRoles = new Set<string>()
+    const desiredCapsules: HTMLElement[] = []
+    for (const capsule of ownershipCapsules) {
+      activeRoles.add(capsule.role)
+      let dom = mount.capsules.get(capsule.role)
+      if (!dom) {
+        const btn = element('button', undefined, `ownership-capsule is-${capsule.provenanceState}`)
+        btn.type = 'button'
+        btn.dataset.action = 'ownership-capsule'
+        btn.dataset.role = capsule.role
+        btn.setAttribute('aria-expanded', 'false')
+        btn.setAttribute('aria-controls', 'lg-popover')
+        const roleEl = element('span', capsule.label, 'ownership-capsule-role')
+        const sepEl = element('span', '·', 'ownership-capsule-sep')
+        const summaryEl = element('span', capsule.summary, 'ownership-capsule-summary')
+        btn.append(roleEl, sepEl, summaryEl)
+        dom = {
+          btn,
+          roleEl,
+          sepEl,
+          summaryEl,
+          flagEl: null,
+          getPayload: () => ({ id: '', title: '' })
+        }
+        mount.capsules.set(capsule.role, dom)
+      }
+      const nextBtnClass = `ownership-capsule is-${capsule.provenanceState}`
+      if (dom.btn.className !== nextBtnClass) dom.btn.className = nextBtnClass
+      setDataAttr(dom.btn, 'provenanceState', capsule.provenanceState)
+      if (dom.roleEl.textContent !== capsule.label) dom.roleEl.textContent = capsule.label
+      if (dom.summaryEl.textContent !== capsule.summary) dom.summaryEl.textContent = capsule.summary
+      if (capsule.provenanceState === 'mismatch') {
+        if (!dom.flagEl) {
+          dom.flagEl = element('span', '!', 'ownership-capsule-flag')
+          dom.flagEl.setAttribute('aria-hidden', 'true')
+        }
+        if (dom.flagEl.parentNode !== dom.btn) dom.btn.append(dom.flagEl)
+      } else if (dom.flagEl?.parentNode === dom.btn) {
+        dom.flagEl.remove()
+      }
+      const capsuleRef = capsule
+      const domRef = dom
+      dom.getPayload = (): LgPopoverPayload => {
+        const actions: LgPopoverAction[] = []
+        if (capsuleRef.previewTaskId) {
+          actions.push({
+            label: '预览预计终审',
+            action: 'popover-preview-review',
+            primary: true,
+            onClick: () => ctx.openRoutes(capsuleRef.previewTaskId!, domRef.btn)
+          })
+        }
+        if (ctx.snapshot.availability === 'ready') {
+          actions.push({
+            label: '模型路由',
+            action: 'popover-open-routes',
+            onClick: () => ctx.openRoutes(undefined, domRef.btn)
+          })
+        }
+        return {
+          id: `ownership:${entry.id}:${capsuleRef.role}`,
+          title: `${capsuleRef.label} · 模型来源`,
+          subtitle: capsuleRef.summary,
+          tone: capsuleRef.provenanceState === 'mismatch'
+            ? 'warn'
+            : capsuleRef.provenanceState === 'confirmed'
+              ? 'pass'
+              : 'neutral',
+          rows: capsuleRef.popoverRows.map((row) => ({
+            sourceLabel: row.sourceLabel,
+            sourceKind: row.sourceKind,
+            detail: [row.cli, row.model, row.effort].filter(Boolean).join(' · ') || '未确认'
+          })),
+          lines: capsuleRef.popoverRows.length ? undefined : [capsuleRef.summary],
+          actions
+        }
+      }
+      ctx.popover.wireTrigger(dom.btn, () => domRef.getPayload(), {
+        toggleOnClick: true,
+        setAriaExpanded: true,
+        popoverKey: `ownership:${entry.id}:${capsule.role}`
+      })
+      desiredCapsules.push(dom.btn)
+    }
+    for (const role of [...mount.capsules.keys()]) {
+      if (!activeRoles.has(role)) mount.capsules.delete(role)
+    }
+    reconcileKeyedChildren(mount.capsuleBar, desiredCapsules)
+    heroChildren.push(mount.capsuleBar)
+  }
+
+  rulerModel.stages.forEach((stage, idx) => {
+    const segDom = mount.stageSegs[idx]!
+    const isCurrent = idx === rulerModel.currentStageIndex
+    const isSelected = idx === inspectedStage.inspectedStageIndex
+    const isGlow = motionBudget.glowStageKey === stage.key
+    const nextSegClass = `lg-stage-seg is-${stage.state}${isGlow ? ' is-glow' : ''}`
+    if (segDom.btn.className !== nextSegClass) segDom.btn.className = nextSegClass
+    setDataAttr(segDom.btn, 'stageKey', stage.key)
+    setDataAttr(segDom.btn, 'stageState', stage.state)
+    setDataAttr(segDom.btn, 'currentStage', String(isCurrent))
+    setAttr(segDom.btn, 'aria-selected', String(isSelected))
+    const nextTab = isSelected ? 0 : -1
+    if (segDom.btn.tabIndex !== nextTab) segDom.btn.tabIndex = nextTab
+    if (segDom.label.textContent !== stage.label) segDom.label.textContent = stage.label
+
+    const buildStagePayload = (): LgPopoverPayload => {
+      const actions: LgPopoverAction[] = []
+      if (stage.digest.canOpenReport && slice) {
+        actions.push({
+          label: '打开终审报告',
+          action: 'popover-open-report',
+          onClick: () => void ctx.openReport(slice.key)
+        })
+      }
+      if (stage.digest.post) {
+        const stagePost = stage.digest.post
+        actions.push({
+          label: '查看原文',
+          action: 'popover-open-post',
+          onClick: () => void ctx.openPostDetail(stagePost, reworkHeadCmp, segDom.btn)
+        })
+      }
+      return {
+        id: `stage:${entry.id}:${stage.key}`,
+        title: stage.digest.title,
+        subtitle: [stage.digest.statusLabel, stage.digest.head].filter(Boolean).join(' · '),
+        tone: stage.digest.tone,
+        lines: stage.digest.lines.length ? stage.digest.lines : [stage.digest.statusLabel],
+        actions
+      }
+    }
+
+    segDom.getPayload = buildStagePayload
+    ctx.popover.wireTrigger(segDom.btn, () => segDom.getPayload(), {
+      toggleOnClick: false,
+      setAriaExpanded: false,
+      popoverKey: `stage:${entry.id}:${stage.key}`
+    })
+
+    segDom.onActivate = () => {
+      if (!ctx.isDrawerViewport()) {
+        ctx.popover.close(false)
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
+          type: 'inspect',
+          stageIndex: idx
+        })
+        const matchingNode = treeNodes?.find((node) => node.phase === STAGE_TO_PHASE[stage.key])
+        if (matchingNode) ctx.stageToggleOverrides.set(matchingNode.id, true)
+        cb.onRerender()
+      } else {
+        ctx.popover.toggle(segDom.btn, buildStagePayload())
+      }
+    }
+
+    segDom.onKeydown = (event) => {
+      const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+      const targetIdx = event.key === 'Home' ? 0
+        : event.key === 'End' ? mount.stageSegs.length - 1
+          : offset ? (idx + offset + mount.stageSegs.length) % mount.stageSegs.length : -1
+      if (targetIdx < 0) return
+      event.preventDefault()
+      mount.stageSegs[targetIdx]?.btn.focus()
+      if (!ctx.isDrawerViewport()) {
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, {
+          type: 'inspect',
+          stageIndex: targetIdx
+        })
+        cb.onRerender()
+      }
+    }
+  })
+
+  const rulerWrapChildren: HTMLElement[] = [mount.rulerEl]
+  if (inspectedStage.isInspectingOther && !ctx.isDrawerViewport()) {
+    const inspectedObj = rulerModel.stages[inspectedStage.inspectedStageIndex]
+    if (inspectedObj) {
+      const digestPreview = inspectedObj.digest.lines[0]
+      const noteText = [
+        `正在查看「${inspectedObj.label}」· ${inspectedObj.digest.statusLabel}`,
+        digestPreview && digestPreview !== inspectedObj.digest.statusLabel ? clipPathLine(digestPreview, 80) : null
+      ].filter(Boolean).join(' · ')
+      if (mount.inspectNote.textContent !== noteText) mount.inspectNote.textContent = noteText
+      mount.onInspectReset = () => {
+        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, { type: 'reset' })
+        cb.onRerender()
+      }
+      rulerWrapChildren.push(mount.inspectBar)
+    }
+  } else {
+    mount.onInspectReset = null
+  }
+  reconcileKeyedChildren(mount.rulerWrap, rulerWrapChildren)
+  heroChildren.push(mount.rulerWrap)
+
+  const builtCallout = buildCalloutElement(ctx, entry, delivery, rootCause, reworkHeadCmp)
+  if (builtCallout.el) {
+    if (mount.calloutSig !== builtCallout.sig || !mount.calloutEl) {
+      mount.calloutSig = builtCallout.sig
+      mount.calloutEl = builtCallout.el
+    }
+    heroChildren.push(mount.calloutEl)
+  } else {
+    mount.calloutSig = ''
+    mount.calloutEl = null
+  }
+
+  reconcileKeyedChildren(mount.hero, heroChildren)
+
+  const pathwayChildren: HTMLElement[] = [mount.hero]
 
   if (treeNodes && treeNodes.length > 0) {
     const spinSet = new Set(motionBudget.spinTwigIds)
     const inspectedPhase = inspectedStage.isInspectingOther && !ctx.isDrawerViewport()
       ? STAGE_TO_PHASE[rulerModel.stages[inspectedStage.inspectedStageIndex]!.key]
       : null
-    const treeSection = element('div', undefined, 'focus-section focus-tree-section')
-    const tree = element('div', undefined, 'delivery-tree')
-    tree.setAttribute('role', 'list')
-    tree.setAttribute('aria-label', '执行进展树')
+    const desiredRails: HTMLElement[] = []
+    const activeRailKeys = new Set<string>()
 
     for (const node of treeNodes) {
+      const railKey = node.phase
+      activeRailKeys.add(railKey)
       const isInspectedRail = inspectedPhase !== null && node.phase === inspectedPhase
       const open = isInspectedRail ? true : (ctx.stageToggleOverrides.get(node.id) ?? node.defaultOpen)
       const hasDetails = node.twigs.length > 0 || Boolean(node.note) || node.reportAction || Boolean(node.postAction)
-      const rail = element('div', undefined, `tree-rail is-${node.mark}${isInspectedRail ? ' is-inspected-stage' : ''}`)
-      rail.setAttribute('role', 'listitem')
-      rail.dataset.stageId = node.id
-      rail.dataset.stagePhase = node.phase
-      rail.dataset.stageSig = JSON.stringify([node.mark, node.label, node.result, node.verifiedChip])
-      rail.dataset.stageOpen = String(open)
-
-      const bar = element('button', undefined, 'tree-rail-bar')
-      bar.type = 'button'
-      bar.dataset.action = 'toggle-tree-stage'
-      bar.dataset.stageId = node.id
-      bar.setAttribute('aria-expanded', String(open && hasDetails))
-      if (!hasDetails) bar.disabled = true
-
       const twigboxId = `twigbox-${node.phase}-${entry.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-      bar.setAttribute('aria-controls', twigboxId)
 
-      bar.append(renderTreeMark(node.mark, 'stage', false))
-      bar.append(element('span', node.label, 'tree-rail-label'), document.createTextNode(' '))
-
-      const resultWrap = element('span', undefined, 'tree-rail-result-wrap')
-      if (node.verifiedChip) {
-        resultWrap.append(renderStatusBadge({
-          kind: StatusBadgeKind.proof,
-          label: node.verifiedChip,
-          palette: 'pass',
-          tone: 'pass'
-        }))
-      } else {
-        resultWrap.append(element('span', node.result, 'tree-rail-result'))
-      }
-      bar.append(resultWrap)
-      if (hasDetails) {
-        bar.append(treeIcon('chevron', 12, 'tree-chevron'))
-      }
-
-      const twigbox = element('div', undefined, 'tree-twigbox')
-      twigbox.id = twigboxId
-      twigbox.hidden = !open || !hasDetails
-
-      if (node.twigs.length > 0) {
-        const twigList = element('div', undefined, 'tree-twig-list')
-        for (const twig of node.twigs) {
-          const row = element('div', undefined, `tree-twig is-${twig.mark}${twig.isCheck ? ' is-check' : ''}`)
-          row.dataset.twigId = twig.id
-          row.dataset.twigSig = JSON.stringify([twig.mark, twig.label, twig.status])
-          row.dataset.checkTone = twig.tone
-          row.append(
-            renderTreeMark(twig.mark, 'twig', spinSet.has(twig.id)),
-            element('span', twig.label, 'tree-twig-label'),
-            document.createTextNode(' '),
-            element('span', twig.status, 'tree-twig-status')
-          )
-          twigList.append(row)
+      let railDom = mount.treeRails.get(railKey)
+      if (!railDom) {
+        const rail = element('div', undefined, `tree-rail is-${node.mark}`)
+        rail.setAttribute('role', 'listitem')
+        const bar = element('button', undefined, 'tree-rail-bar')
+        bar.type = 'button'
+        bar.dataset.action = 'toggle-tree-stage'
+        const markSlot = renderTreeMark(node.mark, 'stage', false)
+        const labelEl = element('span', node.label, 'tree-rail-label')
+        const resultWrap = element('span', undefined, 'tree-rail-result-wrap')
+        const chevronEl = treeIcon('chevron', 12, 'tree-chevron')
+        bar.append(markSlot, labelEl, document.createTextNode(' '), resultWrap)
+        const twigbox = element('div', undefined, 'tree-twigbox')
+        rail.append(bar, twigbox)
+        railDom = {
+          rail,
+          bar,
+          markSlot,
+          labelEl,
+          resultWrap,
+          chevronEl,
+          twigbox,
+          nodeId: node.id,
+          mark: node.mark,
+          hasDetails: false,
+          resultSig: '',
+          twigsSig: '',
+          explainSig: '',
+          onToggle: () => {}
         }
-        twigbox.append(twigList)
-      }
-
-      if (node.note || node.reportAction || node.postAction || (node.verifiedChip && node.result)) {
-        const explain = element('div', undefined, 'tree-explain')
-        const explainText = [node.verifiedChip ? node.result : null, node.note].filter(Boolean).join(' · ')
-        if (explainText) explain.append(element('p', explainText, 'tree-explain-text'))
-        if (node.reportAction && slice) {
-          const rptBtn = element('button', '查看终审报告 ›', 'link-btn tree-explain-link')
-          rptBtn.type = 'button'
-          rptBtn.dataset.action = 'tree-open-report'
-          rptBtn.addEventListener('click', () => void ctx.openReport(slice.key))
-          explain.append(rptBtn)
-        }
-        if (node.postAction) {
-          const post = node.postAction
-          const postBtn = element('button', '查看原消息 ›', 'link-btn tree-explain-link')
-          postBtn.type = 'button'
-          postBtn.dataset.action = 'tree-open-post'
-          postBtn.dataset.postId = post.id
-          postBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, postBtn))
-          explain.append(postBtn)
-        }
-        twigbox.append(explain)
-      }
-
-      if (hasDetails) {
+        const ref = railDom
         bar.addEventListener('click', () => {
-          const prevOpen = rail.dataset.stageOpen === 'true'
-          const nextOpen = !prevOpen
-          ctx.stageToggleOverrides.set(node.id, nextOpen)
-          bar.setAttribute('aria-expanded', String(nextOpen))
-          rail.dataset.stageOpen = String(nextOpen)
-          if (cb.onStageToggle) cb.onStageToggle(node.id, nextOpen, twigbox)
-          else animateTwigboxToggle(twigbox, nextOpen)
+          if (ref.hasDetails) ref.onToggle()
         })
+        mount.treeRails.set(railKey, railDom)
       }
 
-      rail.append(bar, twigbox)
-      tree.append(rail)
+      const nextRailClass = `tree-rail is-${node.mark}${isInspectedRail ? ' is-inspected-stage' : ''}`
+      if (railDom.rail.className !== nextRailClass) railDom.rail.className = nextRailClass
+      railDom.nodeId = node.id
+      railDom.hasDetails = hasDetails
+      setDataAttr(railDom.rail, 'stageId', node.id)
+      setDataAttr(railDom.rail, 'stagePhase', node.phase)
+      const stageSig = JSON.stringify([node.mark, node.label, node.result, node.verifiedChip])
+      setDataAttr(railDom.rail, 'stageSig', stageSig)
+      setDataAttr(railDom.rail, 'stageOpen', String(open))
+      setDataAttr(railDom.bar, 'stageId', node.id)
+      setAttr(railDom.bar, 'aria-expanded', String(open && hasDetails))
+      if (railDom.bar.disabled !== !hasDetails) railDom.bar.disabled = !hasDetails
+      setAttr(railDom.bar, 'aria-controls', twigboxId)
+      if (railDom.twigbox.id !== twigboxId) railDom.twigbox.id = twigboxId
+      const nextHidden = !open || !hasDetails
+      if (railDom.twigbox.hidden !== nextHidden) railDom.twigbox.hidden = nextHidden
+
+      if (railDom.mark !== node.mark) {
+        const nextMark = renderTreeMark(node.mark, 'stage', false)
+        railDom.bar.insertBefore(nextMark, railDom.markSlot)
+        railDom.markSlot.remove()
+        railDom.markSlot = nextMark
+        railDom.mark = node.mark
+      }
+      if (railDom.labelEl.textContent !== node.label) railDom.labelEl.textContent = node.label
+
+      const nextResultSig = JSON.stringify([node.verifiedChip, node.result])
+      if (railDom.resultSig !== nextResultSig) {
+        railDom.resultSig = nextResultSig
+        if (node.verifiedChip) {
+          railDom.resultWrap.replaceChildren(renderStatusBadge({
+            kind: StatusBadgeKind.proof,
+            label: node.verifiedChip,
+            palette: 'pass',
+            tone: 'pass'
+          }))
+        } else {
+          railDom.resultWrap.replaceChildren(element('span', node.result, 'tree-rail-result'))
+        }
+      }
+
+      if (hasDetails) {
+        if (railDom.chevronEl.parentNode !== railDom.bar) railDom.bar.append(railDom.chevronEl)
+      } else if (railDom.chevronEl.parentNode === railDom.bar) {
+        railDom.chevronEl.remove()
+      }
+
+      const nextTwigsSig = JSON.stringify(node.twigs.map((t) => [t.id, t.mark, t.label, t.status, t.tone, Boolean(t.isCheck), spinSet.has(t.id)]))
+      const nextExplainSig = JSON.stringify([
+        node.verifiedChip ? node.result : null,
+        node.note,
+        node.reportAction ? slice?.key ?? null : null,
+        node.postAction?.id ?? null
+      ])
+      if (railDom.twigsSig !== nextTwigsSig || railDom.explainSig !== nextExplainSig) {
+        railDom.twigsSig = nextTwigsSig
+        railDom.explainSig = nextExplainSig
+        const boxChildren: HTMLElement[] = []
+        if (node.twigs.length > 0) {
+          const twigList = element('div', undefined, 'tree-twig-list')
+          for (const twig of node.twigs) {
+            const row = element('div', undefined, `tree-twig is-${twig.mark}${twig.isCheck ? ' is-check' : ''}`)
+            row.dataset.twigId = twig.id
+            row.dataset.twigSig = JSON.stringify([twig.mark, twig.label, twig.status])
+            row.dataset.checkTone = twig.tone
+            row.append(
+              renderTreeMark(twig.mark, 'twig', spinSet.has(twig.id)),
+              element('span', twig.label, 'tree-twig-label'),
+              document.createTextNode(' '),
+              element('span', twig.status, 'tree-twig-status')
+            )
+            twigList.append(row)
+          }
+          boxChildren.push(twigList)
+        }
+
+        if (node.note || node.reportAction || node.postAction || (node.verifiedChip && node.result)) {
+          const explain = element('div', undefined, 'tree-explain')
+          const explainText = [node.verifiedChip ? node.result : null, node.note].filter(Boolean).join(' · ')
+          if (explainText) explain.append(element('p', explainText, 'tree-explain-text'))
+          if (node.reportAction && slice) {
+            const sliceKey = slice.key
+            const rptBtn = element('button', '查看终审报告 ›', 'link-btn tree-explain-link')
+            rptBtn.type = 'button'
+            rptBtn.dataset.action = 'tree-open-report'
+            rptBtn.addEventListener('click', () => void ctx.openReport(sliceKey))
+            explain.append(rptBtn)
+          }
+          if (node.postAction) {
+            const post = node.postAction
+            const postBtn = element('button', '查看原消息 ›', 'link-btn tree-explain-link')
+            postBtn.type = 'button'
+            postBtn.dataset.action = 'tree-open-post'
+            postBtn.dataset.postId = post.id
+            postBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, postBtn))
+            explain.append(postBtn)
+          }
+          boxChildren.push(explain)
+        }
+        railDom.twigbox.replaceChildren(...boxChildren)
+      }
+
+      const domRef = railDom
+      const nodeIdRef = node.id
+      railDom.onToggle = () => {
+        const prevOpen = domRef.rail.dataset.stageOpen === 'true'
+        const nextOpen = !prevOpen
+        ctx.stageToggleOverrides.set(nodeIdRef, nextOpen)
+        domRef.bar.setAttribute('aria-expanded', String(nextOpen))
+        domRef.rail.dataset.stageOpen = String(nextOpen)
+        if (cb.onStageToggle) cb.onStageToggle(nodeIdRef, nextOpen, domRef.twigbox)
+        else animateTwigboxToggle(domRef.twigbox, nextOpen)
+      }
+
+      desiredRails.push(railDom.rail)
     }
 
-    treeSection.append(tree)
+    for (const key of [...mount.treeRails.keys()]) {
+      if (!activeRailKeys.has(key)) mount.treeRails.delete(key)
+    }
+    reconcileKeyedChildren(mount.treeEl, desiredRails)
+
+    const treeSectionChildren: HTMLElement[] = [mount.treeEl]
     const hint = nextStageHint(ctx.snapshot, slice, entry, delivery)
     if (hint) {
-      const hintRow = element('p', undefined, 'tree-next-hint muted')
-      hintRow.append(element('span', '接下来 · ', 'tree-next-key'), document.createTextNode(hint))
-      treeSection.append(hintRow)
+      if (mount.treeHintText.textContent !== hint) mount.treeHintText.textContent = hint
+      treeSectionChildren.push(mount.treeHintP)
     }
-    pathway.append(treeSection)
-  } else if (!slice) {
-    const noTreeNote = element('div', undefined, 'focus-section focus-converged')
-    noTreeNote.append(element('p', delivery.execution.worktreeVisibility ?? NO_WORKTREE_EVIDENCE, 'focus-meta-line muted'))
-    pathway.append(noTreeNote)
+    reconcileKeyedChildren(mount.treeSection, treeSectionChildren)
+    pathwayChildren.push(mount.treeSection)
+  } else if (!slice && !execution.worktreeVisibility) {
+    if (mount.noTreeLine.textContent !== NO_WORKTREE_EVIDENCE) mount.noTreeLine.textContent = NO_WORKTREE_EVIDENCE
+    pathwayChildren.push(mount.noTreeNote)
   }
+
+  if (execution.worktreeVisibility) {
+    if (mount.visibilityLine.textContent !== execution.worktreeVisibility) {
+      mount.visibilityLine.textContent = execution.worktreeVisibility
+    }
+    pathwayChildren.push(mount.visibilityNote)
+  }
+
+  reconcileKeyedChildren(mount.pathway, pathwayChildren)
+
+  const supportChildren: HTMLElement[] = []
 
   const { implementer, reviewer, watchPr, coordinator, member } = participants
   const hasAnyParticipant = Boolean(implementer || reviewer || watchPr || coordinator || member || detail?.canPreviewReview || slice?.explore)
   const sparseEnded = entry.ended && !slice && !hasAnyParticipant
   if (!sparseEnded) {
-    const assignmentSection = element('div', undefined, 'focus-section focus-assignment')
-    const assignmentHead = element('div', undefined, 'focus-section-head')
-    assignmentHead.append(element('h3', entry.ended ? '当时分工' : '本次分工', 'focus-section-title'))
-    if (ctx.snapshot.availability === 'ready') {
-      const routeLink = element('button', '查看路由依据 ›', 'link-btn focus-route-link')
-      routeLink.type = 'button'
-      routeLink.dataset.action = 'focus-open-routes'
-      routeLink.addEventListener('click', () => ctx.openRoutes(undefined, routeLink))
-      assignmentHead.append(routeLink)
-    }
-    assignmentSection.append(assignmentHead)
+    const nextAssignmentSig = JSON.stringify([
+      entry.id,
+      entry.ended,
+      ctx.snapshot.availability === 'ready',
+      implementer ? [implementer.key, describeMemberProvenance(implementer)] : null,
+      reviewer ? [reviewer.key, describeMemberProvenance(reviewer)] : null,
+      slice?.explore ?? false,
+      detail?.canPreviewReview ? task?.id ?? null : null,
+      watchPr ? [watchPr.key, describeMemberProvenance(watchPr)] : null,
+      coordinator ? [coordinator.key, describeMemberProvenance(coordinator)] : null,
+      member ? [member.key, describeMemberProvenance(member)] : null
+    ])
+    if (mount.assignmentSig !== nextAssignmentSig || mount.assignmentSection.childNodes.length === 0) {
+      mount.assignmentSig = nextAssignmentSig
+      const assignmentHead = element('div', undefined, 'focus-section-head')
+      assignmentHead.append(element('h3', entry.ended ? '当时分工' : '本次分工', 'focus-section-title'))
+      if (ctx.snapshot.availability === 'ready') {
+        const routeLink = element('button', '查看路由依据 ›', 'link-btn focus-route-link')
+        routeLink.type = 'button'
+        routeLink.dataset.action = 'focus-open-routes'
+        routeLink.addEventListener('click', () => ctx.openRoutes(undefined, routeLink))
+        assignmentHead.append(routeLink)
+      }
 
-    const list = element('div', undefined, 'assignment-list')
-    if (implementer) {
-      list.append(renderProvenanceRows('执行', implementer))
-    } else {
-      const unknownRow = element('div', undefined, 'assignment-row')
-      const roleEl = element('span', '执行', 'assignment-role role-chip role-implementer')
-      roleEl.dataset.roleVariant = 'implementer'
-      unknownRow.append(roleEl, element('div', '归属未确认', 'assignment-body muted'))
-      list.append(unknownRow)
-    }
+      const list = element('div', undefined, 'assignment-list')
+      if (implementer) {
+        list.append(renderProvenanceRows('执行', implementer))
+      } else {
+        const unknownRow = element('div', undefined, 'assignment-row')
+        const roleEl = element('span', '执行', 'assignment-role role-chip role-implementer')
+        roleEl.dataset.roleVariant = 'implementer'
+        unknownRow.append(roleEl, element('div', '归属未确认', 'assignment-body muted'))
+        list.append(unknownRow)
+      }
 
-    if (reviewer) {
-      list.append(renderProvenanceRows('终审', reviewer))
-    } else if (slice?.explore) {
-      const expRow = element('div', undefined, 'assignment-row')
-      const roleEl = element('span', '终审', 'assignment-role role-chip role-reviewer')
-      roleEl.dataset.roleVariant = 'reviewer'
-      expRow.append(roleEl, element('div', '探索模式不适用', 'assignment-body muted'))
-      list.append(expRow)
-    } else if (detail?.canPreviewReview && task) {
-      const planRow = element('div', undefined, 'assignment-row is-projected')
-      const roleEl = element('span', '终审', 'assignment-role role-chip role-reviewer')
-      roleEl.dataset.roleVariant = 'reviewer'
-      planRow.append(roleEl)
-      const body = element('div', undefined, 'assignment-body')
-      const headRow = element('div', undefined, 'assignment-head')
-      headRow.append(
-        element('strong', '尚未启动', 'assignment-cli'),
-        element('span', '预计', 'assignment-source is-plan')
-      )
-      const previewBtn = element('button', '预览预计终审 ›', 'link-btn focus-preview-review-link')
-      previewBtn.type = 'button'
-      previewBtn.dataset.action = 'focus-preview-review'
-      previewBtn.addEventListener('click', () => ctx.openRoutes(task.id, previewBtn))
-      body.append(headRow, previewBtn)
-      planRow.append(body)
-      list.append(planRow)
-    }
+      if (reviewer) {
+        list.append(renderProvenanceRows('终审', reviewer))
+      } else if (slice?.explore) {
+        const expRow = element('div', undefined, 'assignment-row')
+        const roleEl = element('span', '终审', 'assignment-role role-chip role-reviewer')
+        roleEl.dataset.roleVariant = 'reviewer'
+        expRow.append(roleEl, element('div', '探索模式不适用', 'assignment-body muted'))
+        list.append(expRow)
+      } else if (detail?.canPreviewReview && task) {
+        const taskId = task.id
+        const planRow = element('div', undefined, 'assignment-row is-projected')
+        const roleEl = element('span', '终审', 'assignment-role role-chip role-reviewer')
+        roleEl.dataset.roleVariant = 'reviewer'
+        planRow.append(roleEl)
+        const body = element('div', undefined, 'assignment-body')
+        const headRow = element('div', undefined, 'assignment-head')
+        headRow.append(
+          element('strong', '尚未启动', 'assignment-cli'),
+          element('span', '预计', 'assignment-source is-plan')
+        )
+        const previewBtn = element('button', '预览预计终审 ›', 'link-btn focus-preview-review-link')
+        previewBtn.type = 'button'
+        previewBtn.dataset.action = 'focus-preview-review'
+        previewBtn.addEventListener('click', () => ctx.openRoutes(taskId, previewBtn))
+        body.append(headRow, previewBtn)
+        planRow.append(body)
+        list.append(planRow)
+      }
 
-    if (watchPr) list.append(renderProvenanceRows('PR 监听', watchPr))
-    if (coordinator) list.append(renderProvenanceRows('主控', coordinator))
-    if (member) list.append(renderProvenanceRows('成员', member))
-    assignmentSection.append(list)
+      if (watchPr) list.append(renderProvenanceRows('PR 监听', watchPr))
+      if (coordinator) list.append(renderProvenanceRows('主控', coordinator))
+      if (member) list.append(renderProvenanceRows('成员', member))
 
-    if (entry.ended) {
-      assignmentSection.append(element('p', '仅展示当时留存的模型记录，切换路由预览不会改写历史。', 'focus-boundary-note muted'))
+      const children: HTMLElement[] = [assignmentHead, list]
+      if (entry.ended) {
+        children.push(element('p', '仅展示当时留存的模型记录，切换路由预览不会改写历史。', 'focus-boundary-note muted'))
+      }
+      mount.assignmentSection.replaceChildren(...children)
     }
-    support.append(assignmentSection)
+    supportChildren.push(mount.assignmentSection)
+  } else {
+    mount.assignmentSig = ''
   }
 
   const citedReworkAckId = rootCause.kind === 'rework' ? rootCause.reworkAck?.post.id ?? null : null
@@ -2871,87 +3516,134 @@ export function renderFocusDeliveryCard(
     ? delivery.recent.items.filter((ev) => ev.post?.id !== citedReworkAckId)
     : delivery.recent.items
   if (visibleRecent.length > 0) {
-    const eventsSection = element('div', undefined, 'focus-section focus-events')
-    const eventsHead = element('div', undefined, 'focus-section-head')
-    eventsHead.append(element('h3', entry.ended ? '最后记录' : '最近推进', 'focus-section-title'))
-    if (progress && progress.chain.length > 3) {
-      const chainOpen = ctx.expandedProgressChains.has(progress.slice.key)
-      const moreBtn = element('button', chainOpen ? '收起完整推进' : `全部 ${progress.chain.length} 条 ›`, 'link-btn')
-      moreBtn.type = 'button'
-      moreBtn.dataset.action = 'focus-toggle-all-events'
-      moreBtn.setAttribute('aria-expanded', String(chainOpen))
-      moreBtn.addEventListener('click', () => {
-        if (ctx.expandedProgressChains.has(progress.slice.key)) ctx.expandedProgressChains.delete(progress.slice.key)
-        else ctx.expandedProgressChains.add(progress.slice.key)
-        cb.onRerender()
+    const chainOpen = progress ? ctx.expandedProgressChains.has(progress.slice.key) : false
+    const nextEventsSig = JSON.stringify([
+      entry.id,
+      entry.ended,
+      progress?.slice.key ?? null,
+      progress?.chain.length ?? 0,
+      chainOpen,
+      visibleRecent.map((ev) => [ev.id, ev.at, ev.label, ev.detail, ev.tone, ev.post?.id ?? null])
+    ])
+    if (mount.eventsSig !== nextEventsSig || mount.eventsSection.childNodes.length === 0) {
+      mount.eventsSig = nextEventsSig
+      const eventsHead = element('div', undefined, 'focus-section-head')
+      eventsHead.append(element('h3', entry.ended ? '最后记录' : '最近推进', 'focus-section-title'))
+      if (progress && progress.chain.length > 3) {
+        const sliceKey = progress.slice.key
+        const moreBtn = element('button', chainOpen ? '收起完整推进' : `全部 ${progress.chain.length} 条 ›`, 'link-btn')
+        moreBtn.type = 'button'
+        moreBtn.dataset.action = 'focus-toggle-all-events'
+        moreBtn.setAttribute('aria-expanded', String(chainOpen))
+        moreBtn.addEventListener('click', () => {
+          if (ctx.expandedProgressChains.has(sliceKey)) ctx.expandedProgressChains.delete(sliceKey)
+          else ctx.expandedProgressChains.add(sliceKey)
+          cb.onRerender()
+        })
+        eventsHead.append(moreBtn)
+      }
+
+      const ol = element('ol', undefined, 'focus-event-list')
+      visibleRecent.forEach((ev, idx) => {
+        const li = element('li', undefined, `focus-event-item is-${ev.tone}${idx === 0 ? ' is-latest' : ''}`)
+        const timeEl = element('span', ev.at !== null ? formatClock(ev.at) : '--:--', 'focus-event-time mono muted')
+        const dot = element('span', undefined, `focus-event-dot is-${ev.tone}`)
+        dot.setAttribute('aria-hidden', 'true')
+        const textWrap = element('div', undefined, 'focus-event-text')
+        textWrap.append(element('span', ev.label, 'focus-event-label'))
+        if (ev.detail && ev.detail !== ev.label) {
+          textWrap.append(element('p', ev.detail, 'focus-event-detail muted'))
+        }
+        if (ev.post && ev.post.kind === 'inbox') {
+          const post = ev.post
+          const openBtn = element('button', '查看原文', 'link-btn focus-event-open')
+          openBtn.type = 'button'
+          openBtn.dataset.action = 'focus-event-open'
+          openBtn.dataset.postId = post.id
+          openBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, openBtn))
+          textWrap.append(openBtn)
+        }
+        li.append(timeEl, dot, textWrap)
+        ol.append(li)
       })
-      eventsHead.append(moreBtn)
+      mount.eventsSection.replaceChildren(eventsHead, ol)
     }
-    eventsSection.append(eventsHead)
-
-    const ol = element('ol', undefined, 'focus-event-list')
-    visibleRecent.forEach((ev, idx) => {
-      const li = element('li', undefined, `focus-event-item is-${ev.tone}${idx === 0 ? ' is-latest' : ''}`)
-      const timeEl = element('span', ev.at !== null ? formatClock(ev.at) : '--:--', 'focus-event-time mono muted')
-      const dot = element('span', undefined, `focus-event-dot is-${ev.tone}`)
-      dot.setAttribute('aria-hidden', 'true')
-      const textWrap = element('div', undefined, 'focus-event-text')
-      textWrap.append(element('span', ev.label, 'focus-event-label'))
-      if (ev.detail && ev.detail !== ev.label) {
-        textWrap.append(element('p', ev.detail, 'focus-event-detail muted'))
-      }
-      if (ev.post && ev.post.kind === 'inbox') {
-        const post = ev.post
-        const openBtn = element('button', '查看原文', 'link-btn focus-event-open')
-        openBtn.type = 'button'
-        openBtn.dataset.action = 'focus-event-open'
-        openBtn.dataset.postId = post.id
-        openBtn.addEventListener('click', () => void ctx.openPostDetail(post, reworkHeadCmp, openBtn))
-        textWrap.append(openBtn)
-      }
-      li.append(timeEl, dot, textWrap)
-      ol.append(li)
-    })
-    eventsSection.append(ol)
-    support.append(eventsSection)
+    supportChildren.push(mount.eventsSection)
+  } else {
+    mount.eventsSig = ''
   }
 
-  cardBody.append(pathway)
-  if (support.childNodes.length > 0) cardBody.append(support)
-  card.append(cardBody)
+  if (execution.previous.length > 0) {
+    const taskTitleById = new Map(ctx.snapshot.tasks.map((t) => [t.id, taskHeading(t.title) || t.title]))
+    const priorItems = execution.previous.map((prev) => ({
+      taskId: prev.taskId,
+      dispatchId: prev.dispatchId,
+      title: taskTitleById.get(prev.taskId) ?? prev.taskId,
+      outcome: prev.outcome,
+      outcomeLabel: prev.outcome === 'failed' ? '前序失败' : prev.outcome === 'succeeded' ? '前序已回报' : '前序结果待确认',
+      timeLabel: prev.completedAt !== null ? formatClock(prev.completedAt) : null
+    }))
+    const nextPriorSig = JSON.stringify([entry.id, priorItems])
+    if (mount.priorSig !== nextPriorSig || mount.priorSection.childNodes.length === 0) {
+      mount.priorSig = nextPriorSig
+      const priorHead = element('div', undefined, 'focus-section-head')
+      priorHead.append(element('h3', `同工作树前序尝试（${priorItems.length}）`, 'focus-section-title'))
+      const ul = element('ul', undefined, 'focus-prior-list')
+      for (const item of priorItems) {
+        const li = element('li', undefined, `focus-prior-item is-${item.outcome}`)
+        li.dataset.priorTaskId = item.taskId
+        li.append(
+          element('span', item.title, 'focus-prior-title'),
+          element('span', item.outcomeLabel, `focus-prior-outcome is-${item.outcome}`)
+        )
+        if (item.timeLabel) {
+          li.append(element('span', item.timeLabel, 'focus-prior-time mono muted'))
+        }
+        ul.append(li)
+      }
+      mount.priorSection.replaceChildren(priorHead, ul)
+    }
+    supportChildren.push(mount.priorSection)
+  } else {
+    mount.priorSig = ''
+  }
 
-  const footer = element('div', undefined, 'focus-section focus-footer')
+  reconcileKeyedChildren(mount.support, supportChildren)
+  reconcileKeyedChildren(mount.cardBody, supportChildren.length > 0 ? [mount.pathway, mount.support] : [mount.pathway])
+
+  const footerChildren: HTMLElement[] = []
   if (slice?.head) {
-    footer.append(element('span', `HEAD ${slice.head}`, 'focus-head-tag mono muted'))
+    const nextHeadTag = `HEAD ${slice.head}`
+    if (mount.headTagEl.textContent !== nextHeadTag) mount.headTagEl.textContent = nextHeadTag
+    footerChildren.push(mount.headTagEl)
   }
 
-  const actionItems: GlassButtonGroupItem[] = []
+  const desiredActionBtns: HTMLButtonElement[] = []
   if (intervention) {
-    actionItems.push({
+    desiredActionBtns.push(syncFooterButton(mount, {
+      key: 'open-intervention-board',
       label: cb.interventionActionLabel(intervention.tone),
       iconPath: 'M3 4 H13 V10.5 H7.5 L4.5 13 V10.5 H3 Z',
       iconSize: 13,
       className: 'toolbar-btn',
-      dataset: { action: 'open-intervention-board' },
       onClick: () => cb.openIntervention(ctx, intervention.post, intervention.task, slice?.label ?? entry.title)
-    })
+    }))
   }
 
   if (entry.jumpMember?.jump) {
     const jumpMember = entry.jumpMember
-    const revision = ctx.snapshot.revision
-    actionItems.push({
+    desiredActionBtns.push(syncFooterButton(mount, {
+      key: 'progress-jump',
       label: jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区',
       iconPath: jumpMember.jump === 'terminal'
         ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
         : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
       iconSize: 13,
       className: 'ghost-btn',
-      dataset: { action: 'progress-jump' },
       onClick: async (_event, btn) => {
         btn.disabled = true
         try {
-          const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
+          const res = await orca.plugin.request('swarm.focus', { revision: ctx.snapshot.revision, key: jumpMember.key })
           ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
         } catch {
           ctx.setStatus('定位失败。终端或工作区不可用。')
@@ -2959,64 +3651,101 @@ export function renderFocusDeliveryCard(
           btn.disabled = false
         }
       }
-    })
+    }))
   }
 
   if (progress) {
-    const chainOpen = ctx.expandedProgressChains.has(progress.slice.key)
-    actionItems.push({
+    const sliceKey = progress.slice.key
+    const chainOpen = ctx.expandedProgressChains.has(sliceKey)
+    desiredActionBtns.push(syncFooterButton(mount, {
+      key: 'toggle-causal-chain',
       label: progress.chain.length ? `${progress.chain.length} 条推进记录` : '暂无推进记录',
       iconPath: 'M4.5 3.5 V12.5 M4.5 6 H11.5 M4.5 10 H9.5',
       iconSize: 13,
       className: `toolbar-btn progress-chain-toggle${chainOpen ? ' is-open' : ''}`,
-      dataset: { action: 'toggle-causal-chain' },
       ariaExpanded: chainOpen,
       disabled: progress.chain.length === 0,
       onClick: () => {
-        if (ctx.expandedProgressChains.has(progress.slice.key)) ctx.expandedProgressChains.delete(progress.slice.key)
-        else ctx.expandedProgressChains.add(progress.slice.key)
+        if (ctx.expandedProgressChains.has(sliceKey)) ctx.expandedProgressChains.delete(sliceKey)
+        else ctx.expandedProgressChains.add(sliceKey)
         cb.onRerender()
       }
-    })
+    }))
   }
 
   if (slice) {
-    actionItems.push({
+    const sliceKey = slice.key
+    desiredActionBtns.push(syncFooterButton(mount, {
+      key: 'progress-inspect-evidence',
       label: '核对证据',
       iconPath: 'M8 2.5 L12.5 4.5 V8 C12.5 10.8 10.6 12.8 8 13.5 C5.4 12.8 3.5 10.8 3.5 8 V4.5 Z M6 8 L7.4 9.4 L10.2 6.6',
       iconSize: 13,
       className: 'toolbar-btn',
-      dataset: { action: 'progress-inspect-evidence' },
-      onClick: (_event, btn) => ctx.inspectSliceEvidence(slice.key, btn)
-    })
+      onClick: (_event, btn) => ctx.inspectSliceEvidence(sliceKey, btn)
+    }))
   }
 
   if (slice?.reportRef) {
-    actionItems.push({
+    const sliceKey = slice.key
+    desiredActionBtns.push(syncFooterButton(mount, {
+      key: 'progress-open-report',
       label: '打开报告',
       iconPath: 'M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9.5 2.5 V5 H12 M6.5 8 H10 M6.5 10.5 H9',
       iconSize: 13,
       className: 'toolbar-btn',
-      dataset: { action: 'progress-open-report' },
-      onClick: () => void ctx.openReport(slice.key)
-    })
-  }
-
-  if (actionItems.length > 0) {
-    footer.append(createGlassButtonGroup({
-      ariaLabel: '工作树操作',
-      className: 'progress-card-actions',
-      items: actionItems
+      onClick: () => void ctx.openReport(sliceKey)
     }))
   }
 
-  if (footer.childNodes.length) card.append(footer)
-
-  if (progress && ctx.expandedProgressChains.has(progress.slice.key) && progress.chain.length > 0) {
-    const chainWrap = element('div', undefined, 'focus-section focus-chain-wrap')
-    chainWrap.append(cb.renderCausalChain(ctx, progress))
-    card.append(chainWrap)
+  if (desiredActionBtns.length > 0) {
+    const groupNodes: HTMLElement[] = []
+    desiredActionBtns.forEach((btn, idx) => {
+      if (idx > 0) {
+        let sep = mount.footerSeps[idx - 1]
+        if (!sep) {
+          sep = element('span', undefined, 'glass-group-sep')
+          sep.setAttribute('role', 'separator')
+          sep.setAttribute('aria-orientation', 'vertical')
+          mount.footerSeps[idx - 1] = sep
+        }
+        groupNodes.push(sep)
+      }
+      groupNodes.push(btn)
+    })
+    reconcileKeyedChildren(mount.actionsGroup, groupNodes)
+    mount.actionsToolbar.sync()
+    footerChildren.push(mount.actionsGroup)
   }
 
-  return card
+  reconcileKeyedChildren(mount.footer, footerChildren)
+
+  const cardChildren: HTMLElement[] = [mount.cardBody]
+  if (footerChildren.length > 0) cardChildren.push(mount.footer)
+
+  if (progress && ctx.expandedProgressChains.has(progress.slice.key) && progress.chain.length > 0) {
+    const nextChainSig = JSON.stringify([
+      progress.slice.key,
+      progress.chain.map((item) => [item.id, item.kind, item.at, item.tone, item.title, item.meta, item.detail, item.blockingExcerpt, item.post?.id ?? null])
+    ])
+    if (mount.chainSig !== nextChainSig || mount.chainWrap.childNodes.length === 0) {
+      mount.chainSig = nextChainSig
+      mount.chainWrap.replaceChildren(cb.renderCausalChain(ctx, progress))
+    }
+    cardChildren.push(mount.chainWrap)
+  } else {
+    mount.chainSig = ''
+  }
+
+  reconcileKeyedChildren(mount.card, cardChildren)
+  mount.rulerLens.sync(entryChanged)
+
+  return mount
+}
+
+export function renderFocusDeliveryCard(
+  ctx: SwarmViewContext,
+  entry: DeliveryEntry,
+  cb: FocusCardCallbacks
+): HTMLElement {
+  return syncFocusDeliveryCard(null, ctx, entry, cb).card
 }

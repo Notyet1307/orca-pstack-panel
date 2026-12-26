@@ -1,4 +1,5 @@
-import { element } from '../frame.ts'
+import { element, moveOrInsertBefore, reconcileSelectOptions } from '../frame.ts'
+import type { SelectOptionSpec } from '../frame.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, SwarmTask } from '../protocol.ts'
@@ -75,6 +76,13 @@ type TaskGroupEntry = {
   priorSig: string
 }
 
+type PersistentSliceSwitcher = {
+  selectEl: HTMLSelectElement
+  nameEl: HTMLSpanElement
+  sync(ctx: SwarmViewContext, activeSlice: Slice | null, parent: HTMLElement, before: Node | null): HTMLElement
+  reset(): void
+}
+
 type InspectorDom = {
   renderedKind: 'default' | 'evidence' | 'source' | 'routes' | null
   taskListEl: HTMLElement | null
@@ -83,7 +91,23 @@ type InspectorDom = {
   taskGroups: Map<string, TaskGroupEntry>
   openPriorGroups: Set<string>
   focusSectionEl: HTMLElement | null
+  focusHeadEl: HTMLElement | null
+  focusBodyEl: HTMLElement | null
+  focusSwitcher: PersistentSliceSwitcher | null
+  focusBodySig: string
+  evidenceTopbarEl: HTMLElement | null
+  evidenceBackBtn: HTMLButtonElement | null
+  evidenceTopRightEl: HTMLElement | null
+  evidenceCloseBtn: HTMLButtonElement | null
+  evidenceSwitcher: PersistentSliceSwitcher | null
+  evidenceBodyEl: HTMLElement | null
+  evidenceCtx: SwarmViewContext | null
   evidenceSig: string
+  sourceTopbarEl: HTMLElement | null
+  sourceTitleEl: HTMLElement | null
+  sourceCloseBtn: HTMLButtonElement | null
+  sourceBodyEl: HTMLElement | null
+  sourceCtx: SwarmViewContext | null
   sourceSig: string
 }
 
@@ -100,7 +124,23 @@ function getInspectorDom(el: HTMLElement): InspectorDom {
       taskGroups: new Map(),
       openPriorGroups: new Set(),
       focusSectionEl: null,
+      focusHeadEl: null,
+      focusBodyEl: null,
+      focusSwitcher: null,
+      focusBodySig: '',
+      evidenceTopbarEl: null,
+      evidenceBackBtn: null,
+      evidenceTopRightEl: null,
+      evidenceCloseBtn: null,
+      evidenceSwitcher: null,
+      evidenceBodyEl: null,
+      evidenceCtx: null,
       evidenceSig: '',
+      sourceTopbarEl: null,
+      sourceTitleEl: null,
+      sourceCloseBtn: null,
+      sourceBodyEl: null,
+      sourceCtx: null,
       sourceSig: ''
     }
     inspectorDoms.set(el, state)
@@ -229,27 +269,141 @@ function switchWorktree(ctx: SwarmViewContext, key: string) {
   }
 }
 
-function renderSliceSwitcher(ctx: SwarmViewContext, activeSlice: Slice | null): HTMLElement {
-  const choices = pickerSlices(ctx)
-  if (!choices.length || (activeSlice && choices.length === 1)) {
-    return element('span', activeSlice?.label ?? '', 'inspector-slice-name')
+function switcherScopeKey(ctx: SwarmViewContext): string {
+  return JSON.stringify([ctx.snapshot.stream, ctx.snapshot.project, ctx.snapshot.selectedRun])
+}
+
+function isSelectOpen(el: HTMLSelectElement): boolean {
+  try {
+    return typeof el.matches === 'function' && el.matches(':open')
+  } catch {
+    return false
   }
-  const select = element('select', undefined, 'inspector-slice-select')
-  select.setAttribute('aria-label', '选择工作树')
-  if (!activeSlice) {
-    const prompt = element('option', '切换工作树')
-    prompt.value = ''
-    prompt.disabled = true
-    select.append(prompt)
+}
+
+function createPersistentSliceSwitcher(): PersistentSliceSwitcher {
+  const selectEl = element('select', undefined, 'inspector-slice-select')
+  selectEl.name = 'inspector-worktree'
+  selectEl.setAttribute('aria-label', '选择工作树')
+  const nameEl = element('span', '', 'inspector-slice-name')
+
+  let currentCtx: SwarmViewContext | null = null
+  let currentScope = ''
+  let openedScope: string | null = null
+  let interacting = false
+  let committedValue = ''
+
+  const beginInteraction = () => {
+    interacting = true
+    openedScope = currentScope
   }
-  for (const item of choices) {
-    const opt = element('option', item.label)
-    opt.value = item.key
-    select.append(opt)
+
+  const cancelInteraction = () => {
+    interacting = false
+    openedScope = null
+    if (selectEl.value !== committedValue) selectEl.value = committedValue
   }
-  select.value = activeSlice?.key ?? ''
-  select.addEventListener('change', () => switchWorktree(ctx, select.value))
-  return select
+
+  const handleBlurOrFocusOut = (event: Event) => {
+    const related = (event as FocusEvent)?.relatedTarget
+    if (typeof Node !== 'undefined' && related instanceof Node && selectEl.contains(related)) return
+    if (isSelectOpen(selectEl)) return
+    cancelInteraction()
+  }
+
+  selectEl.addEventListener('pointerdown', beginInteraction)
+  selectEl.addEventListener('mousedown', beginInteraction)
+  selectEl.addEventListener('keydown', (event) => {
+    const keyEvent = event as KeyboardEvent
+    const key = keyEvent?.key
+    if (key === 'Escape') {
+      if (interacting || isSelectOpen(selectEl)) {
+        keyEvent.stopPropagation?.()
+        cancelInteraction()
+      }
+    } else if (key === 'Enter' || key === ' ' || key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+      beginInteraction()
+    }
+  })
+  selectEl.addEventListener('keyup', (event) => {
+    if ((event as KeyboardEvent)?.key === 'Escape' && !isSelectOpen(selectEl)) cancelInteraction()
+  })
+  selectEl.addEventListener('blur', handleBlurOrFocusOut)
+  selectEl.addEventListener('focusout', handleBlurOrFocusOut)
+  selectEl.addEventListener('change', () => {
+    const chosen = selectEl.value
+    const interactionScope = openedScope ?? currentScope
+    interacting = false
+    openedScope = null
+    if (!currentCtx || interactionScope !== currentScope || !chosen) {
+      if (selectEl.value !== committedValue) selectEl.value = committedValue
+      return
+    }
+    const choices = pickerSlices(currentCtx)
+    if (!choices.some((item) => item.key === chosen)) {
+      if (selectEl.value !== committedValue) selectEl.value = committedValue
+      return
+    }
+    committedValue = chosen
+    switchWorktree(currentCtx, chosen)
+  })
+
+  return {
+    selectEl,
+    nameEl,
+    sync(ctx: SwarmViewContext, activeSlice: Slice | null, parent: HTMLElement, before: Node | null) {
+      const nextScope = switcherScopeKey(ctx)
+      const openNow = isSelectOpen(selectEl)
+      if (nextScope !== currentScope) {
+        const wasInteracting = interacting || openNow
+        const staleScope = openedScope ?? currentScope
+        currentScope = nextScope
+        interacting = false
+        openedScope = wasInteracting && staleScope ? staleScope : null
+        if (openNow) selectEl.blur?.()
+      }
+      currentCtx = ctx
+      const choices = pickerSlices(ctx)
+      const showSelect = choices.length > 0 && !(activeSlice && choices.length === 1)
+      if (!showSelect) {
+        if (selectEl.parentNode === parent) selectEl.remove()
+        const label = activeSlice?.label ?? ''
+        if (nameEl.textContent !== label) nameEl.textContent = label
+        if (nameEl.parentNode !== parent) moveOrInsertBefore(parent, nameEl, before)
+        interacting = false
+        openedScope = null
+        committedValue = activeSlice?.key ?? ''
+        return nameEl
+      }
+
+      if (nameEl.parentNode === parent) nameEl.remove()
+      const options: SelectOptionSpec[] = []
+      if (!activeSlice) {
+        options.push({ value: '', label: '切换工作树', disabled: true })
+      }
+      for (const item of choices) {
+        options.push({ value: item.key, label: item.label })
+      }
+      const desiredValue = activeSlice?.key ?? ''
+      committedValue = desiredValue
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      const isFocused = typeof document === 'undefined' || active === selectEl ||
+        (typeof Node !== 'undefined' && active instanceof Node && selectEl.contains(active))
+      const preserveUserValue = (interacting || isSelectOpen(selectEl)) && isFocused
+      reconcileSelectOptions(selectEl, options, desiredValue, { preserveUserValue })
+      if (selectEl.parentNode !== parent) {
+        moveOrInsertBefore(parent, selectEl, before)
+      }
+      return selectEl
+    },
+    reset() {
+      interacting = false
+      openedScope = null
+      currentScope = ''
+      committedValue = ''
+      currentCtx = null
+    }
+  }
 }
 
 function activeControlIn(host: HTMLElement) {
@@ -257,112 +411,162 @@ function activeControlIn(host: HTMLElement) {
   return typeof HTMLElement !== 'undefined' && active instanceof HTMLElement && host.contains(active) ? active : null
 }
 
-function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, focus: InspectorFocus) {
-  const pickerHadFocus = activeControlIn(host)?.classList.contains('inspector-slice-select')
-  host.replaceChildren()
+function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state: InspectorDom, focus: InspectorFocus) {
+  if (!state.focusHeadEl || !state.focusBodyEl || !state.focusSwitcher || !host.contains(state.focusHeadEl)) {
+    state.focusHeadEl = element('div', undefined, 'inspector-section-head')
+    state.focusHeadEl.append(element('h2', '焦点工作树', 'inspector-heading'))
+    state.focusSwitcher = createPersistentSliceSwitcher()
+    state.focusBodyEl = element('div', undefined, 'inspector-focus-body')
+    state.focusBodySig = ''
+    host.replaceChildren(state.focusHeadEl, state.focusBodyEl)
+  }
+
   const situation = pickPrimarySituation(ctx.snapshot)
   const { slice, stagePalette } = focus
+  const pickerHadFocus = activeControlIn(state.focusHeadEl)?.classList.contains('inspector-slice-select')
 
-  const head = element('div', undefined, 'inspector-section-head')
-  head.append(element('h2', '焦点工作树', 'inspector-heading'))
-  const picker = slice || focus.empty ? renderSliceSwitcher(ctx, slice) : null
-  if (picker) head.append(picker)
-  host.append(head)
+  let pickerEl: HTMLElement | null = null
+  if (slice || focus.empty) {
+    pickerEl = state.focusSwitcher.sync(ctx, slice, state.focusHeadEl, null)
+  } else {
+    state.focusSwitcher.selectEl.remove()
+    state.focusSwitcher.nameEl.remove()
+    state.focusSwitcher.reset()
+  }
 
   const unmapped = !ctx.progressMount?.entries.length && !situation.slice && situation.postId &&
     (situation.kind === 'question' || situation.kind === 'blocked')
-  if (unmapped) host.append(element('strong', situation.title), element('p', situation.body, 'inspector-note'))
-  if (!slice) {
-    if (!unmapped) host.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
-  } else {
-    const card = element('div', undefined, 'inspector-card')
-    const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
+  const judgment = slice ? resolveSliceReviewJudgment(slice, ctx.snapshot) : null
+  const readOnly = slice ? isReadOnlyMainSlice(slice) : false
+  const prLabel = slice ? formatSlicePr(slice) : null
+  const mergeHistory = slice ? historicalPrMerge(slice, ctx.snapshot) : null
+  const otherPending = situation.otherPending.filter(
+    (target) => target.kind !== 'slice' || target.key !== slice?.key
+  )
+  const vTone = slice && !readOnly ? verifyBadgeTone(slice, ctx.snapshot) : null
+  const vLabel = slice && !readOnly ? verifyBadgeLabel(slice, ctx.snapshot) : null
+  const rTone = slice && !readOnly ? reviewBadgeTone(slice, ctx.snapshot) : null
+  const rPalette = slice && !readOnly ? resolveReviewBadgePalette(slice, ctx.snapshot) : null
 
-    const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
-      ? 'blocked'
-      : stagePalette === 'neutral' || stagePalette === 'submitted'
-        ? 'idle'
-        : stagePalette
-    const titleRow = element('div', undefined, 'inspector-slice-title-row')
-    titleRow.append(
-      element('span', undefined, `thread-dot is-${dotTone}`),
-      element('strong', slice.label, 'inspector-slice-title')
-    )
-    if (slice.tier) {
-      titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
-    }
-    const prLabel = formatSlicePr(slice)
-    if (prLabel) {
-      titleRow.append(element('span', prLabel, 'pr-tag mono'))
-    }
-    const stagePill = renderStatusBadge({ label: focus.stageSummary, palette: stagePalette })
-    titleRow.append(stagePill)
-    card.append(titleRow)
+  const bodySig = JSON.stringify({
+    unmapped,
+    sitTitle: unmapped ? situation.title : null,
+    sitBody: unmapped ? situation.body : null,
+    empty: focus.empty,
+    slice: slice ? {
+      key: slice.key,
+      label: slice.label,
+      tier: slice.tier,
+      head: slice.head,
+      prLabel,
+      stagePalette,
+      stageSummary: focus.stageSummary,
+      readOnly,
+      verify: slice.verify,
+      verifyHead: slice.verifyHead,
+      vTone,
+      vLabel,
+      rTone,
+      rPalette,
+      judgmentKind: judgment?.kind ?? null,
+      judgmentBadge: judgment?.badgeLabel ?? null,
+      judgmentNote: judgment?.note ?? null,
+      receiptHead: slice.receiptHead,
+      mergeHistory,
+      nextStep: focus.nextStep
+    } : null,
+    otherPending,
+    extAlerts: ctx.snapshot.externalAlerts,
+    extExpanded: ctx.externalAlertsExpanded
+  })
 
-    const dl = element('dl', undefined, 'inspector-dl')
-    const readOnly = isReadOnlyMainSlice(slice)
-    renderDetailRow(dl, '当前提交', (dd) => {
-      dd.append(element('span', slice.head ?? '未知', 'mono'))
-    })
+  if (state.focusBodySig !== bodySig || state.focusBodyEl.childNodes.length === 0) {
+    state.focusBodySig = bodySig
+    const bodyEl = state.focusBodyEl
+    bodyEl.replaceChildren()
+    if (unmapped) bodyEl.append(element('strong', situation.title), element('p', situation.body, 'inspector-note'))
+    if (!slice) {
+      if (!unmapped) bodyEl.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
+    } else if (judgment) {
+      const card = element('div', undefined, 'inspector-card')
+      const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
+        ? 'blocked'
+        : stagePalette === 'neutral' || stagePalette === 'submitted'
+          ? 'idle'
+          : stagePalette
+      const titleRow = element('div', undefined, 'inspector-slice-title-row')
+      titleRow.append(
+        element('span', undefined, `thread-dot is-${dotTone}`),
+        element('strong', slice.label, 'inspector-slice-title')
+      )
+      if (slice.tier) {
+        titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
+      }
+      if (prLabel) {
+        titleRow.append(element('span', prLabel, 'pr-tag mono'))
+      }
+      const stagePill = renderStatusBadge({ label: focus.stageSummary, palette: stagePalette })
+      titleRow.append(stagePill)
+      card.append(titleRow)
 
-    if (!readOnly) {
-      renderDetailRow(dl, '本地验证', (dd) => {
-        const vTone = verifyBadgeTone(slice, ctx.snapshot)
-        const pill = renderStatusBadge({ label: verifyBadgeLabel(slice, ctx.snapshot), palette: vTone, tone: vTone })
-        dd.append(pill)
-        if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
-          dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
-        }
+      const dl = element('dl', undefined, 'inspector-dl')
+      renderDetailRow(dl, '当前提交', (dd) => {
+        dd.append(element('span', slice.head ?? '未知', 'mono'))
       })
 
-      renderDetailRow(dl, '独立终审', (dd) => {
-        const rTone = reviewBadgeTone(slice, ctx.snapshot)
-        const rPalette = resolveReviewBadgePalette(slice, ctx.snapshot)
-        const pill = renderStatusBadge({ label: judgment.badgeLabel, palette: rPalette, tone: rTone })
-        dd.append(pill)
-        if (judgment.kind === 'stale' && slice.receiptHead) {
-          dd.append(
-            document.createTextNode(' · 回执 '),
-            element('span', slice.receiptHead, 'mono')
-          )
-        }
-        if (judgment.note) {
-          dd.append(element('p', judgment.note, 'inspector-note'))
-        }
+      if (!readOnly && vTone && vLabel && rTone && rPalette) {
+        renderDetailRow(dl, '本地验证', (dd) => {
+          const pill = renderStatusBadge({ label: vLabel, palette: vTone, tone: vTone })
+          dd.append(pill)
+          if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
+            dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
+          }
+        })
+
+        renderDetailRow(dl, '独立终审', (dd) => {
+          const pill = renderStatusBadge({ label: judgment.badgeLabel, palette: rPalette, tone: rTone })
+          dd.append(pill)
+          if (judgment.kind === 'stale' && slice.receiptHead) {
+            dd.append(
+              document.createTextNode(' · 回执 '),
+              element('span', slice.receiptHead, 'mono')
+            )
+          }
+          if (judgment.note) {
+            dd.append(element('p', judgment.note, 'inspector-note'))
+          }
+        })
+      }
+
+      if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
+      renderDetailRow(dl, '下一步', (dd) => {
+        dd.textContent = focus.nextStep
       })
+
+      card.append(dl)
+
+      const actions = element('div', undefined, 'inspector-actions')
+      const inspectBtn = element('button', '核对证据 →', 'primary-btn inspector-primary-btn')
+      inspectBtn.type = 'button'
+      inspectBtn.dataset.action = 'inspector-open-evidence'
+      inspectBtn.addEventListener('click', () => {
+        ctx.inspectSliceEvidence(slice.key, inspectBtn)
+      })
+      actions.append(inspectBtn)
+      card.append(actions)
+
+      bodyEl.append(card)
     }
 
-    const mergeHistory = historicalPrMerge(slice, ctx.snapshot)
-    if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
-    renderDetailRow(dl, '下一步', (dd) => {
-      dd.textContent = focus.nextStep
-    })
+    const moreBtn = renderNextPendingButton(ctx, otherPending)
+    if (moreBtn) bodyEl.append(moreBtn)
 
-    card.append(dl)
-
-    const actions = element('div', undefined, 'inspector-actions')
-    const inspectBtn = element('button', '核对证据 →', 'primary-btn inspector-primary-btn')
-    inspectBtn.type = 'button'
-    inspectBtn.dataset.action = 'inspector-open-evidence'
-    inspectBtn.addEventListener('click', () => {
-      ctx.inspectSliceEvidence(slice.key, inspectBtn)
-    })
-    actions.append(inspectBtn)
-    card.append(actions)
-
-    host.append(card)
+    const ext = renderExternalAlertsBox(ctx)
+    if (ext) bodyEl.append(ext)
   }
 
-  const moreBtn = renderNextPendingButton(ctx, situation.otherPending.filter(
-    (target) => target.kind !== 'slice' || target.key !== slice?.key
-  ))
-  if (moreBtn) host.append(moreBtn)
-
-  const ext = renderExternalAlertsBox(ctx)
-  if (ext) host.append(ext)
-  if (pickerHadFocus) {
-    const target = picker?.tagName === 'SELECT' ? picker :
-      host.querySelector<HTMLElement>('[data-action="inspector-open-evidence"]') ??
+  if (pickerHadFocus && pickerEl?.tagName !== 'SELECT') {
+    const target = host.querySelector<HTMLElement>('[data-action="inspector-open-evidence"]') ??
       host.closest('#inspector')?.querySelector<HTMLElement>('.drawer-close-btn')
     target?.focus({ preventScroll: true })
   }
@@ -372,6 +576,11 @@ function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, 
   inspectorEl.replaceChildren()
   state.taskGroups.clear()
   state.renderedKind = 'default'
+  state.focusHeadEl = null
+  state.focusBodyEl = null
+  state.focusSwitcher?.reset()
+  state.focusSwitcher = null
+  state.focusBodySig = ''
   state.evidenceSig = ''
   state.sourceSig = ''
 
@@ -548,35 +757,86 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
     reconcileKeyedChildren(state.taskListEl!, desiredEls)
   }
 
-  renderFocusSliceSection(ctx, state.focusSectionEl!, focus)
+  renderFocusSliceSection(ctx, state.focusSectionEl!, state, focus)
 }
 
-function evidenceTopbar(ctx: SwarmViewContext, slice: Slice | null) {
-  const topbar = element('div', undefined, 'inspector-evidence-topbar')
-  const backBtn = element('button', '← 返回派工列表', 'back-btn')
-  backBtn.type = 'button'
-  backBtn.dataset.action = 'inspector-back'
-  backBtn.addEventListener('click', () => ctx.openInspectorDefault(backBtn))
-  const topRight = element('div', undefined, 'inspector-topbar-right')
-  const showClose = ctx.isDrawerViewport() || ctx.ui.tab === 'progress'
-  topRight.append(renderSliceSwitcher(ctx, slice), makeDrawerCloseBtn(ctx, showClose))
-  topbar.append(backBtn, topRight)
-  return topbar
+function ensureEvidenceShell(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom) {
+  state.evidenceCtx = ctx
+  if (
+    state.renderedKind === 'evidence' &&
+    state.evidenceTopbarEl &&
+    state.evidenceTopRightEl &&
+    state.evidenceCloseBtn &&
+    state.evidenceSwitcher &&
+    state.evidenceBodyEl &&
+    inspectorEl.contains(state.evidenceTopbarEl) &&
+    inspectorEl.contains(state.evidenceBodyEl)
+  ) {
+    return
+  }
+
+  state.renderedKind = 'evidence'
+  state.evidenceSig = ''
+  state.sourceSig = ''
+  state.taskGroups.clear()
+  state.taskListEl = null
+  state.focusSectionEl = null
+  state.focusHeadEl = null
+  state.focusBodyEl = null
+  state.focusBodySig = ''
+
+  if (!state.evidenceTopbarEl) {
+    const topbar = element('div', undefined, 'inspector-evidence-topbar')
+    const backBtn = element('button', '← 返回派工列表', 'back-btn')
+    backBtn.type = 'button'
+    backBtn.dataset.action = 'inspector-back'
+    backBtn.addEventListener('click', () => state.evidenceCtx?.openInspectorDefault(backBtn))
+    const topRight = element('div', undefined, 'inspector-topbar-right')
+    const closeBtn = element('button', undefined, 'drawer-close-btn')
+    closeBtn.type = 'button'
+    closeBtn.dataset.action = 'inspector-close'
+    closeBtn.setAttribute('aria-label', '关闭检查栏')
+    closeBtn.title = '关闭检查栏'
+    closeBtn.append(iconSvg('M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5', 13))
+    closeBtn.addEventListener('click', () => state.evidenceCtx?.closeInspector(true))
+    topRight.append(closeBtn)
+    topbar.append(backBtn, topRight)
+    state.evidenceTopbarEl = topbar
+    state.evidenceBackBtn = backBtn
+    state.evidenceTopRightEl = topRight
+    state.evidenceCloseBtn = closeBtn
+    state.evidenceSwitcher = createPersistentSliceSwitcher()
+  }
+
+  if (!state.evidenceBodyEl) {
+    state.evidenceBodyEl = element('div', undefined, 'inspector-evidence-body')
+  }
+  state.evidenceBodyEl.replaceChildren()
+  inspectorEl.replaceChildren(state.evidenceTopbarEl, state.evidenceBodyEl)
 }
 
 function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom, focus: InspectorFocus) {
+  ensureEvidenceShell(ctx, inspectorEl, state)
   const { slice, stageSummary, stagePalette, nextStep } = focus
+  const showClose = ctx.isDrawerViewport() || ctx.ui.tab === 'progress'
+  const nextCloseClass = `drawer-close-btn${showClose ? ' is-always-visible' : ''}`
+  if (state.evidenceCloseBtn!.className !== nextCloseClass) {
+    state.evidenceCloseBtn!.className = nextCloseClass
+  }
+  state.evidenceSwitcher!.sync(ctx, slice, state.evidenceTopRightEl!, state.evidenceCloseBtn!)
+
+  const bodyHost = state.evidenceBodyEl!
   if (!slice) {
-    state.renderedKind = 'evidence'
-    state.evidenceSig = ''
-    inspectorEl.replaceChildren(evidenceTopbar(ctx, null),
-      element('div', focus.empty ?? '当前运行暂无可核对工作树。', 'inspector-card inspector-unbound'))
+    const emptyText = focus.empty ?? '当前运行暂无可核对工作树。'
+    const emptySig = JSON.stringify({ empty: emptyText })
+    if (state.evidenceSig === emptySig && bodyHost.childNodes.length > 0) return
+    state.evidenceSig = emptySig
+    bodyHost.replaceChildren(element('div', emptyText, 'inspector-card inspector-unbound'))
     return
   }
 
   const history = sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
-  const slices = pickerSlices(ctx)
   const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
   const vTone = readOnly ? null : verifyBadgeTone(slice, ctx.snapshot)
@@ -652,25 +912,17 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     decisionTotal,
     nextStep,
     mergeHistory,
-    sliceKeys: slices.map((s) => [s.key, s.label]),
     canOpenCanvas: ctx.canOpenCanvas,
     availability: ctx.snapshot.availability
   })
-  if (state.renderedKind === 'evidence' && state.evidenceSig === nextSig && inspectorEl.childNodes.length > 0) {
+  if (state.evidenceSig === nextSig && bodyHost.childNodes.length > 0) {
     return
   }
 
-  const activeEl = activeControlIn(inspectorEl)
-  const focusedSelect = activeEl?.classList.contains('inspector-slice-select')
-  const focusedAction = activeEl?.dataset.action
+  const activeBodyEl = activeControlIn(bodyHost)
+  const focusedAction = activeBodyEl?.dataset.action
 
-  state.renderedKind = 'evidence'
   state.evidenceSig = nextSig
-  state.taskGroups.clear()
-  state.taskListEl = null
-  state.focusSectionEl = null
-
-  inspectorEl.replaceChildren(evidenceTopbar(ctx, slice))
 
   const card = element('section', undefined, 'inspector-card inspector-evidence-card')
 
@@ -810,13 +1062,11 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     card.append(actions)
   }
 
-  inspectorEl.append(card)
-  if (activeEl) {
-    const target = (focusedSelect
-      ? inspectorEl.querySelector<HTMLElement>('.inspector-slice-select')
-      : focusedAction
-        ? inspectorEl.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
-        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
+  bodyHost.replaceChildren(card)
+  if (activeBodyEl) {
+    const target = (focusedAction
+      ? bodyHost.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
+      : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
     target?.focus()
   }
 }
@@ -833,6 +1083,51 @@ function postSourceTypeLabel(post: BoardPost): string {
   return '交接消息'
 }
 
+function ensureSourceShell(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom) {
+  state.sourceCtx = ctx
+  if (
+    state.renderedKind === 'source' &&
+    state.sourceTopbarEl &&
+    state.sourceTitleEl &&
+    state.sourceBodyEl &&
+    inspectorEl.contains(state.sourceTopbarEl) &&
+    inspectorEl.contains(state.sourceBodyEl)
+  ) {
+    return
+  }
+  state.renderedKind = 'source'
+  state.sourceSig = ''
+  state.evidenceSig = ''
+  state.taskGroups.clear()
+  state.taskListEl = null
+  state.focusSectionEl = null
+  state.focusHeadEl = null
+  state.focusBodyEl = null
+  state.focusBodySig = ''
+  state.evidenceSwitcher?.reset()
+
+  if (!state.sourceTopbarEl) {
+    const topbar = element('div', undefined, 'inspector-evidence-topbar inspector-source-topbar')
+    const titleEl = element('strong', '交接原文', 'inspector-source-title')
+    const closeBtn = element('button', undefined, 'drawer-close-btn is-always-visible')
+    closeBtn.type = 'button'
+    closeBtn.dataset.action = 'inspector-close'
+    closeBtn.setAttribute('aria-label', '关闭原文面板')
+    closeBtn.title = '关闭原文面板'
+    closeBtn.append(iconSvg('M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5', 13))
+    closeBtn.addEventListener('click', () => state.sourceCtx?.closeInspector(true))
+    topbar.append(titleEl, closeBtn)
+    state.sourceTopbarEl = topbar
+    state.sourceTitleEl = titleEl
+    state.sourceCloseBtn = closeBtn
+  }
+  if (!state.sourceBodyEl) {
+    state.sourceBodyEl = element('div', undefined, 'inspector-source-body-host')
+  }
+  state.sourceBodyEl.replaceChildren()
+  inspectorEl.replaceChildren(state.sourceTopbarEl, state.sourceBodyEl)
+}
+
 function renderSourceInspector(
   ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom, headCmp: InspectorHeadComparison | null
 ) {
@@ -841,6 +1136,12 @@ function renderSourceInspector(
     ctx.closeInspector(false)
     return
   }
+  ensureSourceShell(ctx, inspectorEl, state)
+  const titleText = post.sequence === null ? '交接原文' : `交接消息 #${post.sequence}`
+  if (state.sourceTitleEl!.textContent !== titleText) {
+    state.sourceTitleEl!.textContent = titleText
+  }
+
   const roster = normalizedRoster(ctx.snapshot)
   const memberLabels = disambiguateMemberLabels(roster)
   const fromLabel = (post.member ? memberLabels.get(post.member) : null) ?? formatHandleLabel(post.from, post.member, roster)
@@ -851,25 +1152,14 @@ function renderSourceInspector(
     post.id, post.sequence, post.at, post.kind, post.type, post.truncated, fromLabel, toLabel,
     headCmp, ctx.sourcePostLoading, detail?.available ?? null, detail?.truncated ?? null, bodyText
   ])
-  if (state.renderedKind === 'source' && state.sourceSig === nextSig && inspectorEl.childNodes.length > 0) return
+  const bodyHost = state.sourceBodyEl!
+  if (state.sourceSig === nextSig && bodyHost.childNodes.length > 0) return
 
-  const activeEl = activeControlIn(inspectorEl)
-  const focusedAction = activeEl?.dataset.action
-  const focusedInTopbar = activeEl?.closest('.inspector-source-topbar')
+  const activeBodyEl = activeControlIn(bodyHost)
+  const focusedAction = activeBodyEl?.dataset.action
+  const activeAnywhereInInspector = activeControlIn(inspectorEl)
 
-  state.renderedKind = 'source'
   state.sourceSig = nextSig
-  state.evidenceSig = ''
-  state.taskGroups.clear()
-  state.taskListEl = null
-  state.focusSectionEl = null
-
-  const topbar = element('div', undefined, 'inspector-evidence-topbar inspector-source-topbar')
-  const titleText = post.sequence === null ? '交接原文' : `交接消息 #${post.sequence}`
-  topbar.append(
-    element('strong', titleText, 'inspector-source-title'),
-    makeDrawerCloseBtn(ctx, true, '关闭原文面板')
-  )
 
   const card = element('section', undefined, 'inspector-card inspector-source-card')
   const header = element('div', undefined, 'inspector-source-header')
@@ -905,16 +1195,14 @@ function renderSourceInspector(
   actions.append(closeBtn)
 
   card.append(header, body, actions)
-  inspectorEl.replaceChildren(topbar, card)
-  const shouldKeepDrawerFocus = activeEl ||
-    (ctx.inspectorDrawerOpen && !document.querySelector('dialog[open]'))
-  if (shouldKeepDrawerFocus) {
-    const target = (focusedInTopbar
-      ? inspectorEl.querySelector<HTMLElement>('.inspector-source-topbar [data-action="inspector-close"]')
-      : focusedAction
-        ? inspectorEl.querySelector<HTMLElement>(`.inspector-source-card [data-action="${focusedAction}"]`)
-        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')
+  bodyHost.replaceChildren(card)
+  if (activeBodyEl) {
+    const target = (focusedAction
+      ? bodyHost.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
+      : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')
     target?.focus()
+  } else if (!activeAnywhereInInspector && ctx.inspectorDrawerOpen && !document.querySelector('dialog[open]')) {
+    inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')?.focus()
   }
 }
 
@@ -971,11 +1259,17 @@ export function renderCanvasInspector(
     state.renderedKind = null
     state.evidenceSig = ''
     state.sourceSig = ''
+    state.focusBodySig = ''
     state.taskGroups.clear()
     state.taskListEl = null
     state.taskCountEl = null
     state.taskEmptyEl = null
     state.focusSectionEl = null
+    state.focusHeadEl = null
+    state.focusBodyEl = null
+    state.focusSwitcher?.reset()
+    state.focusSwitcher = null
+    state.evidenceSwitcher?.reset()
     inspectorEl.replaceChildren()
   }
 

@@ -2646,6 +2646,660 @@ assert(
   `unavailable source freeze audit failed: ${JSON.stringify(unavailAudit)}`
 )
 
+// =========================================================================
+// R2 Slice 2 Acceptance Journeys:
+// A. Hover & DOM node stability across 20 pushed snapshots (wide / canvas / narrow drawer)
+// B. Inspector native worktree <select> stability & real mouse/keyboard/Esc/option-mutation/scope tests
+// C. Scoped fetch error recovery (all 6 scenarios + independent error retention)
+// D. Slice 2 execution view ("正在查看" vs "正在执行", executor states, prior attempts, recycled worktree)
+// =========================================================================
+
+// Journey A: 20 pushed snapshots across wide sidebar (960px), full-width canvas (1440px), narrow drawer (340px)
+const hoverStabilityAudit = []
+for (const [label, path, width] of [
+  ['wide-sidebar', '?scenario=parallel-branches&theme=light', 960],
+  ['full-canvas', 'canvas?scenario=parallel-branches&theme=light', 1440],
+  ['narrow-drawer', '?scenario=parallel-branches&theme=light', 340]
+]) {
+  await navigate(`${URL}${path}`)
+  await setViewport(width, 900)
+  await page.waitForSelector('.progress-filter-pill')
+  if (width < 960) {
+    const collapsed = await page.evaluate(() => document.querySelector('.delivery-queue-body')?.hidden === true)
+    if (collapsed) await page.click('[data-action="toggle-queue-collapse"]')
+  }
+  await page.waitForSelector('.delivery-queue-row[data-focus-entry-id]')
+  // Expand worktrees fold and open a locked source popover to verify both stay stable across 20 pushes
+  await page.click('#overview-worktrees-fold summary')
+  await page.waitForFunction(() => document.querySelector('#overview-worktrees-fold')?.open === true)
+  // Set a non-zero scroll offset first so we can verify scroll retention AND locked popover stability together
+  await page.evaluate(() => {
+    const inner = document.querySelector('.canvas-inner')
+    if (inner) inner.scrollTop = 24
+  })
+  const expectedScrollTop = await page.evaluate(() => document.querySelector('.canvas-inner')?.scrollTop ?? 0)
+  // Lock source popover on wide viewports and check it stays open without flickering across pushes
+  if (width >= 960) {
+    await page.click('#source-pill')
+    await page.waitForSelector('#lg-popover:not([hidden])')
+  }
+  const hoverTargetBox = await page.evaluate(() => {
+    const row = document.querySelector('.delivery-queue-row[data-focus-entry-id]')
+    const r = row.getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+  })
+  await page.mouse.move(hoverTargetBox.x, hoverTargetBox.y)
+  await page.evaluate(async () => {
+    const row = document.querySelector('.delivery-queue-row[data-focus-entry-id]')
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+    await Promise.all(row.getAnimations().map((a) => a.finished.catch(() => {})))
+  })
+  await page.evaluate(() => {
+    const row = document.querySelector('.delivery-queue-row[data-focus-entry-id]')
+    const filterBtn = document.querySelector('.progress-filter-pill[data-progress-filter="all"]')
+    const stageSeg = document.querySelector('.lg-stage-seg[data-stage-key="dispatch"]')
+    const inspectBtn = document.querySelector('[data-action="progress-inspect-evidence"]')
+    const tabBtn = document.querySelector('#tab-progress')
+    const statusSpan = document.querySelector('#live-pill span')
+    const sourceSpan = document.querySelector('#source-pill .source-pill-main')
+    const runOpt = document.querySelector('#run option')
+    const foldTitle = document.querySelector('#overview-worktrees-fold summary .worktrees-fold-title')
+    window.__r2HoverRefs = { row, filterBtn, stageSeg, inspectBtn, tabBtn, statusSpan, sourceSpan, runOpt, foldTitle }
+    window.__r2HoverStyleBefore = getComputedStyle(row).backgroundColor
+    window.__r2Transitions = 0
+    window.__r2RowRemovals = 0
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const n of rec.removedNodes) {
+          if (n === row || n === filterBtn || n === stageSeg || n === inspectBtn) {
+            window.__r2RowRemovals += 1
+          }
+        }
+      }
+    })
+    obs.observe(document.querySelector('#content'), { childList: true, subtree: true })
+    row.addEventListener('transitionstart', () => { window.__r2Transitions += 1 })
+  })
+  await page.evaluate(async () => {
+    const baseSnap = await window.orca.plugin.request('swarm.get')
+    for (let i = 0; i < 20; i += 1) {
+      const next = structuredClone(baseSnap)
+      if (i < 5) {
+        // 1. Identical response (same revision)
+        listeners.get('swarm.snapshot')?.(next)
+      } else if (i < 10) {
+        // 2. Revision & timestamp advance
+        next.revision = baseSnap.revision + i
+        next.at = (baseSnap.at ?? Date.now()) + (i + 1) * 60_000
+        window.replaySnapshot(next)
+      } else if (i < 15) {
+        // 3. Another task updates
+        next.revision = baseSnap.revision + i
+        next.at = (baseSnap.at ?? Date.now()) + (i + 1) * 60_000
+        const other = next.slices.find((s) => s.key === 'slice-par-a')
+        if (other) other.decisions = (other.decisions ?? 0) + i
+        window.replaySnapshot(next)
+      } else {
+        // 4. Current focus card body updates (diffScope added lines)
+        next.revision = baseSnap.revision + i
+        next.at = (baseSnap.at ?? Date.now()) + (i + 1) * 60_000
+        const focusKey = document.querySelector('.focus-task-card')?.dataset.sliceKey
+        const cur = next.slices.find((s) => s.key === focusKey)
+        if (cur) cur.diffScope = { added: 40 + i, files: 3 }
+        window.replaySnapshot(next)
+      }
+      await new Promise((r) => requestAnimationFrame(() => r()))
+    }
+  })
+  const audit = await page.evaluate(({ wide, expectedScrollTop }) => {
+    const refs = window.__r2HoverRefs
+    const row = document.querySelector('.delivery-queue-row[data-focus-entry-id]')
+    const pop = document.querySelector('#lg-popover')
+    const inner = document.querySelector('.canvas-inner')
+    return {
+      rowSame: refs.row === row,
+      filterSame: refs.filterBtn === document.querySelector('.progress-filter-pill[data-progress-filter="all"]'),
+      stageSegSame: refs.stageSeg === document.querySelector('.lg-stage-seg[data-stage-key="dispatch"]'),
+      inspectSame: refs.inspectBtn === document.querySelector('[data-action="progress-inspect-evidence"]'),
+      tabSame: refs.tabBtn === document.querySelector('#tab-progress'),
+      statusSpanSame: refs.statusSpan === document.querySelector('#live-pill span'),
+      sourceSpanSame: refs.sourceSpan === document.querySelector('#source-pill .source-pill-main'),
+      runOptSame: refs.runOpt === document.querySelector('#run option'),
+      foldTitleSame: refs.foldTitle === document.querySelector('#overview-worktrees-fold summary .worktrees-fold-title'),
+      foldStillOpen: document.querySelector('#overview-worktrees-fold')?.open === true,
+      scrollPreserved: !inner || inner.scrollTop === expectedScrollTop,
+      hoverStyleStable: getComputedStyle(row).backgroundColor === window.__r2HoverStyleBefore,
+      rowRemovals: window.__r2RowRemovals,
+      transitions: window.__r2Transitions,
+      popoverStillOpen: !wide || (pop && !pop.hidden && pop.classList.contains('is-locked')),
+      bodyUpdated: document.querySelector('.focus-task-card')?.textContent?.includes('新增 59 行') ?? false
+    }
+  }, { wide: width >= 960, expectedScrollTop })
+  assert(
+    audit.rowSame && audit.filterSame && audit.stageSegSame && audit.inspectSame && audit.tabSame &&
+      audit.statusSpanSame && audit.sourceSpanSame && audit.runOptSame && audit.foldTitleSame &&
+      audit.foldStillOpen && audit.scrollPreserved && audit.hoverStyleStable && audit.rowRemovals === 0 && audit.transitions === 0 &&
+      audit.popoverStillOpen && audit.bodyUpdated,
+    `hover stability failed for ${label}: ${JSON.stringify(audit)}`
+  )
+  hoverStabilityAudit.push({ label, width, ...audit })
+}
+
+// Journey B: Inspector native worktree <select> stability, 20 body pushes, real mouse/keyboard/Esc/option mutations/scope
+const selectAudit = []
+for (const [label, path, width] of [
+  ['wide-sidebar', '?scenario=quota&theme=light', 960],
+  ['full-canvas', 'canvas?scenario=quota&theme=light', 1440],
+  ['narrow-drawer', '?scenario=quota&theme=light', 340]
+]) {
+  await navigate(`${URL}${path}`)
+  await setViewport(width, 900)
+  await page.waitForSelector('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
+  await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]')
+  await page.waitForSelector('.inspector-slice-select')
+
+  await page.evaluate(() => {
+    const sel = document.querySelector('.inspector-slice-select')
+    window.__r2Sel = sel
+    window.__r2Opts = Array.from(sel.querySelectorAll('option'))
+    window.__r2SelRemovals = 0
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const n of rec.removedNodes) {
+          if (n === sel || (n instanceof Element && n.contains(sel))) window.__r2SelRemovals += 1
+        }
+      }
+    })
+    obs.observe(document.querySelector('#inspector'), { childList: true, subtree: true })
+  })
+
+  // Open native select via real mouse click and push 20 snapshots mutating decisions, baselineStatus, and durationMs
+  const selPos = await page.evaluate(() => {
+    const r = document.querySelector('.inspector-slice-select').getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+  })
+  await page.mouse.click(selPos.x, selPos.y)
+  const openedBeforePushes = await page.evaluate(() => document.querySelector('.inspector-slice-select')?.matches(':open') ?? false)
+  assert(openedBeforePushes, `${label}: clicking native <select> must open its picker`)
+  await page.evaluate(async () => {
+    const baseSnap = await window.orca.plugin.request('swarm.get')
+    for (let i = 1; i <= 20; i += 1) {
+      const next = structuredClone(baseSnap)
+      next.revision = baseSnap.revision + i
+      const target = next.slices.find((s) => s.key === 'slice')
+      if (target) {
+        target.decisions = 5 + i
+        target.baselineStatus = i % 2 === 0 ? 'remote_unverified' : null
+        if (target.verifySummary) target.verifySummary.durationMs = 42 + i
+      }
+      window.replaySnapshot(next)
+      await new Promise((r) => requestAnimationFrame(() => r()))
+    }
+  })
+  const afterPushes = await page.evaluate(() => {
+    const sel = document.querySelector('.inspector-slice-select')
+    const opts = Array.from(sel.querySelectorAll('option'))
+    const bodyText = document.querySelector('.inspector-evidence-card')?.textContent ?? ''
+    return {
+      sameSelect: sel === window.__r2Sel,
+      sameOptions: opts.length === window.__r2Opts.length && opts.every((o, i) => o === window.__r2Opts[i]),
+      removals: window.__r2SelRemovals,
+      stillOpen: sel.matches(':open'),
+      bodyUpdated: bodyText.includes('决策记录（25 条）') && bodyText.includes('耗时 62 ms')
+    }
+  })
+  assert(
+    afterPushes.sameSelect && afterPushes.sameOptions && afterPushes.removals === 0 &&
+      afterPushes.stillOpen && afterPushes.bodyUpdated,
+    `inspector select unstable on 20 pushes (${label}): ${JSON.stringify(afterPushes)}`
+  )
+  // Escape cancels dropdown without closing inspector or changing slice
+  await page.keyboard.press('Escape')
+  const afterEsc = await page.evaluate(() => {
+    const sel = document.querySelector('.inspector-slice-select')
+    return {
+      closed: sel ? !sel.matches(':open') : false,
+      inspectorStillOpen: !document.querySelector('#inspector')?.hidden,
+      value: sel?.value ?? null
+    }
+  })
+  assert(
+    afterEsc.closed && afterEsc.inspectorStillOpen && afterEsc.value === 'slice',
+    `${label}: Escape should close only select and keep current slice: ${JSON.stringify(afterEsc)}`
+  )
+
+  // Real mouse selection: open dropdown -> click option[value="slice-a"] -> verify all 3 views align
+  const selPos2 = await page.evaluate(() => {
+    const r = document.querySelector('.inspector-slice-select').getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+  })
+  await page.mouse.click(selPos2.x, selPos2.y)
+  const optPos = await page.evaluate(() => {
+    const opt = document.querySelector('.inspector-slice-select option[value="slice-a"]')
+    const r = opt?.getBoundingClientRect()
+    return r && r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null
+  })
+  assert(optPos, `${label}: opened picker must expose clickable option[value="slice-a"] geometry`)
+  await page.mouse.click(optPos.x, optPos.y)
+  await page.waitForFunction(() =>
+    document.querySelector('.inspector-slice-select')?.value === 'slice-a' &&
+    document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice-a' &&
+    document.querySelector('.delivery-queue-row.is-selected')?.dataset.sliceKey === 'slice-a' &&
+    document.querySelector('.inspector-evidence-card')?.textContent?.includes('issue-1a')
+  )
+
+  // Real keyboard selection round-trip: Space -> ArrowUp -> Enter (slice-a -> slice), then Space -> ArrowDown -> Enter -> Space -> ArrowUp -> Enter
+  await page.focus('.inspector-slice-select')
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() =>
+    document.querySelector('.inspector-slice-select')?.value === 'slice' &&
+    document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice' &&
+    document.querySelector('.delivery-queue-row.is-selected')?.dataset.sliceKey === 'slice' &&
+    document.querySelector('.inspector-evidence-card')?.textContent?.includes('演示工作树')
+  )
+  await page.focus('.inspector-slice-select')
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() =>
+    document.querySelector('.inspector-slice-select')?.value === 'slice-a' &&
+    document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice-a' &&
+    document.querySelector('.delivery-queue-row.is-selected')?.dataset.sliceKey === 'slice-a'
+  )
+  await page.focus('.inspector-slice-select')
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() =>
+    document.querySelector('.inspector-slice-select')?.value === 'slice' &&
+    document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice' &&
+    document.querySelector('.delivery-queue-row.is-selected')?.dataset.sliceKey === 'slice'
+  )
+  // Verify same <select> node survived round-trip switching without bounce-back
+  const sameAfterSwitch = await page.evaluate(() => document.querySelector('.inspector-slice-select') === window.__r2Sel)
+  assert(sameAfterSwitch, `${label}: <select> node must remain mounted across worktree switches`)
+
+  // Option add, reorder, and removal while genuinely open, plus cross-run invalidation
+  const selPos3 = await page.evaluate(() => {
+    const r = document.querySelector('.inspector-slice-select').getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+  })
+  await page.mouse.click(selPos3.x, selPos3.y)
+  const dynamicOptionsAudit = await page.evaluate(async () => {
+    const sel = document.querySelector('.inspector-slice-select')
+    const wasOpen = sel.matches(':open')
+    const baseSnap = await window.orca.plugin.request('swarm.get')
+    // Add third worktree and reorder while open
+    const added = structuredClone(baseSnap)
+    const extraSlice = structuredClone(added.slices.find((s) => s.key === 'slice-a'))
+    extraSlice.key = 'slice-c'
+    extraSlice.label = 'issue-1c'
+    added.slices = [added.slices[0], extraSlice, added.slices[2], added.slices[1]]
+    added.revision += 1
+    window.replaySnapshot(added)
+    const keysAfterAdd = Array.from(sel.querySelectorAll('option')).map((o) => o.value)
+    // Highlight slice-c then remove slice-c in next push -> must safely fall back
+    sel.value = 'slice-c'
+    const removed = structuredClone(baseSnap)
+    removed.revision += 2
+    window.replaySnapshot(removed)
+    const keysAfterRemove = Array.from(sel.querySelectorAll('option')).map((o) => o.value)
+    const valAfterRemove = sel.value
+    // Check same <select> survived dynamic option add/reorder/remove while open
+    const sameDuringOptionOps = document.querySelector('.inspector-slice-select') === sel
+    // Cross-run switch while open closes stale evidence panel and invalidates stale interaction
+    const crossRun = structuredClone(baseSnap)
+    crossRun.selectedRun = 'retired-scope-check'
+    crossRun.revision += 3
+    window.replaySnapshot(crossRun)
+    const closedOnRunSwitch = !sel.matches(':open')
+    const inspectorClosedOnRunSwitch = Boolean(document.querySelector('#inspector')?.hidden)
+    // Firing a late change event on the stale select must not reopen inspector or apply old worktree choice
+    sel.value = 'slice-a'
+    sel.dispatchEvent(new Event('change'))
+    const staleRejected = Boolean(document.querySelector('#inspector')?.hidden) &&
+      document.querySelector('.focus-task-card')?.dataset.sliceKey !== 'slice-a'
+    return {
+      wasOpen,
+      sameDuringOptionOps,
+      hasAdded: keysAfterAdd.includes('slice-c'),
+      removedCleanly: !keysAfterRemove.includes('slice-c') && valAfterRemove === 'slice',
+      closedOnRunSwitch,
+      inspectorClosedOnRunSwitch,
+      staleRejected
+    }
+  })
+  assert(
+    dynamicOptionsAudit.wasOpen && dynamicOptionsAudit.sameDuringOptionOps && dynamicOptionsAudit.hasAdded &&
+      dynamicOptionsAudit.removedCleanly && dynamicOptionsAudit.closedOnRunSwitch &&
+      dynamicOptionsAudit.inspectorClosedOnRunSwitch && dynamicOptionsAudit.staleRejected,
+    `${label}: dynamic option add/reorder/remove/cross-run failed: ${JSON.stringify(dynamicOptionsAudit)}`
+  )
+  selectAudit.push({ label, width, afterPushes, afterEsc, sameAfterSwitch, dynamicOptionsAudit })
+}
+
+// Journey C: Scoped fetch error recovery (all 6 scenarios in real Chromium)
+await navigate(`${URL}?scenario=partial&theme=light`)
+await setViewport(340, 800)
+await page.waitForSelector('#refresh:not(:disabled)')
+const errorRecoveryAudit = await page.evaluate(async () => {
+  const origReq = window.orca.plugin.request.bind(window.orca.plugin)
+  let refreshMode = 'ok'
+  let deferredReject = null
+  let softCalls = 0
+  let reportFail = false
+  let canvasFail = false
+  window.orca.plugin.request = async (name, data) => {
+    if (name === 'swarm.refresh') {
+      if (data?.force === false) softCalls += 1
+      if (refreshMode === 'fail') throw new Error('simulated fetch failure')
+      if (refreshMode === 'defer-fail') {
+        return new Promise((_resolve, reject) => {
+          deferredReject = () => reject(new Error('late stale failure'))
+        })
+      }
+      return origReq(name, data)
+    }
+    if (name === 'swarm.openReport' && reportFail) return { opened: false }
+    if (name === 'swarm.openCanvas' && canvasFail) return { opened: false }
+    return origReq(name, data)
+  }
+
+  const fb = () => {
+    const el = document.querySelector('#feedback')
+    return { hidden: el.hidden, text: el.textContent }
+  }
+  const waitMicro = () => new Promise((r) => setTimeout(r, 40))
+
+  // Scenario 1: fetch fails -> push snapshot clears error automatically
+  refreshMode = 'fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const s1Before = fb()
+  refreshMode = 'ok'
+  window.pushStatusOnlySnapshot()
+  await waitMicro()
+  const s1After = fb()
+
+  // Scenario 2: fetch fails -> auto soft refresh (refreshWhileVisible) succeeds -> clears error
+  const agedSnap = structuredClone(snapshot)
+  agedSnap.revision = snapshot.revision + 1
+  agedSnap.at = Date.now() - 60_000
+  window.replaySnapshot(agedSnap)
+  await waitMicro()
+  refreshMode = 'fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const s2Before = fb()
+  refreshMode = 'ok'
+  const beforeSoftCalls = softCalls
+  document.dispatchEvent(new Event('visibilitychange'))
+  await waitMicro()
+  const s2After = fb()
+  const s2TriggeredSoft = softCalls > beforeSoftCalls
+
+  // Scenario 3: fetch fails -> manual retry succeeds -> clears error
+  refreshMode = 'fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const s3Before = fb()
+  refreshMode = 'ok'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const s3After = fb()
+
+  // Scenario 4a/4b: out-of-order old revision & loading snapshot cannot falsely clear error
+  refreshMode = 'fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const staleSnap = structuredClone(snapshot)
+  staleSnap.revision = Math.max(0, snapshot.revision - 5)
+  listeners.get('swarm.snapshot')?.(staleSnap)
+  await waitMicro()
+  const s4Stale = fb()
+  const loadingSnap = structuredClone(snapshot)
+  loadingSnap.revision = snapshot.revision + 1
+  loadingSnap.availability = 'loading'
+  listeners.get('swarm.snapshot')?.(loadingSnap)
+  await waitMicro()
+  const s4Loading = fb()
+  // Recover via push
+  refreshMode = 'ok'
+  window.pushStatusOnlySnapshot()
+  await waitMicro()
+
+  // Scenario 4c: late rejection from older refresh cannot overwrite newer pushed render
+  refreshMode = 'defer-fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  window.pushStatusOnlySnapshot()
+  await waitMicro()
+  deferredReject?.()
+  await waitMicro()
+  const s4LateReject = fb()
+
+  // Scenario 5: continued failure keeps error visible
+  refreshMode = 'fail'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  const s5Continued = fb()
+
+  // Scenario 6: switching run clears previous scope fetch error; independent errors survive pushes
+  refreshMode = 'ok'
+  const runSel = document.querySelector('#run')
+  runSel.value = 'retired'
+  runSel.dispatchEvent(new Event('change'))
+  await waitMicro()
+  const s6SwitchedRun = fb()
+
+  // Switch back to active and verify partial source pill + independent report & canvas errors survive push
+  runSel.value = 'active'
+  runSel.dispatchEvent(new Event('change'))
+  await waitMicro()
+  canvasFail = true
+  document.querySelector('#open-canvas')?.click()
+  await waitMicro()
+  window.pushStatusOnlySnapshot()
+  await waitMicro()
+  const s6CanvasKept = fb()
+  const s6PartialPillKept = document.querySelector('#source-pill')?.textContent?.includes('不完整') ?? false
+  canvasFail = false
+
+  // Independent report open failure survives push
+  reportFail = true
+  document.querySelector('[data-action="progress-open-report"]')?.click()
+  await waitMicro()
+  window.pushStatusOnlySnapshot()
+  await waitMicro()
+  const s6ReportKept = fb()
+  reportFail = false
+
+  window.orca.plugin.request = origReq
+  return {
+    s1Before, s1After,
+    s2Before, s2After, s2TriggeredSoft,
+    s3Before, s3After,
+    s4Stale, s4Loading, s4LateReject,
+    s5Continued,
+    s6SwitchedRun, s6CanvasKept, s6PartialPillKept, s6ReportKept
+  }
+})
+// Verify independent unlock error also survives background snapshot push (use quota scenario where unlock is enabled)
+await navigate(`${URL}?scenario=quota&theme=light`)
+await setViewport(340, 800)
+await page.waitForSelector('.focus-root-cause .unlock-offer:not(:disabled)')
+await page.evaluate(() => {
+  const orig = window.orca.plugin.request.bind(window.orca.plugin)
+  window.__origReqUnlock = orig
+  window.orca.plugin.request = async (name, data) => {
+    if (name === 'swarm.unlock.prepare') throw new Error('simulated unlock failure')
+    return orig(name, data)
+  }
+})
+await page.click('.focus-root-cause .unlock-offer')
+await page.waitForFunction(() => document.querySelector('#feedback')?.textContent?.includes('无法核验解锁条件'))
+await page.evaluate(() => {
+  window.pushStatusOnlySnapshot()
+  if (window.__origReqUnlock) window.orca.plugin.request = window.__origReqUnlock
+})
+await page.evaluate(() => new Promise((r) => setTimeout(r, 40)))
+const s6UnlockKept = await page.evaluate(() => ({
+  hidden: document.querySelector('#feedback').hidden,
+  text: document.querySelector('#feedback').textContent
+}))
+assert(
+  !errorRecoveryAudit.s1Before.hidden && errorRecoveryAudit.s1Before.text.includes('无法读取项目进度') &&
+    errorRecoveryAudit.s1After.hidden && errorRecoveryAudit.s1After.text === '' &&
+    !errorRecoveryAudit.s2Before.hidden && errorRecoveryAudit.s2TriggeredSoft && errorRecoveryAudit.s2After.hidden &&
+    !errorRecoveryAudit.s3Before.hidden && errorRecoveryAudit.s3After.hidden &&
+    !errorRecoveryAudit.s4Stale.hidden && !errorRecoveryAudit.s4Loading.hidden && errorRecoveryAudit.s4LateReject.hidden &&
+    !errorRecoveryAudit.s5Continued.hidden && errorRecoveryAudit.s6SwitchedRun.hidden &&
+    !errorRecoveryAudit.s6CanvasKept.hidden && errorRecoveryAudit.s6CanvasKept.text.includes('无法打开全宽画布') &&
+    errorRecoveryAudit.s6PartialPillKept &&
+    !errorRecoveryAudit.s6ReportKept.hidden && errorRecoveryAudit.s6ReportKept.text.includes('终审报告暂时无法打开') &&
+    !s6UnlockKept.hidden && s6UnlockKept.text.includes('无法核验解锁条件'),
+  `error recovery 6-scenario audit failed: ${JSON.stringify({ ...errorRecoveryAudit, s6UnlockKept })}`
+)
+
+// Journey D: Slice 2 execution view ("正在查看" vs "正在执行", one-click switch, no focus steal, states, prior attempts, recycled)
+await navigate(`${URL}canvas?scenario=slice2-execution&theme=light`)
+const s2Scale = await setViewport(1440, 900)
+await page.waitForSelector('.other-active-strip')
+await assertCleanLayout('slice2-view-slice1-1440-light')
+await capture('slice2-viewing-slice1-1440-light', 1440, 900, s2Scale)
+
+const slice2Initial = await page.evaluate(() => {
+  const strip = document.querySelector('.other-active-strip')
+  const card = document.querySelector('.focus-task-card')
+  const pill = document.querySelector('.other-active-pill')
+  window.__s2PillRef = pill
+  return {
+    viewingSlice1: card?.dataset.taskId === 't-s1',
+    stripText: strip?.textContent ?? '',
+    pillExists: Boolean(pill)
+  }
+})
+assert(
+  slice2Initial.viewingSlice1 && slice2Initial.pillExists &&
+    slice2Initial.stripText.includes('正在查看') && slice2Initial.stripText.includes('Slice 1') &&
+    slice2Initial.stripText.includes('同运行正在执行（1）') && slice2Initial.stripText.includes('Slice 2') &&
+    slice2Initial.stripText.includes('执行者工作中') && slice2Initial.stripText.includes('43 分钟没有新的推进记录'),
+  `Slice 2 initial strip failed: ${JSON.stringify(slice2Initial)}`
+)
+
+// Background pushes must NOT steal focus away from Slice 1 and must keep .other-active-pill DOM node stable
+await page.evaluate(async () => {
+  const baseSnap = await window.orca.plugin.request('swarm.get')
+  for (let i = 1; i <= 10; i += 1) {
+    const next = structuredClone(baseSnap)
+    next.revision = baseSnap.revision + i
+    next.at = (baseSnap.at ?? Date.now()) + i * 1000
+    window.replaySnapshot(next)
+    await new Promise((r) => requestAnimationFrame(() => r()))
+  }
+})
+const afterBgPush = await page.evaluate(() => ({
+  stillViewingSlice1: document.querySelector('.focus-task-card')?.dataset.taskId === 't-s1',
+  pillSameNode: document.querySelector('.other-active-pill') === window.__s2PillRef
+}))
+assert(afterBgPush.stillViewingSlice1 && afterBgPush.pillSameNode,
+  `Slice 2 background push stole focus or replaced pill: ${JSON.stringify(afterBgPush)}`)
+
+// Collapse Slice 1 detail -> background push must keep it collapsed AND keep .other-active-strip visible
+await page.click('[data-action="collapse-task-detail"]')
+await page.waitForSelector('.focus-collapsed-bar')
+await page.evaluate(() => { window.pushStatusOnlySnapshot() })
+assert(
+  await page.evaluate(() => Boolean(document.querySelector('.focus-collapsed-bar') && document.querySelector('.other-active-strip'))),
+  'collapsed detail state must stay collapsed across refresh while other-active strip stays visible'
+)
+
+// One-click switch from .other-active-pill to Slice 2
+await page.click('.other-active-pill')
+await page.waitForFunction(() => document.querySelector('.focus-task-card')?.dataset.taskId === 't-s2')
+await assertCleanLayout('slice2-active-1440-light')
+await capture('slice2-active-1440-light', 1440, 900, s2Scale)
+
+const slice2Focused = await page.evaluate(() => {
+  const card = document.querySelector('.focus-task-card')
+  const execStrip = card?.querySelector('.focus-execution-strip')
+  const prior = card?.querySelector('.focus-prior-attempts')
+  return {
+    execState: execStrip?.querySelector('.focus-exec-state')?.textContent ?? '',
+    execRecent: execStrip?.querySelector('.focus-exec-recent')?.textContent ?? '',
+    cardText: card?.textContent ?? '',
+    priorText: prior?.textContent ?? ''
+  }
+})
+assert(
+  slice2Focused.execState.includes('执行者工作中') &&
+    slice2Focused.execRecent.includes('最近记录') && slice2Focused.execRecent.includes('已派工，尚无新提交') &&
+    slice2Focused.cardText.includes('43 分钟没有新的推进记录') &&
+    slice2Focused.cardText.includes('未见本次派工的新提交、检查、审查或执行回报。') &&
+    slice2Focused.priorText.includes('同工作树前序尝试（1）') &&
+    slice2Focused.priorText.includes('初版交互稳定尝试') && slice2Focused.priorText.includes('前序失败'),
+  `Slice 2 focus card content incomplete: ${JSON.stringify(slice2Focused)}`
+)
+
+// Verify all remaining Slice 2 executor states & recycled worktree visibility in live DOM
+const slice2States = await page.evaluate(async () => {
+  const baseSnap = await window.orca.plugin.request('swarm.get')
+  const readExec = () => document.querySelector('.focus-execution-strip .focus-exec-state')?.textContent ?? ''
+  const observed = {}
+  let rev = baseSnap.revision + 20
+  for (const [state, label] of [['waiting', 'waiting'], ['blocked', 'blocked'], ['offline', 'offline']]) {
+    const next = structuredClone(baseSnap)
+    next.revision = ++rev
+    const m = next.roster.find((r) => r.key === 'm-s2')
+    if (m) m.state = state
+    window.replaySnapshot(next)
+    observed[label] = readExec()
+  }
+  const unknownSnap = structuredClone(baseSnap)
+  unknownSnap.revision = ++rev
+  unknownSnap.roster = unknownSnap.roster.filter((r) => r.key !== 'm-s2')
+  window.replaySnapshot(unknownSnap)
+  observed.unknown = readExec()
+
+  const recycledSnap = structuredClone(baseSnap)
+  recycledSnap.revision = ++rev
+  recycledSnap.slices = recycledSnap.slices.filter((s) => s.key !== 'slice-s2')
+  const t2 = recycledSnap.tasks.find((t) => t.id === 't-s2')
+  if (t2?.detail) {
+    t2.detail.sliceKey = null
+    if (t2.detail.attempt) t2.detail.attempt.worktreeRecycled = true
+  }
+  window.replaySnapshot(recycledSnap)
+  observed.recycled = document.querySelector('.focus-worktree-visibility')?.textContent ?? ''
+  return observed
+})
+assert(
+  slice2States.waiting.includes('等待中') &&
+    slice2States.blocked.includes('已阻塞') &&
+    slice2States.offline.includes('已离线') &&
+    slice2States.unknown.includes('状态无法确认') &&
+    slice2States.recycled.includes('工作树已回收'),
+  `Slice 2 executor states/recycled visibility mismatch: ${JSON.stringify(slice2States)}`
+)
+
+// Narrow 240px & dark theme Slice 2 clean layout & visual capture
+await navigate(`${URL}?scenario=slice2-execution&theme=dark`)
+const s2NarrowScale = await setViewport(280, 900)
+await page.waitForSelector('.other-active-strip')
+await assertCleanLayout('slice2-280-dark')
+await capture('slice2-viewing-slice1-280-dark', 280, 900, s2NarrowScale)
+await setViewport(240, 900)
+await assertCleanLayout('slice2-240-dark')
+await page.click('.other-active-pill')
+await page.waitForFunction(() => document.querySelector('.focus-task-card')?.dataset.taskId === 't-s2')
+await assertCleanLayout('slice2-active-240-dark')
+
+report.r2Slice2 = { hoverStabilityAudit, selectAudit, errorRecoveryAudit, slice2Initial, slice2Focused }
+
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(`${OUTPUT}/swarm-ui-qa.json`, JSON.stringify(report, null, 2) + '\n')
 console.log(`Swarm UI passed ${report.checks.length} checks and ${report.lgFusionGeometry.length} LG-FUSION geometry audits`)

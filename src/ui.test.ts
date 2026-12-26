@@ -73,11 +73,12 @@ import {
   taskStateBadge,
   verifyBadgeTone
 } from './swarm-ui.ts'
-import { createPostDetailOpener } from './views/app.ts'
+import { createFeedbackController, createPostDetailOpener } from './views/app.ts'
+import { reconcileSelectOptions, renderRuns } from './frame.ts'
 import { renderBoard } from './views/board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './views/canvas.ts'
 import type { SwarmViewContext } from './views/context.ts'
-import { buildPendingCandidates, historicalPrMerge, renderSourceNotice, verificationCheckViews, verificationStatus } from './views/format.ts'
+import { buildPendingCandidates, historicalPrMerge, renderSourceNotice, sliceBlockingKind, verificationCheckViews, verificationStatus } from './views/format.ts'
 import {
   attachSlidingGlassLens,
   createGlassButtonGroup,
@@ -8017,3 +8018,346 @@ test('review fallback and overview display the same canonical state labels', () 
   assert.equal(verificationStatus(mkSlice({ stage: 1, verify: 'unknown', deliveryGaps: ['缺失检查 · doctor'] })).label,
     '提交后检查')
 })
+
+test('Slice 1 alignment: headerStatus uses 暂不能合并 and snapshot unlock posts flow through review helpers', () => {
+  const head = 'abcd1234'
+  const restricted = mkSlice({
+    key: 's-res', label: 'issue-res', head, stage: 4, verify: 'pass', crossReview: 'pass',
+    verifyHead: head, receiptHead: head, mergeRestriction: '分支保护要求至少 1 位批准',
+    ci: { status: 'restricted', at: redlineTime, armedAt: redlineTime - 1 }
+  })
+  const restrictedSnap = redlineSnapshot({ slices: [restricted] })
+  assert.deepEqual(headerStatus(restrictedSnap), { text: '暂不能合并', tone: 'warn' })
+
+  const unlockedViaBoard = mkSlice({
+    key: 's-unl', label: 'issue-unl', head, stage: 3, verify: 'pass', crossReview: 'fail',
+    verifyHead: head, failures: 0, circuitOpen: false,
+    lastRound: { head, at: redlineTime - 60_000, round: 3, status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL' }
+  })
+  const boardUnlockSnap = redlineSnapshot({
+    slices: [unlockedViaBoard],
+    board: [{
+      ...postFields, id: 'p-unlock', kind: 'unlock', sliceKey: unlockedViaBoard.key, head,
+      at: redlineTime, type: 'CIRCUIT_UNLOCK', subject: '解锁', body: '重置前提',
+      from: '@main', to: '@project', member: null, recipient: null, taskId: null, dispatchId: null, outcome: null
+    }]
+  })
+  assert.equal(sliceBlockingKind(unlockedViaBoard, boardUnlockSnap), null)
+  assert.equal(sliceStatus(unlockedViaBoard, boardUnlockSnap).label, '可重新送审')
+  assert.match(nextStepSuggestion(unlockedViaBoard, boardUnlockSnap), /暂停已解除/)
+  const unlockEntry = buildDeliveryEntries(boardUnlockSnap, buildProgressLedger(boardUnlockSnap), 'all').all[0]!
+  assert.equal(deliveryStage(boardUnlockSnap, unlockEntry).label, '可重新送审')
+
+  const reFailedAfterUnlock = { ...unlockedViaBoard, lastRound: null, failures: 1 }
+  const reFailedSnap = redlineSnapshot({
+    slices: [reFailedAfterUnlock],
+    board: [
+      ...boardUnlockSnap.board,
+      {
+        ...postFields, id: 'p-fail-after', kind: 'review', round: 4, sliceKey: reFailedAfterUnlock.key, head,
+        at: redlineTime + 10_000, type: 'REJECTED', subject: 'R4 FAIL', body: 'FAIL',
+        from: '@reviewer', to: '@main', member: null, recipient: null, taskId: null, dispatchId: null, outcome: 'FAIL', reasonCode: 'FAIL'
+      }
+    ]
+  })
+  assert.equal(sliceBlockingKind(reFailedAfterUnlock, reFailedSnap), 'review-fail')
+})
+
+test('reconcileSelectOptions and renderRuns preserve option node identity and guard user selection', () => withStubDocument(() => {
+  const select = document.createElement('select') as unknown as HTMLSelectElement
+  const snap = redlineSnapshot({
+    runs: [
+      { id: 'r1', label: 'Run 1', at: redlineTime, retired: false },
+      { id: 'r2', label: 'Run 2', at: redlineTime - 10_000, retired: true }
+    ],
+    selectedRun: 'r1'
+  })
+  renderRuns(select, snap)
+  const initialNodes = [...(select as unknown as StubDomNode).childNodes]
+  assert.equal(initialNodes.length, 3)
+  assert.equal(select.value, 'r1')
+
+  renderRuns(select, { ...snap, revision: snap.revision + 1 })
+  assert.deepEqual([...(select as unknown as StubDomNode).childNodes], initialNodes)
+
+  select.value = 'r2'
+  reconcileSelectOptions(select, [
+    { value: 'r1', label: 'Run 1' },
+    { value: 'r2', label: 'Run 2 · 已更新' },
+    { value: 'r3', label: 'Run 3' }
+  ], 'r1', { preserveUserValue: true })
+  assert.equal((select as unknown as StubDomNode).childNodes[0], initialNodes[1])
+  assert.equal((select as unknown as StubDomNode).childNodes[1], initialNodes[2])
+  assert.equal(select.value, 'r2', 'preserveUserValue keeps valid in-progress selection')
+
+  reconcileSelectOptions(select, [
+    { value: 'r1', label: 'Run 1' },
+    { value: 'r3', label: 'Run 3' }
+  ], 'r1', { preserveUserValue: true })
+  assert.equal(select.value, 'r1', 'falls back to committed selection when highlighted option is removed')
+}))
+
+test('renderProgress and evidence inspector preserve interactive DOM nodes across 20 live refreshes', () => withStubDocument(() => {
+  const headA = '1111aaaa'
+  const headB = '2222bbbb'
+  const sliceA = mkSlice({
+    key: 'slice-a', label: 'worktree-a', head: headA, stage: 2, verify: 'pass', verifyHead: headA,
+    crossReview: 'unknown', decisions: 2, verifySummary: { name: 'doctor', exitCode: 0, durationMs: 40, head: headA }
+  })
+  const sliceB = mkSlice({
+    key: 'slice-b', label: 'worktree-b', head: headB, stage: 3, verify: 'pass', verifyHead: headB,
+    crossReview: 'in-progress' as unknown as Slice['crossReview'], decisions: 1
+  })
+  const snap = redlineSnapshot({
+    slices: [sliceA, sliceB],
+    roster: [
+      redlineMember(sliceA, 'm-a', 'working'),
+      redlineMember(sliceB, 'm-b', 'working')
+    ],
+    tasks: [
+      redlineTask('t-a', 'running', { title: '任务 A', members: ['m-a'], detail: { sliceKey: sliceA.key, attemptMember: 'm-a', goal: null, report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] } }),
+      redlineTask('t-b', 'running', { title: '任务 B', members: ['m-b'], detail: { sliceKey: sliceB.key, attemptMember: 'm-b', goal: null, report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] } })
+    ]
+  })
+  const ctx = makeStubCtx(snap, { inspectorState: openedInspector('evidence') })
+  const inspEl = new StubDomNode('aside') as unknown as HTMLElement
+  const walk = (root: StubDomNode): StubDomNode[] => [root, ...root.childNodes.flatMap(walk)]
+  const findByAction = (root: StubDomNode, action: string) => walk(root).find((n) => n.dataset.action === action)!
+  const findByClass = (root: StubDomNode, cls: string) => walk(root).find((n) => n.className.split(/\s+/).includes(cls))!
+
+  renderProgress(ctx)
+  renderCanvasInspector(ctx, inspEl, null, null)
+
+  const contentNode = ctx.contentEl as unknown as StubDomNode
+  const inspNode = inspEl as unknown as StubDomNode
+  const initialRow = findByClass(contentNode, 'delivery-queue-row')
+  const initialFilter = findByClass(contentNode, 'progress-filter-pill')
+  const initialStageSeg = findByClass(contentNode, 'lg-stage-seg')
+  const initialInspectBtn = findByAction(contentNode, 'progress-inspect-evidence')
+  const initialFoldTitle = findByClass(contentNode, 'worktrees-fold-title')
+  const initialSelect = findByClass(inspNode, 'inspector-slice-select')
+  const initialOpt0 = initialSelect.childNodes[0]!
+  const initialBackBtn = findByAction(inspNode, 'inspector-back')
+
+  let switchedTo: string | null = null
+  ctx.inspectSliceEvidence = (key) => { switchedTo = key }
+
+  for (let i = 1; i <= 20; i += 1) {
+    ctx.snapshot = {
+      ...ctx.snapshot,
+      revision: ctx.snapshot.revision + 1,
+      at: (ctx.snapshot.at ?? redlineTime) + i * 1000,
+      slices: ctx.snapshot.slices.map((s) =>
+        s.key === sliceA.key
+          ? { ...s, decisions: 2 + i, verifySummary: { name: 'doctor', exitCode: 0, durationMs: 40 + i, head: headA } }
+          : s.key === sliceB.key && i >= 10
+            ? { ...s, decisions: 1 + i }
+            : s
+      )
+    }
+    renderProgress(ctx)
+    renderCanvasInspector(ctx, inspEl, null, null)
+  }
+
+  assert.equal(findByClass(contentNode, 'delivery-queue-row'), initialRow)
+  assert.equal(findByClass(contentNode, 'progress-filter-pill'), initialFilter)
+  assert.equal(findByClass(contentNode, 'lg-stage-seg'), initialStageSeg)
+  assert.equal(findByAction(contentNode, 'progress-inspect-evidence'), initialInspectBtn)
+  assert.equal(findByClass(contentNode, 'worktrees-fold-title'), initialFoldTitle)
+  assert.equal(findByClass(inspNode, 'inspector-slice-select'), initialSelect)
+  assert.equal(initialSelect.childNodes[0], initialOpt0)
+  assert.equal(findByAction(inspNode, 'inspector-back'), initialBackBtn)
+  assert.match(inspNode.textContent, /决策记录（22 条）/)
+
+  // Cross-run scope switch invalidates an in-flight select interaction
+  initialSelect.dispatch('pointerdown')
+  ctx.snapshot = { ...ctx.snapshot, selectedRun: 'other-run', revision: ctx.snapshot.revision + 1 }
+  renderCanvasInspector(ctx, inspEl, null, null)
+  initialSelect.value = 'slice-b'
+  initialSelect.dispatch('change')
+  assert.equal(switchedTo, null, 'stale change from pre-switch interaction is rejected')
+
+  initialSelect.dispatch('pointerdown')
+  initialSelect.value = 'slice-b'
+  initialSelect.dispatch('change')
+  assert.equal(switchedTo, 'slice-b', 'fresh interaction in new scope works')
+
+  switchedTo = null
+  initialSelect.dispatch('pointerdown')
+  initialSelect.value = 'nonexistent-slice'
+  initialSelect.dispatch('change')
+  assert.equal(switchedTo, null, 'removed worktree option is ignored safely')
+}))
+
+test('createFeedbackController handles all 6 scoped fetch error recovery scenarios without false recovery', () => {
+  const scopeA = { stream: 's1', project: 'demo', selectedRun: 'r1' }
+  const scopeB = { stream: 's1', project: 'demo', selectedRun: 'r2' }
+  const snapA = (availability: Snapshot['availability'] = 'ready') => ({ availability, ...scopeA })
+  const snapB = { availability: 'ready' as const, ...scopeB }
+  const err = '无法读取项目进度，请刷新后重试。'
+
+  // 1. Fetch fails -> same-scope push clears error
+  const fb = createFeedbackController()
+  const initSeq = fb.beginRequest()
+  fb.recordRendered(snapA(), initSeq)
+  const failSeq = fb.beginRequest()
+  assert.equal(fb.recordFetchFailure(failSeq, scopeA, err), true)
+  assert.equal(fb.getText(), err)
+  fb.recordRendered(snapA(), fb.nextPushSeq())
+  assert.equal(fb.getText(), '')
+
+  // 2. Fetch fails -> auto soft refresh succeeds -> clears error
+  const fail2 = fb.beginRequest()
+  fb.recordFetchFailure(fail2, scopeA, err)
+  const softSeq = fb.beginRequest()
+  fb.recordRendered(snapA(), softSeq)
+  assert.equal(fb.getText(), '')
+
+  // 3. Fetch fails -> manual retry succeeds -> clears error
+  const fail3 = fb.beginRequest()
+  fb.recordFetchFailure(fail3, scopeA, err)
+  const retrySeq = fb.beginRequest()
+  fb.recordRendered(snapA(), retrySeq)
+  assert.equal(fb.getText(), '')
+
+  // 4. Out-of-order: loading snapshot & pre-failure request cannot falsely clear; late failure cannot overwrite newer success
+  const preReq = fb.beginRequest()
+  const fail4 = fb.beginRequest()
+  fb.recordFetchFailure(fail4, scopeA, err)
+  assert.equal(fb.recordRendered(snapA('loading'), fb.nextPushSeq()), false)
+  assert.equal(fb.getText(), err, 'loading snapshot must not clear fetch error')
+  fb.recordRendered(snapA(), preReq)
+  assert.equal(fb.getText(), err, 'pre-failure response must not falsely clear fetch error')
+
+  const slowFail = fb.beginRequest()
+  fb.recordRendered(snapA(), fb.nextPushSeq())
+  assert.equal(fb.getText(), '')
+  assert.equal(fb.recordFetchFailure(slowFail, scopeA, err), false, 'late failure must not overwrite newer render')
+  assert.equal(fb.getText(), '')
+
+  // 5. Continued failure keeps error visible
+  const f5a = fb.beginRequest()
+  fb.recordFetchFailure(f5a, scopeA, err)
+  const f5b = fb.beginRequest()
+  fb.recordFetchFailure(f5b, scopeA, err)
+  assert.equal(fb.getText(), err)
+
+  // 6. Scope switch clears old fetch error; independent report/canvas/unlock errors survive same-scope pushes
+  fb.recordRendered(snapB, fb.beginRequest())
+  assert.equal(fb.getText(), '', 'switching run clears previous scope fetch error')
+  for (const [kind, text] of [
+    ['report', '终审报告暂时无法打开，请刷新后核对。'],
+    ['canvas', '无法打开全宽画布。'],
+    ['unlock', '无法核验解锁条件。']
+  ] as const) {
+    fb.setAction(kind, text, scopeB)
+    fb.recordRendered(snapB, fb.nextPushSeq())
+    assert.equal(fb.getText(), text, `${kind} feedback survives same-scope snapshot push`)
+  }
+})
+
+test('Slice 2 presentation separates viewing vs other active task, execution status vs recent event, prior attempts, and recycled worktree', () => withStubDocument(() => {
+  const now = redlineTime
+  const dispatchedAt = now - 43 * 60_000
+  const slice1 = mkSlice({
+    key: 'slice-1', label: 'swarm-r2-state', head: '1111aaaa', pr: 61, tier: 'L2', stage: 5,
+    verify: 'pass', verifyHead: '1111aaaa', crossReview: 'pass', receiptHead: '1111aaaa',
+    ci: { status: 'ready', at: now - 5 * 60_000, armedAt: now - 10 * 60_000 }
+  })
+  const slice2 = mkSlice({
+    key: 'slice-2', label: 'swarm-r2-ui', head: '2222bbbb', tier: 'L2', stage: 1,
+    verify: 'unknown', crossReview: 'unknown'
+  })
+  const task1: SwarmTask = {
+    id: 'task-s1', title: 'Slice 1 状态收口', summary: '等待放行', state: 'waiting',
+    members: ['m-s1'], dependsOn: [], at: now - 60 * 60_000, completedAt: null,
+    detail: { sliceKey: slice1.key, attemptMember: 'm-s1', goal: '状态模型收口', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  }
+  const task2Old: SwarmTask = {
+    id: 'task-s2-old', title: '初版 UI 尝试', summary: '超时失败', state: 'failed',
+    members: ['m-s2-old'], dependsOn: [], at: dispatchedAt - 30 * 60_000, completedAt: dispatchedAt - 5 * 60_000
+  }
+  const task2: SwarmTask = {
+    id: 'task-s2', title: 'Slice 2 交互稳定', summary: '实现中', state: 'running',
+    members: ['m-s2'], dependsOn: ['task-s1'], at: dispatchedAt, completedAt: null,
+    detail: {
+      sliceKey: slice2.key, attemptMember: 'm-s2', goal: '解决闪烁与下拉框', report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [],
+      attempt: {
+        dispatchId: 'ctx-s2', dispatchedAt, worktreeKey: slice2.key,
+        events: [{ kind: 'dispatch', at: dispatchedAt }],
+        previous: [{ taskId: task2Old.id, dispatchId: 'ctx-s2-old', outcome: 'failed', completedAt: dispatchedAt - 5 * 60_000 }]
+      }
+    }
+  }
+  const snap = redlineSnapshot({
+    at: now,
+    slices: [slice1, slice2],
+    roster: [
+      redlineMember(slice1, 'm-s1', 'done'),
+      { ...redlineMember(slice2, 'm-s2', 'working'), since: null, observedAt: now - 20 * 60_000 }
+    ],
+    tasks: [task1, task2Old, task2],
+    alerts: [{ slice: slice1.key, kind: 'gate2' }]
+  })
+
+  const ctx = makeStubCtx(snap)
+  renderProgress(ctx)
+  const rootNode = ctx.contentEl as unknown as StubDomNode
+  const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+  const strip = walk(rootNode).find((n) => n.className.includes('other-active-strip'))!
+  assert.ok(strip, 'other-active-strip renders while viewing Slice 1')
+  assert.match(strip.textContent, /正在查看 · Slice 1 状态收口/)
+  assert.match(strip.textContent, /同运行正在执行（1）/)
+  assert.match(strip.textContent, /Slice 2 交互稳定/)
+  assert.match(strip.textContent, /执行者工作中/)
+  assert.match(strip.textContent, /43 分钟没有新的推进记录/)
+
+  // Background refresh keeps viewing Slice 1 without stealing focus
+  ctx.snapshot = { ...snap, revision: snap.revision + 1, at: now + 60_000 }
+  renderProgress(ctx)
+  assert.equal(ctx.progressMount?.active?.id, task1.id)
+
+  // One-click switch moves focus card to Slice 2 and renders execution strip, stall notice, and prior attempt
+  const switchBtn = walk(strip).find((n) => n.dataset.action === 'switch-other-active')!
+  switchBtn.click()
+  assert.equal(ctx.progressMount?.active?.id, task2.id)
+  const focusCard = walk(rootNode).find((n) => n.className.includes('focus-task-card'))!
+  assert.match(focusCard.textContent, /执行者工作中/)
+  assert.match(focusCard.textContent, /最近记录 · .*已派工，尚无新提交/)
+  assert.match(focusCard.textContent, /44 分钟没有新的推进记录/)
+  assert.match(focusCard.textContent, /未见本次派工的新提交、检查、审查或执行回报。/)
+  assert.match(focusCard.textContent, /同工作树前序尝试（1）/)
+  assert.match(focusCard.textContent, /初版 UI 尝试/)
+  assert.match(focusCard.textContent, /前序失败/)
+
+  // Verify waiting / blocked / offline / unknown executor states & recycled worktree visibility
+  for (const [override, expectedLabel] of [
+    [{ state: 'waiting' as const }, '等待中'],
+    [{ state: 'blocked' as const }, '已阻塞'],
+    [{ offline: true }, '已离线']
+  ]) {
+    ctx.snapshot = {
+      ...snap, revision: ctx.snapshot.revision + 1,
+      roster: snap.roster.map((m) => m.key === 'm-s2' ? { ...m, ...override } : m),
+      tasks: override.state === 'blocked' ? snap.tasks.map((t) => t.id === task2.id ? { ...t, state: 'blocked' } : t) : snap.tasks
+    }
+    renderProgress(ctx)
+    const execStrip = walk(rootNode).find((n) => n.className.includes('focus-execution-strip'))!
+    assert.match(execStrip.textContent, new RegExp(expectedLabel))
+  }
+
+  ctx.snapshot = {
+    ...snap, revision: ctx.snapshot.revision + 1,
+    slices: [slice1],
+    roster: [redlineMember(slice1, 'm-s1', 'done')],
+    tasks: [task1, {
+      ...task2, state: 'completed', completedAt: now - 60_000,
+      detail: {
+        ...task2.detail!, sliceKey: null,
+        attempt: { ...task2.detail!.attempt!, worktreeRecycled: true }
+      }
+    }]
+  }
+  renderProgress(ctx)
+  assert.match(rootNode.textContent, /工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。/)
+}))

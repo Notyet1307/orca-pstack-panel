@@ -837,8 +837,12 @@ function updateFilterHost(
   allPosts: BoardPost[]
 ) {
   const hasFilter = hasActiveBoardFilters(ctx)
-  mount.filterBtn.className = `icon-btn${ctx.boardFiltersOpen || hasFilter ? ' is-active' : ''}`
-  mount.filterBtn.setAttribute('aria-expanded', String(ctx.boardFiltersOpen))
+  const nextFilterClass = `icon-btn${ctx.boardFiltersOpen || hasFilter ? ' is-active' : ''}`
+  if (mount.filterBtn.className !== nextFilterClass) mount.filterBtn.className = nextFilterClass
+  const nextExpanded = String(ctx.boardFiltersOpen)
+  if (mount.filterBtn.getAttribute?.('aria-expanded') !== nextExpanded) {
+    mount.filterBtn.setAttribute('aria-expanded', nextExpanded)
+  }
 
   const memberOptions: BoardMemberFilter[] = []
   const seenKeys = new Set<string>()
@@ -974,11 +978,16 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   mount.searchField.sync()
 
   const effectiveMode = activeFilters ? 'all' : ctx.boardHandoffMode
-  mount.keyBtn.className = `seg-btn${effectiveMode === 'key' ? ' is-active' : ''}`
-  mount.keyBtn.setAttribute('aria-pressed', String(effectiveMode === 'key'))
-  mount.allBtn.textContent = `全部 ${allPosts.length} 条`
-  mount.allBtn.className = `seg-btn${effectiveMode === 'all' ? ' is-active' : ''}`
-  mount.allBtn.setAttribute('aria-pressed', String(effectiveMode === 'all'))
+  const keyClass = `seg-btn${effectiveMode === 'key' ? ' is-active' : ''}`
+  if (mount.keyBtn.className !== keyClass) mount.keyBtn.className = keyClass
+  const keyPressed = String(effectiveMode === 'key')
+  if (mount.keyBtn.getAttribute?.('aria-pressed') !== keyPressed) mount.keyBtn.setAttribute('aria-pressed', keyPressed)
+  const allText = `全部 ${allPosts.length} 条`
+  if (mount.allBtn.textContent !== allText) mount.allBtn.textContent = allText
+  const allClass = `seg-btn${effectiveMode === 'all' ? ' is-active' : ''}`
+  if (mount.allBtn.className !== allClass) mount.allBtn.className = allClass
+  const allPressed = String(effectiveMode === 'all')
+  if (mount.allBtn.getAttribute?.('aria-pressed') !== allPressed) mount.allBtn.setAttribute('aria-pressed', allPressed)
   mount.modeLens.sync()
 
   updateFilterHost(ctx, mount, roster, memberLabels, allPosts)

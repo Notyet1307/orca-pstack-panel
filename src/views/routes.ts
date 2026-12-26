@@ -1,4 +1,4 @@
-import { element } from '../frame.ts'
+import { element, reconcileSelectOptions } from '../frame.ts'
 import { ROUTE_REASONS, TIERS } from '../routes.ts'
 import type { Candidate, ReviewPlan, Routes, Scenario, Target, TaskRoute } from '../routes.ts'
 import type { Snapshot, Tier } from '../protocol.ts'
@@ -220,7 +220,6 @@ export function createRoutesController(deps: {
   let defaultsDisclosure: DisclosureNodes | null = null
   let legendDisclosure: DisclosureNodes | null = null
   let mountOpts: RoutesMountOptions | null = null
-  let mountedKindsSig = ''
 
   const snapshotScope = (snapshot: Snapshot) => JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun])
 
@@ -395,19 +394,12 @@ export function createRoutesController(deps: {
 
   function syncKindOptions(kinds: readonly string[]) {
     if (!kindSelectEl) return
-    const sig = kinds.join(',')
     if (!kinds.includes(kind) && kinds.length > 0) kind = kinds[0]!
-    if (sig !== mountedKindsSig) {
-      mountedKindsSig = sig
-      kindSelectEl.replaceChildren(
-        ...kinds.map((value) => {
-          const opt = element('option', KIND_LABELS[value] ?? value)
-          opt.value = value
-          return opt
-        })
-      )
-    }
-    if (kindSelectEl.value !== kind) kindSelectEl.value = kind
+    reconcileSelectOptions(
+      kindSelectEl,
+      kinds.map((value) => ({ value, label: KIND_LABELS[value] ?? value })),
+      kind
+    )
   }
 
   function renderOutput() {

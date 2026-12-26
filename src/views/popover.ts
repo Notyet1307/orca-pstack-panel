@@ -122,19 +122,34 @@ export function createPopoverController(deps: {
   let expandedTrigger: HTMLElement | null = null
   let locked = false
   let prevRect: PopoverRect | null = null
+  let prevTriggerSig = ''
+  let prevPayloadSig = ''
   let closeTimer: ReturnType<typeof setTimeout> | undefined
   let keyboardModality = false
   let restoringFocusTo: HTMLElement | null = null
   const triggerRegistry = new WeakMap<HTMLElement, {
     getPayload: () => LgPopoverPayload | null
     setAriaExpanded: boolean
+    toggleOnClick: boolean
     popoverKey: string | null
   }>()
+  const wiredTriggers = new WeakSet<HTMLElement>()
   const keyedTriggers = new Map<string, {
     trigger: HTMLElement
     getPayload: () => LgPopoverPayload | null
     setAriaExpanded: boolean
+    toggleOnClick: boolean
   }>()
+
+  const payloadSignature = (payload: LgPopoverPayload): string => JSON.stringify([
+    payload.id,
+    payload.title,
+    payload.subtitle ?? null,
+    payload.tone ?? null,
+    payload.lines ?? null,
+    payload.rows ?? null,
+    payload.actions?.map((item) => [item.label, item.action ?? null, Boolean(item.primary)]) ?? null
+  ])
 
   const clearCloseTimer = () => {
     if (closeTimer !== undefined) {
@@ -168,6 +183,8 @@ export function createPopoverController(deps: {
     expandedTrigger = null
     locked = false
     prevRect = null
+    prevTriggerSig = ''
+    prevPayloadSig = ''
     shell.hidden = true
     shell.removeAttribute('data-popover-id')
     shell.removeAttribute('data-placement')
@@ -273,56 +290,93 @@ export function createPopoverController(deps: {
 
     const wasOpen = !shell.hidden && prevRect !== null
     const previous = prevRect
+    const nextPayloadSig = payloadSignature(payload)
+    const nextTriggerSig = `${Math.round(triggerRect.left)}:${Math.round(triggerRect.top)}:${Math.round(triggerRect.width)}:${Math.round(triggerRect.height)}:${vw}:${vh}`
+    const nextKey = opts.popoverKey ?? triggerRegistry.get(trigger)?.popoverKey ?? null
+    const nextExpandedTarget = opts.ariaExpandedTarget ?? null
 
-    if (expandedTrigger && expandedTrigger !== (opts.ariaExpandedTarget ?? null)) {
+    if (
+      wasOpen &&
+      opts.animate === false &&
+      activeId === payload.id &&
+      activeTrigger === trigger &&
+      locked === nextLocked &&
+      expandedTrigger === nextExpandedTarget &&
+      prevPayloadSig === nextPayloadSig &&
+      prevTriggerSig === nextTriggerSig
+    ) {
+      activeKey = nextKey
+      return
+    }
+
+    if (expandedTrigger && expandedTrigger !== nextExpandedTarget) {
       setExpanded(expandedTrigger, false)
     }
     activeId = payload.id
-    activeKey = opts.popoverKey ?? triggerRegistry.get(trigger)?.popoverKey ?? null
+    activeKey = nextKey
     activeTrigger = trigger
-    expandedTrigger = opts.ariaExpandedTarget ?? null
+    expandedTrigger = nextExpandedTarget
     locked = nextLocked
     if (expandedTrigger) setExpanded(expandedTrigger, true)
 
-    renderContent(payload)
-
-    cancelAnimations()
-    shell.hidden = false
-    shell.style.visibility = 'hidden'
-    shell.style.left = '0px'
-    shell.style.top = '0px'
-    shell.style.width = ''
-    shell.style.maxHeight = ''
-    shell.style.maxWidth = `${Math.max(160, Math.min(320, vw - 16))}px`
-
-    const measured = shell.getBoundingClientRect()
-    const popoverSize = {
-      width: Math.max(120, Math.min(Math.ceil(measured.width || shell.offsetWidth || 240), Math.max(120, vw - 16))),
-      height: Math.max(36, Math.ceil(measured.height || shell.scrollHeight || 100))
+    const contentChanged = !wasOpen || prevPayloadSig !== nextPayloadSig
+    if (contentChanged) {
+      renderContent(payload)
+      prevPayloadSig = nextPayloadSig
     }
-    const protectedRects = collectProtectedRects(trigger, shell)
-    const placement = computePopoverPlacement({
-      triggerRect,
-      popoverSize,
-      viewport: { width: vw, height: vh, margin: 8 },
-      gap: 7,
-      protectedRects
-    })
-
-    const { rect, morphFrom } = placement
-    shell.style.left = `${Math.round(rect.left)}px`
-    shell.style.top = `${Math.round(rect.top)}px`
-    shell.style.width = `${Math.round(rect.width)}px`
-    shell.style.maxHeight = `${Math.max(40, Math.round(rect.height))}px`
-    shell.style.visibility = ''
-    shell.dataset.popoverId = payload.id
-    shell.dataset.placement = rect.placement
-    shell.classList.add('is-open')
-    shell.classList.toggle('is-locked', locked)
-    prevRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
 
     const modality = opts.modality ?? (keyboardModality ? 'keyboard' : 'pointer')
     const animateMotion = opts.animate !== false && !prefersReducedMotion() && !deps.isFrozen() && modality !== 'keyboard'
+    if (animateMotion || !wasOpen) cancelAnimations()
+    if (!wasOpen) {
+      shell.hidden = false
+      shell.style.visibility = 'hidden'
+    }
+    const needReposition = !wasOpen || contentChanged || prevTriggerSig !== nextTriggerSig
+    let rect: PopoverRect & { placement: 'bottom' | 'top' }
+    let morphFrom = { translateX: 0, translateY: 0, scaleX: 1, scaleY: 1 }
+    if (needReposition) {
+      const prevLeft = shell.style.left
+      const prevTop = shell.style.top
+      if (!wasOpen) {
+        shell.style.left = '0px'
+        shell.style.top = '0px'
+      }
+      shell.style.width = ''
+      shell.style.maxHeight = ''
+      shell.style.maxWidth = `${Math.max(160, Math.min(320, vw - 16))}px`
+
+      const measured = shell.getBoundingClientRect()
+      const popoverSize = {
+        width: Math.max(120, Math.min(Math.ceil(measured.width || shell.offsetWidth || 240), Math.max(120, vw - 16))),
+        height: Math.max(36, Math.ceil(measured.height || shell.scrollHeight || 100))
+      }
+      const protectedRects = collectProtectedRects(trigger, shell)
+      const placement = computePopoverPlacement({
+        triggerRect,
+        popoverSize,
+        viewport: { width: vw, height: vh, margin: 8 },
+        gap: 7,
+        protectedRects
+      })
+      rect = placement.rect
+      morphFrom = placement.morphFrom
+      const nextLeft = `${Math.round(rect.left)}px`
+      const nextTop = `${Math.round(rect.top)}px`
+      if (nextLeft !== prevLeft || !wasOpen) shell.style.left = nextLeft
+      if (nextTop !== prevTop || !wasOpen) shell.style.top = nextTop
+      shell.style.width = `${Math.round(rect.width)}px`
+      shell.style.maxHeight = `${Math.max(40, Math.round(rect.height))}px`
+      if (shell.dataset.placement !== rect.placement) shell.dataset.placement = rect.placement
+      prevRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+      prevTriggerSig = nextTriggerSig
+    } else {
+      rect = { ...previous!, placement: (shell.dataset.placement === 'top' ? 'top' : 'bottom') }
+    }
+    if (!wasOpen) shell.style.visibility = ''
+    if (shell.dataset.popoverId !== payload.id) shell.dataset.popoverId = payload.id
+    shell.classList.add('is-open')
+    shell.classList.toggle('is-locked', locked)
     if (animateMotion && typeof shell.animate === 'function' && rect.width > 0 && rect.height > 0) {
       const from = wasOpen && previous
         ? {
@@ -374,7 +428,12 @@ export function createPopoverController(deps: {
       const keyed = keyedTriggers.get(activeKey)
       if (keyed && keyed.trigger.isConnected) {
         trigger = keyed.trigger
-        record = { getPayload: keyed.getPayload, setAriaExpanded: keyed.setAriaExpanded, popoverKey: activeKey }
+        record = {
+          getPayload: keyed.getPayload,
+          setAriaExpanded: keyed.setAriaExpanded,
+          toggleOnClick: keyed.toggleOnClick,
+          popoverKey: activeKey
+        }
       }
     }
     if (!trigger || !record) {
@@ -400,28 +459,54 @@ export function createPopoverController(deps: {
     getPayload: () => LgPopoverPayload | null,
     opts: LgPopoverTriggerOptions = {}
   ) => {
-    const expandedTarget = opts.setAriaExpanded ? trigger : null
     const popoverKey = opts.popoverKey ?? null
-    triggerRegistry.set(trigger, { getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded), popoverKey })
-    if (popoverKey) {
-      trigger.dataset.popoverKey = popoverKey
-      keyedTriggers.set(popoverKey, { trigger, getPayload, setAriaExpanded: Boolean(opts.setAriaExpanded) })
+    const record = {
+      getPayload,
+      setAriaExpanded: Boolean(opts.setAriaExpanded),
+      toggleOnClick: Boolean(opts.toggleOnClick),
+      popoverKey
     }
+    triggerRegistry.set(trigger, record)
+    if (popoverKey) {
+      if (trigger.dataset.popoverKey !== popoverKey) trigger.dataset.popoverKey = popoverKey
+      keyedTriggers.set(popoverKey, {
+        trigger,
+        getPayload,
+        setAriaExpanded: Boolean(opts.setAriaExpanded),
+        toggleOnClick: Boolean(opts.toggleOnClick)
+      })
+    }
+    if (wiredTriggers.has(trigger)) return
+    wiredTriggers.add(trigger)
     trigger.addEventListener('pointerenter', () => {
+      const current = triggerRegistry.get(trigger)
+      if (!current) return
       keyboardModality = false
       if (locked && activeTrigger !== trigger) return
-      const payload = getPayload()
+      const payload = current.getPayload()
       if (!payload) return
-      open(trigger, payload, { locked: false, modality: 'pointer', ariaExpandedTarget: expandedTarget, popoverKey })
+      open(trigger, payload, {
+        locked: false,
+        modality: 'pointer',
+        ariaExpandedTarget: current.setAriaExpanded ? trigger : null,
+        popoverKey: current.popoverKey
+      })
     })
     trigger.addEventListener('pointerleave', () => {
       scheduleClose(trigger)
     })
     trigger.addEventListener('focus', () => {
+      const current = triggerRegistry.get(trigger)
+      if (!current) return
       if (restoringFocusTo === trigger || (locked && activeTrigger === trigger)) return
-      const payload = getPayload()
+      const payload = current.getPayload()
       if (!payload) return
-      open(trigger, payload, { locked: false, modality: 'keyboard', ariaExpandedTarget: expandedTarget, popoverKey })
+      open(trigger, payload, {
+        locked: false,
+        modality: 'keyboard',
+        ariaExpandedTarget: current.setAriaExpanded ? trigger : null,
+        popoverKey: current.popoverKey
+      })
     })
     trigger.addEventListener('blur', (event) => {
       if (locked) return
@@ -429,14 +514,18 @@ export function createPopoverController(deps: {
       if (next instanceof Node && shell.contains(next)) return
       scheduleClose(trigger)
     })
-    if (opts.toggleOnClick) {
-      trigger.addEventListener('click', (event) => {
-        event.stopPropagation()
-        const payload = getPayload()
-        if (!payload) return
-        toggle(trigger, payload, { modality: keyboardModality ? 'keyboard' : 'pointer', ariaExpandedTarget: expandedTarget, popoverKey })
+    trigger.addEventListener('click', (event) => {
+      const current = triggerRegistry.get(trigger)
+      if (!current?.toggleOnClick) return
+      event.stopPropagation()
+      const payload = current.getPayload()
+      if (!payload) return
+      toggle(trigger, payload, {
+        modality: keyboardModality ? 'keyboard' : 'pointer',
+        ariaExpandedTarget: current.setAriaExpanded ? trigger : null,
+        popoverKey: current.popoverKey
       })
-    }
+    })
   }
 
   const onShellEnter = () => cancelClose()
