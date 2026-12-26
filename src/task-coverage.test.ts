@@ -880,3 +880,39 @@ test('two tasks claiming one PR and commit leave the watcher message unassigned'
   assert.equal(post?.taskId, null)
   assert.match(post!.body, /build failed/)
 })
+
+test('inline candidate labels disambiguate a base but conflicting declarations stay unknown', async () => {
+  const f = deliveryCatalogFixture(0)
+  for (const [body, known] of [
+    ['已回报，候选 ' + f.head + '，冻结基线 ' + f.base, true],
+    ['候选 ' + f.base + '，候选提交 ' + f.head, false],
+    ['比较 ' + f.base + ' 与 ' + f.head, false]
+  ] as const) {
+    f.input.mail[0]!.body = body
+    const record = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
+    assert.equal(record.currentHead, known ? f.head : null)
+    assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown')
+  }
+})
+
+test('a bound rescue can name the failed attempt before requesting a new review', async () => {
+  const f = deliveryResumptionFixture()
+  const prior = f.input.rows.find((item) => item.id === 'task_second_initial')!
+  f.input.rows = f.input.rows.filter((row) => row.id !== 'task_review_5')
+  f.input.mail = f.input.mail.filter((row) => !['tty_review_5', 'tty_second_rescue'].includes(String(row.from_handle)))
+  Object.assign(f.rescue, { status: 'running', completed_at: null, result: {} })
+  const spec = f.rescue.spec
+  const inspect = async () => deliveryList(await f.projectView(true, true, f.proofs, f.rescue))
+  f.rescue.spec = spec + '\n接手 ' + prior.id + ' (ctx_second_initial)'
+  assert.equal((await inspect()).entries.all.length, 3)
+  f.input.priorOwner = prior
+  assert.equal((await inspect()).entries.all.length, 3)
+  f.input.rescue = true
+  const { entries } = await inspect()
+  assert.equal(entries.all.length, 2)
+  const entry = entries.all.find((item) => item.title === prior.task_title)!
+  assert.deepEqual(entry.delivery?.attempts.map(({ ended }) => ended), [true, false])
+  assert.deepEqual(entry.delivery?.reviews.map(({ applicability }) => applicability), ['historical', 'historical'])
+  f.rescue.spec = spec + '\n接手 ' + prior.id + ' (ctx_second_initial_other)'
+  assert.equal((await inspect()).entries.all.length, 3)
+})

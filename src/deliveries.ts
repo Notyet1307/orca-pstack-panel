@@ -4,6 +4,7 @@ import { archivedReviewVerdict } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { kitEnvironment, PROFILE, SANDBOX } from './kit.ts'
 import { gitHash, gitRef, json, readFile } from './local.ts'
+import type { DispatchIdentity } from './local.ts'
 import { detailFor, parsePrRef, taskRole, taskTitle } from './orchestration.ts'
 import type { MemberObservation, RunObservation, WorkerEvidence } from './orchestration.ts'
 import { asRecord, taskOutcome, timestamp } from './protocol.ts'
@@ -26,6 +27,7 @@ export type DeliveryInput = {
   explore: boolean
   currentHead: string | null
   creatorDispatch?: string
+  rescueHistory?: readonly DispatchIdentity[]
   identityDisputed?: boolean
   workerEvidence?: WorkerEvidence
   reports: ReadonlyMap<string, { post: BoardPost; body: unknown }>
@@ -192,7 +194,7 @@ function commitMentions(body: unknown) {
 function reportedVersions(body: unknown) {
   if (typeof body !== 'string') return new Set<string>()
   const declared = [...body.slice(0, 16 * 1024).matchAll(
-    /(?:^|[，。；、,.;\s])(?:子树提交|交付提交|候选提交|(?:Candidate|Delivered) (?:HEAD|commit))\s*[:：]?\s*`?([a-f0-9]{7,64})\b/gim)]
+    /(?:^|[，。；、,.;\s])(?:子树提交|交付提交|候选(?:提交)?|(?:Candidate|Delivered) (?:HEAD|commit))\s*[:：]?\s*`?([a-f0-9]{7,64})\b/gim)]
     .map((match) => match[1]!.toLowerCase())
   return declared.length ? new Set(declared) : commitMentions(body)
 }
@@ -208,6 +210,13 @@ function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonl
   const newest = reviews.filter((item) => item.parent === prior && item.review.status === 'fail')
     .sort((a, b) => (b.review.round ?? -1) - (a.review.round ?? -1) || (b.review.at ?? -1) - (a.review.at ?? -1))[0]
   if (!newest || !spec.includes(reportBasename(newest.spec.id, newest.spec.head))) return false
+  const { run, task, dispatch, workspace } = prior.member
+  if (task && workspace === input.member.workspace && taskOutcome(prior.task) === 'failed' &&
+      newest.review.attemptId === prior.task.detail?.attempt?.dispatchId &&
+      input.rescueHistory?.some((row) => row.run === run && row.task === task && row.dispatch === dispatch)) {
+    const references = new Set(spec.split(/[^\w-]+/))
+    if (references.has(task) && references.has(dispatch)) return true
+  }
   const next = reviews.filter((item) => item.parent === input)
   return next.some(({ input: child }) => specText(child.row).split(/\r?\n/).some((line) =>
     /^- Prior review report: /.test(line) && line.includes(reportBasename(newest.spec.id, newest.spec.head))))

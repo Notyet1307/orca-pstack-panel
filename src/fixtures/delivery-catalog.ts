@@ -43,7 +43,7 @@ export function deliveryCatalogFixture(historyCount = 47) {
   const input = {
     rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
-    incompleteInventory: false
+    incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false
   }
   const terminal = 'tty_shared'
   const endpoint = 'orca_session_id:d1252950-01a2-4efe-9123-102938475601'
@@ -139,7 +139,9 @@ export function deliveryCatalogFixture(historyCount = 47) {
         failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: 0,
         unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false }
       trees.set(workspace, { path: root, label: slice.label, jump: 'workspace', runScope: 'current',
-        delivery: { dispatch: { run, task: owner.id, dispatch: worker(owner).dispatchId }, slice, reviewUnstarted: false } })
+        delivery: { dispatch: { run, task: owner.id, dispatch: worker(owner).dispatchId, rescue: input.rescue },
+          history: input.priorOwner ? [{ run, task: input.priorOwner.id, dispatch: worker(input.priorOwner).dispatchId }] : [],
+          slice, reviewUnstarted: false } })
     }
     const view = swarmView(source, selected ? run : null, trees, metrics, new Map([[run, inbox]]),
       key, !input.incompleteInventory, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
