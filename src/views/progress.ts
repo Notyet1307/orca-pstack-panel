@@ -1265,6 +1265,21 @@ function syncExternalAlertsPanel(ctx: SwarmViewContext, mount: ProgressMount): b
   return true
 }
 
+function isSameRunEntry(
+  snapshot: Snapshot,
+  viewing: DeliveryEntry | null | undefined,
+  candidate: DeliveryEntry
+): boolean {
+  const viewingRun = viewing?.task?.detail?.runId ?? null
+  const candidateRun = candidate.task?.detail?.runId ?? null
+  if (snapshot.selectedRun !== null) {
+    return viewingRun === null || candidateRun === null || viewingRun === candidateRun
+  }
+  if (viewingRun !== null) return candidateRun === viewingRun
+  if (candidateRun !== null) return false
+  return snapshot.runs.length <= 1
+}
+
 function syncOtherActiveStrip(
   ctx: SwarmViewContext,
   mount: ProgressMount,
@@ -1272,7 +1287,8 @@ function syncOtherActiveStrip(
   allEntries: readonly DeliveryEntry[],
   onSelectEntry: (entry: DeliveryEntry) => void
 ): boolean {
-  const otherActive = deriveOtherActiveTasks(ctx.snapshot, viewing ?? null, allEntries)
+  const sameRunEntries = allEntries.filter((entry) => isSameRunEntry(ctx.snapshot, viewing, entry))
+  const otherActive = deriveOtherActiveTasks(ctx.snapshot, viewing ?? null, sameRunEntries)
   if (!otherActive.length) return false
 
   const viewingText = viewing ? `正在查看 · ${viewing.title}` : '当前视图'

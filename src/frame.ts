@@ -52,6 +52,10 @@ export function reconcileSelectOptions(
       Boolean(opt.disabled) === Boolean(spec.disabled)
   })
 
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+  let removedFocusedOpt = false
+  let nextNodes: HTMLOptionElement[] = existing
+
   if (!exactMatch) {
     const byValue = new Map<string, HTMLOptionElement[]>()
     for (const opt of existing) {
@@ -60,7 +64,7 @@ export function reconcileSelectOptions(
       else byValue.set(opt.value, [opt])
     }
 
-    const nextNodes: HTMLOptionElement[] = []
+    nextNodes = []
     const kept = new Set<Node>()
     for (const spec of desired) {
       const pool = byValue.get(spec.value)
@@ -72,6 +76,14 @@ export function reconcileSelectOptions(
       kept.add(opt)
       nextNodes.push(opt)
     }
+
+    removedFocusedOpt = Boolean(
+      activeEl &&
+      activeEl !== select &&
+      typeof select.contains === 'function' &&
+      select.contains(activeEl) &&
+      (!kept.has(activeEl) || Boolean((activeEl as HTMLOptionElement).disabled))
+    )
 
     for (let child = select.firstChild; child;) {
       const next = child.nextSibling
@@ -95,6 +107,18 @@ export function reconcileSelectOptions(
   )
   if (!hasCurrentValid && select.value !== selectedValue) {
     select.value = selectedValue
+  }
+
+  if (removedFocusedOpt) {
+    const fallbackOpt =
+      nextNodes.find((opt) => !opt.disabled && opt.value === select.value) ??
+      nextNodes.find((opt) => !opt.disabled && opt.value === selectedValue) ??
+      nextNodes.find((opt) => !opt.disabled)
+    fallbackOpt?.focus?.()
+    const nextActive = typeof document !== 'undefined' ? document.activeElement : null
+    const stillInside = nextActive === select ||
+      Boolean(nextActive && typeof select.contains === 'function' && select.contains(nextActive))
+    if (!stillInside) select.focus?.()
   }
 }
 

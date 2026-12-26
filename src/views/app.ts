@@ -47,13 +47,16 @@ export type FeedbackEntry = {
   scope: FeedbackScope
   seq: number
 }
+export type ActionFeedbackKind = Exclude<FeedbackKind, 'fetch'>
 export type FeedbackController = {
   beginRequest(): number
   nextPushSeq(): number
   recordRendered(snapshot: Pick<Snapshot, 'availability' | 'stream' | 'project' | 'selectedRun'>, seq: number): boolean
   recordFetchFailure(reqSeq: number, scope: FeedbackScope, text: string): boolean
-  setAction(kind: Exclude<FeedbackKind, 'fetch'>, text: string, scope: FeedbackScope): void
-  clearAction(kind?: Exclude<FeedbackKind, 'fetch'>): void
+  beginAction(kind: ActionFeedbackKind, scope: FeedbackScope): number
+  finishAction(kind: ActionFeedbackKind, actionSeq: number, scope: FeedbackScope, text: string): boolean
+  setAction(kind: ActionFeedbackKind, text: string, scope: FeedbackScope): void
+  clearAction(kind?: ActionFeedbackKind): void
   getText(): string
   getState(): {
     seq: number
@@ -78,6 +81,7 @@ export function createFeedbackController(initialScope: FeedbackScope = { stream:
   let lastRenderedScope: FeedbackScope = { ...initialScope }
   let fetchError: FeedbackEntry | null = null
   let actionFeedback: FeedbackEntry | null = null
+  const latestActionSeq = new Map<ActionFeedbackKind, number>()
 
   return {
     beginRequest() {
@@ -92,6 +96,16 @@ export function createFeedbackController(initialScope: FeedbackScope = { stream:
       if (snapshot.availability === 'loading') return false
       const nextScope = snapshotFeedbackScope(snapshot)
       const scopeChanged = lastRenderedSeq > 0 && !sameFeedbackScope(lastRenderedScope, nextScope)
+      if (snapshot.availability === 'unavailable') {
+        if (scopeChanged) {
+          lastRenderedScope = nextScope
+          if (fetchError && !sameFeedbackScope(fetchError.scope, nextScope)) fetchError = null
+          if (actionFeedback && actionFeedback.scope.stream !== '' && !sameFeedbackScope(actionFeedback.scope, nextScope)) {
+            actionFeedback = null
+          }
+        }
+        return false
+      }
       if (renderSeq > lastRenderedSeq) lastRenderedSeq = renderSeq
       lastRenderedScope = nextScope
       if (fetchError && (scopeChanged || !sameFeedbackScope(fetchError.scope, nextScope) || renderSeq >= fetchError.seq)) {
@@ -108,12 +122,32 @@ export function createFeedbackController(initialScope: FeedbackScope = { stream:
       fetchError = { kind: 'fetch', text, scope: { ...scope }, seq: reqSeq }
       return true
     },
+    beginAction(kind, _scope) {
+      seq += 1
+      latestActionSeq.set(kind, seq)
+      return seq
+    },
+    finishAction(kind, actionSeq, scope, text) {
+      const latest = latestActionSeq.get(kind) ?? 0
+      if (actionSeq < latest) return false
+      if (lastRenderedSeq > 0 && !sameFeedbackScope(scope, lastRenderedScope)) return false
+      if (scope.stream === '' && lastRenderedScope.stream !== '') return false
+      if (!text) {
+        if (actionFeedback?.kind === kind && sameFeedbackScope(actionFeedback.scope, scope)) {
+          actionFeedback = null
+        }
+        return true
+      }
+      actionFeedback = { kind, text, scope: { ...scope }, seq: actionSeq }
+      return true
+    },
     setAction(kind, text, scope) {
+      seq += 1
+      latestActionSeq.set(kind, seq)
       if (!text) {
         if (actionFeedback?.kind === kind) actionFeedback = null
         return
       }
-      seq += 1
       actionFeedback = { kind, text, scope: { ...scope }, seq }
     },
     clearAction(kind) {
@@ -767,7 +801,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (runSelect.disabled !== runDisabled) runSelect.disabled = runDisabled
     syncRoutesButton()
     if (openCanvasBtn) {
-      const openDisabled = pending || ctx.snapshot.availability !== 'ready'
+      if (activeCanvasScope && !sameFeedbackScope(activeCanvasScope, snapshotFeedbackScope(ctx.snapshot))) {
+        activeCanvasSeq = null
+        activeCanvasScope = null
+      }
+      const openDisabled = pending || activeCanvasSeq !== null || ctx.snapshot.availability !== 'ready'
       if (openCanvasBtn.disabled !== openDisabled) openCanvasBtn.disabled = openDisabled
     }
 
@@ -867,17 +905,29 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     dispatch({ type: 'switchTab', tab })
   }
 
+  let activeCanvasSeq: number | null = null
+  let activeCanvasScope: FeedbackScope | null = null
+
   async function openCanvas(intent: CanvasIntent = {}) {
     if (ctx.snapshot.availability !== 'ready') return
+    const actionScope = snapshotFeedbackScope(ctx.snapshot)
+    const actionSeq = feedback.beginAction('canvas', actionScope)
+    activeCanvasSeq = actionSeq
+    activeCanvasScope = actionScope
     if (openCanvasBtn) openCanvasBtn.disabled = true
     try {
       const { opened } = await orca.plugin.request('swarm.openCanvas', intent)
-      if (!opened) setActionStatus('canvas', '无法打开全宽画布，请检查工作树及 .orca 指针。')
-      else setActionStatus('canvas', '')
+      feedback.finishAction('canvas', actionSeq, actionScope, opened ? '' : '无法打开全宽画布，请检查工作树及 .orca 指针。')
+      syncFeedbackEl()
     } catch {
-      setActionStatus('canvas', '无法打开全宽画布。')
+      feedback.finishAction('canvas', actionSeq, actionScope, '无法打开全宽画布。')
+      syncFeedbackEl()
     } finally {
-      if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+      if (activeCanvasSeq === actionSeq) {
+        activeCanvasSeq = null
+        activeCanvasScope = null
+        if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+      }
     }
   }
 
@@ -921,12 +971,20 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   async function openReport(key: string) {
     const revision = ctx.snapshot.revision
-    setActionStatus('report', '')
+    const actionScope = snapshotFeedbackScope(ctx.snapshot)
+    const actionSeq = feedback.beginAction('report', actionScope)
+    feedback.clearAction('report')
+    syncFeedbackEl()
     try {
       const { opened } = await orca.plugin.request('swarm.openReport', { revision, key })
-      if (opened) return
+      if (opened) {
+        feedback.finishAction('report', actionSeq, actionScope, '')
+        syncFeedbackEl()
+        return
+      }
     } catch {}
-    setActionStatus('report', '终审报告暂时无法打开，请刷新后核对。')
+    feedback.finishAction('report', actionSeq, actionScope, '终审报告暂时无法打开，请刷新后核对。')
+    syncFeedbackEl()
   }
 
   const unlock = unlockConfirmation(
@@ -1075,7 +1133,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       refreshBtn.disabled = false
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false
-      if (openCanvasBtn) openCanvasBtn.disabled = ctx.snapshot.availability !== 'ready'
+      if (openCanvasBtn) {
+        if (activeCanvasScope && !sameFeedbackScope(activeCanvasScope, snapshotFeedbackScope(ctx.snapshot))) {
+          activeCanvasSeq = null
+          activeCanvasScope = null
+        }
+        openCanvasBtn.disabled = activeCanvasSeq !== null || ctx.snapshot.availability !== 'ready'
+      }
       headerToolbar?.sync()
     }
   }

@@ -921,6 +921,8 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
 
   const activeBodyEl = activeControlIn(bodyHost)
   const focusedAction = activeBodyEl?.dataset.action
+  const focusedUnlock = Boolean(activeBodyEl?.classList.contains('unlock-offer'))
+  const prevScrollTop = inspectorEl.scrollTop
 
   state.evidenceSig = nextSig
 
@@ -1048,6 +1050,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     if (slice.reportRef) {
       const report = element('button', '打开终审报告', 'situation-btn')
       report.type = 'button'
+      report.dataset.action = 'inspector-open-report'
       report.addEventListener('click', () => void ctx.openReport(slice.key))
       actions.append(report)
     }
@@ -1063,11 +1066,14 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   }
 
   bodyHost.replaceChildren(card)
+  if (prevScrollTop > 0) inspectorEl.scrollTop = prevScrollTop
   if (activeBodyEl) {
     const target = (focusedAction
       ? bodyHost.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
-      : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
-    target?.focus()
+      : focusedUnlock
+        ? bodyHost.querySelector<HTMLElement>('.unlock-offer')
+        : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-back"], .drawer-close-btn')
+    target?.focus({ preventScroll: true })
   }
 }
 
@@ -1157,6 +1163,7 @@ function renderSourceInspector(
 
   const activeBodyEl = activeControlIn(bodyHost)
   const focusedAction = activeBodyEl?.dataset.action
+  const prevScrollTop = inspectorEl.scrollTop
   const activeAnywhereInInspector = activeControlIn(inspectorEl)
 
   state.sourceSig = nextSig
@@ -1196,11 +1203,12 @@ function renderSourceInspector(
 
   card.append(header, body, actions)
   bodyHost.replaceChildren(card)
+  if (prevScrollTop > 0) inspectorEl.scrollTop = prevScrollTop
   if (activeBodyEl) {
     const target = (focusedAction
       ? bodyHost.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
       : null) ?? inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')
-    target?.focus()
+    target?.focus({ preventScroll: true })
   } else if (!activeAnywhereInInspector && ctx.inspectorDrawerOpen && !document.querySelector('dialog[open]')) {
     inspectorEl.querySelector<HTMLElement>('[data-action="inspector-close"], .drawer-close-btn')?.focus()
   }

@@ -546,6 +546,12 @@ function renderWorktreeCard(
 
 type MembersHostCache = {
   sig: string
+  treeEl: HTMLElement
+  mainEl: HTMLElement | null
+  mainSig: string
+  childrenWrapEl: HTMLElement
+  unassignedCardEl: HTMLElement
+  unassignedListEl: HTMLElement
   memberRows: Map<string, { el: HTMLElement; sig: string }>
   childCards: Map<string, { el: HTMLElement; sig: string; branchEl: HTMLElement | null }>
 }
@@ -555,7 +561,24 @@ const membersHostCaches = new WeakMap<HTMLElement, MembersHostCache>()
 function getMembersHostCache(host: HTMLElement): MembersHostCache {
   let cache = membersHostCaches.get(host)
   if (!cache) {
-    cache = { sig: '', memberRows: new Map(), childCards: new Map() }
+    const treeEl = element('div', undefined, 'tree-hierarchy')
+    const childrenWrapEl = element('div', undefined, 'tree-children')
+    const unassignedCardEl = element('section', undefined, 'surface-card worktree-card is-unassigned')
+    const head = element('div', undefined, 'worktree-card-head')
+    head.append(element('strong', '未归属成员', 'worktree-title'))
+    const unassignedListEl = element('div', undefined, 'worktree-member-list')
+    unassignedCardEl.append(head, unassignedListEl)
+    cache = {
+      sig: '',
+      treeEl,
+      mainEl: null,
+      mainSig: '',
+      childrenWrapEl,
+      unassignedCardEl,
+      unassignedListEl,
+      memberRows: new Map(),
+      childCards: new Map()
+    }
     membersHostCaches.set(host, cache)
   }
   return cache
@@ -744,12 +767,24 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   const desiredTop: HTMLElement[] = []
 
   if (hasTreeContent) {
-    const tree = element('div', undefined, 'tree-hierarchy')
+    const treeChildren: HTMLElement[] = []
     if (showMainRoot) {
-      tree.append(renderMainRootCard(ctx, mainSlice, mainMembers, allAttachedMain, memberLabels, newestPosts))
+      const nextMainSig = JSON.stringify([
+        mainSlice ? sliceCardSignature(ctx, mainSlice, mainMemberSigs, []) : null,
+        allAttachedMain.map((m) => [m.key, m.state, m.engine, m.model, m.jump])
+      ])
+      if (!cache.mainEl || cache.mainSig !== nextMainSig) {
+        cache.mainEl = renderMainRootCard(ctx, mainSlice, mainMembers, allAttachedMain, memberLabels, newestPosts)
+        cache.mainSig = nextMainSig
+      }
+      treeChildren.push(cache.mainEl)
+    } else {
+      cache.mainEl = null
+      cache.mainSig = ''
     }
     if (childPlans.length) {
-      const childrenWrap = element('div', undefined, showMainRoot ? 'tree-children' : 'worktree-card-list')
+      const nextWrapClass = showMainRoot ? 'tree-children' : 'worktree-card-list'
+      if (cache.childrenWrapEl.className !== nextWrapClass) cache.childrenWrapEl.className = nextWrapClass
       const activeSliceKeys = new Set<string>()
       const desiredChildNodes: HTMLElement[] = []
       for (const plan of childPlans) {
@@ -775,25 +810,23 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
       for (const key of [...cache.childCards.keys()]) {
         if (!activeSliceKeys.has(key)) cache.childCards.delete(key)
       }
-      reconcileKeyedChildren(childrenWrap, desiredChildNodes)
-      tree.append(childrenWrap)
+      reconcileKeyedChildren(cache.childrenWrapEl, desiredChildNodes)
+      treeChildren.push(cache.childrenWrapEl)
     } else {
       cache.childCards.clear()
     }
     if (unassignedActive.length) {
-      const card = element('section', undefined, 'surface-card worktree-card is-unassigned')
-      const head = element('div', undefined, 'worktree-card-head')
-      head.append(element('strong', '未归属成员', 'worktree-title'))
-      card.append(head)
-      const memberList = element('div', undefined, 'worktree-member-list')
-      unassignedActive.forEach((member, idx) => {
-        memberList.append(getOrBuildMemberRow(member, unassignedSigs[idx]!))
-      })
-      card.append(memberList)
-      tree.append(card)
+      reconcileKeyedChildren(
+        cache.unassignedListEl,
+        unassignedActive.map((member, idx) => getOrBuildMemberRow(member, unassignedSigs[idx]!))
+      )
+      treeChildren.push(cache.unassignedCardEl)
     }
-    desiredTop.push(tree)
+    reconcileKeyedChildren(cache.treeEl, treeChildren)
+    desiredTop.push(cache.treeEl)
   } else {
+    cache.mainEl = null
+    cache.mainSig = ''
     cache.childCards.clear()
   }
 
@@ -858,5 +891,5 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     desiredTop.push(extSection)
   }
 
-  host.replaceChildren(...desiredTop)
+  reconcileKeyedChildren(host, desiredTop)
 }

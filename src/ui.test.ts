@@ -8361,3 +8361,113 @@ test('Slice 2 presentation separates viewing vs other active task, execution sta
   renderProgress(ctx)
   assert.match(rootNode.textContent, /工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。/)
 }))
+
+test('R2 review regressions: cross-run filtering, unavailable & stale action fencing, unknown status, inspector & members focus', () => withStubDocument(() => {
+  const now = redlineTime
+  const sliceR1A = mkSlice({ key: 's-r1-a', label: 'r1-a', head: '1111aaaa', stage: 5, verify: 'pass', verifyHead: '1111aaaa', crossReview: 'pass', receiptHead: '1111aaaa' })
+  const sliceR1B = mkSlice({ key: 's-r1-b', label: 'r1-b', head: '2222bbbb', stage: 1, verify: 'unknown', crossReview: 'unknown' })
+  const sliceR2B = mkSlice({ key: 's-r2-b', label: 'r2-b', head: '3333cccc', stage: 1, verify: 'unknown', crossReview: 'unknown' })
+
+  // 1. All Runs (selectedRun: null) excludes other-run tasks from 同运行正在执行
+  const makeTask = (id: string, title: string, state: string, runId: string, sliceKey: string, memberKey: string | null): SwarmTask => ({
+    id, title, summary: title, state, members: memberKey ? [memberKey] : [], dependsOn: [], at: now - 60_000, completedAt: null,
+    detail: { sliceKey, attemptMember: memberKey, runId, goal: title, report: null, gateQuestion: null, canPreviewReview: false, recentPosts: [] }
+  })
+  const crossRunSnap = redlineSnapshot({
+    at: now,
+    selectedRun: null,
+    runs: [
+      { id: 'r1', label: 'Run 1', at: now - 10_000, retired: false },
+      { id: 'r2', label: 'Run 2', at: now - 20_000, retired: false }
+    ],
+    slices: [sliceR1A, sliceR2B],
+    roster: [
+      redlineMember(sliceR1A, 'm-r1-a', 'done'),
+      redlineMember(sliceR2B, 'm-r2-b', 'working')
+    ],
+    tasks: [
+      makeTask('task:r1:A', 'R1 待确认任务', 'waiting', 'r1', sliceR1A.key, 'm-r1-a'),
+      makeTask('task:r2:B', 'R2 进行中任务', 'running', 'r2', sliceR2B.key, 'm-r2-b')
+    ],
+    alerts: [{ slice: sliceR1A.key, kind: 'gate2' }]
+  })
+  const walk = (node: StubDomNode): StubDomNode[] => [node, ...node.childNodes.flatMap(walk)]
+  const crossCtx = makeStubCtx(crossRunSnap)
+  renderProgress(crossCtx)
+  assert.equal(
+    walk(crossCtx.contentEl as unknown as StubDomNode).find((n) => n.className.includes('other-active-strip')),
+    undefined,
+    'other-run active task must not appear under 同运行正在执行'
+  )
+
+  // Same-run running task with attemptMember=null and no attempt shows 状态无法确认 on both pill and focus card
+  const sameRunUnknownSnap = redlineSnapshot({
+    at: now,
+    selectedRun: null,
+    runs: [{ id: 'r1', label: 'Run 1', at: now - 10_000, retired: false }],
+    slices: [sliceR1A, sliceR1B],
+    roster: [redlineMember(sliceR1A, 'm-r1-a', 'done')],
+    tasks: [
+      makeTask('task:r1:A', 'R1 待确认任务', 'waiting', 'r1', sliceR1A.key, 'm-r1-a'),
+      makeTask('task:r1:B', 'R1 未知执行者任务', 'running', 'r1', sliceR1B.key, null)
+    ],
+    alerts: [{ slice: sliceR1A.key, kind: 'gate2' }]
+  })
+  const sameCtx = makeStubCtx(sameRunUnknownSnap)
+  renderProgress(sameCtx)
+  const sameRoot = sameCtx.contentEl as unknown as StubDomNode
+  const sameStrip = walk(sameRoot).find((n) => n.className.includes('other-active-strip'))!
+  assert.ok(sameStrip, 'same-run active task renders in 同运行正在执行')
+  assert.match(sameStrip.textContent, /同运行正在执行（1）/)
+  assert.match(sameStrip.textContent, /状态无法确认/)
+  walk(sameStrip).find((n) => n.dataset.action === 'switch-other-active')!.click()
+  assert.equal(sameCtx.progressMount?.active?.id, 'task:r1:B')
+  const unknownExecStrip = walk(sameRoot).find((n) => n.className.includes('focus-execution-strip'))
+  assert.ok(unknownExecStrip, 'switching to running task without attemptMember must keep focus-execution-strip')
+  assert.match(unknownExecStrip.textContent, /状态无法确认/)
+
+  // 2. Feedback controller rejects unavailable fake recovery and stale cross-run action results
+  const scopeA = { stream: 's1', project: 'demo', selectedRun: 'active' }
+  const scopeB = { stream: 's1', project: 'demo', selectedRun: 'retired' }
+  const fb = createFeedbackController()
+  fb.recordRendered({ availability: 'ready', ...scopeA }, fb.beginRequest())
+  const failSeq = fb.beginRequest()
+  fb.recordFetchFailure(failSeq, scopeA, '无法读取项目进度，请刷新后重试。')
+  assert.equal(fb.recordRendered({ availability: 'unavailable', ...scopeA }, fb.nextPushSeq()), false)
+  assert.equal(fb.getText(), '无法读取项目进度，请刷新后重试。', 'unavailable snapshot must not clear fetch error')
+  fb.recordRendered({ availability: 'ready', ...scopeA }, fb.nextPushSeq())
+  assert.equal(fb.getText(), '')
+
+  const canvasSeqA = fb.beginAction('canvas', scopeA)
+  const reportSeqA = fb.beginAction('report', scopeA)
+  fb.recordRendered({ availability: 'ready', ...scopeB }, fb.beginRequest())
+  const canvasSeqB = fb.beginAction('canvas', scopeB)
+  assert.equal(fb.finishAction('canvas', canvasSeqB, scopeB, '无法打开全宽画布，请检查工作树及 .orca 指针。'), true)
+  assert.equal(fb.finishAction('canvas', canvasSeqA, scopeA, ''), false, 'stale canvas success from previous run must not clear new run error')
+  assert.equal(fb.getText(), '无法打开全宽画布，请检查工作树及 .orca 指针。')
+  assert.equal(fb.finishAction('report', reportSeqA, scopeA, '终审报告暂时无法打开，请刷新后核对。'), false, 'stale report error from previous run must be discarded')
+  assert.equal(fb.getText(), '无法打开全宽画布，请检查工作树及 .orca 指针。')
+
+  // 3. Members list keeps sibling worktree card mounted inside persistent childrenWrapEl when another worktree HEAD changes
+  const memSnap1 = redlineSnapshot({
+    slices: [
+      mkSlice({ key: 'main', label: 'main', main: true, head: '0000aaaa' }),
+      mkSlice({ key: 'w-a', label: 'tree-a', head: '1111aaaa', stage: 2 }),
+      mkSlice({ key: 'w-b', label: 'tree-b', head: '2222bbbb', stage: 2 })
+    ]
+  })
+  const memCtx = makeStubCtx(memSnap1)
+  renderMembers(memCtx)
+  const memRoot = memCtx.contentEl as unknown as StubDomNode
+  const treeAWrapBefore = walk(memRoot).find((n) => n.className.includes('tree-children'))!
+  const cardABefore = walk(treeAWrapBefore).find((n) => n.textContent.includes('tree-a'))!
+  memCtx.snapshot = {
+    ...memSnap1,
+    revision: memSnap1.revision + 1,
+    slices: memSnap1.slices.map((s) => s.key === 'w-b' ? { ...s, head: '9999ffff' } : s)
+  }
+  renderMembers(memCtx)
+  const treeAWrapAfter = walk(memRoot).find((n) => n.className.includes('tree-children'))!
+  assert.equal(treeAWrapAfter, treeAWrapBefore, 'childrenWrapEl stays mounted across sibling HEAD updates')
+  assert.equal(walk(treeAWrapAfter).find((n) => n.textContent.includes('tree-a')), cardABefore, 'unchanged sibling card stays mounted')
+}))

@@ -2996,8 +2996,7 @@ export function syncFocusDeliveryCard(
   const showExecStrip = Boolean(
     detail?.attempt ||
     execution.worktreeVisibility ||
-    (detail && !entry.ended && !entry.guidance.isWaitingOnHuman &&
-      (execution.status === 'working' || execution.status === 'offline' || execution.status === 'blocked' || execution.status === 'waiting'))
+    (entry.task && !entry.ended && !entry.guidance.isWaitingOnHuman && execution.status !== 'ended')
   )
   if (showExecStrip) {
     setDataAttr(mount.execStrip, 'execStatus', execution.status)
