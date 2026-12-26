@@ -329,9 +329,10 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       const lines = [...new Set([...extra, ...compact.popoverLines])]
       return {
         id: 'header-source-pill',
-        title: compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
+        title: compact.decisionCount ? `需要我处理 ${compact.decisionCount} 项`
+          : compact.hasPartialWarning ? '数据源概览 · 数据不完整' : '数据源概览',
         subtitle: compact.mainLabel,
-        tone: compact.hasPartialWarning ? 'warn' : 'pass',
+        tone: compact.decisionCount || compact.hasPartialWarning ? 'warn' : 'pass',
         lines
       }
     }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })

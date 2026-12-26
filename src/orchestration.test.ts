@@ -722,12 +722,13 @@ test('a repeated worker page and looping cursor cannot turn a mixed run into an 
 test('an old run with only a gate is identified only after its task ownership is proven', async () => {
   let owner: string | undefined
   let gateOpen = true
+  let hasTask = true
   const cli: ReadCli = async (query) => {
     if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }, { id: history, created_at: at - 1000 }] }
     if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [worker(run, main, 'recent')] }
     if (query.kind === 'run') return { run: { id: query.id } }
     if (query.kind === 'tasks') return { runId: query.id,
-      tasks: query.id === history ? [{ id: 'task_orphan', worktreeId: owner }] : [] }
+      tasks: query.id === history && hasTask ? [{ id: 'task_orphan', worktreeId: owner }] : [] }
     if (query.kind === 'gates') return { runId: query.id, gates: query.id === history && gateOpen
       ? [{ id: 'gate_orphan', status: 'pending', task_id: 'task_orphan', question: '[L3] Gate 1' }] : [] }
     return {}
@@ -743,12 +744,70 @@ test('an old run with only a gate is identified only after its task ownership is
   const recovered = await readOrchestration(cli, project, signal, undefined, { history: stillUnknown.history })
   assert.equal(recovered.runCount, 2)
   assert.equal(recovered.gateScope?.pending.get(history)?.[0]?.workspace, removed)
+  hasTask = false
+  const orphanedGate = await readOrchestration(cli, project, signal)
+  assert.equal(orphanedGate.membersKnown, false, 'an empty task list does not prove foreign ownership')
+  assert.equal(orphanedGate.gateScope?.complete, false)
   gateOpen = false
-  owner = undefined
   const separate = await readOrchestration(cli, project, signal)
   assert.equal(separate.runCount, 1)
   assert.equal(separate.membersKnown, false)
   assert.equal(separate.gateScope?.complete, true, 'the empty gate range is known even though membership is not')
+})
+
+test('pending and selected memberless runs are rechecked when run-list wraps', async () => {
+  let pending = true
+  let taskWorkspace = removed
+  const gateReads: string[] = []
+  const cli: ReadCli = async (query) => {
+    if (query.kind === 'runs') {
+      const page = Number(query.cursor ?? 0)
+      const id = page === 4 ? history : page === 0 ? run : `run_page_${page}`
+      return { runs: [{ id, created_at: at - page, updated_at: at - page }],
+        nextCursor: page < 4 ? String(page + 1) : null }
+    }
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [worker(run, main, 'current')] }
+    if (query.kind === 'run') return { run: { id: query.id, created_at: query.id === history ? at - 4 : at } }
+    if (query.kind === 'tasks') return { runId: query.id,
+      tasks: query.id === history ? [{ id: 'task_old', worktreeId: taskWorkspace }] : [] }
+    if (query.kind === 'gates') {
+      gateReads.push(query.id)
+      return { runId: query.id, gates: query.id === history && pending
+        ? [{ id: 'gate_old', status: 'pending', task_id: 'task_old', question: '[L3] Gate 1' }] : [] }
+    }
+    return {}
+  }
+  const first = await readOrchestration(cli, project, signal)
+  assert.equal(first.gateScope?.pending.size, 0)
+  const discovered = await readOrchestration(cli, project, signal, undefined, { history: first.history })
+  assert.equal(discovered.gateScope?.pending.get(history)?.[0]?.gate, 'gate_old')
+  gateReads.length = 0
+  const wrapped = await readOrchestration(cli, project, signal, undefined, { history: discovered.history })
+  assert.equal(wrapped.gateScope?.pending.get(history)?.[0]?.gate, 'gate_old')
+  assert.ok(gateReads.includes(history))
+  assert.equal(wrapped.gateScope?.complete, false)
+  pending = false
+  const resolved = await readOrchestration(cli, project, signal, undefined, { history: wrapped.history, selected: history })
+  assert.equal(resolved.gateScope?.pending.size, 0)
+  const selected = await readOrchestration(cli, project, signal, undefined, { history: resolved.history, selected: history })
+  assert.equal(selected.runs.find(({ id }) => id === history)?.tasks[0].id, 'task_old')
+  taskWorkspace = foreign
+  const changedOwner = await readOrchestration(cli, project, signal, undefined, { history: selected.history, selected: history })
+  assert.equal(changedOwner.runCount, 1)
+  assert.ok(changedOwner.runs.every(({ id }) => id !== history))
+})
+
+test('a repeated final run page does not certify complete project discovery', async () => {
+  const data = await readOrchestration(async (query) => {
+    if (query.kind === 'runs') return { runs: [{ id: run }], nextCursor: query.cursor ? null : 'duplicate' }
+    if (query.kind === 'workers') return { scope: { source: 'all' }, workers: [worker(run, main, 'current')] }
+    if (query.kind === 'run') return { run: { id: run } }
+    if (query.kind === 'tasks') return { runId: run, tasks: [] }
+    if (query.kind === 'gates') return { runId: run, gates: [] }
+    return {}
+  }, project, signal)
+  assert.equal(data.runCount, 1)
+  assert.equal(data.membersKnown, false)
 })
 
 test('worker details are bounded and require the same local dispatch, task, workspace and incarnation', async () => {
@@ -818,6 +877,37 @@ test('a terminal-bound host falls back to explicit run queries, including run pa
   assert.equal(data.members.length, 2)
   assert.deepEqual(data.runs.map(({ id }) => id), [history])
   assert.ok(calls.some((query) => query.kind === 'workers' && query.id === history && query.cursor === 'next'))
+})
+
+test('terminal-bound discovery rotates scoped worker reads without reusing mail authority', async () => {
+  const runs = Array.from({ length: 17 }, (_, i) => ({ id: `run_bound_${i}`, created_at: at - i }))
+  const queries: string[] = []
+  const cli: ReadCli = async (query) => {
+    if (query.kind === 'runs') return { runs }
+    if (query.kind === 'workers') {
+      if (!query.id) return { scope: { source: 'bound' }, workers: [] }
+      queries.push(query.id)
+      return { scope: { source: 'flag', run: query.id }, workers: [
+        { ...worker(query.id, main, query.id), dispatchStatus: 'released' }
+      ] }
+    }
+    if (query.kind === 'run') return { run: { ...runs.find(({ id }) => id === query.id), coordinator_handle: 'coordinator' } }
+    if (query.kind === 'tasks') return { runId: query.id, tasks: [] }
+    if (query.kind === 'gates') return { runId: query.id, gates: [] }
+    return {}
+  }
+  const first = await readOrchestration(cli, project, signal)
+  assert.equal(queries.length, 16)
+  assert.equal(first.membersKnown, false)
+  queries.length = 0
+  const next = await readOrchestration(cli, project, signal, undefined, { history: first.history })
+  assert.equal(queries.length, 16)
+  assert.equal(next.runCount, 17)
+  assert.equal(next.membersKnown, true)
+  const cached = next.runs.find(({ id }) => !queries.includes(id))!
+  assert.ok(cached, 'the recent window includes a cached member outside this scoped read')
+  assert.equal(cached.exclusive, false)
+  assert.equal(cached.coordinator, null)
 })
 
 for (const source of ['bound', 'all'] as const) {

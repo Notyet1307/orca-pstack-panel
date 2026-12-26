@@ -69,10 +69,13 @@ export function attachedMainMembers(snapshot: Snapshot): RosterMember[] {
     if (!isAttachedMainSource(member) || seen.has(member.key)) continue
     seen.add(member.key)
     const matched = rosterByKey.get(member.key)
+    const activity = member.state === 'unknown' ? matched ?? member : member
     out.push({
       ...member,
       label: matched?.label || sliceNames.get(member.slice) || 'main',
-      state: member.state !== 'unknown' ? member.state : (matched?.state ?? 'unknown'),
+      state: activity.state,
+      ...(activity.offline && { offline: true }),
+      ...(activity.activityUnverified && { activityUnverified: true }),
       since: member.since ?? matched?.since ?? null,
       jump: member.jump === 'terminal' ? 'terminal' : (member.jump ?? matched?.jump ?? null),
       retired: false

@@ -820,6 +820,12 @@ test('header summarizes live main, run and task coverage, and partial sources wi
   assert.match(compact.popoverLines.join('\n'), /编排来源覆盖不全/)
   assert.match(compact.popoverLines.join('\n'), /工作树清单已截断/)
   assert.match(compact.popoverLines.join('\n'), /任务窗口已截断/)
+  const disconnected = deriveHeaderSourceModel({ ...ready,
+    members: [{ ...main, state: 'unknown' }],
+    roster: [{ ...main, label: 'main', retired: false, state: 'working', offline: true, activityUnverified: true }]
+  }).compactPill!
+  assert.equal(disconnected.mainLabel, '主控会话可识别')
+  assert.equal(disconnected.mainWorking, false)
   const unbound = deriveHeaderSourceModel({ ...ready, members: [{ ...main, engine: null, model: null, state: 'unknown', jump: null }] }).compactPill!
   assert.equal(unbound.mainLabel, '主控会话未附着')
   assert.doesNotMatch(unbound.summary + unbound.popoverLines.join(), /未知/)

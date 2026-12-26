@@ -2080,7 +2080,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       await page.click('#source-pill')
       await page.waitForSelector('#lg-popover:not([hidden])')
       const popText = await page.evaluate(() => document.querySelector('#lg-popover')?.textContent ?? '')
-      if (expectedLine && scenario !== 'old-decision') assert(popText.includes(expectedLine), `${label}: popover missing ${expectedLine}: ${popText}`)
+      if (expectedLine) assert(popText.includes(expectedLine), `${label}: popover missing ${expectedLine}: ${popText}`)
       if (warning) assert(popText.includes(warning), `${label}: popover missing ${warning}: ${popText}`)
       if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
       await page.keyboard.press('Escape')

@@ -945,6 +945,7 @@ test('a waiting Gate 1 survives a seventeenth run and worktree removal', () =>
     const oldest = 'run_history_0'
     let count = 16
     let pending = true
+    let gateId = 'gate_old'
     let readFailure = false
     let retired = false
     let noWorker = false
@@ -973,7 +974,7 @@ test('a waiting Gate 1 survives a seventeenth run and worktree removal', () =>
         ] }
         if (query.kind === 'gates' && query.id === oldest) {
           if (readFailure) throw new Error('temporary')
-          return { runId: oldest, gates: pending ? [{ id: 'gate_old', task_id: 'task_old',
+          return { runId: oldest, gates: pending ? [{ id: gateId, task_id: 'task_old',
             question: '[L3] Gate 1 等待确认', status: 'pending' }] : [] }
         }
         return rows.cli(query)
@@ -1010,6 +1011,16 @@ test('a waiting Gate 1 survives a seventeenth run and worktree removal', () =>
       pending = false
       await refresh()
       assert.match(lastStatus(host).text, /待 Gate 0/)
+      readFailure = true
+      assert.equal((await refresh()).runCoverage?.gatesComplete, false)
+      readFailure = false
+      pending = true
+      gateId = 'gate_after_read_failure'
+      const reopened = await refresh()
+      assert.equal(reopened.projectDecisions?.length, 1)
+      assert.equal(host.callsOf('notifications.show').length, 1, 'a known run can notify about a new gate after a read gap')
+      await refresh()
+      assert.equal(host.callsOf('notifications.show').length, 1)
     } finally {
       await worker.deactivate()
     }
@@ -1137,7 +1148,7 @@ test('complete six-page discovery keeps history, task and message coverage indep
       assert.equal(recovered.runCoverage?.recent, 16)
       assert.equal(recovered.projectDecisions?.length, 1)
       assert.match(lastStatus(host).text, /待 Gate 1/)
-      assert.equal(host.callsOf('notifications.show').length, 0, 'first coverage of the old gate is quiet')
+      assert.equal(host.callsOf('notifications.show').length, 1, 'previously checked old run has a new gate after the page recovers')
       await worker.request('swarm.selectRun', { runId: initial.runs[0].id }, caller)
       assert.match(lastStatus(host).text, /待 Gate 1/)
       clippedInbox = failGate = anotherGate = true
@@ -1145,17 +1156,17 @@ test('complete six-page discovery keeps history, task and message coverage indep
       assert.deepEqual(withKnown.inboxScope, { loadedRuns: 1, totalRuns: 1, truncated: true, limitedRuns: 1 })
       assert.equal(withKnown.projectDecisions?.length, 1)
       assert.match(lastStatus(host).text, /待 Gate ≥1/)
-      assert.equal(host.callsOf('notifications.show').length, 1, 'another, previously checked gate can notify')
+      assert.equal(host.callsOf('notifications.show').length, 2, 'another, previously checked gate can notify')
       clippedInbox = failGate = false
       assert.equal((await refresh()).projectDecisions?.length, 2)
-      assert.equal(host.callsOf('notifications.show').length, 1)
+      assert.equal(host.callsOf('notifications.show').length, 2)
       oldGate = anotherGate = false
       assert.deepEqual((await refresh()).projectDecisions, [])
       assert.match(lastStatus(host).text, /待 Gate 0/)
 
       await worker.request('swarm.select', { key: initial.projects[1].key }, caller)
       assert.match(lastStatus(host).text, /待 Gate 1/)
-      assert.equal(host.callsOf('notifications.show').length, 1, 'first observation in the other project is quiet')
+      assert.equal(host.callsOf('notifications.show').length, 2, 'first observation in the other project is quiet')
     } finally {
       await worker.deactivate()
     }
@@ -2011,6 +2022,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
   const dispatchContext = { tier: 'L3', run_id: runId, task_id: taskId }
   const writeContext = (data: object) => writeFile(join(audit, 'dispatch-context.json'), JSON.stringify(data))
   let questionTask: string | null = taskId
+  let explicitGate = false
   let linkedPR: number | null = null
   let workspaceStatus = 'in-review'
   let comment = ''
@@ -2036,7 +2048,8 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
       if (query.kind === 'tasks') return { runId, tasks: [
         { id: taskId, title: '实现', worktreeId: id }, { id: 'task_older', title: '旧任务', worktreeId: id }
       ] }
-      return { runId, gates: questionTask ? [{ task_id: questionTask, status: 'pending', question: 'Gate 1 等待确认' }] : [] }
+      return { runId, gates: questionTask ? [{ task_id: questionTask, status: 'pending',
+        question: explicitGate ? '[L3] Gate 1 等待确认' : 'Gate 1 等待确认' }] : [] }
     } }) },
     deactivate: () => stopWorker?.()
   }, { host })
@@ -2054,7 +2067,21 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     assert.equal(gate.slice.pr, null)
     assert.deepEqual(gate.alerts, ['gate1'])
     questionTask = 'task_older'
-    assert.ok(!(await read()).alerts.includes('gate1'))
+    const rebound = await read()
+    assert.ok(!rebound.alerts.includes('gate1'))
+    assert.deepEqual(rebound.snapshot.projectDecisions, [])
+    assert.equal(rebound.snapshot.runCoverage?.gatesComplete, false, 'a different dispatch does not settle the old gate')
+    assert.match(lastStatus(host).text, /待 Gate 未知/)
+    explicitGate = true
+    const identified = await read()
+    assert.ok(!identified.alerts.includes('gate1'))
+    assert.deepEqual(identified.snapshot.projectDecisions?.map(({ sliceKey, kind }) => [sliceKey, kind]), [[null, 'gate1']])
+    await writeContext({ tier: 'L2' })
+    explicitGate = false
+    assert.equal((await read()).snapshot.runCoverage?.gatesComplete, false, 'a tier without a run and task cannot classify the gate')
+    explicitGate = true
+    assert.equal((await read()).snapshot.projectDecisions?.length, 1, 'an explicit Gate 1 survives an unbound local tier')
+    await writeContext(dispatchContext)
     questionTask = null
 
     linkedPR = 30

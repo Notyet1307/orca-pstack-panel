@@ -184,8 +184,10 @@ function observeAlerts(risks: ProjectAlerts, previous: AlertBaseline | undefined
     if (sameProject && (prior ? prior[alert.kind] === false : previous?.inventoryComplete)) notify = true
     bySlice.get(alert.slice)![alert.kind] = true
   }
+  const gatesObserved = risks.allGatesKnown ? risks.gatesKnown
+    : new Set([...previous?.gatesObserved ?? [], ...risks.gatesKnown])
   return {
-    baseline: { bySlice, inventoryComplete: risks.inventoryComplete, gate1, gatesObserved: risks.gatesKnown, allGatesKnown: risks.allGatesKnown },
+    baseline: { bySlice, inventoryComplete: risks.inventoryComplete, gate1, gatesObserved, allGatesKnown: risks.allGatesKnown },
     notify
   }
 }
@@ -261,7 +263,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     at: number; source: Orchestration; dispatches: Map<string, string>; stale: boolean
     details: Map<MemberObservation, WorkerDetail | null>
   } | null = null
-  let historyCache: { projectId: string; history: Orchestration['history'] } | undefined
+  let historyCache: Orchestration['history']
   const agentRetries = new Map<string, number>()
   const agentCache = new Map<string, { at: number; agents: HostResult<'agents.list'>['agents'] }>()
   let listCache: { at: number; data: NonNullable<ReturnType<typeof inventory>> } | null = null
@@ -443,7 +445,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     const reviewAuthors = new Map<string, RouteAuthor>()
     const nextWorkspaceIds = new Set<string>()
     let projectAlerts: ProjectAlerts | undefined
-    let nextHistory: typeof historyCache
+    let nextHistory: Orchestration['history']
     if (project && mainRoot && next.availability === 'ready') {
       const checkAdmission = async () => {
         const admitted = await stillAdmitted(mainRoot)
@@ -523,12 +525,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           Date.now() - cachedMembers.at < ORCHESTRATION_INTERVAL
         const selected = runSelections.get(project.id)
         const orchestration = reuseMembers ? cachedMembers.source : await readOrchestration(cli, project.id, signal,
-          identities, { history: historyCache?.projectId === project.id ? historyCache.history : undefined, selected })
+          identities, { history: historyCache, selected })
         if (!current() || !await checkAdmission()) return
         if (!reuseMembers) memberCache = {
           at: Date.now(), source: orchestration, dispatches, stale: false, details: new Map()
         }
-        nextHistory = { projectId: project.id, history: orchestration.history }
+        nextHistory = orchestration.history
         next.orchestration = orchestration.state
         next.inventoryTruncated = list.partial
         next.metrics = metrics.state
@@ -590,25 +592,23 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const evidence = checkoutById.get(gate.workspace)?.evidence
           const dispatch = evidence?.dispatch
           const bound = (!dispatch?.run || dispatch.run === runId) && (!dispatch?.task || dispatch.task === gate.task)
-          const tier = bound ? evidence?.tier : undefined
-          if ((bound && evidence?.explore) || (tier && tier !== 'L3')) continue
+          const tier = dispatch?.run === runId && dispatch.task === gate.task ? evidence?.dispatchTier : undefined
+          if (tier && tier !== 'L3') continue
           const id = opaque(JSON.stringify(['gate1', runId, gate.task, gate.gate ?? null]))
           if (tier !== 'L3' && !gate.explicitL3 && !(gate.gate && previousGates?.has(id))) {
-            if (bound) {
-              unclassifiedGate = true
-              knownGates.delete(runId)
-            }
+            unclassifiedGate = true
+            knownGates.delete(runId)
             continue
           }
           gateFacts.set(id, { runId, gate, bound })
         }
         const allGatesKnown = orchestration.gateScope?.complete === true && !list.partial && !unclassifiedGate
-        const gatesByWorkspace = new Map<string, { runId: string; gate: RunObservation['waitingGate1'][number] }[]>()
+        const gateRunsByWorkspace = new Map<string, Set<string>>()
         for (const { runId, gate, bound } of gateFacts.values()) {
           if (!bound) continue
-          const gates = gatesByWorkspace.get(gate.workspace) ?? []
-          gates.push({ runId, gate })
-          gatesByWorkspace.set(gate.workspace, gates)
+          const runs = gateRunsByWorkspace.get(gate.workspace) ?? new Set<string>()
+          runs.add(runId)
+          gateRunsByWorkspace.set(gate.workspace, runs)
         }
         const rows = await Promise.all(checkouts.map(async ({ tree, key, root, main, checkout, first, head, evidence }, index) => {
           const last = checkout ? await readHead(checkout) : null
@@ -617,11 +617,10 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const membersOfTree = orchestration.members.filter((member) => member.workspace === tree.id)
           const runScope = worktreeScope(tree.id, membersOfTree, orchestration.runs, main ? null : dispatch, visibleRun)
           const observed = visibleRun && runScope === 'current' ? membersOfTree.filter((member) => member.run === visibleRun.id) : membersOfTree
-          const projectGates = gatesByWorkspace.get(tree.id) ?? []
-          const gates = projectGates.filter(({ runId }) => !visibleRun || runId === visibleRun.id).map(({ gate }) => gate)
+          const gateRuns = gateRunsByWorkspace.get(tree.id)
           const explore = evidence?.explore ?? false
-          const tier = evidence?.tier ?? (gates.some((gate) => gate.explicitL3) ? 'L3' : null)
-          const gate1 = !explore && tier === 'L3' && gates.length > 0
+          const gate1 = !explore && Boolean(visibleRun ? gateRuns?.has(visibleRun.id) : gateRuns?.size)
+          const tier = gate1 ? 'L3' : evidence?.tier ?? null
           const linked = prNumber(tree.linkedPR)
           const watch = watches[index]
           const readiness = !consistent || !watch ? null : watch.state ??

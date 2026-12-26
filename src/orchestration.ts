@@ -119,7 +119,7 @@ type HistoryCheck = {
   gates: RunObservation['waitingGate1']; owner?: 'project' | 'outside'
 }
 type HistoryScan = {
-  workers?: PageScan; runs?: PageScan; scoped: Map<string, PageScan>; checks: Map<string, HistoryCheck>
+  projectId: string; workers?: PageScan; runs?: PageScan; scoped: Map<string, PageScan>; checks: Map<string, HistoryCheck>
   scopedChecks: Map<string, { at: number; page: Pages }>
 }
 
@@ -158,7 +158,8 @@ async function readPages(read: (cursor?: string) => Promise<Page | null>, rowKey
     if (cursor) seen.add(cursor)
     const size = rows.size
     for (const row of page.rows) rows.set(rowKey(row), row)
-    unverified ||= page.unverified || (total != null && page.total != null && page.total !== total)
+    unverified ||= page.unverified || (total != null && page.total != null && page.total !== total) ||
+      (size === rows.size && (page.rows.length > 0 || Boolean(page.cursor)))
     total ??= page.total
     if (!page.cursor) {
       const complete = !unverified && !page.more && (total == null || total === rows.size)
@@ -168,7 +169,6 @@ async function readPages(read: (cursor?: string) => Promise<Page | null>, rowKey
       cursor = undefined
       break
     }
-    if (size === rows.size) unverified = true
     cursor = page.cursor
   }
   return { rows: [...rows.values()], state: 'partial',
@@ -251,7 +251,7 @@ export async function readOrchestration(
   const cli = limitCli(source)
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(7_000)])
   const read = (query: Parameters<ReadCli>[0]) => cli(query, deadline).catch(() => null)
-  const prior = options?.history
+  const prior = options?.history?.projectId === projectId ? options.history : undefined
   let bound = false
   const workersFor = (id?: string) => readPages(async (cursor) => {
     const raw = await read({ kind: 'workers', ...(id && { id }), ...(cursor && { cursor }) })
@@ -273,6 +273,7 @@ export async function readOrchestration(
     }, (row) => String(row.id), 4, prior?.runs)
   ])
   const listed = new Map(runPage.rows.map((row) => [String(row.id), row]))
+  const runListKnown = runPage.state === 'available'
   const ordered = (ids: string[]) => ids.sort((a, b) => newestFirst(
     timestamp(listed.get(a)?.created_at), timestamp(listed.get(b)?.created_at)
   ))
@@ -288,10 +289,10 @@ export async function readOrchestration(
     discovered.add(member.run)
     if (isActive(member)) activeSources.add(member.run)
   }
-  // A continued inventory discovers runs. Exclusive scopes still require fresh membership.
-  const freshGlobal = globalPage.state === 'available' && !globalPage.resumed
+  const singlePassGlobalInventory = globalPage.state === 'available' && !globalPage.resumed
   const earlierPending = [...prior?.checks ?? []].flatMap(([id, check]) => check.pending ? [id] : [])
-  const preferences = [...earlierPending, ...(options?.selected ? [options.selected] : [])]
+  const preferences = [...new Set([...earlierPending, ...(options?.selected ? [options.selected] : [])])]
+    .filter((id) => !runListKnown || listed.has(id) || discovered.has(id) || admitted.has(id))
   const scopeIds = ordered([...new Set([...(bound ? listed.keys() : discovered), ...admitted, ...preferences])])
   const priority = (id: string) => Number(id === options?.selected) * 8 +
     Number(prior?.checks.get(id)?.pending === true) * 4 + Number(activeSources.has(id)) * 2 + Number(admitted.has(id))
@@ -301,13 +302,13 @@ export async function readOrchestration(
   const toProbe = scopeIds.sort((a, b) => priority(b) - priority(a) ||
     (scopedChecks.get(a)?.at ?? -1) - (scopedChecks.get(b)?.at ?? -1))
   const probe = toProbe.slice(0, RECENT_RUNS)
-  if (!bound && !freshGlobal) {
+  if (!bound && !singlePassGlobalInventory) {
     const recentIds = new Set(ordered([...discovered]).slice(0, RECENT_RUNS))
     const oldest = toProbe.filter((id) => !recentIds.has(id) && !probe.includes(id))
       .sort((a, b) => (prior?.checks.get(a)?.at ?? -1) - (prior?.checks.get(b)?.at ?? -1))
     probe.push(...oldest.slice(0, OLD_RUNS_PER_READ))
   }
-  const scoped = !freshGlobal
+  const scoped = !singlePassGlobalInventory
     ? await Promise.all(probe.map(async (id) => ({ id, ...await workersFor(id) })))
     : []
   if (bound) {
@@ -315,11 +316,12 @@ export async function readOrchestration(
   }
   const scopedPages = bound ? [...scopedChecks].map(([id, { page }]) => ({ id, ...page })) : scoped
   const completeRuns = new Set(scoped.filter(({ state, resumed }) => state === 'available' && !resumed).map(({ id }) => id))
-  const membershipComplete = bound ? scopeIds.length === completeRuns.size : freshGlobal
-  const state = bound ? (scopeIds.length === completeRuns.size ? 'available' : 'partial')
+  const membershipComplete = bound ? scopedPages.length === scopeIds.length &&
+    scopedPages.every(({ state, resumed }) => state === 'available' && !resumed) : singlePassGlobalInventory
+  const state = bound ? (membershipComplete ? 'available' : 'partial')
     : globalPage.state === 'unknown' && completeRuns.size ? 'partial' : globalPage.state
   const history: HistoryScan = {
-    workers: globalPage.resume, runs: runPage.resume,
+    projectId, workers: globalPage.resume, runs: runPage.resume,
     scoped: new Map(scopedPages.flatMap(({ id, resume }) => resume ? [[id, resume] as const] : [])),
     checks: new Map(), scopedChecks
   }
@@ -381,7 +383,7 @@ export async function readOrchestration(
     members.push(member)
     grouped.set(member.run, members)
   }
-  const memberKnown = (id: string) => !disputes.has(id) && (freshGlobal || completeRuns.has(id))
+  const memberKnown = (id: string) => !disputes.has(id) && (singlePassGlobalInventory || completeRuns.has(id))
   const fingerprintOf = (id: string) => JSON.stringify([listed.get(id)?.updated_at, memberKnown(id),
     (grouped.get(id) ?? []).map(({ workspace, dispatch, task, state }) => [workspace, dispatch, task, state]).sort(),
     (foreign.get(id) ?? []).map(workerIdentity).sort()])
@@ -392,10 +394,10 @@ export async function readOrchestration(
   }
   const ids = ordered([...new Set([...listed.keys(), ...grouped.keys(), ...admitted])].filter((id) =>
     grouped.has(id) || admitted.has(id) || (listed.has(id) && previouslyIdentified(id))))
-  const runListKnown = runPage.state === 'available'
+  const inventoriesKnown = membershipComplete && runListKnown && !disputes.size
   const result: Orchestration = {
     state, members: [...grouped.values()].flat(), runs: [], runCount: ids.length,
-    membersKnown: membershipComplete && runListKnown && !disputes.size, history, recentRuns: Math.min(ids.length, RECENT_RUNS)
+    history, recentRuns: Math.min(ids.length, RECENT_RUNS)
   }
   const recent = new Set(ids.slice(0, RECENT_RUNS))
   const orderUnknown = ids.length > RECENT_RUNS && ids.some((id) => timestamp(listed.get(id)?.created_at) === null)
@@ -403,7 +405,7 @@ export async function readOrchestration(
   const checked = new Set<string>()
   const fingerprints = new Map<string, string>()
   const identified = new Set(ids)
-  const candidates = [...ids, ...[...listed.keys()].filter((id) => !identified.has(id) && !foreign.has(id))]
+  const candidates = [...new Set([...ids, ...[...listed.keys()].filter((id) => !foreign.has(id)), ...preferences])]
   const active = (id: string) => grouped.get(id)?.some(isActive)
   const pending = (id: string) => prior?.checks.get(id)?.pending === true
   const pendingGates = new Map<string, RunObservation['waitingGate1']>()
@@ -412,6 +414,9 @@ export async function readOrchestration(
     fingerprints.set(id, fingerprint)
     const previous = prior?.checks.get(id)
     if (previous?.fingerprint === fingerprint) history.checks.set(id, previous)
+    else if (previous?.pending) history.checks.set(id, {
+      at: previous.at, fingerprint, pending: true, known: false, gates: []
+    })
   }
   const ageOrder = (a: string, b: string) =>
     (history.checks.get(a)?.at ?? -1) - (history.checks.get(b)?.at ?? -1) ||
@@ -555,7 +560,7 @@ export async function readOrchestration(
     }
     const gatesKnown = complete && gatePageKnown && tasksKnown && !unresolvedOwner
     const owner = !needsOwnership ? undefined : taskWorkspaces.size ? 'project'
-      : complete && tasksKnown && taskRows.every((row) => {
+      : complete && tasksKnown && taskRows.length > 0 && taskRows.every((row) => {
         const workspaces = taskWorkspaceIds(row)
         return workspaces.length > 0 && workspaces.every((value) =>
           typeof value === 'string' && value.includes('::') && !value.startsWith(`${projectId}::`))
@@ -585,9 +590,9 @@ export async function readOrchestration(
   }
   result.gateScope = {
     checked: new Set([...checked].filter((id) => identified.has(id))),
-    complete: result.membersKnown === true && candidates.every((id) => checked.has(id)), pending: pendingGates
+    complete: inventoriesKnown && candidates.every((id) => checked.has(id)), pending: pendingGates
   }
-  result.membersKnown &&= candidates.every((id) => {
+  result.membersKnown = inventoriesKnown && candidates.every((id) => {
     const check = history.checks.get(id)
     return identified.has(id) || check?.owner === 'outside' && now - check.at < HISTORY_FRESHNESS
   })
