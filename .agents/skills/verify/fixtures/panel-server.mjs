@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { taskCoverage } from '../../../../src/fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryRevisionFixture } from '../../../../src/fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryFollowUpFixture, deliveryRevisionFixture } from '../../../../src/fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory } from '../../../../src/deliveries.ts'
 import { redactText } from '../../../../src/redaction.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
@@ -158,6 +158,8 @@ async function archivedDeliveryFixture() {
     '## 参考链接', revisions.pr(101)
   ].join('\n'))
   const ownership = await revisions.projectView(true, false, revisions.proofs)
+  const followUp = deliveryFollowUpFixture()
+  const followed = await followUp.projectView(true, true, followUp.proofs, followUp.rescue, followUp.latest.head)
   applyDeliveryReceptions(ownership.view.deliveryCatalog.records, ownership.sources.prClaims,
     parseTargetHistory('refs/remotes/origin/main', [
       'be'.repeat(20), `${revisions.base} ${shared}`, revisions.at / 1000 + 100, 'Merge pull request #101 from demo/topic'
@@ -167,7 +169,9 @@ async function archivedDeliveryFixture() {
     'delivery-ci': (await blocked.projectView(true)).view,
     'delivery-versions-archived': { ...archived.view, slices: archived.slices },
     'delivery-versions-live': { ...live.view, slices: live.slices },
-    'delivery-pr-comment': notes.view, 'delivery-pr-ownership': ownership.view }
+    'delivery-pr-comment': notes.view, 'delivery-pr-ownership': ownership.view,
+    'delivery-followup': { ...followed.view, slices: followed.slices, members: [], alerts: [], externalAlerts: [],
+      timeline: [], decisions: [] } }
 }
 
 async function modelFixtures() {
@@ -841,6 +845,7 @@ switch (scenario) {
     break
   }
   case 'delivery-versions-archived':
+  case 'delivery-followup':
   case 'delivery-versions-live': {
     Object.assign(snapshot, structuredClone(archivedDelivery[scenario]))
     break

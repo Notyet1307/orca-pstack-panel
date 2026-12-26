@@ -585,6 +585,8 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const currentRejectedHead = rework !== null && rework.rejectedHead === slice.head
   const verifyIssue = dirty || issue.hardVerifyFailure || issue.checkGapNeedsAttention
   const reviewRunning = !dirty && !finished && review.kind === 'in-progress'
+  const confirmedReview = !dirty && slice.crossReview === 'unknown' && currentAttempt(entry.delivery)?.followUpOf &&
+    currentDeliveryReview(entry.delivery)?.status === 'pass'
   const receiptStage = !localVerifyReady ? 2 : !localReviewReady ? 3 : 4
   const localStage = reached >= 4 || ciBlocked ? receiptStage
     : currentRejectedHead || reviewRunning || review.kind === 'awaiting-review-evidence' || issue.invalidReview ? 3
@@ -598,7 +600,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       : runningCheck ? 'running' : verifyIssue ? 'wait' : localVerifyReady ? 'pass'
       : localStage >= 2 ? 'wait' : 'pending',
     review: circuit ? 'danger' : !hasReview ? 'na' : reviewRestart ? 'pending'
-      : issue.invalidReview ? 'danger' : currentRejectedHead ? 'rework' : reviewPassing ? 'pass'
+      : issue.invalidReview ? 'danger' : currentRejectedHead ? 'rework' : reviewPassing || confirmedReview ? 'pass'
       : reviewRunning ? 'running'
       : rework || review.kind !== 'not-started' || localStage >= 3 ? 'wait' : 'pending',
     ci: slice.explore || localDelivery ? 'na' : ciBlocked ? 'danger' : ciPassed ? 'pass'
@@ -622,7 +624,8 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       ...verification.map((row) => `${row.name} · ${checkLine(row)}`)
     ], runningCheck || dirty ? slice.head : slice.verifyHead ?? slice.head),
     stage('review', states.review, !hasReview ? [] : [
-      circuit ? RETRY_PAUSED_LABEL : reviewRestart ? '提交验证后需重新终审' : review.kind !== 'not-started' ? review.label : null,
+      circuit ? RETRY_PAUSED_LABEL : reviewRestart ? '提交验证后需重新终审'
+        : confirmedReview ? '本版独审已通过，验收回执待核实。' : review.kind !== 'not-started' ? review.label : null,
       ...reworkLines, circuit ? cause.streakLabel : null
     ], hasReview ? slice.head : null, hasReview ? reviewPost : null, hasReview && canOpenReport),
     stage('ci', states.ci, [prLabel, ciBlocked && states.ci !== 'na' ? cause.summary : null],

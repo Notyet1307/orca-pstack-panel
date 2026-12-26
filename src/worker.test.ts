@@ -19,8 +19,10 @@ import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
+import { buildDeliveryEntries, deliveryIndex, queryDeliveryEntries } from './views/task-detail.ts'
+import { personalDecisions } from './views/lg-fusion-model.ts'
 import { runHistory } from './fixtures/run-history.ts'
-import { deliveryCatalogFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryFollowUpFixture } from './fixtures/delivery-catalog.ts'
 import { transferHistory } from './fixtures/terminal-transfer.ts'
 import { routeResponse } from './fixtures/routes.ts'
 import { parseRoutes } from './route-query.ts'
@@ -2980,3 +2982,163 @@ test('live and archived read-only reviews and PR watches never count as implemen
   assert.equal(snapshot.board.filter(({ from }) => from === '@reviewer').length, 2)
   assert.equal(snapshot.board.filter(({ from }) => from === '@watch-pr').length, 1)
 }))
+
+test('project decisions and delivery views use the same follow-up receipts before and after changing runs', () =>
+  fixture(async (home, alpha) => {
+    const repo = project('github:demo/change', alpha, '交付项目')
+    const main = workspace('identity:main', repo)
+    const root = join(home, 'topic')
+    const child = workspace('identity:topic', { ...repo, path: root })
+    const tree = { ...cliWorktree(child), isMainWorktree: false, isArchived: false, isBare: false,
+      linkedPR: 102, workspaceStatus: 'in-review' }
+    const f = deliveryFollowUpFixture({ project: repo.id, root })
+    const audit = join(root, '.audit')
+    const checkout = join(alpha, '.git/worktrees/topic')
+    const reportCache = join(home, '.cache/orca-pstack-kit/reports')
+    await Promise.all([audit, checkout, reportCache].map((path) => mkdir(path, { recursive: true })))
+    const oldContext = JSON.stringify({ tier: 'L2', run_id: f.run, task_id: f.rescue.id, dispatch_id: 'ctx_second_rescue' })
+    const contextPath = join(audit, 'dispatch-context.json')
+    const currentAt = f.next.completed_at + 2000
+    const watch = (candidate: string) => writeFile(join(audit, 'watch-pr-receipt.json'), JSON.stringify({
+      generation: 1, pr_ref: 'demo/change#102', head_sha: candidate, status: 'already_settled', checked_at: currentAt,
+      ci_settled: true, required_checks_passed: true, merge_ready: true, merge_state_status: 'CLEAN',
+      review_requirements_satisfied: true, worktree: root
+    }))
+    await Promise.all([
+      writeFile(join(root, '.git'), 'gitdir: ' + checkout + '\n'),
+      writeFile(join(checkout, 'gitdir'), join(root, '.git')),
+      writeFile(join(checkout, 'commondir'), '../..'),
+      writeFile(join(checkout, 'HEAD'), f.latest.head),
+      writeFile(contextPath, oldContext), watch(f.latest.head),
+      writeFile(join(reportCache, '../review-metrics.jsonl'), f.metrics.rows.map((row) => JSON.stringify(row)).join('\n')),
+      ...[...f.proofs.reports].map(([versionAndId, verdict]) => writeFile(
+        join(reportCache, versionAndId.replace(/^(.{12}).*:/, '$1-') + '.md'),
+        'CROSS_REVIEW_VERDICT: ' + verdict.toUpperCase() + '\n'))
+    ])
+
+    const archive = 'run_other_delivery'
+    let hasTree = true
+    let verifyVersion = f.latest.head
+    let verifyAt = currentAt
+    const calls: CliQuery[] = []
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false },
+      'workspace.list': () => ({ workspaces: hasTree ? [main, child] : [main], truncated: false }),
+      'workspace.readContext': context(main.id), 'agents.list': { agents: [] }, 'statusBar.update': { ok: true }
+    } })
+    const cli = async (query: CliQuery) => {
+      calls.push(query)
+      if (query.kind === 'trees') return reply([{ ...cliWorktree(main), isMainWorktree: true }, ...(hasTree ? [tree] : [])])
+      if (query.kind === 'runs') return { runs: [{ id: f.run, created_at: f.at }, { id: archive, created_at: f.at - 10_000 }] }
+      if (query.kind === 'run' && query.id === archive) return { run: { id: archive, objective: '另一运行' } }
+      if (query.kind === 'workers') {
+        const result = await f.cli(query)
+        return { ...result, workers: [...recordList(result.workers), {
+          runId: archive, taskId: 'task_other', dispatchId: 'ctx_other', dispatchStatus: 'completed',
+          resource: { worktreeId: cliWorktree(main).id },
+          projection: { host: { id: local }, workspace: { id: cliWorktree(main).id } }
+        }] }
+      }
+      if (query.kind !== 'worker' && 'id' in query && query.id === archive) {
+        if (query.kind === 'tasks') return { runId: archive, tasks: [{ id: 'task_other', title: '已归档项目任务',
+          run_id: archive, worktreeId: cliWorktree(main).id, status: 'completed' }] }
+        return { runId: archive, gates: [], messages: [] }
+      }
+      return f.cli(query)
+    }
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => { stop = activateWorker(api, { home, cli, watch: async () => {},
+        evidence: async (...args) => {
+          const observed = await readEvidence(...args)
+          if (args[0] !== root) return observed
+          return { ...observed, verify: 'pass', crossReview: 'pass', verifyHead: verifyVersion.slice(0, 8),
+            receiptHead: f.latest.head.slice(0, 8), reportRef: { head: f.latest.head, reviewId: f.latest.id },
+            timeline: [{ slice: args[1], kind: 'verify-pass', at: verifyAt, head: verifyVersion, round: null }] }
+        }
+      }) },
+      deactivate: () => stop?.()
+    }, { host })
+    try {
+      const refresh = (): Promise<Snapshot> => {
+        calls.length = 0
+        return worker.request('swarm.refresh', undefined, caller)
+      }
+      const select = (runId: string | null): Promise<Snapshot> => {
+        calls.length = 0
+        return worker.request('swarm.selectRun', { runId }, caller)
+      }
+      const entryOf = (snapshot: Snapshot) => queryDeliveryEntries(
+        buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all'), { query: '#102', filter: 'all', page: 0 }).matches
+      const first = await refresh()
+      const entries = entryOf(first)
+      assert.equal(entries.length, 1)
+      const [entry] = entries
+      assert.ok(entry?.delivery)
+      const { taskId } = entry!.delivery!
+      assert.deepEqual(personalDecisions(first).map(({ kind, taskId: task }) => [kind, task]), [['gate2', taskId]])
+      assert.equal(entry!.guidance.isWaitingOnHuman, true)
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+      const other = first.runs.find(({ id }) => id !== first.selectedRun)!
+      const switched = await select(other.id)
+      assert.equal(entryOf(switched).length, 0)
+      assert.deepEqual(personalDecisions(switched), personalDecisions(first))
+      assert.equal(switched.externalAlerts.filter(({ kind }) => kind === 'gate2').length, 1)
+      const all = await select(null)
+      assert.equal(entryOf(all)[0]?.id, entry!.id)
+      assert.deepEqual(personalDecisions(all), personalDecisions(first))
+
+      verifyVersion = f.final.head
+      verifyAt = f.rescue.completed_at
+      const stale = await refresh()
+      assert.equal(personalDecisions(stale).length, 0)
+      assert.equal(entryOf(stale)[0]?.guidance.isWaitingOnHuman, false)
+      assert.equal(deliveryIndex(stale).slices.get(entry!.slice!.key)?.verify, 'stale')
+      verifyVersion = f.latest.head
+      verifyAt = currentAt
+      await watch(f.final.head)
+      assert.equal(personalDecisions(await refresh()).length, 0, 'watch receipt for the previous HEAD cannot settle CI')
+      await watch(f.latest.head)
+      assert.deepEqual(personalDecisions(await refresh()), personalDecisions(first))
+
+      for (let i = 0; i < 8; i++) {
+        f.input.rows.push({ ...f.task('task_busy_' + i, '后来并行派工', currentAt + i), status: 'running' })
+      }
+      const partial = await refresh()
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+      assert.equal(partial.runCoverage?.gatesComplete, false)
+      assert.equal(personalDecisions(partial).length, 0)
+      f.input.rows.splice(-8)
+
+      for (let i = 0; i < 6; i++) {
+        f.input.rows.push(f.task('task_later_' + i, '后来已结算派工', currentAt + i))
+      }
+      await select(first.selectedRun)
+      hasTree = false
+      const recycled = await refresh()
+      assert.equal(entryOf(recycled)[0]?.id, entry!.id)
+      assert.equal(entryOf(recycled)[0]?.delivery?.currentHead, f.latest.head)
+      assert.equal(entryOf(recycled)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(recycled)[0]?.delivery?.attempts.length, 3)
+      assert.equal(entryOf(recycled)[0]?.delivery?.acceptance, null)
+      assert.equal(personalDecisions(recycled).length, 0)
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+      await select(null)
+      const recycledAll = await refresh()
+      assert.equal(entryOf(recycledAll)[0]?.id, entry!.id)
+      assert.equal(entryOf(recycledAll)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(recycledAll)[0]?.delivery?.attempts.length, 3)
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+
+      hasTree = true
+      tree.workspaceStatus = 'active'
+      const outsideWatch = await refresh()
+      assert.equal(entryOf(outsideWatch)[0]?.id, entry!.id)
+      assert.equal(entryOf(outsideWatch)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(outsideWatch)[0]?.delivery?.attempts.length, 3)
+      assert.equal(personalDecisions(outsideWatch).length, 0)
+      assert.equal(await readFile(contextPath, 'utf8'), oldContext)
+    } finally {
+      await worker.deactivate()
+    }
+  }))
