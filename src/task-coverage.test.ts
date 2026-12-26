@@ -940,7 +940,10 @@ test('report wording changes review applicability and reception only when the de
     [`候选是（\`${candidate}\`）。此前已推送 ${rejected}。`, true],
     [`候选 ${candidate}，20261226 已验证。`, true],
     [`候选 ${candidate}，${base} 为参考基线。`, true],
-    [`候选 ${candidate}，已推送 ${f.final.head}。`, true]
+    [`候选 ${candidate}，已推送 ${f.final.head}。`, true],
+    [`附件列出此前所有候选\n${candidate} 为测试记录编号。`, false],
+    [`Candidate\nHEAD: ${candidate}`, false],
+    [`候选 ${candidate}，\n${rejected}。`, true]
   ] as const) {
     await t.test(body, async () => {
       f.reportBody(f.rescue, `${body} ${f.pr(102)}`)
@@ -956,6 +959,12 @@ test('report wording changes review applicability and reception only when the de
       assert.equal(delivery.guidance.isWaitingOnHuman, false)
     })
   }
+})
+
+test('report table padding is ignored up to the report length limit', () => {
+  const padding = ' '.repeat(16_000)
+  assert.equal(reportedVersion(`| 候选${padding}| 见说明 |\n其他记录`), null)
+  assert.equal(reportedVersion(`Candidate HEAD:${padding}`), null)
 })
 
 test('an abbreviated report cannot cover two commits even when one of the reviews passed', async () => {
