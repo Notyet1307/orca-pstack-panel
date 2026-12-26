@@ -42,7 +42,7 @@ async function project(fixture: ReturnType<typeof taskCoverage>, selected: strin
   }
   const details = new Map<string, InboxPostSource>()
   const view = swarmView(source, selected, archived ? new Map() : new Map([[workspace, tree ?? { path: null, label: '当前工作树', jump: null }]]),
-    parseMetrics(null), inbox, key, true, details)
+    parseMetrics(null), inbox, key, true, details, { repository: 'demo/change', slices: [] })
   return { view, details }
 }
 
@@ -764,6 +764,302 @@ function deliveryList({ view, slices }: Awaited<ReturnType<ReturnType<typeof del
   return { snapshot, ledger, entries }
 }
 
+test('formal PR attribution controls receipt, CI and search across the activity window', async () => {
+  for (const selected of [true, false]) for (const active of [true, false]) {
+    const f = deliveryCatalogFixture(49)
+    const other = f.input.rows[0]!
+    const url = (repo: string, number: number) => ['https:', '', 'github.com', repo, 'pull', number].join('/')
+    for (const [body, owned, duplicate = false] of [
+      ['已开增量 PR #102 并关联工作树。相关任务见 ' + url('demo/change', 101), 102],
+      ['已提交 PR #101 的审查意见。', null],
+      ['已开增量 PR #102 并关联工作树。已提交 PR #101 的评论。', 102],
+      ['Opened **PR** [#102](' + url('demo/change', 102) + ')；基线为 demo/change#101', 102],
+      ['已开增量 PR #102，目标 [#101](' + url('demo/change', 101) + ')。', 102],
+      ['Opened PR #102 targeting [#101](' + url('demo/change', 101) + ').', 102],
+      ['已开增量 PR #102。\n#101 保持不变。PR #101 已合并。', 102],
+      ['已开增量 PR #102，PR #101 已合并。', 102],
+      ['已开增量 PR #102。仅在本地模拟验证，未在真实宿主加载。仅本地复测。', 102],
+      ['已开增量 PR #102。仅保留本地的验证结果。', 102],
+      ['Opened PR #102. Verification ran local only.', 102],
+      ['本次 PR：demo/change#102；已开 PR #102。', 102],
+      ['向 #99 的冻结基线提交 ' + url('demo/change', 102), 102],
+      ['上一轮未开 PR。已开增量 PR #102。旧任务：已开 PR #101。', 102],
+      ['已开 PR #102、#103。', null],
+      ['已开 PR #102，#103。', null],
+      ['本次仅交付本地，未开 PR。旧 PR ' + url('demo/change', 101) + ' 供参考。', null],
+      ['相关任务见 ' + url('demo/change', 101), null],
+      ['详见 [#101](' + url('demo/change', 101) + ')。', null],
+      ['详见 [#101](' + url('demo/change', 101) + ' "基线")。', null],
+      ['目标分支 [#101](' + url('demo/change', 101) + ')。', null],
+      ['已开 PR [#101](' + url('demo/change', 101) + ') 供参考。', null],
+      ['已开 PR [#101](' + url('demo/change', 101) + ')' + ' '.repeat(200) + '供参考。', null],
+      ['参考链接：\n[#101](' + url('demo/change', 101) + ')。', null],
+      ['示例：已开 PR ' + url('demo/change', 101), null],
+      ['示例：\n已开 PR ' + url('demo/change', 101), null],
+      ['下面仅是历史记录：\n已开 PR #101。已开增量 PR #102。', 102],
+      ['示例：' + ' '.repeat(1500) + '已开 PR ' + url('demo/change', 101), null],
+      ['Prior delivery opened PR #101.', null],
+      ['已开 PR demo/other#101。Issue #101 已更新。', null],
+      ['Issue #101 已更新，详见 #101。', null],
+      ['已开 PR #102。' + ' '.repeat(16 * 1024) + '已开 PR #103。', null],
+      ['已开增量 PR #101 并关联工作树。', null, true],
+      ['Opened PR [#102](' + url('demo/change', 101) + ')', null, true]
+    ] as const) {
+      f.input.mail[0]!.body = '候选 ' + f.head + '。已开增量 PR #101 并关联工作树。'
+      f.input.mail.splice(2)
+      f.report(other, '候选 ' + f.head + '。' + body)
+      const blocked = f.handoff('ci-blocked', f.head, null)
+      f.input.livePr = 101
+      f.input.liveCi = { status: 'closed', merged: true, at: f.at + 12_000, armedAt: f.at + 2_000 }
+      f.input.timeline = [{ kind: 'ci-ready', at: f.at + 2_000, head: f.head.slice(0, 8),
+        slice: key(`${f.project}::${f.root}`), round: null }]
+      const projection = await f.projectView(selected, active, undefined, other)
+      const history = parseTargetHistory('refs/remotes/origin/main',
+        ['ae'.repeat(20), f.base + ' ' + f.head, f.at / 1000 + 60, 'Merge pull request #101 from demo/topic'].join('\t'))
+      applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+      const { entries, snapshot } = deliveryList(projection)
+      const search = (query: string, filter: 'merged' | 'all' = 'all') =>
+        queryDeliveryEntries(entries, { query, filter, page: 0 }).matches.map(({ title }) => title)
+      const maintenance = entries.all.find(({ title }) => title === other.task_title)!
+      assert.equal(maintenance.delivery?.pr, owned, body)
+      assert.notEqual(maintenance.result, 'merged', body)
+      assert.equal(maintenance.slice?.ci, undefined, body)
+      assert.ok(!maintenance.task?.detail?.attempt?.events.some(({ kind }) => kind === 'merged' || kind === 'ci-ready'), body)
+      assert.deepEqual(search('', 'merged'), duplicate ? [] : [f.title], body)
+      assert.deepEqual(search('#101'), duplicate ? [] : [f.title], body)
+      assert.deepEqual(search('#102'), owned ? [other.task_title] : [], body)
+      assert.deepEqual(new Set(search(f.head)), new Set([f.title, other.task_title]), body)
+      assert.equal(maintenance.intervention, null, body)
+      assert.equal(snapshot.board.find(({ sequence }) => sequence === blocked.sequence)?.ciState,
+        duplicate ? 'unconfirmed' : 'blocked', body)
+    }
+  }
+})
+
+test('a Markdown reference alone cannot restore a receipt for the same commit', async () => {
+  const f = deliveryCatalogFixture(0)
+  const history = parseTargetHistory('refs/remotes/origin/main',
+    ['ae'.repeat(20), f.base + ' ' + f.head, f.at / 1000 + 60, 'Merge pull request #101 from demo/topic'].join('\t'))
+  const link = '[#101](https://github.com/demo/change/pull/101)'
+  for (const [statement, received] of [
+    ['目标分支 ' + link, false],
+    ['详见 ' + link, false],
+    ['已开 PR ' + link + ' 供参考', false],
+    ['已开 PR ' + link, true]
+  ] as const) {
+    f.input.mail[0]!.body = `候选 ${f.head}。${statement}。`
+    const projection = await f.projectView(true)
+    const records = projection.view.deliveryCatalog!.records
+    applyDeliveryReceptions(records, projection.sources.prClaims!, history)
+    const { entries } = deliveryList(projection)
+    assert.equal(queryDeliveryEntries(entries, { query: '#101', filter: 'merged', page: 0 }).total, Number(received), statement)
+    assert.equal(queryDeliveryEntries(entries, { query: '#101', filter: 'all', page: 0 }).total, Number(received), statement)
+  }
+})
+
+test('only completed deliveries enter both PR search and ownership conflicts', async () => {
+  for (const [repo, pr] of [['samples/editor', 37], ['test-tools/cli.v2', 812]] as const) {
+    const next = pr + 1
+    const url = (n: number, project: string = repo) => `https://github.com/${project}/pull/${n}`
+    const link = `[#${pr}](${url(pr)})`
+    const foreign = url(pr, repo + '-docs')
+    const cases: [string, number | null][] = [
+      [`已开 PR [#${pr}](${foreign})`, null],
+      [`Opened [PR #${pr}](${foreign})`, null],
+      [`已开 PR [PR #${next}](${foreign})。已开 PR #${next}`, next],
+      [`待开 PR #${pr}`, null],
+      [`本次 PR #${pr} 尚未提交`, null],
+      [`已开始核对 PR #${pr}`, null],
+      [`已开始审查的 PR #${pr}`, null],
+      [`已开 PR ${link}，仅供参考`, null],
+      [`已开 PR #${pr} 是上一轮的`, null],
+      [`已开 PR [#${pr}](docs/guide(v2).md#${pr})`, null],
+      [`已提交说明，其中引用 PR #${pr}`, null],
+      [`同事已开 PR #${pr}`, null],
+      [`候选文件中提到 ${url(pr)}`, null],
+      [`计划提交 PR ${url(pr)}`, null],
+      [`本次尚未创建 PR ${link}`, null],
+      [`本次仅本地交付。\n${url(pr)}`, null],
+      [`${url(pr)}。本次仅交付本地`, null],
+      [`${url(next)}\n${url(next + 1)}`, null],
+      [`${url(next)}\n${repo}#${next}`, next],
+      [`基于 PR #${pr} 已开增量 PR #${next}`, next],
+      [`已开 PR #${next}。参考链接：\n${link}\n${url(pr)}`, next],
+      [`已开 PR #${next}，参考 ${link}`, next],
+      [`已开 PR #${next}（参考 PR #${pr}）`, next],
+      [`基于已提交的 PR #${pr}`, null],
+      [`对照已开 PR ${repo}#${pr}`, null],
+      [`Another task opened PR #${pr}.`, null],
+      [`We have not yet submitted PR ${link}.`, null],
+      [`Planned: open PR ${url(pr)}`, null],
+      [`Based on the submitted PR #${pr}.`, null],
+      [`Previously a worker created PR #${pr}.`, null],
+      [`参考链接：\n[PR #${next}](${url(next)})\n${link}`, null],
+      [`## 参考链接\n${link}`, null],
+      [`### References:\n${url(pr)}`, null],
+      [`## References\n\n- Opened PR #${pr}`, null],
+      [`## 其他任务\n已开 PR #${pr}\n## 本次交付\n已开 PR #${next}`, next],
+      [`> 已开 PR #${pr}`, null],
+      [`示例：\n已开 PR #${next}。\n已开 PR #${pr}。`, null],
+      [`Opened PR #${next} and created PR #${next + 1}.`, null],
+      [`Submitted PR #${next} and PR #${next + 1}.`, null],
+      [`已开 PR #${next} 并提交 PR #${next + 1}`, null],
+      [`参考 [已开 PR #${pr}](${url(pr)})`, null],
+      [`已开增量 PR #${next}，另一项已开 PR ${link}`, next],
+      [`本次 PR：${repo}#${next}。其他任务已提交 PR #${pr}`, next],
+      [`Opened PR #${next}. Another task submitted PR #${pr}.`, next],
+      [`冻结基线 ${'da'.repeat(6)}。${url(next)}`, next],
+      [`向 #${pr} 的冻结基线 ${'da'.repeat(5)} 提交 ${url(next)}`, next],
+      [`已开 PR #${next}。## 参考链接：\n${link}`, next]
+    ]
+    for (const label of ['说明', `[说明](docs/plan.md#${pr})`, 'docs/plan.md', '[docs/plan.md](docs/plan.md)']) {
+      cases.push([`之前的 ${label} 已开 PR #${pr}`, null], [`参考 ${label} 中的已开 PR #${pr}`, null],
+        [`已提交 ${label} 的 PR #${next}`, next])
+    }
+    for (const paired of [false, true]) {
+      const f = deliveryCatalogFixture(0, { repository: repo })
+      const history = parseTargetHistory('refs/remotes/origin/main', ['ae'.repeat(20), f.base + ' ' + f.head,
+        f.at / 1000 + 60, `Merge pull request #${pr} from demo/topic`].join('\t'))
+      const body = (statement: string) => `候选 ${f.head}。${statement}`
+      f.input.mail[0]!.body = body(`已开 PR #${pr}`)
+      const other = paired ? f.task('task_extra', '维护任务', f.at + 15_000) : f.parent
+      if (paired) f.input.rows.push(other)
+      for (const [statement, expected] of cases) {
+        if (paired) {
+          f.input.mail.splice(2)
+          f.report(other, body(statement))
+        } else f.input.mail[0]!.body = body(statement)
+        const projection = await f.projectView(true)
+        applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+        const { entries } = deliveryList(projection)
+        const find = (query: string, filter: 'all' | 'merged' = 'all') =>
+          queryDeliveryEntries(entries, { query, filter, page: 0 }).matches.map(({ title }) => title)
+        const owners = paired ? [f.title] : []
+        const delivery = entries.all.find(({ title }) => title === other.task_title)!.delivery!
+        const observed = [delivery.pr, find('', 'merged'), find('#' + pr), find('#' + next)]
+        const wanted = [expected, owners, owners, expected === next ? [other.task_title] : []]
+        assert.deepEqual(observed, wanted, JSON.stringify({ statement, paired }))
+      }
+    }
+  }
+})
+
+test('submitting work on a PR cannot claim it or displace its same-commit owner', async () => {
+  const repository = 'sample/writer'
+  const number = 83
+  const pr = `PR #${number}`
+  const link = `https://github.com/${repository}/pull/${number}`
+  const other = `已开增量 PR #${number + 1} 并关联工作树`
+  const statements: [string, number | null][] = [
+    [`已提交 ${pr}`, number],
+    [`已提交 ${pr}，等待审查`, number],
+    [`已提交 [${pr}](${link}) 供审查`, number],
+    [`已提交 ${pr}（基于 PR #${number + 1}）`, number],
+    [`已提交 ${pr}（与 #${number + 1} 无关）`, number],
+    [`已提交 ${pr}，评论已处理`, number],
+    [`已开 ${pr}。已提交 ${pr} 的评论`, number],
+    [`已提交 ${pr} 的评论`, null],
+    [`已提交 ${pr}的审查意见`, null],
+    [`已提交 ${pr} 的验证报告`, null],
+    [`已提交 ${pr}（主线）的验证报告`, null],
+    [`已提交 ${pr} (${pr}) 的评论`, null],
+    [`已提交 ${repository}#${number} 的复测记录`, null],
+    [`已提交 ${link} 的评审摘要`, null],
+    [`已提交 [${pr}](${link}) 的评论`, null],
+    [`已提交 [${pr} 的验证报告](${link})`, null],
+    [`已提交 ${pr} 审查意见`, null],
+    [`Submitted ${pr}'s review.`, null],
+    [`已提交 ${pr} 和 PR #${number + 1} 的审查意见`, null],
+    [`已提交 ${pr}、#${number + 1} 的验证报告`, null],
+    [`${other}。已提交 ${pr} 的评论`, number + 1],
+    [`已提交 ${pr} 的审查意见。${other}`, number + 1],
+    [`已开 PR #${number + 1}（与 #${number} 无关）`, number + 1],
+    [`已开 PR #${number + 1} 并提交 ${pr} 的验证报告`, number + 1]
+  ]
+  for (const paired of [false, true]) {
+    const f = deliveryCatalogFixture(0, { repository })
+    f.input.rows.splice(1)
+    const history = parseTargetHistory('refs/remotes/origin/main', ['ae'.repeat(20), f.base + ' ' + f.head,
+      f.at / 1000 + 60, `Merge pull request #${number} from sample/topic`].join('\t'))
+    const task = paired ? f.task('task_notes', '跟进工作', f.at + 15_000) : f.parent
+    if (paired) f.input.rows.push(task)
+    for (const [statement, submitted] of statements) {
+      f.input.mail.length = 0
+      if (paired) f.report(f.parent, `候选 ${f.head}。已开 PR ${link}`)
+      f.report(task, `候选 ${f.head}。${statement}`)
+      const projection = await f.projectView(true)
+      applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+      const { entries } = deliveryList(projection)
+      const duplicate = paired && submitted === number
+      const claimed = duplicate ? null : submitted
+      const owners = !duplicate && (paired || claimed === number) ? [f.title] : []
+      const delivery = entries.all.find(entry => entry.title === task.task_title)!.delivery!
+      const find = (query: string, filter: 'all' | 'merged' = 'all') =>
+        queryDeliveryEntries(entries, { query, filter, page: 0 }).matches.map(entry => entry.title)
+      const context = JSON.stringify({ statement, paired })
+      assert.equal(delivery.pr, claimed, context)
+      assert.equal(delivery.acceptance?.pr ?? null, claimed === number ? number : null, context)
+      assert.deepEqual(find('', 'merged'), owners, context)
+      assert.deepEqual(find('#' + number), owners, context)
+      assert.deepEqual(find('#' + (number + 1)), claimed === number + 1 ? [task.task_title] : [], context)
+    }
+  }
+})
+
+test('a live PR link cannot replace a failed or unconfirmed final report', async () => {
+  for (const state of ['running', 'failed', 'completed']) {
+    const f = deliveryCatalogFixture(0)
+    const number = 83
+    f.input.livePr = number
+    f.input.timeline = []
+    f.parent.status = state
+    f.input.mail[0]!.body = `候选 ${f.head}。已开 PR #${number}`
+    if (state === 'completed') f.parent.result.messageId = 'missing-report'
+    if (state === 'running') Object.assign(f.parent, { completed_at: null })
+    const projection = await f.projectView(true, true)
+    const { entries } = deliveryList(projection)
+    const delivery = entries.all.find(({ title }) => title === f.title)!.delivery!
+    assert.equal(delivery.pr, state === 'running' ? number : null, state)
+    assert.equal(projection.sources.prClaims!.size, 0, state)
+  }
+})
+
+test('a PR claim from a loaded but unselected run can prevent false acceptance without appearing in the view', async () => {
+  const f = taskCoverage()
+  const head = 'be'.repeat(20)
+  const base = 'ac'.repeat(20)
+  const history = parseTargetHistory('refs/remotes/origin/main',
+    ['fa'.repeat(20), base + ' ' + head, Math.floor(f.at / 1000) + 60, 'Merge pull request #101 from demo/topic'].join('\t'))
+  f.workers[0]!.dispatchStatus = f.workers[1]!.dispatchStatus = 'completed'
+  const [current, hidden] = [f.input.mail[0]!, f.input.olderMail[0]!]
+  const finish = (task: typeof f.active, mail: typeof current) => Object.assign(task, {
+    status: 'succeeded', created_at: f.at - 1000, completed_at: f.at + 1000,
+    result: { provenance: 'worker_report', messageId: mail.id, reportedBy: mail.from_handle,
+      completedBy: mail.from_handle, outcome: 'succeeded' }
+  })
+  f.input.tasks = [finish(f.active, current)]
+  const other = finish({ ...f.active, run_id: f.older, title: '较早运行的交付', dispatch_id: 'ctx_old' }, hidden)
+  f.input.olderTasks.splice(0, f.input.olderTasks.length, other)
+  for (const mail of [current, hidden]) Object.assign(mail, {
+    type: 'worker_done', body: '候选 ' + head + '。已开增量 PR #101。', payload: { ...mail.payload, outcome: 'succeeded' }
+  })
+  const signal = new AbortController().signal
+  const source = await readOrchestration(f.cli, f.project, signal)
+  for (const duplicate of [true, false]) {
+    if (!duplicate) hidden.body = '候选 ' + head + '。已开 PR #102，旧任务见 demo/change#101。另一项已开 PR #101。'
+    const inbox = new Map(await Promise.all([f.newest, f.older].map(async (id) => [id, await readInbox(f.cli, id, signal)] as const)))
+    const sources = { reports: new Map(), prClaims: new Map() }
+    const view = swarmView(source, f.newest, new Map(), parseMetrics(null), inbox, key, true,
+      undefined, { repository: 'demo/change', slices: [] }, undefined, undefined, sources)
+    assert.equal(view.deliveryCatalog?.records.length, 1)
+    const records = view.deliveryCatalog!.records
+    applyDeliveryReceptions(records, sources.prClaims, history)
+    assert.equal(records[0]?.pr, duplicate ? null : 101, records[0]?.gaps.join(', '))
+    assert.equal(records[0]?.acceptance?.pr ?? null, duplicate ? null : 101)
+    assert.equal(view.board.length, 1)
+  }
+})
+
 test('post-report CI follows one delivery across the activity limit, both orders and run scopes', async () => {
   for (const selected of [true, false]) for (const unrelated of [46, 47, 48, 55]) for (const swapped of [true, false]) {
     const f = deliveryCatalogFixture(unrelated)
@@ -946,7 +1242,7 @@ test('report wording changes review applicability and reception only when the de
     [`候选 ${candidate}，\n${rejected}。`, true]
   ] as const) {
     await t.test(body, async () => {
-      f.reportBody(f.rescue, `${body} ${f.pr(102)}`)
+      f.reportBody(f.rescue, `${body}\n已开 PR ${f.pr(102)}`)
       const projection = await f.projectView(true, false, f.proofs)
       const records = projection.view.deliveryCatalog!.records
       const record = records.find(({ pr }) => pr === 102)!
@@ -1018,7 +1314,7 @@ test('a recycled delivery keeps its own reported version, searchable history and
     assert.equal(second.acceptance?.sourceHead, f.final.head)
     assert.equal(records.find(({ pr }) => pr === 101)?.acceptance, null)
   }
-  f.reportBody(f.rescue, `以冻结基线 ${f.final.head} 作为参照。${f.pr(102)}`)
+  f.reportBody(f.rescue, `以冻结基线 ${f.final.head} 作为参照。已开 PR ${f.pr(102)}`)
   const projection = await f.projectView(true, false, f.proofs)
   const second = projection.view.deliveryCatalog!.records.find(({ pr }) => pr === 102)!
   applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)

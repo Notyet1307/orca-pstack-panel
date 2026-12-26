@@ -18,7 +18,7 @@ import type { RouteAuthor } from './routes.ts'
 import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from './unlock.ts'
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
 import { canConfirmMerge, isCurrentDeliveryMerged } from './views/format.ts'
-import { deliveryIndex } from './views/delivery-state.ts'
+import { deliveryIndex, isLinkedToDeliveryPr, prEvent, scopeDeliveryPr } from './views/delivery-state.ts'
 import { readInbox, rosterKey, swarmView, taskKey, watchPrHandoff } from './swarm.ts'
 import { applyDeliveryReceptions, readDeliveryHistory, readDeliverySources } from './deliveries.ts'
 import type { DeliverySources } from './deliveries.ts'
@@ -580,7 +580,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const detailFailures = pendingDetails.length - details.size
         if (detailFailures) next.workerDetailFailures = detailFailures
         const readRows = new Map(inboxRows)
-        const inbox = new Map(inboxRuns.map(({ id }) => [id, readRows.get(id) ?? null]))
+        const inbox = new Map([...(visibleRun ? loadedRuns : inboxRuns)].map(({ id }) => [id, readRows.get(id) ?? null]))
         const watchInboxes = new Map([...loadedRuns].map((run) => {
           const inbox = readRows.get(run.id)
           if (!inbox || inbox.incomplete) return [run, undefined] as const
@@ -853,8 +853,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
+        const slicePrs: NonNullable<DeliverySources['slicePrs']> = new Map()
         const deliverySources: DeliverySources = { ...await readDeliverySources(homeDir, visibleRun ? [visibleRun] : orchestration.runs, metrics),
-          prClaims: new Map() }
+          prClaims: new Map(), slicePrs }
         if (!current()) return
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
           { repository: prRepository, slices: rows.map(({ slice }) => slice),
@@ -875,6 +876,12 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }
         if (!current()) return
         Object.assign(next, view)
+        for (const row of rows) {
+          const ownership = slicePrs.get(row.slice.key)
+          if (isLinkedToDeliveryPr(ownership, row.slice)) continue
+          row.timeline = row.timeline.filter(({ kind }) => !prEvent(kind))
+          row.slice = scopeDeliveryPr(row.slice, ownership)
+        }
         next.slices = rows.map((row) => row.slice)
         const gateSnapshot = { ...next, timeline: rows.flatMap((row) => row.timeline) }
         const index = deliveryIndex(gateSnapshot)

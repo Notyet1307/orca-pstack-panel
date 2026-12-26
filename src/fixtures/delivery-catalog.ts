@@ -8,18 +8,17 @@ import type { DeliverySources } from '../deliveries.ts'
 import type { CliQuery } from '../local.ts'
 import type { WorktreeView } from '../swarm.ts'
 
-export function deliveryCatalogFixture(historyCount = 47) {
+export function deliveryCatalogFixture(historyCount = 47, {
+  repository = 'demo/change', project = 'demo', root = '/fixture/delivery-catalog'
+} = {}) {
   const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
   const at = Date.UTC(2025, 0, 1)
-  const project = 'demo'
   const run = 'run_archive'
-  const root = '/fixture/delivery-catalog'
   const workspace = `${project}::${root}`
   const head = 'a157bc2345'.repeat(4)
   const reviewId = 'fa71db451004'
   const digest = 'a'.repeat(64)
   const base = 'da'.repeat(20)
-  const repository = 'demo/change'
   const prUrl = ['https:', '', 'github.com', repository, 'pull', '101'].join('/')
   const title = '边界交付候选'
   const reviewer = '独立终审 Cross-Family Review'
@@ -44,7 +43,9 @@ export function deliveryCatalogFixture(historyCount = 47) {
     rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
     incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false,
-    timeline: undefined as TimelineEvent[] | undefined
+    timeline: undefined as TimelineEvent[] | undefined,
+    livePr: null as number | null,
+    liveCi: undefined as Slice['ci']
   }
   const terminal = 'tty_shared'
   const endpoint = 'orca_session_id:d1252950-01a2-4efe-9123-102938475601'
@@ -136,6 +137,7 @@ export function deliveryCatalogFixture(historyCount = 47) {
     const trees = new Map<string, WorktreeView>()
     if (active) {
       const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: '交付树', main: false, head: liveHead,
+        pr: input.livePr, ci: input.liveCi,
         tier: 'L2', stage: 3, verify: 'unknown', crossReview: 'unknown', implementation: 1, review: null,
         failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: 0,
         unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false }
@@ -144,11 +146,12 @@ export function deliveryCatalogFixture(historyCount = 47) {
           history: input.priorOwner ? [{ run, task: input.priorOwner.id, dispatch: worker(input.priorOwner).dispatchId }] : [],
           slice, reviewUnstarted: false, timeline: input.timeline, exclusiveAttempt: !!input.timeline } })
     }
+    const slices = [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : [])
     const view = swarmView(source, selected ? run : null, trees, metrics, new Map([[run, inbox]]),
-      key, !input.incompleteInventory, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
-    return { view, sources, slices: [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : []) }
+      key, !input.incompleteInventory, undefined, { repository, slices }, workerEvidence, undefined, sources)
+    return { view, sources, slices }
   }
-  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff }
+  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff, cli }
 }
 
 export function deliveryRevisionFixture() {

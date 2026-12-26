@@ -5,6 +5,11 @@ stage=$(bash scripts/stage-plugin.sh)
 trap 'rm -rf -- "$stage"' EXIT
 orca plugin validate "$stage" --json
 orca plugin inspect "$stage" --json
+(cd "$stage" && node --input-type=module -e '
+  import { readFileSync } from "node:fs"
+  const { main } = JSON.parse(readFileSync("orca-plugin.json", "utf8"))
+  await import("./" + main)
+')
 orca plugin test . --json
 orca plugin check "$stage" --json
 orca plugin types "$stage" --json
