@@ -354,7 +354,7 @@ export function formatTaskDeliveryEvent(event: TaskDeliveryEvent): string {
     case 'review-pass': return event.round != null && event.round > 1 ? `第 ${event.round} 轮复审通过` : '独立审查通过'
     case 'review-fail': return '审查未通过'
     case 'merged': return '已合并'
-    case 'commit': return event.head ? `提交 ${event.head}` : EVENT_LABELS.commit
+    case 'commit': return event.head ? `提交 ${event.head.slice(0, 8)}` : EVENT_LABELS.commit
     default: return EVENT_LABELS[event.kind]
   }
 }

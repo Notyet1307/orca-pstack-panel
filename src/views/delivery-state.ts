@@ -1,3 +1,4 @@
+import { corroboratedVersion } from '../delivery-versions.ts'
 import { isExecuting, normalizedRoster } from '../graph-state.ts'
 import { currentTaskMemberKeys } from '../task-attempts.ts'
 import type { DeliveryRecord, DeliveryReview, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -7,11 +8,14 @@ export function sameVersion(a?: string | null, b?: string | null) {
 }
 
 export function atDeliveryHead(record: DeliveryRecord, head: string | null): DeliveryRecord {
+  const attempt = currentAttempt(record)
+  const reviewHeads = record.reviews.filter(({ attemptId }) => attemptId === attempt?.dispatchId).map(({ head }) => head)
+  const currentHead = corroboratedVersion(head, [...(attempt?.version?.commits ?? []), ...reviewHeads])
   const reviews = record.reviews.map((review) => ({
     ...review, applicability: review.attemptId !== record.currentAttemptId ? 'historical' as const
-      : !head ? 'unknown' as const : sameVersion(review.head, head) ? 'current' as const : 'historical' as const
+      : !currentHead ? 'unknown' as const : sameVersion(review.head, currentHead) ? 'current' as const : 'historical' as const
   }))
-  return { ...record, currentHead: head, reviews }
+  return { ...record, currentHead, reviews }
 }
 
 export function currentAttempt(record?: DeliveryRecord) {

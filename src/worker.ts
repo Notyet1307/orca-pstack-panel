@@ -705,7 +705,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const timeline = [...commits(reflog?.text ?? '', key),
             ...(evidence?.timeline.filter((event) => consistent || event.kind.startsWith('review-')) ?? [])]
           slice.verifiedAt = timeline.find((event) => event.kind === 'verify-pass' || event.kind === 'verify-fail')?.at
-          const hasCommit = timeline.some((event) => event.kind === 'commit' && event.head === slice.head)
+          const hasCommit = consistent && timeline.some((event) => event.kind === 'commit' && event.head === head)
           if (linked !== null) timeline.push({ slice: key, at: null, kind: 'pr', head: null, round: null })
           if (ready) timeline.push({ slice: key, at: readiness.at, kind: 'ci-ready', head: slice.head, round: null })
           const hostWorkspace = hostWorkspaces.get(tree.workspaceId) ?? hostWorkspaces.get(tree.id) ??
@@ -938,7 +938,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             }
           }
           if (!visibleRun || scope === 'current') {
-            next.timeline.push(...row.timeline)
+            next.timeline.push(...row.timeline.map((event) => event.kind === 'commit'
+              ? { ...event, head: event.head?.slice(0, 8) ?? null } : event))
             next.decisions.push(...row.decisions)
           }
           for (const [key, jump] of row.rosterJumps) {
