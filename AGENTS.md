@@ -26,4 +26,5 @@
 | 项目状态栏与通知共用项目告警，通知在单项证据可靠时比较 | `src/worker.test.ts` · project alerts and notifications |
 | 旧式 PR 交接须确认运行归属和各候选收件箱的最新状态，证据缺失不算解除 | `src/worker.test.ts` · project alerts check coordinator uniqueness |
 | 同一交付按当次派工和当前提交判断合入、独审与后续 CI，活动窗和工作树回收不改变归属 | `src/task-coverage.test.ts` · post-report CI，`src/ui.test.ts` · delivery reception、same-tree redispatch，`drive-swarm-ui.mjs` · delivery-ci |
+| 同一提交的不同任务按正式派工回报确认 PR，参考链接和冲突回报不能决定合入 | `src/task-coverage.test.ts` · formal PR attribution、PR claim from a loaded but unselected run，`drive-delivery.mjs` · delivery-pr-ownership |
 | 独审活动按当轮成员与回报核对，收报后总览和审计同步停动，并行提示只指向在执行的任务 | `src/ui.test.ts` · the current review alone，`drive-delivery.mjs` · review-frames、queue-readability |

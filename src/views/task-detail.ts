@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, deliveryPr, hasTaskActivity, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
@@ -234,16 +234,20 @@ export function queryDeliveryEntries(entries: DeliveryEntries, options: {
 }) {
   const { filter, query, selectedId, locateId } = options
   const needle = query.trim().toLocaleLowerCase()
-  const searchable = (entry: DeliveryEntry) => !needle || [
-    entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead, entry.delivery?.reportedHead,
-    entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
-    ...(entry.delivery?.attempts.flatMap(({ version, title }) => [title, version?.reported, ...(version?.commits ?? [])]) ?? []),
-    entry.delivery?.acceptance?.acceptedHead, entry.delivery?.acceptance?.sourceHead, entry.delivery?.acceptance?.targetHead,
-    ...(entry.delivery?.acceptance?.rewritten?.flatMap(({ from, to }) => [from, to]) ?? []),
-    entry.delivery?.pr == null ? (entry.slice?.pr == null ? null : `#${entry.slice.pr}`) : `#${entry.delivery.pr}`,
-    ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
-    ...(!entry.delivery ? entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [] : [])
-  ].some((value) => value?.toLocaleLowerCase().includes(needle))
+  const searchable = (entry: DeliveryEntry) => {
+    if (!needle) return true
+    const pr = deliveryPr(entry.delivery, entry.slice)
+    return [
+      entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead, entry.delivery?.reportedHead,
+      entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
+      ...(entry.delivery?.attempts.flatMap(({ version, title }) => [title, version?.reported, ...(version?.commits ?? [])]) ?? []),
+      entry.delivery?.acceptance?.acceptedHead, entry.delivery?.acceptance?.sourceHead, entry.delivery?.acceptance?.targetHead,
+      ...(entry.delivery?.acceptance?.rewritten?.flatMap(({ from, to }) => [from, to]) ?? []),
+      pr === null ? null : `#${pr}`,
+      ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
+      ...(!entry.delivery ? entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [] : [])
+    ].some((value) => value?.toLocaleLowerCase().includes(needle))
+  }
   const matches = entries.all.filter((entry) => searchable(entry) && matchesDeliveryFilter(entry, filter, entries.retired))
   const size = Math.min(48, Math.max(1, options.pageSize ?? 10))
   const locateIndex = locateId ? matches.findIndex(({ id }) => id === locateId) : -1

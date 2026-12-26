@@ -44,7 +44,9 @@ export function deliveryCatalogFixture(historyCount = 47) {
     rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
     incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false,
-    timeline: undefined as TimelineEvent[] | undefined
+    timeline: undefined as TimelineEvent[] | undefined,
+    livePr: null as number | null,
+    liveCi: undefined as Slice['ci']
   }
   const terminal = 'tty_shared'
   const endpoint = 'orca_session_id:d1252950-01a2-4efe-9123-102938475601'
@@ -136,6 +138,7 @@ export function deliveryCatalogFixture(historyCount = 47) {
     const trees = new Map<string, WorktreeView>()
     if (active) {
       const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: '交付树', main: false, head: liveHead,
+        pr: input.livePr, ci: input.liveCi,
         tier: 'L2', stage: 3, verify: 'unknown', crossReview: 'unknown', implementation: 1, review: null,
         failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: 0,
         unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false }
@@ -144,9 +147,10 @@ export function deliveryCatalogFixture(historyCount = 47) {
           history: input.priorOwner ? [{ run, task: input.priorOwner.id, dispatch: worker(input.priorOwner).dispatchId }] : [],
           slice, reviewUnstarted: false, timeline: input.timeline, exclusiveAttempt: !!input.timeline } })
     }
+    const slices = [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : [])
     const view = swarmView(source, selected ? run : null, trees, metrics, new Map([[run, inbox]]),
-      key, !input.incompleteInventory, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
-    return { view, sources, slices: [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : []) }
+      key, !input.incompleteInventory, undefined, { repository, slices }, workerEvidence, undefined, sources)
+    return { view, sources, slices }
   }
   return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff }
 }
@@ -160,7 +164,7 @@ export function deliveryRevisionFixture() {
   const pr = (number: number) => ['https:', '', 'github.com', 'demo/change', 'pull', number].join('/')
   const rejected = '4'.repeat(7)
   const intermediate = 'd7ab3c02'.repeat(5)
-  reportBody(f.parent, `已提交，候选 ${f.firstPass.head.slice(0, 7)}，冻结基线 ${f.base.slice(0, 7)}。${pr(101)}`)
+  reportBody(f.parent, `已提交，候选 ${f.firstPass.head.slice(0, 7)}，冻结基线 ${f.base.slice(0, 7)}。已开 PR ${pr(101)}`)
   reportBody(initial, `候选 ${rejected} 基于 ${f.firstPass.head.slice(0, 7)}。独审退回，保留原文`)
   reportBody(f.rescue, `已修复，从候选 ${f.final.head.slice(0, 7)} 向冻结基线 ${f.firstPass.head.slice(0, 7)} 提交 ${pr(102)}`)
   const slice = createHash('sha256').update(`${f.project}::${f.root}`).digest('hex').slice(0, 24)

@@ -143,11 +143,21 @@ async function archivedDeliveryFixture() {
   const revisions = deliveryRevisionFixture()
   const archived = await revisions.projectView(true, false, revisions.proofs)
   const live = await revisions.projectView(true, true, revisions.proofs, revisions.rescue, revisions.final.head)
+  const shared = revisions.firstPass.head
+  revisions.reportBody(revisions.parent, `候选 ${shared}。已开增量 PR #101 并关联工作树。`)
+  revisions.reportBody(revisions.rescue,
+    `候选 ${shared}。已开增量 PR #102，目标 [#101](${revisions.pr(101)})。\n#101 保持不变。仅在本地模拟验证。`)
+  const ownership = await revisions.projectView(true, false, revisions.proofs)
+  applyDeliveryReceptions(ownership.view.deliveryCatalog.records, ownership.sources.prClaims,
+    parseTargetHistory('refs/remotes/origin/main', [
+      'be'.repeat(20), `${revisions.base} ${shared}`, revisions.at / 1000 + 100, 'Merge pull request #101 from demo/topic'
+    ].join('\t')))
   return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
     'delivery-49': (await boundary.projectView(true)).view,
     'delivery-ci': (await blocked.projectView(true)).view,
     'delivery-versions-archived': { ...archived.view, slices: archived.slices },
-    'delivery-versions-live': { ...live.view, slices: live.slices } }
+    'delivery-versions-live': { ...live.view, slices: live.slices },
+    'delivery-pr-ownership': ownership.view }
 }
 
 async function modelFixtures() {
@@ -826,6 +836,7 @@ switch (scenario) {
     break
   }
   case 'delivery-ci':
+  case 'delivery-pr-ownership':
   case 'delivery-49':
   case 'delivery-navigation':
   case 'delivery-catalog': {
