@@ -120,6 +120,7 @@ function mergeRosterIntoLive(existing: RosterMember, row: RosterMember): RosterM
     offline: existing.state !== 'unknown' ? existing.offline : row.offline,
     since: existing.since ?? row.since,
     retired: existing.retired && row.retired,
+    workspaceJumpKey: existing.workspaceJumpKey ?? row.workspaceJumpKey,
     jump
   }
 }

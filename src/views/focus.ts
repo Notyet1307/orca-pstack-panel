@@ -1,5 +1,7 @@
 import type { SwarmViewContext } from './context.ts'
 
+export const WORKSPACE_TARGET_ICON = 'M8 1.5 V5 M8 11 V14.5 M1.5 8 H5 M11 8 H14.5 M8 5 A3 3 0 1 1 7.99 5'
+
 export function handoffFocus(region: Node, preferred?: Element | null) {
   const active = region.ownerDocument?.activeElement
   if (!active || !region.contains(active)) return

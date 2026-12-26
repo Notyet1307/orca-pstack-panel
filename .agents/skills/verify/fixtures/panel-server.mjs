@@ -14,6 +14,7 @@ import { parseRoutes } from '../../../../src/route-query.ts'
 import { readOrchestration, readWorkerEvidence, watchPrReadiness, workerDetailTargets } from '../../../../src/orchestration.ts'
 import { readInbox, swarmView } from '../../../../src/swarm.ts'
 import { explicitBaseFixtures } from './explicit-base.mjs'
+import { projectDeliveryReplay } from './delivery-replay.mjs'
 
 const nonce = process.env.PSTACK_VERIFY_NONCE ?? randomBytes(16).toString('hex')
 
@@ -138,7 +139,9 @@ async function archivedDeliveryFixture() {
   navigation.input.rows.push(other)
   const blocked = deliveryCatalogFixture(55)
   blocked.handoff('ci-blocked', blocked.head, null)
+  const boundary = deliveryCatalogFixture(47)
   return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
+    'delivery-49': (await boundary.projectView(true)).view,
     'delivery-ci': (await blocked.projectView(true)).view }
 }
 
@@ -466,6 +469,7 @@ switch (scenario) {
     }
     break
   }
+  case 'd11-replay':
   case 'single-lifecycle': {
     noAlert()
     const nowTs = Date.now() - 15 * 60_000
@@ -592,6 +596,27 @@ switch (scenario) {
         task.completedAt = at
         noAlert()
       }
+    }
+    if (scenario === 'd11-replay') {
+      const project = ${projectDeliveryReplay.toString()}
+      const frames = new Map()
+      const { 'review-1': review, ...remaining } = scenes
+      const steps = {
+        dispatched: () => {}, developing: () => {}, 'review-1': review, reported: () => {}, ...remaining
+      }
+      for (const [i, [name, advance]] of Object.entries(steps).entries()) {
+        snapshot.at = nowTs + i * 60_000
+        advance(snapshot.at)
+        const frame = structuredClone(snapshot)
+        project(frame, name, postDefaults)
+        frames.set(name, frame)
+      }
+      Object.assign(snapshot, frames.get('dispatched'))
+      window.stepDeliveryReplay = (name) => {
+        if (!frames.has(name)) throw new Error('Unknown replay stage ' + name)
+        window.replaySnapshot(frames.get(name), frames.get(name).at)
+      }
+      break
     }
     const sceneNames = Object.keys(scenes)
     let sceneIndex = 0
@@ -791,6 +816,7 @@ switch (scenario) {
     break
   }
   case 'delivery-ci':
+  case 'delivery-49':
   case 'delivery-navigation':
   case 'delivery-catalog': {
     Object.assign(snapshot, structuredClone(archivedDelivery[scenario]), {
@@ -1506,6 +1532,14 @@ window.orca = { plugin: {
     if (name === 'swarm.focus' && data.revision === snapshot.revision && ['member', 'm-main', 'm-impl', 'm-rev-live', 'm-par-a', 'm-par-b', 'm-par-b-rev', 'm-succ-2', 'm-dirty-impl'].includes(data.key)) {
       window.proof.focused += 1
       return { result:'terminal' }
+    }
+    if (name === 'swarm.focus' && scenario === 'd11-replay') {
+      window.focusRequests ??= []
+      window.focusRequests.push(data)
+      if (window.focusTargetMissing || data.revision !== snapshot.revision) return { result:'unavailable' }
+      if (data.key === 'replay-lead-workspace') return { result:'workspace' }
+      if (data.key === 'm-lc-impl') return { result:'terminal' }
+      return { result:'unavailable' }
     }
     if (name === 'swarm.unlock.prepare' && data.key === 'slice' && data.revision === snapshot.revision) {
       window.proof.prepared += 1

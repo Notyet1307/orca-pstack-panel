@@ -2048,7 +2048,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     ['worker-page', '最近 16', '识别范围待核对', '待办范围未核全'],
     ['sources', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', '工作树清单已截断'],
     ['all', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', '运行消息 · 4/18 次运行'],
-    ['old-decision', '16/17', '需要我处理 1 项', '待 Gate 1 · 历史工作树'],
+    ['old-decision', '16/17', '已展开最近 16 次运行 · 项目已识别 17 次', ''],
     ['other', null, '', ''],
     ['18', '16/18', '已展开最近 16 次运行 · 项目已识别 18 次', ''],
     ['16', '16/16', '', '']
@@ -2065,15 +2065,18 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
         pillText: pill?.textContent ?? '',
         pillRatio: pill?.querySelector('.source-pill-ratio')?.textContent ?? '',
         pillWarn: Boolean(pill?.classList.contains('has-warning')),
-        pillAria: pill?.getAttribute('aria-label') ?? ''
+        pillAria: pill?.getAttribute('aria-label') ?? '',
+        decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? ''
       }
     }, scenario)
     const label = `${surface}-run-history-${scenario}`
     assert(!result.hasLegacyCoverage && result.noticeHidden && !result.noticeText,
       `${label}: #run-coverage must be removed and #source-notice must stay hidden in ready state: ${JSON.stringify(result)}`)
-    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === expectedRatio : /^\d+\/\d+$/.test(result.pillRatio)) && result.pillWarn === (scenario === 'old-decision'),
+    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === '近 16 次' : /^近 \d+ 次$/.test(result.pillRatio)) && !result.pillWarn &&
+      (!expectedRatio || result.pillAria.includes(expectedRatio)),
       `${label}: unexpected #source-pill state ${JSON.stringify(result)}`)
-    assert(result.pillText.includes('需要我处理') === (scenario === 'old-decision'), `${label}: decision highlight`)
+    assert(!result.pillText.includes('需要我处理') &&
+      result.decision === (scenario === 'old-decision' ? '需要我处理 1' : ''), `${label}: decision highlight`)
     if (expectedLine) assert(result.pillAria.includes(expectedLine), `${label}: aria missing ${expectedLine}: ${result.pillAria}`)
     if (warning) assert(result.pillAria.includes(warning), `${label}: aria missing ${warning}: ${result.pillAria}`)
     if (['18', 'missing-list', 'sources', 'all', 'old-decision'].includes(scenario)) {
@@ -2085,6 +2088,14 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
       if (['18', 'missing-list', 'sources'].includes(scenario)) await capture(label, width, 760, scale)
       await page.keyboard.press('Escape')
       await page.waitForFunction(() => document.querySelector('#lg-popover')?.hidden === true)
+    }
+    if (scenario === 'old-decision') {
+      await page.click('#personal-decisions')
+      await page.waitForFunction(() => {
+        const text = document.querySelector('#lg-popover:not([hidden])')?.textContent ?? ''
+        return text.includes('待 Gate 1 · 历史工作树') && text.includes('旧运行等待确认')
+      })
+      await page.keyboard.press('Escape')
     }
     if (scenario === '18') {
       await page.selectOption('#run', 'run_history_16')
@@ -2125,7 +2136,7 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
         pending: post.textContent.includes('待回复')
       }
     })
-    assert(state.aria.includes('当前运行任务 48 / 49（上限 48）') && state.ratio.includes('48/49'), JSON.stringify(state))
+    assert(state.aria.includes('当前运行任务 48 / 49（上限 48）') && /^近 \d+ 次$/.test(state.ratio), JSON.stringify(state))
     assert(state.pending === (scenario === 'task-coverage'), JSON.stringify(state))
     await page.click('.board-post button:text-is("已截断 · 查看完整内容")')
     await page.waitForFunction(() => document.querySelector('.inspector-source-card .inspector-source-body')?.textContent.endsWith('正文尾部标记。'))
@@ -2170,17 +2181,25 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   await page.keyboard.press('Escape')
   await page.fill(search, '普通归档记录')
   if (!await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open)) {
-    await page.click('#overview-worktrees-fold > summary', { label: 'open worktrees and members' })
+    await page.click('#worktrees-toggle', { label: 'open worktrees and members' })
   }
   const retired = '#overview-worktrees-fold [data-action="toggle-retired"]'
   if (!await page.evaluate((selector) => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', retired)) {
     await page.click(retired, { label: 'show retired delivery members' })
   }
-  await page.click('#overview-worktrees-fold [data-action="locate-delivery"][data-review-id="fa71db451004"]',
-    { label: 'locate the archived review' })
+  await page.evaluate(() => document.querySelector(
+    '#overview-worktrees-fold [data-action="locate-delivery"][data-review-id="fa71db451004"]').focus())
+  await page.keyboard.press('Enter')
   await page.waitForSelector('button:text-is("清除冲突筛选并定位")')
   await page.click('button:text-is("清除冲突筛选并定位")', { label: 'clear filter and locate' })
   await page.waitForSelector('#inspector:not([hidden]) [data-review-id="fa71db451004"][aria-current="true"]')
+  await page.waitForFunction(() => document.activeElement?.closest('#inspector [data-review-id="fa71db451004"]'))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => {
+    const row = document.activeElement?.closest('.delivery-queue-row')
+    const box = row?.getBoundingClientRect()
+    return row?.querySelector('[aria-pressed="true"]') && box?.top >= 0 && box.bottom <= innerHeight
+  })
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-ci`)
   await page.waitForFunction(() => document.querySelector('.focus-task-card')?.textContent.includes('build failed'))
   await page.click('.focus-task-card [data-action="progress-inspect-evidence"]', { label: 'open blocked delivery evidence' })
@@ -2208,9 +2227,9 @@ report.modelHistory = []
 for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)
   const scale = await setViewport(width, 850)
-  await page.waitForSelector('#overview-worktrees-fold > summary')
+  await page.waitForSelector('#worktrees-toggle')
   if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
-    await page.click('#overview-worktrees-fold > summary', { label: 'expand overview worktrees fold for model records' })
+    await page.click('#worktrees-toggle', { label: 'expand overview worktrees fold for model records' })
   }
   await page.waitForSelector('.member-model-evidence')
   const live = await page.evaluate(() => document.querySelector('.members-view').textContent)
@@ -2233,16 +2252,17 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   `${surface}: request and runtime CLI attribution: ${JSON.stringify(rerouted)}`)
 
   await page.selectOption('#run', { label: '历史模型分工 · 已结束' })
-  await page.waitForSelector('#overview-worktrees-fold > summary')
+  await page.waitForFunction(() => document.querySelector('#run')?.disabled === false)
+  await page.waitForSelector('#worktrees-toggle')
   if (await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open === false)) {
-    await page.click('#overview-worktrees-fold > summary', { label: 'expand retired run worktrees fold' })
+    await page.click('#worktrees-toggle', { label: 'expand retired run worktrees fold' })
   }
   await page.click('[data-action="toggle-retired"]', { label: 'expand retired model records' })
   const retired = await page.evaluate(() => ({
     text: document.querySelector('.retired-list').textContent,
     liveMain: Boolean(document.querySelector('.worktree-card[data-tree-role="main-root"] .member-row')),
     retiredJump: [...document.querySelectorAll('.retired-list button')]
-      .some((button) => /定位终端|打开工作区/.test(button.textContent))
+      .some((button) => /定位终端|定位工作区/.test(button.textContent))
   }))
   assert(retired.text.includes('运行回报 · pi / google-ai-ultra/gemini-4-carbon · max') &&
     retired.text.includes('已配置 · claude-opus-5-5 · high') && !retired.text.includes('仅请求 · claude-opus-5-5-high') &&

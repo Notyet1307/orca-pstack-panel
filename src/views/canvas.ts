@@ -53,7 +53,7 @@ import type { DispatchGroup, PendingTarget, SliceReviewEntry, StatusBadgeOptions
 import { buildProgressLedger, targetWorktree } from './progress.ts'
 import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
-import { buildDeliveryEntries, deliveryReviewHistory, deliveryStage, NO_WORKTREE_EVIDENCE, renderDeliveryEvidence } from './task-detail.ts'
+import { addRoundReport, buildDeliveryEntries, deliveryReviewHistory, deliveryStage, NO_WORKTREE_EVIDENCE, renderDeliveryEvidence } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -844,7 +844,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     return
   }
 
-  const history: (SliceReviewEntry & { reviewId?: string })[] = entry
+  const history: (SliceReviewEntry & { reviewId?: string; report?: BoardPost; reportSummary?: string })[] = entry
     ? deliveryReviewHistory(ctx.snapshot, entry) : sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
@@ -923,6 +923,8 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       item.desc.tone,
       item.desc.detail,
       item.desc.isVoid,
+      item.report?.id,
+      item.reportSummary,
       roundPalette
     ]),
     decisions: latestDecisions.map(formatDecision),
@@ -1043,14 +1045,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       })
       head.append(left, right)
       li.append(head, element('p', item.desc.detail, 'inspector-round-detail'))
-      const reportId = entry?.delivery?.reviews.find((round) => round.id === item.reviewId)?.postId
-      const report = reportId && ctx.snapshot.board.find((post) => post.id === reportId)
-      if (report) {
-        const button = element('button', '查看该轮回报', 'link-btn')
-        button.type = 'button'
-        button.addEventListener('click', () => void ctx.openPostDetail(report, null, button))
-        li.append(button)
-      }
+      addRoundReport(ctx, li, item)
       list.append(li)
     }
     roundsSection.append(list)

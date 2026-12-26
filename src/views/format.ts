@@ -1847,9 +1847,10 @@ function buildSituationQueue(
     })
   }
 
-  const { priorTaskIds } = partitionTaskAttemptChains(snapshot.tasks, roster, snapshot.slices)
-  const currentMembers = new Set(snapshot.tasks.filter((task) => !priorTaskIds.has(task.id)).flatMap(currentTaskMemberKeys))
-  const attemptedMembers = new Set(snapshot.tasks.flatMap((task) => task.members))
+  const tasks = deliveryIndex(snapshot).taskList
+  const { priorTaskIds } = partitionTaskAttemptChains(tasks, roster, snapshot.slices)
+  const currentMembers = new Set(tasks.filter((task) => !priorTaskIds.has(task.id)).flatMap(currentTaskMemberKeys))
+  const attemptedMembers = new Set(tasks.flatMap((task) => task.members))
   for (const member of roster) {
     if (member.retired || member.state !== 'blocked' || coveredMembers.has(member.key) || isOutsideRun(member.slice)) continue
     if (attemptedMembers.has(member.key) && !currentMembers.has(member.key)) continue

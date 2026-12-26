@@ -1008,6 +1008,7 @@ export function swarmView(
   const links = new Map<string, { deliveryId: string; reviewId?: string }>()
   const historicalTasks = new Set<string>()
   const reviewLinks = new Map<string, { deliveryId: string; reviewId: string; head: string; sliceKey: string; taskId: string }>()
+  const roundReports = new Set<string>()
   const rankedRecords = [...records].sort((a, b) => (priorities.get(b.taskId) ?? 0) - (priorities.get(a.taskId) ?? 0) ||
     a.id.localeCompare(b.id))
   const retainedRecords = rankedRecords.filter((record) => {
@@ -1020,6 +1021,7 @@ export function swarmView(
     }
     for (const review of record.reviews) {
       links.set(review.taskId, { deliveryId: record.id, reviewId: review.id })
+      if (review.postId) roundReports.add(review.postId)
       if (review.attemptId === record.currentAttemptId && review.applicability !== 'historical' && review.status === 'pending') historicalTasks.delete(review.taskId)
       const workspace = candidatesById.get(review.taskId)?.task.current?.workspace
       if (workspace) reviewLinks.set(review.id, { deliveryId: record.id, reviewId: review.id, head: review.head,
@@ -1040,7 +1042,8 @@ export function swarmView(
   const byTime = (a: Post, b: Post) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)
   const priority = (post: Post) => post.ciState === 'blocked' ? 2 : Number(post.questionState === 'open')
   const recent = posts.sort((a, b) => priority(b) - priority(a) || byTime(a, b))
-    .filter((post, i) => i < MAX_POSTS || post.ciState === 'blocked' && i < DELIVERY_TASK_LIMIT).sort(byTime)
+    .filter((post, i) => i < MAX_POSTS || post.ciState === 'blocked' && i < DELIVERY_TASK_LIMIT || roundReports.has(post.id))
+    .slice(0, DELIVERY_TASK_LIMIT).sort(byTime)
   if (posts.length > recent.length) view.inboxScope.postsLimited = true
   const postIds = new Set(recent.map(({ id }) => id))
   const threads = new Map<string, SwarmView['threads'][number]>()

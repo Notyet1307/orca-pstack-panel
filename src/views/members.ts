@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { focusWorkspace, replaceViewChildren } from './focus.ts'
+import { WORKSPACE_TARGET_ICON, focusWorkspace, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -105,12 +105,13 @@ export function renderMembers(ctx: SwarmViewContext) {
   renderMembersInto(ctx, ctx.contentEl)
 }
 
-function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string): HTMLButtonElement | null {
+function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?: string, workspace = false): HTMLButtonElement | null {
   if (!member.jump || member.retired) return null
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
-  const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', cls)
+  const key = workspace ? member.workspaceJumpKey : member.key
+  if (!key) return null
+  const focusBtn = element('button', !workspace && member.jump === 'terminal' ? '定位终端' : '定位工作区', cls)
   focusBtn.type = 'button'
-  const key = member.key
   focusBtn.addEventListener('click', (event) => {
     event?.stopPropagation()
     void focusWorkspace(ctx, key, focusBtn)
@@ -218,10 +219,12 @@ function makeMemberRow(
       button: focusBtn,
       iconPath: member.jump === 'terminal'
         ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
+        : WORKSPACE_TARGET_ICON,
       iconSize: 12
     })
   }
+  const workspaceBtn = makeJumpButton(ctx, member, undefined, true)
+  if (workspaceBtn) actionItems.push({ button: workspaceBtn, iconPath: WORKSPACE_TARGET_ICON, iconSize: 12 })
 
   const actions = createGlassButtonGroup({
     ariaLabel: '成员操作',
@@ -626,6 +629,7 @@ function memberRowSignature(
     member.retired,
     member.offline ?? false,
     member.jump,
+    member.workspaceJumpKey,
     member.engine,
     member.model,
     member.modelEvidence ?? null,

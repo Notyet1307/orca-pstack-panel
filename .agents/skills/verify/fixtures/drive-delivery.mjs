@@ -1,0 +1,224 @@
+const { writeFile } = await import('node:fs/promises')
+const assert = (condition, message) => { if (!condition) throw new Error(message) }
+const card = '.focus-task-card'
+const controls = '.delivery-search-controls'
+const row = (id) => `.delivery-queue-row[data-focus-entry-id="${id}"]`
+const round = (number) => `${card} [data-review-round="replay-review-${number}"]`
+
+async function clickVisible(selector) {
+  await page.evaluate((target) => document.querySelector(target).scrollIntoView({ block: 'center' }), selector)
+  await page.click(selector)
+}
+
+async function viewport(width, height) {
+  const resize = (scale) => page.cdp('Emulation.setDeviceMetricsOverride', {
+    width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: 1, mobile: false
+  })
+  await resize(1)
+  const scale = width / await page.evaluate(() => innerWidth)
+  if (Math.abs(scale - 1) > 0.01) await resize(scale)
+  return scale
+}
+
+async function capture(name, width, height, scale) {
+  const { data } = await page.cdp('Page.captureScreenshot', {
+    format: 'png', captureBeyondViewport: true,
+    clip: { x: 0, y: 0, width: Math.round(width * scale), height: Math.round(height * scale), scale: 1 / scale }
+  })
+  await writeFile(OUTPUT + '/' + name + '.png', Buffer.from(data, 'base64'))
+}
+
+async function noOverflow() {
+  const size = await page.evaluate(() => {
+    const area = document.querySelector('.canvas-inner')
+    const root = document.documentElement
+    return {
+      root: [root.scrollWidth, root.clientWidth],
+      area: [area.scrollWidth, area.clientWidth],
+      overflow: root.scrollWidth > root.clientWidth + 1 || area.scrollWidth > area.clientWidth + 1,
+      title: document.querySelector('.focus-title')?.getBoundingClientRect().width
+    }
+  })
+  assert(!size.overflow && size.title > 0, JSON.stringify(size))
+}
+
+async function phase(name) {
+  await page.evaluate((step) => window.stepDeliveryReplay(step), name)
+  return page.evaluate(() => {
+    const selected = document.querySelector('.focus-task-card')
+    return {
+      selected: selected?.dataset.focusEntryId,
+      lead: document.querySelector('[data-focus-entry-id="replay-lead"]')?.textContent,
+      sibling: document.querySelector('[data-focus-entry-id="replay-sibling"]')?.textContent,
+      stage: selected?.querySelector('[data-current-stage="true"]')?.dataset.stageKey,
+      motion: [...(selected?.querySelectorAll('.lg-stage-seg.is-glow') ?? [])].map((node) => node.dataset.stageKey),
+      current: selected?.querySelector('.delivery-round-comparison')?.textContent,
+      decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? ''
+    }
+  })
+}
+
+const results = []
+for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [340, 780, 'light'], [960, 720, 'dark'], [1440, 900, 'light'], [1440, 900, 'dark']]) {
+  const scale = await viewport(width, height)
+  await navigate(`${URL}${width < 500 ? '' : 'canvas'}?scenario=d11-replay&theme=${theme}`)
+  await page.waitForSelector(row('replay-lead'))
+  const key = `${theme}-${width}`
+  console.log(`Delivery replay ${key}`)
+  const select = (id) => clickVisible(`${row(id)} [data-action="select-progress-slice"]`)
+  await select('replay-lead')
+  await noOverflow()
+
+  const developing = await phase('developing')
+  assert(developing.selected === 'replay-lead' && developing.motion.join() === 'implementation', JSON.stringify(developing))
+  if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
+  await select('replay-sibling')
+  const review = await phase('review-1')
+  assert(review.selected === 'replay-sibling' && review.lead.includes('审查中'), JSON.stringify(review))
+  if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
+  await clickVisible(`${row('replay-lead')} [data-action="open-delivery-reviews"]`)
+  await page.waitForSelector(`${round(1)}[aria-expanded="false"]`)
+  assert(await page.evaluate(() => document.activeElement?.closest('.delivery-review-section')), 'shortcut did not focus review')
+  const reviewing = await phase('review-1')
+  assert(reviewing.stage === 'review' && reviewing.motion.length === 1, JSON.stringify(reviewing))
+  if (width === 340 || width === 1440) await capture('d11-review-' + key, width, height, scale)
+
+  const reported = await phase('reported')
+  assert(reported.lead.includes('待核对') && reported.motion.length === 0, JSON.stringify(reported))
+  const returned = await phase('returned')
+  assert(returned.lead.includes('退回') && returned.motion.length === 0, JSON.stringify(returned))
+  await clickVisible(round(1))
+  await page.waitForSelector(`${round(1)}[aria-expanded="true"]`)
+  await clickVisible(`${card} .delivery-round[data-review-id="replay-review-1"] [data-action="open-delivery-round-post"]`)
+  await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.textContent.includes('切换批次后仍显示旧标题'))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => document.activeElement?.dataset.postId === 'report-replay-review-1')
+
+  const repair = await phase('rework')
+  await phase('submitted')
+  await phase('reverify')
+  const rereview = await phase('review-2')
+  assert(rereview.sibling.includes('已合并') && rereview.current.includes('查看第 1 轮') &&
+    rereview.lead.includes('第 2 轮'), JSON.stringify(rereview))
+  assert(repair.selected === 'replay-lead', JSON.stringify(repair))
+  const ci = await phase('ci')
+  const gate = await phase('gate')
+  assert(ci.decision === '' && gate.decision === '需要我处理 1' && gate.current.includes('当前 第 2 轮 · 通过'),
+    JSON.stringify({ ci, gate }))
+  await page.click('#personal-decisions')
+  await page.waitForFunction(() => document.querySelector('#lg-popover:not([hidden])')?.textContent.includes('是否放行已核对的当前提交'))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => document.activeElement?.id === 'personal-decisions')
+  if (width === 340 || width === 960 || width === 1440) await capture('d11-gate-' + key, width, height, scale)
+
+  await clickVisible('[data-action="return-latest-review"]')
+  assert(await page.evaluate(() => document.activeElement?.dataset.reviewRound === 'replay-review-1'), 'return lost the round control')
+  await phase('merged')
+  assert(await page.evaluate(() => document.querySelector('#personal-decisions').hidden &&
+    document.querySelector('.focus-task-card').textContent.includes('#74 已合并')), 'merge left a decision or lost its evidence')
+  await noOverflow()
+  await page.evaluate(() => document.querySelector('.canvas-inner').scrollTo(0, 0))
+  await page.fill(`${controls} input`, '找不到的交付')
+  assert(await page.evaluate(() => !document.querySelector('.focus-task-card') &&
+    document.querySelector('.progress-filter-empty')), 'empty result kept stale detail')
+  results.push({ width, height, theme, developing, review, reviewing, reported, returned, repair, rereview, ci, gate })
+}
+
+await viewport(960, 720)
+await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
+await page.waitForSelector(`${card} [data-action="progress-jump-workspace"]`)
+await page.click(`${card} [data-action="progress-jump-workspace"]`)
+await page.click(`${card} [data-action="progress-jump"]`)
+await page.evaluate(() => { window.focusTargetMissing = true })
+await page.click(`${card} [data-action="progress-jump"]`)
+await page.waitForFunction(() => document.querySelector('#feedback')?.textContent.includes('不可用'))
+const requests = await page.evaluate(() => window.focusRequests.map(({ key }) => key))
+assert(requests.join() === 'replay-lead-workspace,m-lc-impl,m-lc-impl', JSON.stringify(requests))
+
+const menus = []
+for (const width of [340, 960, 1440]) {
+  console.log(`Delivery menu replay ${width}`)
+  await viewport(width, 820)
+  await navigate(`${URL}${width < 500 ? '' : 'canvas'}?scenario=d11-replay&theme=light`)
+  await page.waitForSelector(`${card} [data-action="progress-inspect-evidence"]`)
+  await phase('review-1')
+  await clickVisible(`${row('replay-lead')} [data-action="select-progress-slice"]`)
+  await clickVisible(`${card} [data-action="progress-inspect-evidence"]`)
+  const menu = '.inspector-slice-select'
+  await page.waitForSelector(menu)
+  await page.focus(menu)
+  await page.keyboard.press('Space')
+  await page.waitForFunction((selector) => document.querySelector(selector)?.matches(':open'), menu)
+  const audit = await page.evaluate(async (selector) => {
+    const select = document.querySelector(selector)
+    const options = [...select.options]
+    const stage = document.querySelector('.focus-task-card [data-stage-key="review"]')
+    const row = document.querySelector('.delivery-queue-row.is-selected')
+    const filter = document.querySelector('.delivery-search-controls select')
+    const tab = document.querySelector('#tab-progress')
+    const snapshot = await window.orca.plugin.request('swarm.get')
+    const activeSlice = snapshot.slices.find(({ key }) => key === select.value)
+    for (let i = 1; i <= 20; i++) {
+      activeSlice.decisions = i
+      window.replaySnapshot(snapshot)
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    }
+    return {
+      open: select.matches(':open') && document.querySelector(selector) === select &&
+        options.every((option, idx) => option === select.options[idx]),
+      unchanged: stage === document.querySelector('.focus-task-card [data-stage-key="review"]') &&
+        row === document.querySelector('.delivery-queue-row.is-selected') &&
+        filter === document.querySelector('.delivery-search-controls select') && tab === document.querySelector('#tab-progress'),
+      updated: document.querySelector('#inspector').textContent.includes('决策记录（20 条）')
+    }
+  }, menu)
+  assert(audit.open && audit.unchanged && audit.updated, `D1.1 ${width} menu: ${JSON.stringify(audit)}`)
+  await page.keyboard.press('Escape')
+  await page.waitForFunction((selector) => !document.querySelector(selector)?.matches(':open') &&
+    !document.querySelector('#inspector').hidden, menu)
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => document.querySelector('#inspector').hidden)
+  await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+  assert(await page.evaluate(() => [...document.querySelectorAll('.lg-stage-seg.is-glow')].every((node) =>
+    getComputedStyle(node.querySelector('.lg-stage-bar'), '::after').animationName === 'none')), 'reduced motion still pulses')
+  await page.cdp('Emulation.setEmulatedMedia', { features: [] })
+  menus.push({ width, pushes: 20, ...audit })
+}
+
+await viewport(960, 720)
+await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
+await page.waitForSelector(row('replay-lead'))
+await page.evaluate(async () => {
+  const request = window.orca.plugin.request
+  const old = await request('swarm.get')
+  window.orca.plugin.request = async (name, data) => {
+    if (name !== 'swarm.select' || data.key !== 'other') return request(name, data)
+    const next = {
+      ...old, project: 'other', pinned: 'other', stream: 'other-project', goal: '独立项目',
+      selectedRun: null, runs: [], slices: [], tasks: [], roster: [], members: [], board: [],
+      deliveryCatalog: { records: [], extraTasks: [], scope: { raw: 0, known: true, limited: false } },
+      projectDecisions: []
+    }
+    window.replaySnapshot(next)
+    window.replaySnapshot(old)
+    return old
+  }
+})
+await page.selectOption('#project', 'other')
+await page.waitForFunction(() => document.querySelector('#project')?.value === 'other' &&
+  !document.querySelector('.focus-task-card') && document.querySelector('#swarm-title')?.textContent === '独立项目')
+await page.click('#worktrees-toggle')
+await page.waitForSelector('#overview-worktrees-fold[open]')
+
+await viewport(320, 780)
+await navigate(`${URL}?scenario=delivery-49&theme=dark`)
+await page.waitForFunction(() => document.querySelector('.delivery-search-controls')?.textContent.includes('48 项交付'))
+await page.fill(`${controls} input`, 'fa71db451004')
+await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent === '边界交付候选' &&
+  document.querySelectorAll('.delivery-queue-row').length === 1)
+await page.click('#source-pill')
+await page.waitForFunction(() => document.querySelector('#lg-popover:not([hidden])')?.textContent.includes('原始记录已读取 49 条'))
+await page.keyboard.press('Escape')
+
+await writeFile(OUTPUT + '/delivery-drive.json',
+  JSON.stringify({ results, requests, menus, projectFence: true, source49: true }, null, 2) + '\n')

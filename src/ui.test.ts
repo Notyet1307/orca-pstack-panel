@@ -8699,3 +8699,25 @@ test('settled execution and an actionable CI failure share the delivery, cause, 
     })
   }
 })
+
+test('catalog review exposes the corroborated round report when metrics have no reason', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  const [seed] = fixture.input.mail
+  fixture.input.mail.push(...Array.from({ length: 42 }, (_, index) => ({
+    ...seed, id: `other-mail-${index}`, type: 'message', sequence: index + 3, payload: null,
+    created_at: fixture.at + 12_000 + index, subject: '无关进度', body: '另一个话题的进度。'
+  })))
+  const { view } = await fixture.projectView(true)
+  const snapshot = redlineSnapshot(view)
+  const entry = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all[0]!
+  assert.equal(entry.delivery?.reviews[0]?.reason, null)
+  assert.ok(view.board.some(({ id }) => id === entry.delivery?.reviews[0]?.postId))
+  withStubDocument(() => {
+    const ctx = makeStubCtx(snapshot)
+    renderProgress(ctx)
+    const rows = redlineNodes(ctx.contentEl)
+    assert.ok(rows.some((node) => node.dataset.action === 'view-delivery-round'))
+    assert.match(ctx.contentEl.textContent ?? '', /独审报告已送达/)
+    assert.ok(rows.some((node) => node.dataset.action === 'open-delivery-round-post'))
+  })
+})

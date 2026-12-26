@@ -1,6 +1,6 @@
 import { mainActivity, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, RETRY_PAUSED_LABEL, CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, ExternalAlert, ProjectDecision, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
 import {
   describeReviewState,
   formatTaskDeliveryEvent,
@@ -357,7 +357,7 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
     (!attempt && member && task?.at != null ? { kind: 'dispatch', at: task.at } : null)
   const label = latest?.kind === 'dispatch' ? '已派工，尚无新提交' : latest ? formatTaskDeliveryEvent(latest) : null
   const now = snapshot.at ?? Date.now()
-  const previous = record ? record.attempts.filter(({ dispatchId }) => dispatchId !== attempt?.dispatchId)
+  const previous = record ? record.attempts.filter(({ dispatchId }) => dispatchId !== record.currentAttemptId)
     .map(({ taskId, dispatchId, outcome, completedAt }) => ({ taskId, dispatchId, outcome, completedAt })) : attempt?.previous ?? []
   const afterHandoff = previous.length > 0
   const currentPhaseEvent = attempt?.events.find((event) => event.head === slice?.head &&
@@ -540,11 +540,14 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     const review = record?.reviews.find((round) => round.applicability === 'current')
     const attempt = currentAttempt(record)
     const blocked = hasCiIntervention(entry)
+    const working = !entry.ended && record?.kind !== 'unresolved' && deriveTaskExecution(snapshot, entry).status === 'working'
+    const activeReview = review?.status === 'pending' && normalizedRoster(snapshot).some((member) =>
+      member.key === review.member && !member.retired && member.state === 'working' && !member.offline)
     const states: Record<StageKey, StageState> = {
       dispatch: attempt ? 'pass' : 'pending',
-      implementation: attempt?.outcome === 'succeeded' ? 'pass' : 'pending',
+      implementation: attempt?.outcome === 'succeeded' ? 'pass' : working && !activeReview ? 'running' : 'pending',
       verification: 'pending',
-      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework' : 'pending',
+      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework' : activeReview ? 'running' : 'pending',
       ci: blocked ? 'danger' : 'pending',
       merge: result === 'merged' ? 'pass' : 'pending'
     }
@@ -555,7 +558,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       if (item.state === 'rework' && entry.ended) item.digest.statusLabel = '已退回'
       return item
     })
-    return { stages, currentStageIndex: result === 'merged' ? 5 : blocked ? 4 : review ? 3 : 0 }
+    return { stages, currentStageIndex: result === 'merged' ? 5 : blocked ? 4 : review ? 3 : working ? 1 : 0 }
   }
   const facts = inspectDelivery(snapshot, entry, slice, detail)
   const { finished, dirty, review, verification, runningCheck, working, rework, hasCommit, developing, issue,
@@ -682,6 +685,31 @@ function coverage(loaded: number, total: number | null | undefined): SourceCover
   return { loaded, total: known, label: known === null ? `${loaded} 项已载入` : `${loaded}/${known}` }
 }
 
+export function personalDecisions(snapshot: Snapshot): ProjectDecision[] {
+  if (snapshot.availability !== 'ready') return []
+  if (snapshot.projectDecisions) return [...new Map(snapshot.projectDecisions.map((item) => [item.id, item])).values()]
+  const decisions: ProjectDecision[] = []
+  const index = deliveryIndex(snapshot)
+  for (const task of index.taskList) {
+    const detail = task.detail
+    if (!detail?.gateQuestion || detail.history || taskOutcome(task) !== 'active') continue
+    const slice = detail.sliceKey ? index.slices.get(detail.sliceKey) : undefined
+    if (slice?.tier !== 'L3' || !snapshot.alerts.some((item) => item.kind === 'gate1' && item.slice === slice.key)) continue
+    const runId = detail.runId ?? snapshot.selectedRun
+    decisions.push({ id: `gate1:${task.id}`, kind: 'gate1', runId, taskId: task.id,
+      sliceKey: detail.sliceKey, label: task.title, question: detail.gateQuestion })
+  }
+  return decisions
+}
+
+export function decisionBelongsToEntry(decision: ProjectDecision, entry: Pick<DeliveryEntry, 'task' | 'slice' | 'delivery'>) {
+  const run = entry.delivery?.runId ?? entry.task?.detail?.runId
+  if (run && decision.runId !== null && decision.runId !== run) return false
+  if (decision.taskId !== null) return decision.taskId === entry.task?.id ||
+    decision.taskId === currentAttempt(entry.delivery)?.taskId
+  return decision.sliceKey !== null && decision.sliceKey === entry.slice?.key
+}
+
 export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
   const unavailable = snapshot.availability === 'unavailable'
   const model = {
@@ -693,7 +721,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
 
   const { members: mains, working: mainWorking, label: mainLabel } = mainActivity(snapshot)
   const scope = snapshot.runCoverage
-  const decisions = snapshot.projectDecisions ?? []
+  const decisions = personalDecisions(snapshot)
   const decisionCount = decisions.length
   const runTotal = typeof snapshot.runCount === 'number' && Number.isFinite(snapshot.runCount)
     ? snapshot.runCount
@@ -721,8 +749,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
     snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
   ].filter((line): line is string => line !== null)
   const hasPartialWarning = warnings.length > 0
-  const summary = [decisionCount ? `需要我处理 ${decisionCount} 项` : null,
-    mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
+  const summary = [mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
     hasPartialWarning ? '数据不完整' : null].filter(Boolean).join(' · ')
   return {
     ...model,
@@ -739,7 +766,6 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
         ...(catalog ? [`原始记录已读取 ${catalog.scope.raw} 条 · 可查交付 ${catalog.records.length} 项${catalog.scope.known ? '' : ' · 来源待核全'}`] : []),
         `运行消息 · ${inboxScope.loadedRuns}${inboxScope.totalKnown === false ? ' 次运行已读取，范围待核对'
           : `/${inboxScope.totalRuns} 次运行`}`,
-        ...decisions.map((decision) => `${decision.kind === 'gate1' ? '待 Gate 1' : '待 Gate 2'} · ${decision.label}${decision.question ? ` · ${decision.question}` : ''}`),
         ...(hasPartialWarning ? ['数据不完整', ...warnings] : [])
       ]
     }

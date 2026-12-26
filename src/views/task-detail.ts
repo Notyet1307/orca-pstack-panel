@@ -1,10 +1,10 @@
 import { element } from '../frame.ts'
 import { currentAttempt, currentReception, deliveryIndex, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
-import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
+import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
-import type { BoardPost, DeliveryRecord, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { BoardPost, DeliveryRecord, DeliveryReview, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
   acceptanceDetail,
@@ -55,9 +55,11 @@ import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
 import type { SlidingLensHandle, ToolbarNavigationHandle } from './glass.ts'
 import {
   deriveMotionBudget,
+  decisionBelongsToEntry,
   deriveOwnershipCapsules,
   deriveRootCauseModel,
   deriveStageRulerModel,
+  personalDecisions,
   deriveTaskExecution,
   resolveInspectedStage
 } from './lg-fusion-model.ts'
@@ -439,6 +441,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
 
   const severityRank = (tone: SemanticTone) =>
     tone === 'danger' ? 0 : tone === 'warn' ? 1 : tone === 'active' ? 2 : tone === 'pass' ? 3 : 4
+  const decisions = catalog ? personalDecisions(snapshot) : null
   const raw = targets.map((target): DeliveryEntry => {
     const result = resolveDeliveryResult(snapshot, target)
     const merged = result === 'merged'
@@ -456,7 +459,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     const guidance = resolveDeliveryNextStep(snapshot, entry)
     const attention: DeliveryAttention = entry.ended
       ? 'normal'
-      : guidance.isWaitingOnHuman
+      : (decisions ? decisions.some((decision) => decisionBelongsToEntry(decision, entry)) : guidance.isWaitingOnHuman)
         ? 'human'
         : entry.lane === 'pending' || guidance.decisionHeadline !== null
           ? 'exception'
@@ -1784,7 +1787,30 @@ export function buildExecutionTree(
   return nodes
 }
 
-type DeliveryRoundEntry = SliceReviewEntry & { roundKey: string | null; reviewId?: string }
+type DeliveryRoundEntry = SliceReviewEntry & {
+  roundKey: string | null
+  reviewId?: string
+  report?: BoardPost
+  reportSummary?: string
+}
+
+function roundReport(snapshot: Snapshot, review: DeliveryReview) {
+  return snapshot.board.find((post) => post.id === review.postId && post.kind === 'inbox' &&
+    post.type.toLowerCase() === 'worker_done' && post.reviewId === review.id &&
+    post.taskId === review.taskId && post.dispatchId === review.dispatchId)
+}
+
+export function deliveryReviewLabel(record: DeliveryRecord) {
+  const round = record.reviews.find((review) =>
+    review.applicability === 'current' ||
+    (review.attemptId === record.currentAttemptId && review.applicability !== 'historical'))
+  if (!round) return record.reviews.length ? { text: '历史独审', tone: 'neutral' } : null
+  const prefix = round.round === null ? '独审' : `第 ${round.round} 轮`
+  const [status, tone] = {
+    pass: ['通过', 'pass'], fail: ['退回', 'rework'], pending: ['审查中', 'active'], unconfirmed: ['待核对', 'neutral']
+  }[round.applicability !== 'current' && round.status === 'pass' ? 'unconfirmed' : round.status]
+  return { text: `${prefix} · ${status}`, tone }
+}
 
 export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry): DeliveryRoundEntry[] {
   const { slice, delivery } = entry
@@ -1810,15 +1836,102 @@ export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry):
       return post?.deliveryId === delivery.id && post.reviewId === round.id && post.type !== 'STARTED'
     })
     const exceptional = metric && (metric.desc.isVoid || metric.desc.processViolation)
+    const report = roundReport(snapshot, round)
     history.push({
       id: metric?.id ?? round.id, reviewId: round.id, kind: 'review', round: round.round, head, at: round.at,
       roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]),
+      report, reportSummary: round.reportSummary || report?.body,
       desc: exceptional ? metric.desc : describeReviewState({ status, verdict, round: round.round, head,
         currentHead: delivery.currentHead?.slice(0, 8) ?? null, historical: round.applicability === 'historical',
         rejectionReason: round.reason ?? undefined }, entry.result === 'merged')
     })
   }
   return history.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
+}
+
+export function addRoundReport(ctx: SwarmViewContext, el: HTMLElement, item: Pick<DeliveryRoundEntry, 'report' | 'reportSummary'>,
+  label = '查看该轮回报') {
+  if (item.reportSummary) el.append(element('p', item.reportSummary, 'delivery-review-summary'))
+  const post = item.report
+  if (!post) return
+  const button = element('button', label, 'link-btn')
+  button.type = 'button'
+  button.dataset.action = 'open-delivery-round-post'
+  button.dataset.postId = post.id
+  button.addEventListener('click', () => void ctx.openPostDetail(post, null, button))
+  el.append(button)
+}
+
+function syncDeliveryReviewSection(
+  ctx: SwarmViewContext, mount: FocusCardMount, entry: DeliveryEntry, history: DeliveryRoundEntry[], rerender: () => void
+) {
+  const { reviewSection } = mount
+  const record = entry.delivery!
+  const rounds = history.filter((item) => item.reviewId !== undefined).reverse()
+  const selected = rounds.find((item) => item.reviewId === ctx.deliveryReviewId)
+  const signature = JSON.stringify([entry.id, selected?.reviewId, deliveryReviewLabel(record), rounds,
+    record.attempts.map(({ dispatchId }) => dispatchId)])
+  if (signature === mount.reviewSig) return
+  mount.reviewSig = signature
+  const children: HTMLElement[] = [mount.reviewHeading]
+  mount.reviewHeading.textContent = `独审记录（${rounds.length} 轮）`
+  if (selected) {
+    const current = deliveryReviewLabel(record)
+    const comparison = element('div', undefined, 'delivery-round-comparison')
+    comparison.append(element('span',
+      `查看第 ${selected.round ?? '—'} 轮 · ${selected.head ?? '提交待核'} · 当前 ${current?.text ?? '结论待核'}`))
+    const reset = element('button', '返回最新', 'link-btn')
+    reset.type = 'button'
+    reset.dataset.action = 'return-latest-review'
+    reset.addEventListener('click', () => {
+      ctx.deliveryReviewId = null
+      rerender()
+      findDeliveryRoundControl(reviewSection, selected.reviewId!)?.focus()
+    })
+    comparison.append(reset)
+    children.push(comparison)
+  }
+  const list = element('ol', undefined, 'delivery-round-list')
+  for (const item of rounds) {
+    const review = record.reviews.find(({ id }) => id === item.reviewId)!
+    const attempt = record.attempts.findIndex(({ dispatchId }) => dispatchId === review.attemptId)
+    const row = element('li', undefined, 'delivery-round')
+    row.dataset.reviewId = review.id
+    const expanded = item === selected
+    if (expanded) row.setAttribute('aria-current', 'true')
+    const button = element('button', undefined, 'delivery-round-toggle')
+    button.type = 'button'
+    button.dataset.action = 'view-delivery-round'
+    button.dataset.reviewRound = review.id
+    button.setAttribute('aria-expanded', String(expanded))
+    button.append(element('strong', item.round === null ? '独审' : `第 ${item.round} 轮独审`),
+      element('span', item.head ?? '提交待核', 'mono'),
+      element('span', attempt === 0 ? '首次实施' : attempt > 0 ? `接手实施 ${attempt}` : '派工待核', 'muted'),
+      element('span', item.desc.label, `delivery-review-status is-${review.status}`))
+    button.addEventListener('click', () => {
+      ctx.deliveryReviewId = expanded ? null : review.id
+      rerender()
+      findDeliveryRoundControl(reviewSection, review.id)?.focus()
+    })
+    row.append(button)
+    if (expanded || review.status === 'fail' || !selected) {
+      const summary = element('div', undefined, 'delivery-round-body')
+      if (expanded || review.reason) summary.append(element('p', item.desc.detail, 'muted'))
+      addRoundReport(ctx, summary, expanded ? item : {
+        report: item.report, reportSummary: item.reportSummary ? clipPathLine(item.reportSummary, 144) : undefined
+      })
+      if (expanded && review.postId && !item.report) summary.append(element('p', '该轮原文未在已读范围内。', 'muted'))
+      if (summary.childNodes.length) row.append(summary)
+    }
+    list.append(row)
+  }
+  children.push(list)
+  replaceViewChildren(reviewSection, ...children)
+}
+
+function findDeliveryRoundControl(root: HTMLElement, id: string) {
+  return Array.from(root.querySelectorAll<HTMLButtonElement>('[data-review-round]'))
+    .find((button) => button.dataset.reviewRound === id)
 }
 
 export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
@@ -1868,20 +1981,29 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   }
 }
 
-export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEntry, includeReviews = true): HTMLElement | null {
+export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEntry, includeReviews = true, inline = false): HTMLElement | null {
   const record = entry.delivery
   if (!record) return null
   const root = element('section', undefined, 'inspector-subblock')
-  root.append(element('h3', entry.title, 'inspector-subheading'))
+  root.append(element('h3', inline ? `派工记录（${record.attempts.length} 次）` : entry.title,
+    inline ? 'focus-section-title' : 'inspector-subheading'))
   if (record.kind === 'explore') root.append(element('p', '只读演练', 'muted'))
-  const attempts = element('ol')
+  const attempts = element('ol', undefined, 'delivery-attempt-list')
   for (const [i, attempt] of record.attempts.entries()) {
     const report = attempt.report
     const text = report.state === 'delivered' ? '报告已送达' : report.state === 'unconfirmed' ? '报告待核' : '待回报'
-    const outcome = attempt.ended ? '执行已结束' : '执行未结束或待核'
-    const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工' : '实施'
-    const item = element('li', `${role} ${i + 1} · ${outcome} · ${text}`)
-    if (report.state === 'delivered') item.append(element('p', report.summary, 'muted'))
+    const outcome = attempt.outcome === 'failed' ? '执行未完成' : attempt.ended ? '执行已结束' : '执行未结束或待核'
+    const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工'
+      : i === 0 ? '首次实施' : '接手实施'
+    const head = attempt.heads.at(-1)?.slice(0, 8)
+    const item = element('li')
+    item.append(element('strong', role),
+      element('span', [outcome, text, head, attempt.startedAt !== null ? formatClock(attempt.startedAt) : null].filter(Boolean).join(' · '), 'muted'))
+    if (report.state === 'delivered') {
+      const post = ctx.snapshot.board.find((item) => item.id === report.postId && item.deliveryId === record.id &&
+        item.dispatchId === attempt.dispatchId && item.kind === 'inbox' && item.type.toLowerCase() === 'worker_done')
+      addRoundReport(ctx, item, { report: post, reportSummary: report.summary }, '查看实施回报')
+    }
     attempts.append(item)
   }
   if (attempts.childNodes.length) root.append(attempts)
@@ -1894,13 +2016,8 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
     if (ctx.deliveryReviewId === review.id) item.setAttribute('aria-current', 'true')
     item.append(element('p', `${review.id} · ${review.head.slice(0, 12)}`, 'mono'))
     if (review.reason) item.append(element('p', review.reason, 'muted'))
-    const post = ctx.snapshot.board.find(({ id }) => id === review.postId)
-    if (post) {
-      const button = element('button', '查看该轮回报', 'link-btn')
-      button.type = 'button'
-      button.addEventListener('click', () => void ctx.openPostDetail(post, null, button))
-      item.append(button)
-    }
+    const post = roundReport(ctx.snapshot, review)
+    addRoundReport(ctx, item, { report: post, reportSummary: review.reportSummary || post?.body })
     rounds.append(item)
   }
   if (rounds.childNodes.length) root.append(rounds)
@@ -2131,12 +2248,12 @@ function buildNormalCallout(
     const passed = entry.result === 'merged' || entry.result === 'verified' || entry.result === 'reviewed'
     const subject = !entry.delivery && !passed && entry.result !== 'reported' ? reportPost?.subject?.trim() : null
     const headline = subject || detail.conclusion || guidance.action
-    const body = rawReport ?? reportPost?.body ?? null
+    const body = entry.delivery ? null : rawReport ?? reportPost?.body ?? null
     return {
       tone: passed ? 'pass' : 'neutral',
       headline,
       body: body && body !== headline && body !== entry.title ? body : null,
-      sub: subject ? detail.conclusion : null,
+      sub: subject ? detail.conclusion : entry.delivery ? deliveryReviewLabel(entry.delivery)?.text ?? null : null,
       reportPost
     }
   }
@@ -2287,6 +2404,7 @@ type StageSegDom = {
   btn: HTMLButtonElement
   bar: HTMLElement
   label: HTMLElement
+  status: HTMLElement
   currentDot: HTMLElement
   getPayload: () => LgPopoverPayload
   onActivate: () => void
@@ -2358,6 +2476,11 @@ export type FocusCardMount = {
   inspectNote: HTMLElement
   inspectResetBtn: HTMLButtonElement
   onInspectReset: (() => void) | null
+  reviewSection: HTMLElement
+  reviewHeading: HTMLElement
+  reviewSig: string
+  deliveryEvidenceSection: HTMLElement
+  deliveryEvidenceSig: string
   openSource: (postId: string, trigger: HTMLButtonElement) => void
   calloutEl: HTMLElement | null
   calloutSig: string
@@ -2451,6 +2574,7 @@ function createFocusCardMount(): FocusCardMount {
     const bar = element('span', undefined, 'lg-stage-bar')
     bar.setAttribute('aria-hidden', 'true')
     const label = element('span', '', 'lg-stage-label')
+    const status = element('span', '', 'lg-stage-status')
     const currentDot = element('span', undefined, 'lg-stage-current-dot')
     currentDot.setAttribute('aria-hidden', 'true')
     btn.append(bar, label, currentDot)
@@ -2460,6 +2584,7 @@ function createFocusCardMount(): FocusCardMount {
       btn,
       bar,
       label,
+      status,
       currentDot,
       getPayload: () => ({ id: '', title: '' }),
       onActivate: () => {},
@@ -2478,6 +2603,10 @@ function createFocusCardMount(): FocusCardMount {
   inspectResetBtn.type = 'button'
   inspectResetBtn.dataset.action = 'reset-inspected-stage'
   inspectBar.append(inspectNote, inspectResetBtn)
+  const reviewSection = element('section', undefined, 'focus-section delivery-review-section')
+  const reviewHeading = element('h3', '', 'focus-section-title')
+  reviewHeading.tabIndex = -1
+  const deliveryEvidenceSection = element('div', undefined, 'focus-section delivery-evidence-section')
 
   const treeSection = element('div', undefined, 'focus-section focus-tree-section')
   const treeEl = element('div', undefined, 'delivery-tree')
@@ -2548,6 +2677,11 @@ function createFocusCardMount(): FocusCardMount {
     inspectNote,
     inspectResetBtn,
     onInspectReset: null,
+    reviewSection,
+    reviewHeading,
+    reviewSig: '',
+    deliveryEvidenceSection,
+    deliveryEvidenceSig: '',
     openSource: () => {},
     calloutEl: null,
     calloutSig: '',
@@ -3089,6 +3223,9 @@ export function syncFocusDeliveryCard(
   const motionBudget = deriveMotionBudget(ctx.snapshot, entry, treeNodes ?? [], rootCause)
   const ownershipCapsules = deriveOwnershipCapsules(ctx.snapshot, entry)
   const scope = progressScope(ctx.snapshot)
+  const runningStage = rulerModel.stages.find((stage) => stage.state === 'running' &&
+    stage.key === motionBudget.glowStageKey) ??
+    rulerModel.stages.find((stage) => stage.state === 'running')
   const inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage)
   ctx.inspectedStage = inspectedStage
   const reworkHeadCmp: InspectorHeadComparison | null = rootCause.kind === 'rework'
@@ -3164,6 +3301,8 @@ export function syncFocusDeliveryCard(
     headRightChildren.push(mount.timeEl)
   }
   mount.onCollapse = cb.isMultiItem && cb.onCollapse ? cb.onCollapse : null
+  const collapseLabel = entry.delivery && ctx.isDrawerViewport() ? '↑ 返回列表' : '收起详情'
+  if (mount.collapseBtn.textContent !== collapseLabel) mount.collapseBtn.textContent = collapseLabel
   if (mount.onCollapse) headRightChildren.push(mount.collapseBtn)
   reconcileKeyedChildren(mount.headRight, headRightChildren)
 
@@ -3311,7 +3450,10 @@ export function syncFocusDeliveryCard(
     const segDom = mount.stageSegs[idx]!
     const isCurrent = idx === rulerModel.currentStageIndex
     const isSelected = idx === inspectedStage.inspectedStageIndex
-    const isGlow = motionBudget.glowStageKey === stage.key
+    const isGlow = entry.delivery
+      ? !entry.ended && !isStalled && !needsDecision && rootCause.kind !== 'circuit' &&
+        ctx.snapshot.availability === 'ready' && runningStage?.key === stage.key
+      : motionBudget.glowStageKey === stage.key
     const nextSegClass = `lg-stage-seg is-${stage.state}${isGlow ? ' is-glow' : ''}`
     if (segDom.btn.className !== nextSegClass) segDom.btn.className = nextSegClass
     setDataAttr(segDom.btn, 'stageKey', stage.key)
@@ -3321,6 +3463,12 @@ export function syncFocusDeliveryCard(
     const nextTab = isSelected ? 0 : -1
     if (segDom.btn.tabIndex !== nextTab) segDom.btn.tabIndex = nextTab
     if (segDom.label.textContent !== stage.label) segDom.label.textContent = stage.label
+    if (entry.delivery) {
+      if (segDom.status.textContent !== stage.digest.statusLabel) segDom.status.textContent = stage.digest.statusLabel
+      reconcileKeyedChildren(segDom.btn, [segDom.label, segDom.status, segDom.bar, segDom.currentDot])
+    } else {
+      reconcileKeyedChildren(segDom.btn, [segDom.bar, segDom.label, segDom.currentDot])
+    }
 
     const buildStagePayload = (): LgPopoverPayload => {
       const actions: LgPopoverAction[] = []
@@ -3426,9 +3574,23 @@ export function syncFocusDeliveryCard(
   reconcileKeyedChildren(mount.hero, heroChildren)
 
   const pathwayChildren: HTMLElement[] = [mount.hero]
+  if (delivery.record?.reviews.length) {
+    syncDeliveryReviewSection(ctx, mount, entry, delivery.rounds, cb.onRerender)
+    pathwayChildren.push(mount.reviewSection)
+  }
+  if (delivery.record) {
+    const signature = JSON.stringify([delivery.record, entry.linkedInterventions,
+      ctx.snapshot.board.filter((post) => post.deliveryId === delivery.record?.id && post.type === 'worker_done')])
+    if (mount.deliveryEvidenceSig !== signature) {
+      mount.deliveryEvidenceSig = signature
+      const evidence = renderDeliveryEvidence(ctx, entry, false, true)
+      replaceViewChildren(mount.deliveryEvidenceSection, ...(evidence ? [evidence] : []))
+    }
+    pathwayChildren.push(mount.deliveryEvidenceSection)
+  }
 
   if (treeNodes && treeNodes.length > 0) {
-    const spinSet = new Set(motionBudget.spinTwigIds)
+    const spinSet = new Set(entry.delivery ? [] : motionBudget.spinTwigIds)
     const inspectedPhase = inspectedStage.isInspectingOther && !ctx.isDrawerViewport()
       ? STAGE_TO_PHASE[rulerModel.stages[inspectedStage.inspectedStageIndex]!.key]
       : null
@@ -3760,7 +3922,7 @@ export function syncFocusDeliveryCard(
     mount.eventsSig = ''
   }
 
-  if (execution.previous.length > 0) {
+  if (!delivery.record && execution.previous.length > 0) {
     const index = deliveryIndex(ctx.snapshot)
     const priorItems = execution.previous.map((prev) => ({
       taskId: prev.taskId,
@@ -3821,14 +3983,21 @@ export function syncFocusDeliveryCard(
     const jumpMember = entry.jumpMember
     desiredActionBtns.push(syncFooterButton(mount, {
       key: 'progress-jump',
-      label: jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区',
+      label: jumpMember.jump === 'terminal' ? '定位终端' : '定位工作区',
       iconPath: jumpMember.jump === 'terminal'
         ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
+        : WORKSPACE_TARGET_ICON,
       iconSize: 13,
       className: 'ghost-btn',
       onClick: (_event, btn) => void focusWorkspace(ctx, jumpMember.key, btn)
     }))
+    if (jumpMember.workspaceJumpKey) {
+      const key = jumpMember.workspaceJumpKey
+      desiredActionBtns.push(syncFooterButton(mount, {
+        key: 'progress-jump-workspace', label: '定位工作区', iconPath: WORKSPACE_TARGET_ICON, iconSize: 13,
+        className: 'ghost-btn', onClick: (_event, btn) => void focusWorkspace(ctx, key, btn)
+      }))
+    }
   }
 
   if (progress) {
