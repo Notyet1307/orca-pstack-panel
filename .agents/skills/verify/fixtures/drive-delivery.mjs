@@ -108,15 +108,31 @@ for (const [mode, { delivery, queries }] of Object.entries(versions)) {
 }
 
 const ownershipScale = await viewport(1440, 900)
-await navigate(`${URL}canvas?scenario=delivery-pr-ownership&theme=light`)
 const ownershipSearch = `${controls} input`
 const ownershipFilter = `${controls} select`
 const readOwnership = () => page.evaluate(() => ({
   rows: [...document.querySelectorAll('.delivery-queue-main')].map((node) => node.innerText),
   selected: document.querySelector('.focus-title')?.textContent ?? null,
   detail: document.querySelector('.focus-task-card')?.textContent ?? '',
+  decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? '',
   empty: Boolean(document.querySelector('.progress-filter-empty'))
 }))
+await navigate(`${URL}canvas?scenario=delivery-pr-comment&theme=light`)
+await page.waitForSelector(ownershipFilter)
+const commentOnly = await readOwnership()
+assert(commentOnly.rows.length === 1 && !commentOnly.rows[0].includes('PR #101') && !commentOnly.decision &&
+  commentOnly.detail.includes('已提交 PR #101 的评论') && !commentOnly.detail.includes('#101 已合并'),
+  'comment was attributed to the PR it discusses: ' + JSON.stringify(commentOnly))
+await capture('delivery-pr-comment', 1440, 900, ownershipScale)
+await page.fill(ownershipSearch, '#101')
+const commentSearch = await readOwnership()
+assert(commentSearch.empty && !commentSearch.selected, 'comment appeared in PR search')
+await page.fill(ownershipSearch, '')
+await page.selectOption(ownershipFilter, 'merged')
+const commentMerged = await readOwnership()
+assert(commentMerged.empty && !commentMerged.selected, 'comment appeared as merged')
+
+await navigate(`${URL}canvas?scenario=delivery-pr-ownership&theme=light`)
 await page.waitForSelector(ownershipFilter)
 await page.selectOption(ownershipFilter, 'merged')
 const mergedPr = await readOwnership()
@@ -129,6 +145,7 @@ assert(unmergedPr.empty && unmergedPr.selected === null, 'unmerged PR kept a sel
 await page.selectOption(ownershipFilter, 'all')
 const maintenancePr = await readOwnership()
 assert(maintenancePr.rows.length === 1 && maintenancePr.selected === '第二项交付' &&
+  !maintenancePr.decision && maintenancePr.detail.includes('的审查意见') &&
   maintenancePr.detail.includes('独审退回，保留原文') && !maintenancePr.detail.includes('#101 已合并'),
   'maintenance PR search lost its own delivery or failure history: ' + JSON.stringify(maintenancePr))
 await page.click(`${card} [data-action="progress-inspect-evidence"]`)
@@ -152,7 +169,7 @@ assert(ownershipResults['2222222'].rows.length === 2, 'commit search failed to r
 assert(ownershipResults['#999'].empty && ownershipResults['#999'].selected === null,
   'missing PR search kept a selected delivery')
 await writeFile(OUTPUT + '/delivery-pr-ownership.json', JSON.stringify({
-  mergedPr, unmergedPr, maintenancePr, rejectionHistory, queries: ownershipResults
+  commentOnly, commentSearch, commentMerged, mergedPr, unmergedPr, maintenancePr, rejectionHistory, queries: ownershipResults
 }, null, 2) + '\n')
 
 const reviewFrames = []

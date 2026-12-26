@@ -2290,6 +2290,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     for (const [statement, owned] of [
       [`已开 PR #${linkedPR}`, linkedPR],
       [`另一项已开 PR #${linkedPR}`, null],
+      [`已提交 PR #${linkedPR} 的验证报告`, null],
       [`已提交 [说明](docs/guide.md#${linkedPR}) 的 PR #${linkedPR + 1}`, linkedPR + 1]
     ] as const) {
       reports.input.mail[0]!.body = `候选 ${head}。${statement}`

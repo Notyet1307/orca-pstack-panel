@@ -132,6 +132,12 @@ async function archivedDeliveryFixture() {
     'ae'.repeat(20), `${fixture.base} ${fixture.head}`, fixture.at / 1000 + 40, 'Merge pull request #101 from demo/topic'
   ].join('\t'))
   applyDeliveryReceptions(view.deliveryCatalog.records, sources.prClaims, history)
+  const comment = deliveryCatalogFixture(0)
+  comment.input.rows.splice(1)
+  comment.input.mail.splice(1)
+  comment.input.mail[0].body = `候选 ${comment.head}。已提交 PR #101 的评论。`
+  const notes = await comment.projectView(true)
+  applyDeliveryReceptions(notes.view.deliveryCatalog.records, notes.sources.prClaims, history)
   const navigation = deliveryCatalogFixture(2)
   navigation.input.incompleteInventory = true
   const other = navigation.task('task_running', '同时执行的交付', navigation.at + 20_000)
@@ -147,6 +153,7 @@ async function archivedDeliveryFixture() {
   revisions.reportBody(revisions.parent, `候选 ${shared}。已开增量 PR #101 并关联工作树。`)
   revisions.reportBody(revisions.rescue, [
     `候选 ${shared}。已提交 [修订说明](docs/changes.md#101) 的 PR #102，目标 [#101](${revisions.pr(101)})。`,
+    `已提交 [PR #101](${revisions.pr(101)}) 的审查意见。`,
     '#101 保持不变。仅在本地模拟验证。另一项已开 PR #101。',
     '## 参考链接', revisions.pr(101)
   ].join('\n'))
@@ -160,7 +167,7 @@ async function archivedDeliveryFixture() {
     'delivery-ci': (await blocked.projectView(true)).view,
     'delivery-versions-archived': { ...archived.view, slices: archived.slices },
     'delivery-versions-live': { ...live.view, slices: live.slices },
-    'delivery-pr-ownership': ownership.view }
+    'delivery-pr-comment': notes.view, 'delivery-pr-ownership': ownership.view }
 }
 
 async function modelFixtures() {
@@ -839,6 +846,7 @@ switch (scenario) {
     break
   }
   case 'delivery-ci':
+  case 'delivery-pr-comment':
   case 'delivery-pr-ownership':
   case 'delivery-49':
   case 'delivery-navigation':

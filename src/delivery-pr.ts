@@ -49,21 +49,28 @@ const submittedFile = /^已(?:经)? ?提交了? ?.{1,160}的$/
 const completedEnglish = /^(?:(?:have|has|also|just) )?(?:opened|created|submitted|raised|delivered)(?: (?:a|the|new|stacked)){0,2}$/i
 const toBase = /^([^\uFFFC]*?)向 ?(?:PR ?)?(?:\uFFFC ?的? ?)?(?:冻结|目标)?基线 ?(?:[a-f0-9]{7,64} ?)?(?:已)?提交/i
 const basedOn = /^(?:基于|based on) ?(?:PR ?)?\uFFFC ?/i
-const listJoin = /^(?:[/:：／&]|及|和|或|与|and|or)? ?(?:(?:PR|pull request) ?[:：]?)?$/i
+const listJoin = /^(?:[、/:：／&]|及|和|或|与|and|or)? ?(?:(?:PR|pull request) ?[:：]?)?$/i
+const afterObject = /^(?:并|且|又|已|待|仍|正在|均|都|等待|供|后|无关$|(?:and|both|for|to|targeting|awaiting|pending)\b)/i
 
-function declared(lead: string, qualified: boolean, suffix: string) {
+function declared(lead: string, qualified: boolean, tails: readonly string[], start: number) {
   if (background.test(lead) || pending.test(lead)) return false
+  let end = start
+  while (end + 1 < tails.length && listJoin.test(tails[end]!)) end++
+  const suffix = tails[end]!
+  if (/^(?:的|['’]s\b)/i.test(suffix)) return false
+  const introducesReference = end + 1 < tails.length && background.test(suffix)
+  if (suffix && /提交|submitted/i.test(lead) && !afterObject.test(suffix) && !introducesReference) return false
   if (currentPr.test(lead)) return !(pending.test(suffix) && /开|提交|创建|发起|open|submit|create/i.test(suffix))
   if (!qualified && !prLabel.test(lead)) return false
   const action = lead.replace(subject, '').replace(prLabel, '').trim()
   return completed.test(action) || submittedFile.test(action) || completedEnglish.test(action)
 }
 
-function continuesList(prefix: string, qualified: boolean, suffix: string) {
-  if (/^(?:并|and )/i.test(prefix)) {
-    return declared(prefix.replace(/^并(?:已)?/, '已').replace(/^and /i, ''), qualified, suffix)
-  }
-  return listJoin.test(prefix) && (listJoin.test(suffix) || /^(均|都|并关联工作树|both\b)/i.test(suffix))
+function continuesList(prefix: string, qualified: boolean, tails: readonly string[], index: number) {
+  const suffix = tails[index]!
+  if (listJoin.test(prefix)) return listJoin.test(suffix) || /^(均|都|并关联工作树|both\b)/i.test(suffix)
+  return /^(?:并|and )/i.test(prefix) &&
+    declared(prefix.replace(/^并(?:已)?/, '已').replace(/^and /i, ''), qualified, tails, index)
 }
 
 function* statements(body: string, repository: string) {
@@ -72,7 +79,7 @@ function* statements(body: string, repository: string) {
     const { text, refs } = references(line, repository)
     if (!text && section === 'paragraph') section = null
     let index = 0
-    const parts = text.split(/([。；;！？!?，,、]|\.(?= |$))/)
+    const parts = text.split(/([。；;！？!?，,]|、(?! ?(?:PR ?)?\uFFFC)|\.(?= |$))/i)
     for (let i = 0; i < parts.length; i += 2) {
       const raw = parts[i]!.trim()
       if (!raw) continue
@@ -89,7 +96,7 @@ function* statements(body: string, repository: string) {
       if (title && (background.test(clause) || pending.test(clause))) section = heading ? 'heading' : 'paragraph'
       const excluded = !!section || raw.startsWith('>') || text.startsWith('>') || /[?？]/.test(separator)
       if (section === 'paragraph' && next && /[。.!！]/.test(separator)) section = null
-      const joinsNext = !!next && /^[，,、]$/.test(separator)
+      const joinsNext = !!next && /^[，,]$/.test(separator)
       const qualifier = joinsNext && !next.includes(placeholder) && !/[:：]$/.test(next) && referenceSuffix.test(next)
       yield { lead, tails, objects, excluded: excluded || qualifier, joinsNext }
     }
@@ -127,10 +134,9 @@ export function reportedPr(body: string, repository: string, hasVersion: boolean
     if (localOnly.test(lead.replace(subject, ''))) local = true
     for (const [i, ref] of objects.entries()) {
       const prefix = i ? tails[i - 1]! : lead
-      const suffix = tails[i]!
-      const claim = i === 0 && declared(lead, ref.qualified, suffix)
-      const referenced = i === objects.length - 1 && referenceSuffix.test(suffix)
-      listed = !referenced && ref.numbers.length > 0 && (claim || listed && continuesList(prefix, ref.qualified, suffix))
+      const claim = i === 0 && declared(lead, ref.qualified, tails, i)
+      const referenced = i === objects.length - 1 && referenceSuffix.test(tails[i]!)
+      listed = !referenced && ref.numbers.length > 0 && (claim || listed && continuesList(prefix, ref.qualified, tails, i))
       if (listed) declarations.push(ref)
     }
     listed = listed && joinsNext && tails.at(-1) === ''

@@ -771,6 +771,8 @@ test('formal PR attribution controls receipt, CI and search across the activity 
     const url = (repo: string, number: number) => ['https:', '', 'github.com', repo, 'pull', number].join('/')
     for (const [body, owned, duplicate = false] of [
       ['已开增量 PR #102 并关联工作树。相关任务见 ' + url('demo/change', 101), 102],
+      ['已提交 PR #101 的审查意见。', null],
+      ['已开增量 PR #102 并关联工作树。已提交 PR #101 的评论。', 102],
       ['Opened **PR** [#102](' + url('demo/change', 102) + ')；基线为 demo/change#101', 102],
       ['已开增量 PR #102，目标 [#101](' + url('demo/change', 101) + ')。', 102],
       ['Opened PR #102 targeting [#101](' + url('demo/change', 101) + ').', 102],
@@ -900,6 +902,7 @@ test('only completed deliveries enter both PR search and ownership conflicts', a
       [`> 已开 PR #${pr}`, null],
       [`示例：\n已开 PR #${next}。\n已开 PR #${pr}。`, null],
       [`Opened PR #${next} and created PR #${next + 1}.`, null],
+      [`Submitted PR #${next} and PR #${next + 1}.`, null],
       [`已开 PR #${next} 并提交 PR #${next + 1}`, null],
       [`参考 [已开 PR #${pr}](${url(pr)})`, null],
       [`已开增量 PR #${next}，另一项已开 PR ${link}`, next],
@@ -937,6 +940,68 @@ test('only completed deliveries enter both PR search and ownership conflicts', a
         const wanted = [expected, owners, owners, expected === next ? [other.task_title] : []]
         assert.deepEqual(observed, wanted, JSON.stringify({ statement, paired }))
       }
+    }
+  }
+})
+
+test('submitting work on a PR cannot claim it or displace its same-commit owner', async () => {
+  const repository = 'sample/writer'
+  const number = 83
+  const pr = `PR #${number}`
+  const link = `https://github.com/${repository}/pull/${number}`
+  const other = `已开增量 PR #${number + 1} 并关联工作树`
+  const statements: [string, number | null][] = [
+    [`已提交 ${pr}`, number],
+    [`已提交 ${pr}，等待审查`, number],
+    [`已提交 [${pr}](${link}) 供审查`, number],
+    [`已提交 ${pr}（基于 PR #${number + 1}）`, number],
+    [`已提交 ${pr}（与 #${number + 1} 无关）`, number],
+    [`已提交 ${pr}，评论已处理`, number],
+    [`已开 ${pr}。已提交 ${pr} 的评论`, number],
+    [`已提交 ${pr} 的评论`, null],
+    [`已提交 ${pr}的审查意见`, null],
+    [`已提交 ${pr} 的验证报告`, null],
+    [`已提交 ${pr}（主线）的验证报告`, null],
+    [`已提交 ${pr} (${pr}) 的评论`, null],
+    [`已提交 ${repository}#${number} 的复测记录`, null],
+    [`已提交 ${link} 的评审摘要`, null],
+    [`已提交 [${pr}](${link}) 的评论`, null],
+    [`已提交 [${pr} 的验证报告](${link})`, null],
+    [`已提交 ${pr} 审查意见`, null],
+    [`Submitted ${pr}'s review.`, null],
+    [`已提交 ${pr} 和 PR #${number + 1} 的审查意见`, null],
+    [`已提交 ${pr}、#${number + 1} 的验证报告`, null],
+    [`${other}。已提交 ${pr} 的评论`, number + 1],
+    [`已提交 ${pr} 的审查意见。${other}`, number + 1],
+    [`已开 PR #${number + 1}（与 #${number} 无关）`, number + 1],
+    [`已开 PR #${number + 1} 并提交 ${pr} 的验证报告`, number + 1]
+  ]
+  for (const paired of [false, true]) {
+    const f = deliveryCatalogFixture(0, { repository })
+    f.input.rows.splice(1)
+    const history = parseTargetHistory('refs/remotes/origin/main', ['ae'.repeat(20), f.base + ' ' + f.head,
+      f.at / 1000 + 60, `Merge pull request #${number} from sample/topic`].join('\t'))
+    const task = paired ? f.task('task_notes', '跟进工作', f.at + 15_000) : f.parent
+    if (paired) f.input.rows.push(task)
+    for (const [statement, submitted] of statements) {
+      f.input.mail.length = 0
+      if (paired) f.report(f.parent, `候选 ${f.head}。已开 PR ${link}`)
+      f.report(task, `候选 ${f.head}。${statement}`)
+      const projection = await f.projectView(true)
+      applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+      const { entries } = deliveryList(projection)
+      const duplicate = paired && submitted === number
+      const claimed = duplicate ? null : submitted
+      const owners = !duplicate && (paired || claimed === number) ? [f.title] : []
+      const delivery = entries.all.find(entry => entry.title === task.task_title)!.delivery!
+      const find = (query: string, filter: 'all' | 'merged' = 'all') =>
+        queryDeliveryEntries(entries, { query, filter, page: 0 }).matches.map(entry => entry.title)
+      const context = JSON.stringify({ statement, paired })
+      assert.equal(delivery.pr, claimed, context)
+      assert.equal(delivery.acceptance?.pr ?? null, claimed === number ? number : null, context)
+      assert.deepEqual(find('', 'merged'), owners, context)
+      assert.deepEqual(find('#' + number), owners, context)
+      assert.deepEqual(find('#' + (number + 1)), claimed === number + 1 ? [task.task_title] : [], context)
     }
   }
 })
