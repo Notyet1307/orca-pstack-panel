@@ -1071,16 +1071,20 @@ export function swarmView(
     const binding = owner?.delivery
     const bound = binding?.slice
     if (!bound) continue
-    const { member } = original
-    const peers = member ? implementations.get(member.workspace) ?? [] : []
-    const reused = member?.settled && peers.some((other) => other !== input && other.member &&
-      other.run === original.run && other.task.at !== null && original.task.completedAt !== null &&
-      other.task.at >= original.task.completedAt &&
-      (detailFor(other.member, workerEvidence)?.followUpOf === member.dispatch ||
-        (member.terminal !== null && other.member.terminal === member.terminal) ||
-        (member.session !== null && other.member.session === member.session)))
-    const head = binding.head ?? bound.head
     const moved = original !== input
+    const predecessors = moved ? [input, original] : [original]
+    const peers = original.member ? implementations.get(original.member.workspace) ?? [] : []
+    const reused = peers.some((other) => {
+      const { member: successor } = other
+      const started = other.task.at
+      if (other === input || other.run !== input.run || !successor || started === null) return false
+      const followUpOf = detailFor(successor, workerEvidence)?.followUpOf
+      return predecessors.some(({ member, task }) => member?.settled &&
+        task.completedAt !== null && started >= task.completedAt &&
+        (followUpOf === member.dispatch || (member.terminal !== null && successor.terminal === member.terminal) ||
+          (member.session !== null && successor.session === member.session)))
+    })
+    const head = binding.head ?? bound.head
     if (moved || reused) {
       original.task.detail!.sliceKey = null
       if (moved && !reused && sameVersion(head, record.reportedHead)) {

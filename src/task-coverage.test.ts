@@ -1348,6 +1348,9 @@ test('a bound rescue can name the failed attempt before requesting a new review'
 
 test('a formally reported follow-up reusing a terminal retains one PR, three attempts and four review rounds', async () => {
   const f = deliveryFollowUpFixture()
+  for (let i = 0; i < 6; i++) {
+    f.input.rows.push(f.task('task_later_' + i, '后来已结算派工', f.next.completed_at + 1000 + i))
+  }
   for (let i = 0; i < 45; i++) {
     Object.assign(f.handoff('ready'), { type: 'message', subject: '刷新后的普通消息' })
   }
@@ -1429,4 +1432,19 @@ test('a shared terminal and PR cannot settle a conflicting or unread follow-up r
       assert.ok(records.some(({ pr }) => pr === 103))
     }
   }
+})
+
+test('a new follow-up on another terminal suspends the previous live binding before its first commit', async () => {
+  const f = deliveryFollowUpFixture()
+  const next = f.task('task_later_followup', '再次续派', f.next.completed_at + 1000)
+  next.status = 'running'
+  f.input.rows.push(next)
+  f.input.followUps.set(next.id, 'ctx_followup')
+  const projection = await f.projectView(true, true, f.proofs, f.rescue, f.latest.head)
+  const prior = projection.view.deliveryCatalog!.records.find(({ pr }) => pr === 102)!
+  assert.equal(prior.currentHead, f.latest.head)
+  assert.equal(prior.attempts.length, 3)
+  const task = [...projection.view.tasks, ...projection.view.deliveryCatalog!.extraTasks].find(({ id }) => id === prior.taskId)
+  assert.equal(task?.detail?.sliceKey, null)
+  assert.ok(projection.sources.project?.uncertainSlices.has(projection.slices[0]!.key))
 })

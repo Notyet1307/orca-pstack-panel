@@ -569,8 +569,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           !main && watches[i] && evidence?.dispatch?.run ? [evidence.dispatch.run] : []))
         const projectRuns = orchestration.runs.filter(({ id }) => watchedRunIds.has(id)).slice(0, PROJECT_INBOX_RUNS)
         for (const run of projectRuns) loadedRuns.add(run)
-        const detailRuns = visibleRun ? [...new Set([...projectRuns, visibleRun])] : orchestration.runs
-        const pendingDetails = workerDetailTargets(detailRuns, new Set(projectRuns))
+        const deliveryRuns = [...new Set([...projectRuns, ...(visibleRun ? loadedRuns : inboxRuns)])]
+        const detailRuns = visibleRun ? deliveryRuns : [...new Set([...deliveryRuns, ...orchestration.runs])]
+        const pendingDetails = workerDetailTargets(detailRuns, new Set(deliveryRuns))
           .filter((member) => !memberCache?.details.has(member))
         const loadingDetails = readWorkerEvidence(cli, pendingDetails, signal)
         const loadingInbox = Promise.all([...loadedRuns].map(async ({ id }) => {
@@ -586,7 +587,6 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const detailFailures = pendingDetails.length - details.size
         if (detailFailures) next.workerDetailFailures = detailFailures
         const readRows = new Map(inboxRows)
-        const deliveryRuns = [...new Set([...projectRuns, ...(visibleRun ? loadedRuns : inboxRuns)])]
         const inbox = new Map(deliveryRuns.map(({ id }) => [id, readRows.get(id) ?? null]))
         const watchInboxes = new Map([...loadedRuns].map((run) => {
           const inbox = readRows.get(run.id)

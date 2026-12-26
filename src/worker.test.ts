@@ -3110,13 +3110,33 @@ test('project decisions and delivery views use the same follow-up receipts befor
       assert.equal(personalDecisions(partial).length, 0)
       f.input.rows.splice(-8)
 
+      for (let i = 0; i < 6; i++) {
+        f.input.rows.push(f.task('task_later_' + i, '后来已结算派工', currentAt + i))
+      }
+      await select(first.selectedRun)
       hasTree = false
       const recycled = await refresh()
       assert.equal(entryOf(recycled)[0]?.id, entry!.id)
       assert.equal(entryOf(recycled)[0]?.delivery?.currentHead, f.latest.head)
       assert.equal(entryOf(recycled)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(recycled)[0]?.delivery?.attempts.length, 3)
       assert.equal(entryOf(recycled)[0]?.delivery?.acceptance, null)
       assert.equal(personalDecisions(recycled).length, 0)
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+      await select(null)
+      const recycledAll = await refresh()
+      assert.equal(entryOf(recycledAll)[0]?.id, entry!.id)
+      assert.equal(entryOf(recycledAll)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(recycledAll)[0]?.delivery?.attempts.length, 3)
+      assert.ok(calls.filter(({ kind }) => kind === 'worker').length <= 8)
+
+      hasTree = true
+      tree.workspaceStatus = 'active'
+      const outsideWatch = await refresh()
+      assert.equal(entryOf(outsideWatch)[0]?.id, entry!.id)
+      assert.equal(entryOf(outsideWatch)[0]?.delivery?.reviews.length, 4)
+      assert.equal(entryOf(outsideWatch)[0]?.delivery?.attempts.length, 3)
+      assert.equal(personalDecisions(outsideWatch).length, 0)
       assert.equal(await readFile(contextPath, 'utf8'), oldContext)
     } finally {
       await worker.deactivate()

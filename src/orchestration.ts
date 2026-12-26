@@ -665,7 +665,7 @@ function bindTerminalHistory(workers: Map<string, ListedWorker | null>, disputed
   }
 }
 
-export function workerDetailTargets(runs: readonly RunObservation[], priorityRuns: ReadonlySet<RunObservation> = new Set()): MemberObservation[] {
+export function workerDetailTargets(runs: readonly RunObservation[], priorityRuns: ReadonlySet<RunObservation> = new Set(runs)): MemberObservation[] {
   const queues = runs.map((run) => run.members.filter((member) => dispatchId(member.dispatch) && member.task &&
     (!member.owner || member.owner === member.dispatch || (member.settled && member.transferred)) &&
     !run.foreignHandles.has(`dispatch:${member.dispatch}`))
