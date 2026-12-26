@@ -235,7 +235,7 @@ export function queryDeliveryEntries(entries: DeliveryEntries, options: {
   const { filter, query, selectedId, locateId } = options
   const needle = query.trim().toLocaleLowerCase()
   const searchable = (entry: DeliveryEntry) => !needle || [
-    entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead,
+    entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead, entry.delivery?.reportedHead,
     entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
     ...(entry.delivery?.attempts.flatMap(({ version, title }) => [title, version?.reported, ...(version?.commits ?? [])]) ?? []),
     entry.delivery?.acceptance?.acceptedHead, entry.delivery?.acceptance?.sourceHead, entry.delivery?.acceptance?.targetHead,
@@ -2018,7 +2018,8 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
     const outcome = attempt.outcome === 'failed' ? '执行未完成' : attempt.ended ? '执行已结束' : '执行未结束或待核'
     const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工'
       : i === 0 ? '首次实施' : '接手实施'
-    const head = attempt.version?.reported?.slice(0, 8) ?? (report.state === 'delivered' ? '版本待核' : null)
+    const head = attempt.version?.reported?.slice(0, 8) ??
+      (record.kind === 'implementation' && report.state === 'delivered' ? '版本待核' : null)
     const item = element('li')
     item.append(element('strong', role),
       element('span', [outcome, text, head, attempt.startedAt !== null ? formatClock(attempt.startedAt) : null].filter(Boolean).join(' · '), 'muted'))

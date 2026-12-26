@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
+import { reportedVersion } from './delivery-versions.ts'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
 import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
@@ -908,6 +909,52 @@ test('inline candidate labels disambiguate a base but conflicting declarations s
     const record = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
     assert.equal(record.currentHead, known ? f.head : null, body)
     assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown', body)
+  }
+})
+
+test('report wording changes review applicability and reception only when the delivered version is clear', async (t) => {
+  const f = deliveryRevisionFixture()
+  const candidate = f.final.head.slice(0, 7)
+  const base = f.firstPass.head.slice(0, 7)
+  const rejected = f.rejected
+  const history = parseTargetHistory('refs/remotes/origin/main', [
+    'bb'.repeat(20), `${f.firstPass.head} ${f.final.head}`, f.at / 1000 + 100, 'Merge pull request #102 from demo/topic'
+  ].join('\t'))
+  assert.equal(reportedVersion(`候选 ${candidate}，已推送 ${f.final.head}。`), f.final.head)
+  for (const [body, known] of [
+    [`候选 ${candidate}，已推送 ${rejected}。`, false],
+    [`候选 ${rejected} 退回，现已推送提交 ${candidate}。`, false],
+    [`以候选 ${candidate} 作为目标基线。`, false],
+    [`以候选 ${base} 作为目标基线，交付提交 ${candidate}。`, true],
+    [`候选 ${candidate} 仅作基线，未实施。`, false],
+    [`非候选 ${candidate}，待确认。`, false],
+    [`并非当前候选 ${candidate}。`, false],
+    [`Candidate HEAD: ${candidate} / ${rejected}.`, false],
+    [`候选：${candidate}/${rejected}。`, false],
+    [`候选：${candidate}；${rejected}。`, false],
+    [`Slice 1 候选提交为 ${candidate}，冻结基线为 ${base}。`, true],
+    [`**Candidate HEAD:** \`${candidate}\` (base ${base})`, true],
+    [`Candidate HEAD = ${candidate}, base = ${base}.`, true],
+    [`候选提交为：${candidate}。`, true],
+    [`以“候选 ${candidate}”作为目标分支的基线。`, false],
+    [`候选是（\`${candidate}\`）。此前已推送 ${rejected}。`, true],
+    [`候选 ${candidate}，20261226 已验证。`, true],
+    [`候选 ${candidate}，${base} 为参考基线。`, true],
+    [`候选 ${candidate}，已推送 ${f.final.head}。`, true]
+  ] as const) {
+    await t.test(body, async () => {
+      f.reportBody(f.rescue, `${body} ${f.pr(102)}`)
+      const projection = await f.projectView(true, false, f.proofs)
+      const records = projection.view.deliveryCatalog!.records
+      const record = records.find(({ pr }) => pr === 102)!
+      assert.equal(record.reportedHead, known ? f.final.head : null)
+      assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown')
+      applyDeliveryReceptions(records, projection.sources.prClaims!, history)
+      assert.equal(record.acceptance?.sourceHead ?? null, known ? f.final.head : null)
+      const delivery = deliveryList(projection).entries.all.find((item) => item.delivery?.pr === 102)!
+      assert.equal(delivery.result, known ? 'merged' : 'reported')
+      assert.equal(delivery.guidance.isWaitingOnHuman, false)
+    })
   }
 })
 
