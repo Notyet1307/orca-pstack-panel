@@ -1,4 +1,6 @@
-import { element } from '../frame.ts'
+import { element, moveOrInsertBefore } from '../frame.ts'
+import { handoffFocus } from './focus.ts'
+import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { AgentState, Assessment, BoardPost, CircuitReset, Decision, EventKind, ExternalAlert, ModelEvidence, ModelSettings, ReviewRound, Role, RosterMember, Slice, Snapshot, SwarmTask, TaskDeliveryEvent } from '../protocol.ts'
@@ -317,16 +319,16 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
   }
 }
 
-export function postDetailControl(
-  post: BoardPost,
-  show: (post: BoardPost, headComparison?: null, triggerEl?: HTMLElement | null) => Promise<void>
-) {
+export function postDetailControl(ctx: SwarmViewContext, post: BoardPost) {
   if (post.kind !== 'inbox') return element('span', '仅载入已缓存片段', 'evidence-note')
   const button = element('button', '已截断 · 查看完整内容', 'link-btn')
   button.type = 'button'
   button.dataset.action = 'open-post-detail'
   button.dataset.postId = post.id
-  button.addEventListener('click', () => void show(post, null, button))
+  button.addEventListener('click', () => {
+    const current = ctx.snapshot.board.find((item) => item.id === button.dataset.postId)
+    if (current) void ctx.openPostDetail(current, null, button)
+  })
   return button
 }
 
@@ -1066,9 +1068,13 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
       pendingKind: 'stale-head', cardTitle: `${label} · ${slice.label}`, cardBody: RESTART_REVIEW_GUIDANCE
     }
   }
+  const latestBoardReviewAt = snapshot
+    ? newestBoard(snapshot).find((post) => post.kind === 'review' && post.sliceKey === slice.key)?.at ?? 0
+    : 0
+  const latestReviewAt = Math.max(lastRound?.at ?? 0, latestBoardReviewAt)
   const unlockAt = slice.lastUnlockAt ?? (snapshot && newestBoard(snapshot).find((post) =>
-    post.kind === 'unlock' && post.sliceKey === slice.key && post.at > (lastRound?.at ?? 0))?.at)
-  if (!slice.circuitOpen && unlockAt !== undefined && unlockAt > (lastRound?.at ?? 0) &&
+    post.kind === 'unlock' && post.sliceKey === slice.key && post.at > latestReviewAt)?.at)
+  if (!slice.circuitOpen && unlockAt !== undefined && unlockAt > latestReviewAt &&
       (slice.crossReview === 'fail' || slice.crossReview === 'unknown' || slice.crossReview === 'stale') &&
       slice.report?.verdict !== 'invalid') {
     const canResubmit = slice.verify === 'pass' && !slice.deliveryGaps.length &&
@@ -1471,7 +1477,7 @@ export function isSliceCircuitOpen(slice: Pick<Slice, 'circuitOpen'>): boolean {
 export function sliceBlockingKind(slice: Slice, snapshot?: Snapshot): 'circuit' | 'review-fail' | 'verify-fail' | null {
   if (slice.explore || isReadOnlyMainSlice(slice)) return null
   if (isSliceCircuitOpen(slice)) return 'circuit'
-  if (resolveSliceReviewJudgment(slice).pendingKind === 'review-fail') return 'review-fail'
+  if (resolveSliceReviewJudgment(slice, snapshot).pendingKind === 'review-fail') return 'review-fail'
   if ((slice.verify === 'fail' || slice.verify === 'invalid') && !isDirtyWorktreeInProgress(slice, snapshot)) return 'verify-fail'
   return null
 }
@@ -1599,7 +1605,7 @@ export function sliceStatus(slice: Slice, snapshot?: Snapshot): { label: string;
     return { label: '只读协调', tone: 'idle', done: 0, total }
   }
   const blocker = sliceBlockingKind(slice, snapshot)
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (blocker) {
     const label = blocker === 'circuit' ? RETRY_PAUSED_LABEL
       : blocker === 'review-fail' ? judgment.label : verifyBadgeLabel(slice, snapshot)
@@ -3056,7 +3062,7 @@ export function nextStepSuggestion(slice: Slice, snapshot?: Snapshot): string {
       : '请在主工作区核对原因与解锁额度后再决定是否重置。'
     return `${reason ?? '连续失败已熔断'}。${next}`
   }
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (judgment.kind === 'invalid-receipt') {
     return slice.verify === 'fail' || slice.verify === 'invalid'
       ? `${verificationStatus(slice, snapshot).detail}核对后重新送审。`
@@ -3161,7 +3167,7 @@ export function headerStatus(snapshot: Snapshot): { text: string; tone: Semantic
     case 'ci-unconfirmed':
       return { text: CI_UNCONFIRMED_LABEL, tone: 'warn' }
     case 'merge-restricted':
-      return { text: '合并受限', tone: 'warn' }
+      return { text: MERGE_RESTRICTION_LABEL, tone: 'warn' }
     case 'active':
       return { text: '进行中', tone: 'active' }
     case 'retired':
@@ -3508,7 +3514,10 @@ export function reconcileKeyedChildren(parent: HTMLElement, desired: readonly HT
   const desiredSet = new Set<ChildNode>(desired)
   for (let child = parent.firstChild; child;) {
     const next = child.nextSibling
-    if (!desiredSet.has(child)) child.remove()
+    if (!desiredSet.has(child)) {
+      handoffFocus(child)
+      child.remove()
+    }
     child = next
   }
   let cursor = parent.firstChild
@@ -3516,7 +3525,7 @@ export function reconcileKeyedChildren(parent: HTMLElement, desired: readonly HT
     if (node === cursor) {
       cursor = cursor.nextSibling
     } else {
-      parent.insertBefore(node, cursor)
+      moveOrInsertBefore(parent, node, cursor)
     }
   }
 }

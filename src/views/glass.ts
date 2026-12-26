@@ -79,14 +79,17 @@ function findOwnedButton(
 function syncRovingTabIndex(buttons: readonly HTMLButtonElement[], preferred?: HTMLButtonElement | null) {
   const enabled = buttons.filter((button) => !button.disabled)
   if (!enabled.length) {
-    for (const button of buttons) button.tabIndex = -1
+    for (const button of buttons) {
+      if (button.tabIndex !== -1) button.tabIndex = -1
+    }
     return
   }
   const active = preferred && enabled.includes(preferred)
     ? preferred
     : enabled.find((button) => button.tabIndex === 0) ?? enabled[0]!
   for (const button of buttons) {
-    button.tabIndex = button === active ? 0 : -1
+    const nextIndex = button === active ? 0 : -1
+    if (button.tabIndex !== nextIndex) button.tabIndex = nextIndex
   }
 }
 
@@ -94,10 +97,21 @@ export type ToolbarNavigationHandle = {
   sync: () => void
 }
 
+const wiredToolbars = new WeakMap<HTMLElement, ToolbarNavigationHandle>()
+
 export function wireGlassToolbarNavigation(container: HTMLElement): ToolbarNavigationHandle {
+  const existing = wiredToolbars.get(container)
+  if (existing) {
+    existing.sync()
+    return existing
+  }
   container.setAttribute('focusgroup', 'toolbar wrap')
   const hasNativeFocusGroup = typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype
-  if (hasNativeFocusGroup) return { sync() {} }
+  if (hasNativeFocusGroup) {
+    const noop = { sync() {} }
+    wiredToolbars.set(container, noop)
+    return noop
+  }
 
   const sync = () => {
     const buttons = collectButtons(container)
@@ -145,7 +159,9 @@ export function wireGlassToolbarNavigation(container: HTMLElement): ToolbarNavig
     nextButton.focus?.()
   })
 
-  return { sync }
+  const handle = { sync }
+  wiredToolbars.set(container, handle)
+  return handle
 }
 
 function isButtonElement(
@@ -245,6 +261,8 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
 
   let disconnected = false
   let animFrameId: number | null = null
+  let lastX = ''
+  let lastW = ''
   const observed = new Set<Element>()
 
   const getItems = (): HTMLElement[] => {
@@ -279,8 +297,10 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
       return item.getAttribute('aria-selected') === 'true' || item.getAttribute('aria-pressed') === 'true'
     })
     if (!active || typeof active.getBoundingClientRect !== 'function') {
-      delete trackEl.dataset.lensReady
-      delete trackEl.dataset.lensAnimated
+      if (trackEl.dataset.lensReady !== undefined) delete trackEl.dataset.lensReady
+      if (trackEl.dataset.lensAnimated !== undefined) delete trackEl.dataset.lensAnimated
+      lastX = ''
+      lastW = ''
       return
     }
 
@@ -288,7 +308,9 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
     const activeRect = active.getBoundingClientRect()
     const width = activeRect.width > 0 ? activeRect.width : (active.offsetWidth || 0)
     if (width <= 0) {
-      delete trackEl.dataset.lensReady
+      if (trackEl.dataset.lensReady !== undefined) delete trackEl.dataset.lensReady
+      lastX = ''
+      lastW = ''
       return
     }
 
@@ -296,13 +318,23 @@ export function attachSlidingGlassLens(trackEl: HTMLElement, itemSelector: strin
       ? activeRect.left - trackRect.left - (trackEl.clientLeft || 0) + (trackEl.scrollLeft || 0)
       : (active.offsetLeft || 0)
 
+    const nextX = `${Math.max(0, x).toFixed(2)}px`
+    const nextW = `${width.toFixed(2)}px`
+    const wasReady = trackEl.dataset.lensReady === 'true'
+    if (wasReady && nextX === lastX && nextW === lastW) return
+
     if (instant && lens.style) {
       lens.style.transition = 'none'
     }
-    trackEl.style.setProperty('--lens-x', `${Math.max(0, x).toFixed(2)}px`)
-    trackEl.style.setProperty('--lens-w', `${width.toFixed(2)}px`)
-    const wasReady = trackEl.dataset.lensReady === 'true'
-    trackEl.dataset.lensReady = 'true'
+    if (nextX !== lastX) {
+      trackEl.style.setProperty('--lens-x', nextX)
+      lastX = nextX
+    }
+    if (nextW !== lastW) {
+      trackEl.style.setProperty('--lens-w', nextW)
+      lastW = nextW
+    }
+    if (!wasReady) trackEl.dataset.lensReady = 'true'
     if (instant && lens.style) {
       void lens.offsetWidth
       lens.style.transition = ''

@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { focusWorkspace, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -26,6 +27,7 @@ import {
   newestBoard,
   paletteToSemanticTone,
   postReference,
+  reconcileKeyedChildren,
   renderStatusBadge,
   resolveMemberStatePalette,
   resolveReviewBadgePalette,
@@ -83,7 +85,7 @@ export function renderMembersInto(ctx: SwarmViewContext, container: HTMLElement)
     renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     return
   }
-  container.replaceChildren()
+  replaceViewChildren(container)
   ctx.membersMount = createMembersMount(ctx)
   container.append(ctx.membersMount.root)
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
@@ -98,18 +100,10 @@ function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
   const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', cls)
   focusBtn.type = 'button'
-  const revision = ctx.snapshot.revision
-  focusBtn.addEventListener('click', async (event) => {
+  const key = member.key
+  focusBtn.addEventListener('click', (event) => {
     event?.stopPropagation()
-    focusBtn.disabled = true
-    try {
-      const res = await orca.plugin.request('swarm.focus', { revision, key: member.key })
-      ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-    } catch {
-      ctx.setStatus('定位失败。终端或工作区不可用。')
-    } finally {
-      focusBtn.disabled = false
-    }
+    void focusWorkspace(ctx, key, focusBtn)
   })
   return focusBtn
 }
@@ -140,8 +134,9 @@ function makeMemberRow(
   filterBtn.type = 'button'
   filterBtn.dataset.action = 'filter-member'
   filterBtn.title = `在交接记录中筛选 ${label}`
+  const filter = { key: member.key, label, isMain: member.role === 'main' }
   filterBtn.addEventListener('click', () => {
-    ctx.boardMemberFilter = { key: member.key, label, isMain: member.role === 'main' }
+    ctx.boardMemberFilter = filter
     ctx.boardTaskFilter = null
     ctx.boardHandoffMode = 'all'
     ctx.boardFiltersOpen = true
@@ -226,10 +221,11 @@ function renderWorktreeEvents(ctx: SwarmViewContext, slice: Slice, events: Timel
     .sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
 
   const details = element('details', undefined, 'worktree-events')
-  details.open = ctx.expandedSlices.has(slice.key)
+  const sliceKey = slice.key
+  details.open = ctx.expandedSlices.has(sliceKey)
   details.addEventListener('toggle', () => {
-    if (details.open) ctx.expandedSlices.add(slice.key)
-    else ctx.expandedSlices.delete(slice.key)
+    if (details.open) ctx.expandedSlices.add(sliceKey)
+    else ctx.expandedSlices.delete(sliceKey)
   })
 
   const parts = [
@@ -368,7 +364,8 @@ function renderMainRootCard(
     inspectBtn = element('button', '核对证据', 'toolbar-btn worktree-inspect-btn')
     inspectBtn.type = 'button'
     inspectBtn.dataset.action = 'worktree-inspect-evidence'
-    inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(mainSlice.key, inspectBtn))
+    const key = mainSlice.key
+    inspectBtn.addEventListener('click', () => ctx.inspectSliceEvidence(key, inspectBtn))
   }
   if (rootJumpBtn || inspectBtn) {
     const headActions = element('div', undefined, 'worktree-head-actions')
@@ -416,7 +413,8 @@ function renderWorktreeCard(
   const headMain = element('button', undefined, 'worktree-head-trigger')
   headMain.type = 'button'
   headMain.dataset.action = 'worktree-head-inspect'
-  headMain.addEventListener('click', () => ctx.inspectSliceEvidence(slice.key, headMain))
+  const sliceKey = slice.key
+  headMain.addEventListener('click', () => ctx.inspectSliceEvidence(sliceKey, headMain))
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
@@ -522,7 +520,7 @@ function renderWorktreeCard(
   inspectBtn.dataset.action = 'worktree-inspect-evidence'
   inspectBtn.addEventListener('click', (event) => {
     event.stopPropagation()
-    ctx.inspectSliceEvidence(slice.key, inspectBtn)
+    ctx.inspectSliceEvidence(sliceKey, inspectBtn)
   })
 
   head.append(headMain, inspectBtn)
@@ -544,8 +542,123 @@ function renderWorktreeCard(
   return card
 }
 
+type MembersHostCache = {
+  sig: string
+  treeEl: HTMLElement
+  mainEl: HTMLElement | null
+  mainSig: string
+  childrenWrapEl: HTMLElement
+  unassignedCardEl: HTMLElement
+  unassignedListEl: HTMLElement
+  memberRows: Map<string, { el: HTMLElement; sig: string }>
+  childCards: Map<string, { el: HTMLElement; sig: string; branchEl: HTMLElement | null }>
+}
+
+const membersHostCaches = new WeakMap<HTMLElement, MembersHostCache>()
+
+function getMembersHostCache(host: HTMLElement): MembersHostCache {
+  let cache = membersHostCaches.get(host)
+  if (!cache) {
+    const treeEl = element('div', undefined, 'tree-hierarchy')
+    const childrenWrapEl = element('div', undefined, 'tree-children')
+    const unassignedCardEl = element('section', undefined, 'surface-card worktree-card is-unassigned')
+    const head = element('div', undefined, 'worktree-card-head')
+    head.append(element('strong', '未归属成员', 'worktree-title'))
+    const unassignedListEl = element('div', undefined, 'worktree-member-list')
+    unassignedCardEl.append(head, unassignedListEl)
+    cache = {
+      sig: '',
+      treeEl,
+      mainEl: null,
+      mainSig: '',
+      childrenWrapEl,
+      unassignedCardEl,
+      unassignedListEl,
+      memberRows: new Map(),
+      childCards: new Map()
+    }
+    membersHostCaches.set(host, cache)
+  }
+  return cache
+}
+
+function memberRowSignature(
+  ctx: SwarmViewContext,
+  member: RosterMember,
+  memberLabels: Map<string, string>,
+  newestPosts: BoardPost[]
+): string {
+  const task = ctx.snapshot.tasks.find((t) => t.members.includes(member.key))
+  const status = memberStatusBadge(member)
+  const label = memberLabels.get(member.key) ?? displayHandle(member)
+  const completion = member.state === 'done'
+    ? newestPosts.find((p) => p.member === member.key && p.type === 'worker_done') : undefined
+  const lastPost = completion ?? newestPosts.find((p) =>
+    p.member === member.key ||
+    (member.role === 'main' && !p.member && (p.from === '@main' || p.from === '@coordinator'))
+  )
+  return JSON.stringify([
+    member.key,
+    member.slice,
+    member.role,
+    member.state,
+    member.retired,
+    member.offline ?? false,
+    member.jump,
+    member.engine,
+    member.model,
+    member.modelEvidence ?? null,
+    label,
+    status,
+    task?.title ?? null,
+    task?.summary ?? null,
+    lastPost?.id ?? null,
+    lastPost?.body ?? null,
+    lastPost?.sequence ?? null,
+    lastPost?.round ?? null,
+    completion?.outcome ?? null,
+    sliceName(ctx.snapshot, member.slice)
+  ])
+}
+
+function sliceCardSignature(
+  ctx: SwarmViewContext,
+  slice: Slice,
+  memberSigs: readonly string[],
+  events: readonly TimelineEvent[]
+): string {
+  const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
+  return JSON.stringify([
+    slice.key,
+    slice.label,
+    slice.main,
+    slice.head,
+    slice.tier,
+    slice.stage,
+    slice.verify,
+    slice.verifyHead,
+    slice.crossReview,
+    slice.receiptHead,
+    slice.failures,
+    slice.failuresLowerBound,
+    slice.circuitOpen,
+    slice.ci,
+    slice.baselineStatus,
+    slice.reviewRestartRequired,
+    slice.mergeRestriction,
+    slice.deliveryGaps,
+    judgment.kind,
+    judgment.badgeLabel,
+    resolveSliceStagePalette(slice, ctx.snapshot),
+    formatSliceStageSummary(slice, ctx.snapshot),
+    ctx.expandedSlices.has(slice.key),
+    events.map((ev) => [ev.kind, ev.at, ev.head, ev.round]),
+    memberSigs
+  ])
+}
+
 export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, roster: RosterMember[], newestPosts: BoardPost[]) {
-  host.replaceChildren()
+  const cache = getMembersHostCache(host)
   const memberLabels = disambiguateMemberLabels(roster)
   const needle = ctx.memberQuery.trim().toLowerCase()
 
@@ -593,54 +706,126 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     }
   }
 
-  const childCards: HTMLElement[] = []
+  const childPlans: Array<{ slice: Slice; members: RosterMember[]; events: TimelineEvent[]; sig: string }> = []
   for (const slice of childSlices) {
     const sliceMembers = activeMembers.filter((m) => !assignedKeys.has(m.key) && m.slice === slice.key)
     const sliceMatchesNeedle = !needle || `${slice.label} ${slice.head ?? ''} ${slice.tier ?? ''}`.toLowerCase().includes(needle)
     if (!sliceMatchesNeedle && !sliceMembers.length) continue
     for (const m of sliceMembers) assignedKeys.add(m.key)
-    childCards.push(renderWorktreeCard(ctx, slice, sliceMembers, memberLabels, newestPosts))
+    const events = ctx.snapshot.timeline.filter((ev) => ev.slice === slice.key)
+    const memberSigs = sliceMembers.map((m) => memberRowSignature(ctx, m, memberLabels, newestPosts))
+    childPlans.push({
+      slice,
+      members: sliceMembers,
+      events,
+      sig: sliceCardSignature(ctx, slice, memberSigs, events)
+    })
   }
 
   const unassignedActive = activeMembers.filter((m) => !assignedKeys.has(m.key))
-  const hasTreeContent = showMainRoot || childCards.length > 0 || unassignedActive.length > 0
+  const hasTreeContent = showMainRoot || childPlans.length > 0 || unassignedActive.length > 0
+  const mainMemberSigs = mainMembers.map((m) => memberRowSignature(ctx, m, memberLabels, newestPosts))
+  const unassignedSigs = unassignedActive.map((m) => memberRowSignature(ctx, m, memberLabels, newestPosts))
+  const retiredSigs = retiredMembers.map((m) => memberRowSignature(ctx, m, memberLabels, newestPosts))
+
+  const nextHostSig = JSON.stringify({
+    needle,
+    hasTreeContent,
+    showMainRoot,
+    mainSlice: mainSlice ? sliceCardSignature(ctx, mainSlice, mainMemberSigs, []) : null,
+    allAttachedMain: allAttachedMain.map((m) => [m.key, m.state, m.engine, m.model, m.jump]),
+    childSigs: childPlans.map((plan) => plan.sig),
+    unassignedSigs,
+    retiredExpanded: ctx.retiredExpanded || Boolean(needle),
+    retiredSigs,
+    externalAlertsExpanded: ctx.externalAlertsExpanded,
+    externalAlerts: ctx.snapshot.externalAlerts,
+    rosterLen: roster.length,
+    slicesLen: slices.length
+  })
+
+  if (cache.sig === nextHostSig && host.childNodes.length > 0) return
+  cache.sig = nextHostSig
+
+  const getOrBuildMemberRow = (member: RosterMember, sig: string): HTMLElement => {
+    const existing = cache.memberRows.get(member.key)
+    if (existing && existing.sig === sig) return existing.el
+    const el = makeMemberRow(ctx, member, memberLabels, newestPosts)
+    cache.memberRows.set(member.key, { el, sig })
+    return el
+  }
 
   if (!hasTreeContent && !retiredMembers.length && !ctx.snapshot.externalAlerts.length) {
-    host.append(element('p', roster.length || slices.length ? '没有匹配的成员或工作树。' : '当前运行暂无工作树或活跃成员。', 'empty-inline'))
+    cache.memberRows.clear()
+    cache.childCards.clear()
+    replaceViewChildren(host, element('p', roster.length || slices.length ? '没有匹配的成员或工作树。' : '当前运行暂无工作树或活跃成员。', 'empty-inline'))
     return
   }
 
+  const desiredTop: HTMLElement[] = []
+
   if (hasTreeContent) {
-    const tree = element('div', undefined, 'tree-hierarchy')
+    const treeChildren: HTMLElement[] = []
     if (showMainRoot) {
-      tree.append(renderMainRootCard(ctx, mainSlice, mainMembers, allAttachedMain, memberLabels, newestPosts))
+      const nextMainSig = JSON.stringify([
+        mainSlice ? sliceCardSignature(ctx, mainSlice, mainMemberSigs, []) : null,
+        allAttachedMain.map((m) => [m.key, m.state, m.engine, m.model, m.jump])
+      ])
+      if (!cache.mainEl || cache.mainSig !== nextMainSig) {
+        cache.mainEl = renderMainRootCard(ctx, mainSlice, mainMembers, allAttachedMain, memberLabels, newestPosts)
+        cache.mainSig = nextMainSig
+      }
+      treeChildren.push(cache.mainEl)
+    } else {
+      cache.mainEl = null
+      cache.mainSig = ''
     }
-    if (childCards.length) {
-      const childrenWrap = element('div', undefined, showMainRoot ? 'tree-children' : 'worktree-card-list')
-      for (const card of childCards) {
-        const branch = showMainRoot ? element('div', undefined, 'tree-branch') : null
-        if (branch) {
-          branch.append(card)
-          childrenWrap.append(branch)
+    if (childPlans.length) {
+      const nextWrapClass = showMainRoot ? 'tree-children' : 'worktree-card-list'
+      if (cache.childrenWrapEl.className !== nextWrapClass) cache.childrenWrapEl.className = nextWrapClass
+      const activeSliceKeys = new Set<string>()
+      const desiredChildNodes: HTMLElement[] = []
+      for (const plan of childPlans) {
+        activeSliceKeys.add(plan.slice.key)
+        const cached = cache.childCards.get(plan.slice.key)
+        let card: HTMLElement
+        if (cached && cached.sig === plan.sig) {
+          card = cached.el
         } else {
-          childrenWrap.append(card)
+          card = renderWorktreeCard(ctx, plan.slice, plan.members, memberLabels, newestPosts)
+          cache.childCards.set(plan.slice.key, { el: card, sig: plan.sig, branchEl: cached?.branchEl ?? null })
+        }
+        if (showMainRoot) {
+          const entry = cache.childCards.get(plan.slice.key)!
+          const branch = entry.branchEl ?? element('div', undefined, 'tree-branch')
+          if (card.parentNode !== branch) replaceViewChildren(branch, card)
+          entry.branchEl = branch
+          desiredChildNodes.push(branch)
+        } else {
+          desiredChildNodes.push(card)
         }
       }
-      tree.append(childrenWrap)
+      for (const key of [...cache.childCards.keys()]) {
+        if (!activeSliceKeys.has(key)) cache.childCards.delete(key)
+      }
+      reconcileKeyedChildren(cache.childrenWrapEl, desiredChildNodes)
+      treeChildren.push(cache.childrenWrapEl)
+    } else {
+      cache.childCards.clear()
     }
     if (unassignedActive.length) {
-      const card = element('section', undefined, 'surface-card worktree-card is-unassigned')
-      const head = element('div', undefined, 'worktree-card-head')
-      head.append(element('strong', '未归属成员', 'worktree-title'))
-      card.append(head)
-      const memberList = element('div', undefined, 'worktree-member-list')
-      for (const member of unassignedActive) {
-        memberList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
-      }
-      card.append(memberList)
-      tree.append(card)
+      reconcileKeyedChildren(
+        cache.unassignedListEl,
+        unassignedActive.map((member, idx) => getOrBuildMemberRow(member, unassignedSigs[idx]!))
+      )
+      treeChildren.push(cache.unassignedCardEl)
     }
-    host.append(tree)
+    reconcileKeyedChildren(cache.treeEl, treeChildren)
+    desiredTop.push(cache.treeEl)
+  } else {
+    cache.mainEl = null
+    cache.mainSig = ''
+    cache.childCards.clear()
   }
 
   if (retiredMembers.length) {
@@ -657,15 +842,17 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     header.append(label, chevron)
     header.addEventListener('click', () => {
       ctx.retiredExpanded = !ctx.retiredExpanded
-      renderMemberLists(ctx, host, roster, newestPosts)
+      renderMemberLists(ctx, host, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     })
     divider.append(header)
     if (isOpen) {
       const retiredList = element('div', undefined, 'member-list retired-list')
-      for (const member of retiredMembers) retiredList.append(makeMemberRow(ctx, member, memberLabels, newestPosts))
+      retiredMembers.forEach((member, idx) => {
+        retiredList.append(getOrBuildMemberRow(member, retiredSigs[idx]!))
+      })
       divider.append(retiredList)
     }
-    host.append(divider)
+    desiredTop.push(divider)
   }
 
   if (ctx.snapshot.externalAlerts.length) {
@@ -681,7 +868,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
     header.append(label, chevron)
     header.addEventListener('click', () => {
       ctx.externalAlertsExpanded = !ctx.externalAlertsExpanded
-      renderMemberLists(ctx, host, roster, newestPosts)
+      renderMemberLists(ctx, host, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     })
     extSection.append(header)
     if (ctx.externalAlertsExpanded) {
@@ -699,6 +886,8 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
       }
       extSection.append(list)
     }
-    host.append(extSection)
+    desiredTop.push(extSection)
   }
+
+  reconcileKeyedChildren(host, desiredTop)
 }

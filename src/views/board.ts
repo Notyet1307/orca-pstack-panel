@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { replaceViewChildren } from './focus.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Snapshot } from '../protocol.ts'
 import { appendFormattedText } from '../safe-text.ts'
@@ -317,7 +318,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     })
     actions.append(backBtn)
     card.append(main, actions)
-    mount.situationHost.replaceChildren(card)
+    replaceViewChildren(mount.situationHost, card)
     return
   }
 
@@ -365,7 +366,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   actions.append(inspectBtn)
 
   card.append(main, actions)
-  mount.situationHost.replaceChildren(card)
+  replaceViewChildren(mount.situationHost, card)
 }
 
 function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): { text: string; variant: RoleChipVariant } | null {
@@ -454,7 +455,7 @@ function renderPostContent(
   attachedPosts: readonly BoardPost[],
   onToggleExpand: () => void
 ) {
-  article.replaceChildren()
+  replaceViewChildren(article)
   const depthClass = depth === 0 ? 'is-tree-root' : depth === 1 ? 'is-tree-branch' : 'is-tree-leaf'
   article.className = `board-post ${depthClass}`
   article.dataset.postId = post.id
@@ -517,9 +518,10 @@ function renderPostContent(
     if (isLong) {
       const toggle = element('button', expanded ? '收起' : '展开', 'link-btn')
       toggle.type = 'button'
+      const postId = post.id
       toggle.addEventListener('click', () => {
-        if (ctx.expandedPosts.has(post.id)) ctx.expandedPosts.delete(post.id)
-        else ctx.expandedPosts.add(post.id)
+        if (ctx.expandedPosts.has(postId)) ctx.expandedPosts.delete(postId)
+        else ctx.expandedPosts.add(postId)
         onToggleExpand()
       })
       right.append(toggle)
@@ -527,7 +529,7 @@ function renderPostContent(
   }
 
   if (post.truncated) {
-    right.append(postDetailControl(post, ctx.openPostDetail))
+    right.append(postDetailControl(ctx, post))
   }
 
   if (attachedPosts.length > 0) {
@@ -577,7 +579,7 @@ function renderPostContent(
       }
 
       if (att.truncated) {
-        attItem.append(postDetailControl(att, ctx.openPostDetail))
+        attItem.append(postDetailControl(ctx, att))
       }
       attachedList.append(attItem)
     }
@@ -837,8 +839,12 @@ function updateFilterHost(
   allPosts: BoardPost[]
 ) {
   const hasFilter = hasActiveBoardFilters(ctx)
-  mount.filterBtn.className = `icon-btn${ctx.boardFiltersOpen || hasFilter ? ' is-active' : ''}`
-  mount.filterBtn.setAttribute('aria-expanded', String(ctx.boardFiltersOpen))
+  const nextFilterClass = `icon-btn${ctx.boardFiltersOpen || hasFilter ? ' is-active' : ''}`
+  if (mount.filterBtn.className !== nextFilterClass) mount.filterBtn.className = nextFilterClass
+  const nextExpanded = String(ctx.boardFiltersOpen)
+  if (mount.filterBtn.getAttribute?.('aria-expanded') !== nextExpanded) {
+    mount.filterBtn.setAttribute('aria-expanded', nextExpanded)
+  }
 
   const memberOptions: BoardMemberFilter[] = []
   const seenKeys = new Set<string>()
@@ -865,7 +871,7 @@ function updateFilterHost(
   if (mount.filterSig === nextFilterSig) return
   mount.filterSig = nextFilterSig
 
-  mount.filterHost.replaceChildren()
+  replaceViewChildren(mount.filterHost)
   if (!ctx.boardFiltersOpen && !hasFilter) return
 
   const panel = element('div', undefined, 'filter-panel')
@@ -974,11 +980,16 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   mount.searchField.sync()
 
   const effectiveMode = activeFilters ? 'all' : ctx.boardHandoffMode
-  mount.keyBtn.className = `seg-btn${effectiveMode === 'key' ? ' is-active' : ''}`
-  mount.keyBtn.setAttribute('aria-pressed', String(effectiveMode === 'key'))
-  mount.allBtn.textContent = `全部 ${allPosts.length} 条`
-  mount.allBtn.className = `seg-btn${effectiveMode === 'all' ? ' is-active' : ''}`
-  mount.allBtn.setAttribute('aria-pressed', String(effectiveMode === 'all'))
+  const keyClass = `seg-btn${effectiveMode === 'key' ? ' is-active' : ''}`
+  if (mount.keyBtn.className !== keyClass) mount.keyBtn.className = keyClass
+  const keyPressed = String(effectiveMode === 'key')
+  if (mount.keyBtn.getAttribute?.('aria-pressed') !== keyPressed) mount.keyBtn.setAttribute('aria-pressed', keyPressed)
+  const allText = `全部 ${allPosts.length} 条`
+  if (mount.allBtn.textContent !== allText) mount.allBtn.textContent = allText
+  const allClass = `seg-btn${effectiveMode === 'all' ? ' is-active' : ''}`
+  if (mount.allBtn.className !== allClass) mount.allBtn.className = allClass
+  const allPressed = String(effectiveMode === 'all')
+  if (mount.allBtn.getAttribute?.('aria-pressed') !== allPressed) mount.allBtn.setAttribute('aria-pressed', allPressed)
   mount.modeLens.sync()
 
   updateFilterHost(ctx, mount, roster, memberLabels, allPosts)
@@ -1043,7 +1054,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   if (!visiblePosts.length) {
     mount.postCache.clear()
     mount.threadCache.clear()
-    mount.feedHost.replaceChildren()
+    replaceViewChildren(mount.feedHost)
     if (!allPosts.length) {
       const guide = element('div', undefined, 'surface-card board-empty-guide')
       const slices = visibleSlices(ctx.snapshot)
@@ -1192,7 +1203,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     const section = cachedThread?.el ?? element('section', undefined, 'surface-card board-thread')
     section.className = `surface-card board-thread${thread.nodes.length === 1 && !thread.hasSyntheticTrunk ? ' is-singleton' : ''}`
     section.dataset.threadKey = thread.key
-    section.replaceChildren()
+    replaceViewChildren(section)
 
     let childNodes: BoardThreadNode[]
     if (thread.hasSyntheticTrunk) {
@@ -1264,7 +1275,7 @@ export function renderBoard(ctx: SwarmViewContext) {
     return
   }
   ctx.boardMount?.cleanup()
-  ctx.contentEl.replaceChildren()
+  replaceViewChildren(ctx.contentEl)
   ctx.boardMount = createBoardMount(ctx)
   ctx.contentEl.append(ctx.boardMount.root)
   updateBoardMount(ctx, ctx.boardMount)

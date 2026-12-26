@@ -80,6 +80,89 @@ await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-
 await page.waitForSelector('.inspector-evidence-actions .unlock-offer[disabled]')
 assert(await page.evaluate(() => document.querySelector('.unlock-offer[disabled]')?.textContent === '额度已用尽'),
   'an early breaker with exhausted quota disables unlock')
+const lateResults = []
+for (const [phase, result, change] of [
+  ['prepare', 'stale', 'run'],
+  ['prepare', 'reject', 'run'],
+  ['prepare', 'armed', 'stream'],
+  ['prepare', 'stale', 'return'],
+  ['confirm', 'refused', 'project'],
+  ['confirm', 'uncertain', 'run'],
+  ['confirm', 'done', 'stream'],
+  ['confirm', 'reject', 'return'],
+  ['cancel', 'reject', 'return']
+]) {
+  await navigate(URL + '?scenario=quota&theme=light')
+  await page.waitForSelector('.focus-root-cause .unlock-offer:not(:disabled)')
+  await page.evaluate(({ phase, result }) => {
+    const request = window.orca.plugin.request.bind(window.orca.plugin)
+    window.recoveryReads = 0
+    window.orca.plugin.request = (name, data) => {
+      if (name === 'swarm.refresh') window.recoveryReads++
+      if (name !== 'swarm.unlock.' + phase || window.releaseUnlock) return request(name, data)
+      return new Promise((resolve, reject) => {
+        window.releaseUnlock = () => {
+          if (result === 'armed') listeners.get('swarm.unlock.challenge')({
+            token: 'late-challenge', key: data.key, project: 'orca-pstack-panel', worktree: '演示工作树',
+            head: '1e2f3a4b'.repeat(5), expiresAt: Date.now() + 60_000
+          })
+          if (result === 'reject') reject(new Error('late request'))
+          else resolve(result)
+        }
+      })
+    }
+  }, { phase, result })
+  await page.click('.focus-root-cause .unlock-offer')
+  if (phase !== 'prepare') {
+    await page.waitForSelector('#unlock-dialog[open]')
+    if (phase === 'cancel') await page.keyboard.press('Escape')
+    else {
+      await page.click('#unlock-check')
+      await page.fill('#unlock-reason', '演示理由已写明验证边界')
+      await page.press('#unlock-confirm', 'Enter')
+    }
+  }
+  await page.waitForFunction(() => typeof window.releaseUnlock === 'function')
+  if (phase === 'prepare' && change === 'run') {
+    await page.selectOption('#run', 'retired')
+    await page.waitForFunction(() => snapshot.selectedRun === 'retired' && !document.querySelector('#refresh').disabled)
+  } else {
+    await page.evaluate((change) => {
+      const next = structuredClone(snapshot)
+      if (change === 'project') next.project = 'other'
+      else if (change === 'stream') next.stream = 'replacement'
+      else next.selectedRun = 'retired'
+      window.replaySnapshot(next)
+    }, change)
+  }
+  assert(await page.evaluate(() => !document.querySelector('#unlock-dialog').open), phase + ' dialog survived scope switch')
+  if (change === 'return') {
+    await page.selectOption('#run', 'active')
+    await page.click('.focus-root-cause .unlock-offer')
+    await page.waitForSelector('#unlock-dialog[open]')
+    await page.fill('#unlock-reason', '这是本轮新的手动申请')
+  }
+  const after = await page.evaluate(async () => {
+    const reads = window.recoveryReads
+    window.releaseUnlock()
+    await new Promise(requestAnimationFrame)
+    return {
+      open: document.querySelector('#unlock-dialog').open,
+      reason: document.querySelector('#unlock-reason').value,
+      feedback: document.querySelector('#feedback').textContent,
+      reads: window.recoveryReads - reads
+    }
+  })
+  assert(!after.feedback && !after.reads && after.open === (change === 'return') &&
+    after.reason === (change === 'return' ? '这是本轮新的手动申请' : ''),
+    `late ${phase} ${result} after ${change}: ${JSON.stringify(after)}`)
+  if (after.open) await page.keyboard.press('Escape')
+  await page.click('#refresh')
+  await page.waitForFunction(() => !document.querySelector('#refresh').disabled)
+  assert(await page.evaluate(() => !document.querySelector('#feedback').textContent), 'old unlock result survived refresh')
+  lateResults.push({ phase, result, change })
+}
+await writeFile(OUTPUT + '/unlock-delayed.json', JSON.stringify(lateResults, null, 2) + '\n')
 await page.cdp('Emulation.clearDeviceMetricsOverride', {})
 await writeFile(OUTPUT + '/unlock-mock-ui.json', JSON.stringify(evidence, null, 2) + '\n')
-console.log(`Unlock UI passed in ${evidence.length} themes`)
+console.log(`Unlock UI passed in ${evidence.length} themes and ${lateResults.length} delayed interactions`)

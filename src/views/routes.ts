@@ -1,7 +1,8 @@
-import { element } from '../frame.ts'
+import { element, reconcileSelectOptions } from '../frame.ts'
 import { ROUTE_REASONS, TIERS } from '../routes.ts'
 import type { Candidate, ReviewPlan, Routes, Scenario, Target, TaskRoute } from '../routes.ts'
 import type { Snapshot, Tier } from '../protocol.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
 import { iconSvg } from './format.ts'
 
 export const KIND_LABELS: Record<string, string> = {
@@ -220,7 +221,6 @@ export function createRoutesController(deps: {
   let defaultsDisclosure: DisclosureNodes | null = null
   let legendDisclosure: DisclosureNodes | null = null
   let mountOpts: RoutesMountOptions | null = null
-  let mountedKindsSig = ''
 
   const snapshotScope = (snapshot: Snapshot) => JSON.stringify([snapshot.stream, snapshot.project, snapshot.selectedRun])
 
@@ -255,6 +255,7 @@ export function createRoutesController(deps: {
     reloadBtnEl.dataset.action = 'routes-reload'
     reloadBtnEl.addEventListener('click', async () => {
       if (!reloadBtnEl) return
+      handoffFocus(reloadBtnEl, backBtnEl)
       reloadBtnEl.disabled = true
       const previous = loadedRevision
       try {
@@ -395,19 +396,12 @@ export function createRoutesController(deps: {
 
   function syncKindOptions(kinds: readonly string[]) {
     if (!kindSelectEl) return
-    const sig = kinds.join(',')
     if (!kinds.includes(kind) && kinds.length > 0) kind = kinds[0]!
-    if (sig !== mountedKindsSig) {
-      mountedKindsSig = sig
-      kindSelectEl.replaceChildren(
-        ...kinds.map((value) => {
-          const opt = element('option', KIND_LABELS[value] ?? value)
-          opt.value = value
-          return opt
-        })
-      )
-    }
-    if (kindSelectEl.value !== kind) kindSelectEl.value = kind
+    reconcileSelectOptions(
+      kindSelectEl,
+      kinds.map((value) => ({ value, label: KIND_LABELS[value] ?? value })),
+      kind
+    )
   }
 
   function renderOutput() {
@@ -420,12 +414,17 @@ export function createRoutesController(deps: {
       titleEl.textContent = isTaskMode && task ? `预计终审 · ${task.title}` : '模型路由'
     }
     if (switchAllBtnEl) {
+      if (!isTaskMode) handoffFocus(switchAllBtnEl, backBtnEl)
       switchAllBtnEl.hidden = !isTaskMode
     }
     if (simCheckboxEl && simCheckboxEl.checked !== simulate) {
       simCheckboxEl.checked = simulate
     }
 
+    if (!routesData || loadState === 'unavailable') {
+      handoffFocus(controlsCardEl, backBtnEl)
+      handoffFocus(refsHostEl, backBtnEl)
+    }
     if (loadState === 'loading' && !routesData) {
       if (statusEl) {
         statusEl.textContent = '正在读取本机路由…'
@@ -463,6 +462,7 @@ export function createRoutesController(deps: {
     }
 
     controlsCardEl.hidden = false
+    if (isTaskMode) handoffFocus(kindFieldEl, backBtnEl)
     kindFieldEl.hidden = isTaskMode
     simWrapEl.hidden = false
     refsHostEl.hidden = false
@@ -599,6 +599,7 @@ export function createRoutesController(deps: {
     }
 
     if (defaultsDisclosure) {
+      if (isTaskMode) handoffFocus(defaultsDisclosure.details, backBtnEl)
       defaultsDisclosure.details.hidden = isTaskMode
       defaultsDisclosure.details.open = openDetails.has('defaults')
       defaultsDisclosure.summary.textContent = `查看 ${tier} 各类任务默认分工`
@@ -629,7 +630,10 @@ export function createRoutesController(deps: {
   function syncDom() {
     ensureDom()
     if (backBtnEl && mountOpts) backBtnEl.textContent = mountOpts.backLabel
-    if (closeBtnEl && mountOpts) closeBtnEl.hidden = !mountOpts.showCloseBtn
+    if (closeBtnEl && mountOpts) {
+      if (!mountOpts.showCloseBtn) handoffFocus(closeBtnEl, backBtnEl)
+      closeBtnEl.hidden = !mountOpts.showCloseBtn
+    }
     renderOutput()
   }
 
@@ -697,7 +701,7 @@ export function createRoutesController(deps: {
       mountOpts = opts
       ensureDom()
       if (rootEl && rootEl.parentNode !== host) {
-        host.replaceChildren(rootEl)
+        replaceViewChildren(host, rootEl)
       }
       syncDom()
     },

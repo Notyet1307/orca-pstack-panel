@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
@@ -39,10 +40,12 @@ import {
   paletteToSemanticTone,
   postConflictsWithTaskAttempt,
   postReference,
+  reconcileKeyedChildren,
   renderStatusBadge,
   resolveEffectiveTaskState,
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
+  sliceName,
   statusGlyphForPalette,
   statusGlyphForTone,
   verificationCheckViews,
@@ -50,7 +53,12 @@ import {
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
 import type { SlidingLensHandle } from './glass.ts'
-import { deriveIdleWorktreesFold, deriveRootCauseModel, deriveStageRulerModel } from './lg-fusion-model.ts'
+import {
+  deriveIdleWorktreesFold,
+  deriveOtherActiveTasks,
+  deriveRootCauseModel,
+  deriveStageRulerModel
+} from './lg-fusion-model.ts'
 import { renderMembersInto } from './members.ts'
 import {
   analyzeDeliveryRelationships,
@@ -62,11 +70,11 @@ import {
   isRetiredDeliveryRun,
   matchesDeliveryFilter,
   progressScope,
-  renderFocusDeliveryCard,
   resolveDeliverySelection,
+  syncFocusDeliveryCard,
   treeIcon
 } from './task-detail.ts'
-import type { DeliveryEntry, DeliveryParallelGroup, DeliveryRelationTag } from './task-detail.ts'
+import type { DeliveryEntry, DeliveryParallelGroup, DeliveryRelationTag, FocusCardMount } from './task-detail.ts'
 
 export type ProgressTier = 'pending' | 'active' | 'passed' | 'archived'
 
@@ -150,16 +158,138 @@ type ProgressMotionState = {
   stages: Map<string, StageMotionSnapshot>
 }
 
+type MainIndicatorDom = {
+  el: HTMLElement
+  dot: HTMLElement
+  label: HTMLElement
+}
+
+type FilterPillDom = {
+  key: ProgressFilter
+  btn: HTMLButtonElement
+  labelEl: HTMLElement
+  numEl: HTMLElement
+  onClick: () => void
+}
+
+type QueueRowDom = {
+  row: HTMLElement
+  mainBtn: HTMLButtonElement
+  head: HTMLElement
+  lead: HTMLElement
+  glyph: HTMLElement
+  titleEl: HTMLElement
+  badgeEl: HTMLSpanElement | null
+  microbar: HTMLElement
+  stageSegs: HTMLElement[]
+  metaLine: HTMLElement
+  right: HTMLElement
+  jumpBtn: HTMLButtonElement
+  jumpIconKind: 'terminal' | 'workspace' | null
+  jumpMemberKey: string | null
+  ctx: SwarmViewContext | null
+  onSelect: () => void
+  sig: string
+}
+
+type ForkGroupDom = {
+  wrap: HTMLElement
+  labelEl: HTMLElement
+  list: HTMLElement
+  branches: Map<string, HTMLElement>
+}
+
+type OtherActivePillDom = {
+  entryId: string
+  btn: HTMLButtonElement
+  dot: HTMLElement
+  titleEl: HTMLElement
+  statusEl: HTMLElement
+  metaEl: HTMLElement
+  ctaEl: HTMLElement
+  onSelect: () => void
+}
+
+type TierDom = {
+  section: HTMLElement
+  titleEl: HTMLElement
+  stack: HTMLElement
+}
+
 export type ProgressMount = {
   root: HTMLElement
   listHost: HTMLElement
   worktreesFold: HTMLDetailsElement
   worktreesSummary: HTMLElement
   worktreesBody: HTMLElement
+  worktreesMainDot: HTMLElement
+  worktreesMainEl: HTMLElement
+  worktreesMetaEl: HTMLElement
   rulerLens: SlidingLensHandle | null
   entries: readonly DeliveryEntry[]
   active: DeliveryEntry | undefined
   motion: ProgressMotionState
+  singleBar: HTMLElement
+  singleTextEl: HTMLElement
+  singleIndicators: HTMLElement
+  singleMain: MainIndicatorDom
+  singleExtBtn: HTMLButtonElement
+  summaryBar: HTMLElement
+  filterGroup: HTMLElement
+  filterPills: Map<ProgressFilter, FilterPillDom>
+  summaryIndicators: HTMLElement
+  summaryMain: MainIndicatorDom
+  summaryExtBtn: HTMLButtonElement
+  emptyExtBar: HTMLElement
+  emptyExtBtn: HTMLButtonElement
+  extPanel: HTMLElement
+  extPanelTitle: HTMLElement
+  extPanelList: HTMLElement
+  extPanelSig: string
+  emptyHost: HTMLElement
+  emptySig: string
+  filterEmptyBox: HTMLElement
+  filterEmptyText: HTMLElement
+  filterResetBtn: HTMLButtonElement
+  otherActiveStrip: HTMLElement
+  otherActiveViewing: HTMLElement
+  otherActiveHeading: HTMLElement
+  otherActiveToggleBtn: HTMLButtonElement
+  otherActiveExpanded: boolean
+  otherActiveList: HTMLElement
+  otherActivePills: Map<string, OtherActivePillDom>
+  queueCol: HTMLElement
+  jumpPendingBtn: HTMLButtonElement
+  onJumpPending: (() => void) | null
+  queueWrap: HTMLElement
+  compactBar: HTMLElement
+  compactInfo: HTMLElement
+  compactTitle: HTMLElement
+  urgentBtn: HTMLButtonElement
+  onUrgent: (() => void) | null
+  compactControls: HTMLElement
+  prevBtn: HTMLButtonElement
+  nextBtn: HTMLButtonElement
+  onPrev: (() => void) | null
+  onNext: (() => void) | null
+  collapseQueueBtn: HTMLButtonElement
+  queueBody: HTMLElement
+  tiers: Record<ProgressTier, TierDom>
+  queueRows: Map<string, QueueRowDom>
+  forkGroups: Map<string, ForkGroupDom>
+  archivedSection: HTMLElement
+  archivedToggle: HTMLButtonElement
+  archivedCountEl: HTMLElement
+  archivedChevron: HTMLElement
+  archivedStack: HTMLElement
+  detailCol: HTMLElement
+  focusSection: HTMLElement
+  focusCard: FocusCardMount | null
+  collapsedBar: HTMLElement
+  collapsedText: HTMLElement
+  collapsedExpandBtn: HTMLButtonElement
+  onExpandCollapsed: (() => void) | null
+  onRerender: () => void
   cleanup: () => void
 }
 
@@ -931,19 +1061,30 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
     }
 
     if (entry.post && entry.post.kind === 'inbox') {
-      const post = entry.post
+      const postId = entry.post.id
+      const sliceKey = item.slice.key
+      const currentPost = () => ctx.snapshot.board.find((post) => post.id === postId)
       const postActions = element('div', undefined, 'causal-actions')
       const detailBtn = element('button', '查看完整交接', 'link-btn causal-link')
       detailBtn.type = 'button'
-      detailBtn.addEventListener('click', () => void ctx.openPostDetail(post, null, detailBtn))
+      detailBtn.dataset.action = 'chain-open-post'
+      detailBtn.dataset.postId = postId
+      detailBtn.addEventListener('click', () => {
+        const post = currentPost()
+        if (post) void ctx.openPostDetail(post, null, detailBtn)
+      })
       const boardBtn = element('button', '转到交接记录', 'link-btn causal-link')
       boardBtn.type = 'button'
+      boardBtn.dataset.action = 'chain-open-board'
+      boardBtn.dataset.postId = postId
       boardBtn.addEventListener('click', () => {
+        const post = currentPost()
+        if (!post) return
         ctx.boardHandoffMode = 'all'
         ctx.boardQuery = ''
         ctx.boardKindFilter = 'all'
         ctx.boardTaskFilter = post.taskId
-          ? { ids: [post.taskId], label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? item.slice.label }
+          ? { ids: [post.taskId], label: ctx.snapshot.tasks.find((t) => t.id === post.taskId)?.title ?? sliceName(ctx.snapshot, sliceKey) }
           : null
         ctx.boardMemberFilter = !post.taskId && post.member
           ? {
@@ -966,45 +1107,71 @@ function renderCausalChain(ctx: SwarmViewContext, item: ProgressItem): HTMLEleme
   return wrap
 }
 
-function renderMainIndicator(ctx: SwarmViewContext): HTMLElement {
+function setProgressData(el: HTMLElement, key: string, value: string | null | undefined) {
+  if (value === null || value === undefined) {
+    if (el.dataset[key] !== undefined) delete el.dataset[key]
+  } else if (el.dataset[key] !== value) {
+    el.dataset[key] = value
+  }
+}
+
+function setProgressAttr(el: HTMLElement, name: string, value: string | null) {
+  if (value === null) el.removeAttribute(name)
+  else if (typeof el.getAttribute !== 'function' || el.getAttribute(name) !== value) el.setAttribute(name, value)
+}
+
+function createMainIndicatorDom(): MainIndicatorDom {
+  const el = element('span', undefined, 'progress-main-indicator')
+  const dot = element('span', undefined, 'main-status-dot is-unattached')
+  dot.setAttribute('aria-hidden', 'true')
+  const label = element('span', 'main 只读', 'progress-main-label')
+  el.append(dot, label)
+  return { el, dot, label }
+}
+
+function syncMainIndicator(ctx: SwarmViewContext, dom: MainIndicatorDom) {
   const attachedMains = attachedMainMembers(ctx.snapshot)
   const mainAttached = attachedMains.length > 0
   const botManaged = ctx.snapshot.slices.some((slice) => !slice.main && slice.botManaged) ||
     visibleSlices(ctx.snapshot).some((slice) => slice.botManaged)
   const online = mainAttached || botManaged
-  const mainEl = element('span', undefined, `progress-main-indicator${online ? ' is-online' : ''}`)
-  mainEl.dataset.mainAttached = String(mainAttached)
-  const mainDot = element('span', undefined, `main-status-dot${online ? ' is-online' : ' is-unattached'}`)
-  mainDot.setAttribute('aria-hidden', 'true')
-  mainEl.append(mainDot, element('span', mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读', 'progress-main-label'))
-  mainEl.title = mainAttached
+  const nextClass = `progress-main-indicator${online ? ' is-online' : ''}`
+  if (dom.el.className !== nextClass) dom.el.className = nextClass
+  setProgressData(dom.el, 'mainAttached', String(mainAttached))
+  const nextDotClass = `main-status-dot${online ? ' is-online' : ' is-unattached'}`
+  if (dom.dot.className !== nextDotClass) dom.dot.className = nextDotClass
+  const nextLabel = mainAttached ? 'main 主控在线' : botManaged ? 'Bot 托管' : 'main 只读'
+  if (dom.label.textContent !== nextLabel) dom.label.textContent = nextLabel
+  const nextTitle = mainAttached
     ? `main 主控在线 · ${formatEngineModel(attachedMains[0]!)}`
     : botManaged ? '由 Orca Bot 托管协调，main 保持只读' : 'main 只读协调'
-  return mainEl
+  if (dom.el.title !== nextTitle) dom.el.title = nextTitle
 }
 
-function renderExternalAlertButton(ctx: SwarmViewContext, onRerender: () => void): HTMLButtonElement | null {
-  const extCount = ctx.snapshot.externalAlerts.length
-  if (extCount === 0) return null
-  const extBtn = element('button', `! 外部提醒 ${extCount}`, 'progress-external-btn')
-  extBtn.type = 'button'
-  extBtn.dataset.action = 'toggle-external-alerts'
-  extBtn.setAttribute('aria-expanded', String(ctx.externalAlertsExpanded))
-  extBtn.title = `查看 ${extCount} 项跨运行外部工作树提醒`
-  extBtn.addEventListener('click', () => {
+function createExternalAlertButton(ctx: SwarmViewContext, onToggle: () => void): HTMLButtonElement {
+  const btn = element('button', '', 'progress-external-btn')
+  btn.type = 'button'
+  btn.dataset.action = 'toggle-external-alerts'
+  btn.addEventListener('click', () => {
     ctx.externalAlertsExpanded = !ctx.externalAlertsExpanded
-    onRerender()
+    onToggle()
   })
-  return extBtn
+  return btn
 }
 
-function renderSingleContextBar(
-  ctx: SwarmViewContext,
-  entry: DeliveryEntry,
-  onRerender: () => void
-): HTMLElement {
-  const bar = element('div', undefined, 'progress-summary-bar is-single')
-  bar.dataset.attention = entry.attention
+function syncExternalAlertButton(ctx: SwarmViewContext, btn: HTMLButtonElement): boolean {
+  const extCount = ctx.snapshot.externalAlerts.length
+  if (extCount === 0) return false
+  const nextText = `! 外部提醒 ${extCount}`
+  if (btn.textContent !== nextText) btn.textContent = nextText
+  setProgressAttr(btn, 'aria-expanded', String(ctx.externalAlertsExpanded))
+  const nextTitle = `查看 ${extCount} 项跨运行外部工作树提醒`
+  if (btn.title !== nextTitle) btn.title = nextTitle
+  return true
+}
+
+function syncSingleContextBar(ctx: SwarmViewContext, mount: ProgressMount, entry: DeliveryEntry) {
+  setProgressData(mount.singleBar, 'attention', entry.attention)
   const runLabel = isRetiredDeliveryRun(ctx.snapshot) ? '历史运行' : entry.lane === 'archived' ? '历史记录' : '本次运行'
   const summaryText = entry.ended && entry.result
     ? `${runLabel} · ${DELIVERY_RESULT_LABELS[entry.result]}`
@@ -1015,13 +1182,10 @@ function renderSingleContextBar(
         : entry.lane === 'passed' && entry.result
           ? `本次运行 · ${DELIVERY_RESULT_LABELS[entry.result]}`
           : '本次运行 · 进行中 1'
-  bar.append(element('span', summaryText, 'progress-single-context muted'))
-  const indicators = element('div', undefined, 'progress-baseline-indicators')
-  indicators.append(renderMainIndicator(ctx))
-  const extBtn = renderExternalAlertButton(ctx, onRerender)
-  if (extBtn) indicators.append(extBtn)
-  bar.append(indicators)
-  return bar
+  if (mount.singleTextEl.textContent !== summaryText) mount.singleTextEl.textContent = summaryText
+  syncMainIndicator(ctx, mount.singleMain)
+  const showExt = syncExternalAlertButton(ctx, mount.singleExtBtn)
+  reconcileKeyedChildren(mount.singleIndicators, showExt ? [mount.singleMain.el, mount.singleExtBtn] : [mount.singleMain.el])
 }
 
 const CURRENT_FILTER_LABELS = {
@@ -1033,17 +1197,15 @@ const RETIRED_FILTER_LABELS = {
   unconfirmed: DELIVERY_RESULT_LABELS.unconfirmed
 } as const
 
-function renderProgressSummaryBar(
+function syncProgressSummaryBar(
   ctx: SwarmViewContext,
+  mount: ProgressMount,
   allEntries: readonly DeliveryEntry[],
-  retired: boolean,
-  onRerender: () => void
-): HTMLElement {
-  const bar = element('div', undefined, 'progress-summary-bar')
-  const filterGroup = element('div', undefined, 'progress-filter-group')
-  filterGroup.setAttribute('role', 'group')
-  filterGroup.setAttribute('aria-label', retired ? '按历史结果筛选' : '按进展状态筛选')
+  retired: boolean
+) {
+  setProgressAttr(mount.filterGroup, 'aria-label', retired ? '按历史结果筛选' : '按进展状态筛选')
   const labels: Partial<Record<ProgressFilter, string>> = retired ? RETIRED_FILTER_LABELS : CURRENT_FILTER_LABELS
+  const desiredBtns: HTMLElement[] = []
   for (const key of Object.keys(labels) as ProgressFilter[]) {
     const entries = allEntries.filter((entry) => matchesDeliveryFilter(entry, key, retired))
     const pressed = ctx.progressFilter === key
@@ -1051,70 +1213,183 @@ function renderProgressSummaryBar(
     const tone = key === 'pending' && entries.length
       ? (entries.some((entry) => entry.tone === 'danger') ? 'danger' : 'warn')
       : key === 'active' && entries.some((entry) => entry.tone === 'active') ? 'active' : 'neutral'
-    const btn = element('button', undefined, 'progress-filter-pill')
-    btn.type = 'button'
-    btn.dataset.stat = key
-    btn.dataset.progressFilter = key
-    btn.setAttribute('aria-pressed', String(pressed))
-    const numClass = tone === 'neutral'
-      ? 'progress-summary-num'
-      : `progress-summary-num is-${tone}`
-    btn.append(
-      element('span', labels[key], 'progress-summary-label'),
-      element('strong', String(entries.length), numClass)
-    )
-    btn.addEventListener('click', () => {
+    let pill = mount.filterPills.get(key)
+    if (!pill) {
+      const btn = element('button', undefined, 'progress-filter-pill')
+      btn.type = 'button'
+      btn.dataset.stat = key
+      btn.dataset.progressFilter = key
+      const labelEl = element('span', labels[key] ?? '', 'progress-summary-label')
+      const numEl = element('strong', '0', 'progress-summary-num')
+      btn.append(labelEl, numEl)
+      pill = {
+        key,
+        btn,
+        labelEl,
+        numEl,
+        onClick: () => {}
+      }
+      const ref = pill
+      btn.addEventListener('click', () => ref.onClick())
+      mount.filterPills.set(key, pill)
+    }
+    pill.onClick = () => {
       if (ctx.progressFilter === key) return
       ctx.progressFilter = key
-      onRerender()
-    })
-    filterGroup.append(btn)
+      mount.onRerender()
+    }
+    setProgressAttr(pill.btn, 'aria-pressed', String(pressed))
+    const nextLabel = labels[key] ?? ''
+    if (pill.labelEl.textContent !== nextLabel) pill.labelEl.textContent = nextLabel
+    const nextCount = String(entries.length)
+    if (pill.numEl.textContent !== nextCount) pill.numEl.textContent = nextCount
+    const numClass = tone === 'neutral' ? 'progress-summary-num' : `progress-summary-num is-${tone}`
+    if (pill.numEl.className !== numClass) pill.numEl.className = numClass
+    desiredBtns.push(pill.btn)
   }
+  reconcileKeyedChildren(mount.filterGroup, desiredBtns)
 
-  const indicators = element('div', undefined, 'progress-baseline-indicators')
-  indicators.append(renderMainIndicator(ctx))
-
-  const extBtn = renderExternalAlertButton(ctx, onRerender)
-  if (extBtn) indicators.append(extBtn)
-
-  bar.append(filterGroup, indicators)
-  return bar
+  syncMainIndicator(ctx, mount.summaryMain)
+  const showExt = syncExternalAlertButton(ctx, mount.summaryExtBtn)
+  reconcileKeyedChildren(mount.summaryIndicators, showExt ? [mount.summaryMain.el, mount.summaryExtBtn] : [mount.summaryMain.el])
 }
 
-function renderExternalAlertsPanel(ctx: SwarmViewContext, onRerender: () => void): HTMLElement | null {
+function syncExternalAlertsPanel(ctx: SwarmViewContext, mount: ProgressMount): boolean {
   const alerts = ctx.snapshot.externalAlerts
-  if (!ctx.externalAlertsExpanded || !alerts.length) return null
-  const panel = element('section', undefined, 'progress-external-panel')
-  panel.setAttribute('aria-label', '外部工作树提醒')
-
-  const head = element('div', undefined, 'progress-external-panel-head')
-  head.append(element('strong', `外部工作树提醒（${alerts.length}）`, 'progress-external-panel-title'))
-  const closeBtn = element('button', '收起', 'link-btn')
-  closeBtn.type = 'button'
-  closeBtn.dataset.action = 'close-external-alerts'
-  closeBtn.addEventListener('click', () => {
-    ctx.externalAlertsExpanded = false
-    onRerender()
-  })
-  head.append(closeBtn)
-
-  const list = element('ul', undefined, 'progress-external-list')
-  for (const item of alerts) {
-    const li = element('li', undefined, 'progress-external-item')
-    const reason = EXTERNAL_ALERT_REASONS[item.reason]
-    li.append(
-      element('strong', item.label),
-      document.createTextNode(` · ${ALERT_LABELS[item.kind]}（${reason}）`)
-    )
-    list.append(li)
+  if (!ctx.externalAlertsExpanded || !alerts.length) {
+    mount.extPanelSig = ''
+    return false
   }
-
-  panel.append(head, list)
-  return panel
+  const nextSig = JSON.stringify(alerts)
+  if (mount.extPanelSig !== nextSig) {
+    mount.extPanelSig = nextSig
+    mount.extPanelTitle.textContent = `外部工作树提醒（${alerts.length}）`
+    const items = alerts.map((item) => {
+      const li = element('li', undefined, 'progress-external-item')
+      const reason = EXTERNAL_ALERT_REASONS[item.reason]
+      li.append(
+        element('strong', item.label),
+        document.createTextNode(` · ${ALERT_LABELS[item.kind]}（${reason}）`)
+      )
+      return li
+    })
+    replaceViewChildren(mount.extPanelList, ...items)
+  }
+  return true
 }
 
-function renderDeliveryQueueRow(
+function isSameRunEntry(
+  snapshot: Snapshot,
+  viewing: DeliveryEntry | null | undefined,
+  candidate: DeliveryEntry
+): boolean {
+  const viewingRun = viewing?.task?.detail?.runId ?? null
+  const candidateRun = candidate.task?.detail?.runId ?? null
+  if (snapshot.selectedRun !== null) {
+    return viewingRun === null || candidateRun === null || viewingRun === candidateRun
+  }
+  if (viewingRun !== null) return candidateRun === viewingRun
+  if (candidateRun !== null) return false
+  return snapshot.runs.length <= 1
+}
+
+function syncOtherActiveStrip(
   ctx: SwarmViewContext,
+  mount: ProgressMount,
+  viewing: DeliveryEntry | undefined,
+  allEntries: readonly DeliveryEntry[],
+  onSelectEntry: (entry: DeliveryEntry) => void
+): boolean {
+  const sameRunEntries = allEntries.filter((entry) => isSameRunEntry(ctx.snapshot, viewing, entry))
+  const otherActive = deriveOtherActiveTasks(ctx.snapshot, viewing ?? null, sameRunEntries)
+  if (!otherActive.length) return false
+
+  const viewingText = viewing ? `正在查看 · ${viewing.title}` : '当前视图'
+  if (mount.otherActiveViewing.textContent !== viewingText) mount.otherActiveViewing.textContent = viewingText
+  const headingText = `同运行正在执行（${otherActive.length}）`
+  if (mount.otherActiveHeading.textContent !== headingText) mount.otherActiveHeading.textContent = headingText
+
+  const extraCount = Math.max(0, otherActive.length - 1)
+  if (extraCount === 0) mount.otherActiveExpanded = false
+  const toggleHidden = extraCount === 0
+  if (toggleHidden) handoffFocus(mount.otherActiveToggleBtn)
+  if (mount.otherActiveToggleBtn.hidden !== toggleHidden) mount.otherActiveToggleBtn.hidden = toggleHidden
+  if (!toggleHidden) {
+    const toggleLabel = mount.otherActiveExpanded ? '收起' : `展开其余 ${extraCount} 项`
+    if (mount.otherActiveToggleBtn.textContent !== toggleLabel) mount.otherActiveToggleBtn.textContent = toggleLabel
+    setProgressAttr(mount.otherActiveToggleBtn, 'aria-expanded', String(mount.otherActiveExpanded))
+  }
+  const visibleItems = mount.otherActiveExpanded ? otherActive : otherActive.slice(0, 1)
+
+  const byId = new Map(allEntries.map((entry) => [entry.id, entry]))
+  const activeIds = new Set<string>()
+  const desiredPills: HTMLElement[] = []
+
+  for (const item of visibleItems) {
+    const targetEntry = byId.get(item.entryId)
+    if (!targetEntry) continue
+    activeIds.add(item.entryId)
+    let pill = mount.otherActivePills.get(item.entryId)
+    if (!pill) {
+      const btn = element('button', undefined, 'other-active-pill')
+      btn.type = 'button'
+      btn.dataset.action = 'switch-other-active'
+      const dot = element('span', undefined, 'other-active-dot')
+      dot.setAttribute('aria-hidden', 'true')
+      const body = element('span', undefined, 'other-active-pill-body')
+      const top = element('span', undefined, 'other-active-pill-top')
+      const titleEl = element('strong', '', 'other-active-title')
+      const statusEl = element('span', '', 'other-active-status')
+      top.append(titleEl, statusEl)
+      const metaEl = element('span', '', 'other-active-meta muted')
+      body.append(top, metaEl)
+      const ctaEl = element('span', '切换查看 →', 'other-active-cta')
+      btn.append(dot, body, ctaEl)
+      pill = {
+        entryId: item.entryId,
+        btn,
+        dot,
+        titleEl,
+        statusEl,
+        metaEl,
+        ctaEl,
+        onSelect: () => {}
+      }
+      const ref = pill
+      btn.addEventListener('click', () => ref.onSelect())
+      mount.otherActivePills.set(item.entryId, pill)
+    }
+
+    pill.onSelect = () => onSelectEntry(targetEntry)
+    setProgressData(pill.btn, 'entryId', item.entryId)
+    setProgressData(pill.btn, 'taskId', item.taskId)
+    setProgressData(pill.btn, 'execStatus', item.status)
+    const nextBtnClass = `other-active-pill is-${item.status}${item.stall ? ' is-stalled' : ''}`
+    if (pill.btn.className !== nextBtnClass) pill.btn.className = nextBtnClass
+    const nextDotClass = `other-active-dot is-${item.status}`
+    if (pill.dot.className !== nextDotClass) pill.dot.className = nextDotClass
+    if (pill.titleEl.textContent !== item.title) pill.titleEl.textContent = item.title
+    const nextStatusClass = `other-active-status is-${item.status}`
+    if (pill.statusEl.className !== nextStatusClass) pill.statusEl.className = nextStatusClass
+    if (pill.statusEl.textContent !== item.statusLabel) pill.statusEl.textContent = item.statusLabel
+    const metaText = [item.recentLabel, item.stall?.label].filter(Boolean).join(' · ')
+    if (pill.metaEl.textContent !== metaText) pill.metaEl.textContent = metaText
+    const metaHidden = !metaText
+    if (pill.metaEl.hidden !== metaHidden) pill.metaEl.hidden = metaHidden
+    desiredPills.push(pill.btn)
+  }
+
+  for (const id of [...mount.otherActivePills.keys()]) {
+    if (!activeIds.has(id)) mount.otherActivePills.delete(id)
+  }
+  if (!desiredPills.length) return false
+  reconcileKeyedChildren(mount.otherActiveList, desiredPills)
+  return true
+}
+
+function syncDeliveryQueueRow(
+  ctx: SwarmViewContext,
+  mount: ProgressMount,
   entry: DeliveryEntry,
   latestGroup: DispatchGroup | null,
   roster: readonly RosterMember[],
@@ -1143,39 +1418,6 @@ function renderDeliveryQueueRow(
     ? (progress?.verifiedPass ? 'pass' : 'neutral')
     : effectiveStagePalette
 
-  const row = element(
-    'div',
-    undefined,
-    `delivery-queue-row ${tierClass} is-${toneClass}${isSelected ? ' is-selected' : ''}`
-  )
-  if (slice) row.dataset.sliceKey = slice.key
-  if (entry.task) row.dataset.taskId = entry.task.id
-  if (entry.unmapped) row.dataset.postId = entry.unmapped.post.id
-  row.dataset.focusEntryId = entry.id
-  row.dataset.progressTier = entry.lane
-  row.dataset.tone = entry.tone
-  row.dataset.attention = entry.attention
-  if (rowStalled) row.dataset.stalled = 'true'
-  if (relation) row.dataset.relationKind = relation.kind
-
-  const mainBtn = element('button', undefined, 'delivery-queue-main')
-  mainBtn.type = 'button'
-  mainBtn.dataset.action = 'select-progress-slice'
-  mainBtn.setAttribute('aria-pressed', String(isSelected))
-
-  const head = element('span', undefined, 'delivery-queue-head')
-  const lead = element('span', undefined, 'delivery-queue-lead')
-  const glyph = element('span', statusGlyphForPalette(effectiveGlyphPalette), `status-glyph is-${effectiveGlyphPalette}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  lead.append(glyph)
-
-  if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) {
-    lead.append(element('strong', entry.title, 'delivery-queue-title'))
-  } else {
-    lead.append(element('strong', entry.title, 'progress-row-label'))
-  }
-  head.append(lead)
-
   const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.ended
     ? { label: stageLabel, palette: effectiveStagePalette }
     : entry.lane === 'pending'
@@ -1193,18 +1435,6 @@ function renderDeliveryQueueRow(
               ? { label: slice && (slice.tier !== null || slice.verify !== 'unknown') ? '执行者已回报（待确认交付）' : '执行者已回报', palette: 'submitted', tone: 'neutral' }
               : null
         : null
-  if (badgeSpec) {
-    head.append(renderStatusBadge(badgeSpec))
-  }
-
-  const microbar = element('span', undefined, 'queue-stage-microbar')
-  microbar.setAttribute('aria-hidden', 'true')
-  ruler.stages.forEach((stage, idx) => {
-    const seg = element('span', undefined, `queue-stage-seg is-${stage.state}${idx === ruler.currentStageIndex ? ' is-current' : ''}`)
-    seg.dataset.stageKey = stage.key
-    seg.dataset.stageState = stage.state
-    microbar.append(seg)
-  })
 
   const metaParts: string[] = []
   if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
@@ -1259,47 +1489,169 @@ function renderDeliveryQueueRow(
   }
   const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
   if (timeText) metaParts.push(timeText)
+  const metaText = metaParts.join(' · ')
+  const titleClass = entry.worktreeLabel && entry.worktreeLabel !== entry.title ? 'delivery-queue-title' : 'progress-row-label'
+  const jumpKind = entry.jumpMember?.jump ?? null
+  const jumpLabel = jumpKind === 'terminal'
+    ? `定位 ${entry.worktreeLabel ?? entry.title} 终端`
+    : jumpKind === 'workspace'
+      ? `打开 ${entry.worktreeLabel ?? entry.title} 工作区`
+      : ''
 
-  const metaLine = element('span', metaParts.join(' · '), 'delivery-queue-meta muted')
-  mainBtn.append(head, microbar)
-  if (metaParts.length > 0) mainBtn.append(metaLine)
-  mainBtn.addEventListener('click', onSelect)
+  const nextSig = JSON.stringify([
+    tierClass,
+    toneClass,
+    isSelected,
+    slice?.key ?? null,
+    entry.task?.id ?? null,
+    entry.unmapped?.post.id ?? null,
+    entry.lane,
+    entry.tone,
+    entry.attention,
+    rowStalled,
+    relation?.kind ?? null,
+    effectiveGlyphPalette,
+    entry.title,
+    titleClass,
+    badgeSpec,
+    ruler.currentStageIndex,
+    ruler.stages.map((s) => [s.key, s.state]),
+    metaText,
+    jumpKind,
+    entry.jumpMember?.key ?? null,
+    jumpLabel
+  ])
 
-  const right = element('div', undefined, 'progress-row-right')
-  if (entry.jumpMember?.jump) {
-    const jumpMember = entry.jumpMember
-    const revision = ctx.snapshot.revision
+  let dom = mount.queueRows.get(entry.id)
+  if (!dom) {
+    const row = element('div', undefined, 'delivery-queue-row')
+    const mainBtn = element('button', undefined, 'delivery-queue-main')
+    mainBtn.type = 'button'
+    mainBtn.dataset.action = 'select-progress-slice'
+    const head = element('span', undefined, 'delivery-queue-head')
+    const lead = element('span', undefined, 'delivery-queue-lead')
+    const glyph = element('span', '', 'status-glyph')
+    glyph.setAttribute('aria-hidden', 'true')
+    const titleEl = element('strong', '', 'delivery-queue-title')
+    lead.append(glyph, titleEl)
+    head.append(lead)
+    const microbar = element('span', undefined, 'queue-stage-microbar')
+    microbar.setAttribute('aria-hidden', 'true')
+    const stageSegs: HTMLElement[] = []
+    for (let i = 0; i < 6; i += 1) {
+      const seg = element('span', undefined, 'queue-stage-seg')
+      stageSegs.push(seg)
+      microbar.append(seg)
+    }
+    const metaLine = element('span', '', 'delivery-queue-meta muted')
+    mainBtn.append(head, microbar)
+    const right = element('div', undefined, 'progress-row-right')
     const jumpBtn = element('button', undefined, 'progress-row-jump-btn')
     jumpBtn.type = 'button'
     jumpBtn.dataset.action = 'progress-row-jump'
-    jumpBtn.setAttribute(
-      'aria-label',
-      jumpMember.jump === 'terminal' ? `定位 ${entry.worktreeLabel ?? entry.title} 终端` : `打开 ${entry.worktreeLabel ?? entry.title} 工作区`
-    )
-    jumpBtn.title = jumpMember.jump === 'terminal' ? '定位终端' : '打开工作区'
-    if (jumpMember.jump === 'terminal') {
-      jumpBtn.append(element('span', '>_', 'mono'))
-    } else {
-      jumpBtn.append(iconSvg('M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z', 13))
+    row.append(mainBtn)
+
+    dom = {
+      row,
+      mainBtn,
+      head,
+      lead,
+      glyph,
+      titleEl,
+      badgeEl: null,
+      microbar,
+      stageSegs,
+      metaLine,
+      right,
+      jumpBtn,
+      jumpIconKind: null,
+      jumpMemberKey: null,
+      ctx: null,
+      onSelect,
+      sig: ''
     }
-    jumpBtn.addEventListener('click', async (event) => {
+    const ref = dom
+    mainBtn.addEventListener('click', () => ref.onSelect())
+    jumpBtn.addEventListener('click', (event) => {
       event?.stopPropagation()
-      jumpBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision, key: jumpMember.key })
-        ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        ctx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        jumpBtn.disabled = false
-      }
+      if (ref.ctx && ref.jumpMemberKey) void focusWorkspace(ref.ctx, ref.jumpMemberKey, ref.jumpBtn)
     })
-    right.append(jumpBtn)
+    mount.queueRows.set(entry.id, dom)
   }
 
-  row.append(mainBtn)
-  if (right.childNodes.length > 0) row.append(right)
-  return row
+  dom.ctx = ctx
+  dom.onSelect = onSelect
+  dom.jumpMemberKey = entry.jumpMember?.key ?? null
+
+  if (dom.sig === nextSig) return dom.row
+  dom.sig = nextSig
+
+  const nextRowClass = `delivery-queue-row ${tierClass} is-${toneClass}${isSelected ? ' is-selected' : ''}`
+  if (dom.row.className !== nextRowClass) dom.row.className = nextRowClass
+  setProgressData(dom.row, 'sliceKey', slice?.key ?? null)
+  setProgressData(dom.row, 'taskId', entry.task?.id ?? null)
+  setProgressData(dom.row, 'postId', entry.unmapped?.post.id ?? null)
+  setProgressData(dom.row, 'focusEntryId', entry.id)
+  setProgressData(dom.row, 'progressTier', entry.lane)
+  setProgressData(dom.row, 'tone', entry.tone)
+  setProgressData(dom.row, 'attention', entry.attention)
+  setProgressData(dom.row, 'stalled', rowStalled ? 'true' : null)
+  setProgressData(dom.row, 'relationKind', relation?.kind ?? null)
+  setProgressAttr(dom.mainBtn, 'aria-pressed', String(isSelected))
+
+  const nextGlyphText = statusGlyphForPalette(effectiveGlyphPalette)
+  const nextGlyphClass = `status-glyph is-${effectiveGlyphPalette}`
+  if (dom.glyph.textContent !== nextGlyphText) dom.glyph.textContent = nextGlyphText
+  if (dom.glyph.className !== nextGlyphClass) dom.glyph.className = nextGlyphClass
+  if (dom.titleEl.textContent !== entry.title) dom.titleEl.textContent = entry.title
+  if (dom.titleEl.className !== titleClass) dom.titleEl.className = titleClass
+
+  if (badgeSpec) {
+    if (!dom.badgeEl) {
+      dom.badgeEl = renderStatusBadge(badgeSpec)
+    } else if (
+      dom.badgeEl.textContent !== badgeSpec.label ||
+      dom.badgeEl.dataset.palette !== badgeSpec.palette ||
+      dom.badgeEl.dataset.tone !== badgeSpec.tone
+    ) {
+      renderStatusBadge({ ...badgeSpec, target: dom.badgeEl })
+    }
+    reconcileKeyedChildren(dom.head, [dom.lead, dom.badgeEl])
+  } else {
+    reconcileKeyedChildren(dom.head, [dom.lead])
+  }
+
+  ruler.stages.forEach((stage, idx) => {
+    const seg = dom.stageSegs[idx]!
+    const nextSegClass = `queue-stage-seg is-${stage.state}${idx === ruler.currentStageIndex ? ' is-current' : ''}`
+    if (seg.className !== nextSegClass) seg.className = nextSegClass
+    setProgressData(seg, 'stageKey', stage.key)
+    setProgressData(seg, 'stageState', stage.state)
+  })
+
+  if (metaText) {
+    if (dom.metaLine.textContent !== metaText) dom.metaLine.textContent = metaText
+    reconcileKeyedChildren(dom.mainBtn, [dom.head, dom.microbar, dom.metaLine])
+  } else {
+    reconcileKeyedChildren(dom.mainBtn, [dom.head, dom.microbar])
+  }
+
+  if (jumpKind) {
+    setProgressAttr(dom.jumpBtn, 'aria-label', jumpLabel)
+    const nextTitle = jumpKind === 'terminal' ? '定位终端' : '打开工作区'
+    if (dom.jumpBtn.title !== nextTitle) dom.jumpBtn.title = nextTitle
+    if (dom.jumpIconKind !== jumpKind) {
+      dom.jumpIconKind = jumpKind
+      if (jumpKind === 'terminal') dom.jumpBtn.replaceChildren(element('span', '>_', 'mono'))
+      else dom.jumpBtn.replaceChildren(iconSvg('M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z', 13))
+    }
+    reconcileKeyedChildren(dom.right, [dom.jumpBtn])
+    reconcileKeyedChildren(dom.row, [dom.mainBtn, dom.right])
+  } else {
+    reconcileKeyedChildren(dom.row, [dom.mainBtn])
+  }
+
+  return dom.row
 }
 
 function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLElement {
@@ -1453,14 +1805,9 @@ function renderWorktreesFold(
       ? 'main 只读协调'
       : '主控会话未附着'
 
-  const summaryLeft = element('span', undefined, 'worktrees-fold-title-group')
-  const mainDot = element('span', undefined, `main-status-dot${attachedMains.length ? ' is-online' : ' is-unattached'}`)
-  mainDot.setAttribute('aria-hidden', 'true')
-  summaryLeft.append(
-    mainDot,
-    element('strong', '工作树与成员', 'worktrees-fold-title'),
-    element('span', mainLabel, 'worktrees-fold-main muted')
-  )
+  const nextDotClass = `main-status-dot${attachedMains.length ? ' is-online' : ' is-unattached'}`
+  if (mount.worktreesMainDot.className !== nextDotClass) mount.worktreesMainDot.className = nextDotClass
+  if (mount.worktreesMainEl.textContent !== mainLabel) mount.worktreesMainEl.textContent = mainLabel
 
   const metaParts = [
     `空闲工作树 ${foldModel.idleWorktrees.length}`,
@@ -1468,34 +1815,28 @@ function renderWorktreesFold(
     foldModel.retiredMemberCount > 0 ? `已退出 ${foldModel.retiredMemberCount}` : null,
     foldModel.externalAlerts.length > 0 ? `外部提醒 ${foldModel.externalAlerts.length}` : null
   ].filter((part): part is string => Boolean(part))
-  const summaryRight = element('span', undefined, 'worktrees-fold-right')
-  summaryRight.append(
-    element('span', metaParts.join(' · '), 'worktrees-fold-meta muted'),
-    element('span', undefined, 'worktrees-fold-chevron')
-  )
-  summaryRight.lastElementChild!.append(iconSvg('M4.5 6.5 L8 10 L11.5 6.5', 13))
-
-  mount.worktreesSummary.replaceChildren(summaryLeft, summaryRight)
+  const nextMeta = metaParts.join(' · ')
+  if (mount.worktreesMetaEl.textContent !== nextMeta) mount.worktreesMetaEl.textContent = nextMeta
 
   const shouldOpen = ctx.worktreesFoldOpen ?? (allEntries.length === 0)
-  mount.worktreesFold.dataset.syncing = 'true'
-  mount.worktreesFold.open = shouldOpen
-  delete mount.worktreesFold.dataset.syncing
+  if (mount.worktreesFold.open !== shouldOpen) {
+    mount.worktreesFold.dataset.syncing = 'true'
+    if (!shouldOpen) handoffFocus(mount.worktreesBody, mount.worktreesFold.querySelector('summary'))
+    mount.worktreesFold.open = shouldOpen
+    delete mount.worktreesFold.dataset.syncing
+  }
   if (shouldOpen) {
     renderMembersInto(ctx, mount.worktreesBody)
   }
 }
 
 function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
-  mount.rulerLens?.disconnect()
-  mount.rulerLens = null
   const host = mount.listHost
-  host.classList.remove('has-multi-layout')
-  host.replaceChildren()
   const ledger = buildProgressLedger(ctx.snapshot)
   const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
   const filteredDelivery = filterDeliveryEntries(allDelivery, ctx.progressFilter)
   const rerender = () => ctx.renderActiveTab()
+  mount.onRerender = rerender
   const scope = progressScope(ctx.snapshot)
   const selectable = ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
   const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
@@ -1505,49 +1846,55 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   renderWorktreesFold(ctx, mount, allDelivery.all)
 
   if (allDelivery.all.length === 0) {
-    const extBtn = renderExternalAlertButton(ctx, rerender)
-    if (extBtn) {
-      const extBar = element('div', undefined, 'progress-empty-external-bar')
-      extBar.append(extBtn)
-      host.append(extBar)
-      const extPanel = renderExternalAlertsPanel(ctx, rerender)
-      if (extPanel) host.append(extPanel)
+    host.classList.remove('has-multi-layout')
+    const desiredTop: HTMLElement[] = []
+    if (syncExternalAlertButton(ctx, mount.emptyExtBtn)) {
+      desiredTop.push(mount.emptyExtBar)
+      if (syncExternalAlertsPanel(ctx, mount)) desiredTop.push(mount.extPanel)
     }
-    if (ledger.readOnlyMain) {
-      host.append(renderReadOnlyMainCard(ctx, ledger.readOnlyMain))
-      return
+    const main = ledger.readOnlyMain
+    const attachedMain = attachedMainMembers(ctx.snapshot)[0] ?? null
+    const nextEmptySig = JSON.stringify([
+      main ? [main.key, main.label, main.head] : null,
+      attachedMain ? [attachedMain.key, attachedMain.engine, attachedMain.model, attachedMain.role] : null
+    ])
+    if (mount.emptySig !== nextEmptySig || mount.emptyHost.childNodes.length === 0) {
+      mount.emptySig = nextEmptySig
+      if (main) {
+        replaceViewChildren(mount.emptyHost, renderReadOnlyMainCard(ctx, main))
+      } else {
+        const empty = element('div', undefined, 'surface-card board-empty-guide')
+        empty.append(
+          element('h3', '当前运行暂无交付线程', 'empty-guide-title'),
+          element('p', '尚未发现子工作树或交付任务。可在下方工作树与成员折叠区或交接与审计页签查看全局状态。', 'empty-guide-body')
+        )
+        replaceViewChildren(mount.emptyHost, empty)
+      }
     }
-    const empty = element('div', undefined, 'surface-card board-empty-guide')
-    empty.append(
-      element('h3', '当前运行暂无交付线程', 'empty-guide-title'),
-      element('p', '尚未发现子工作树或交付任务。可在下方工作树与成员折叠区或交接与审计页签查看全局状态。', 'empty-guide-body')
-    )
-    host.append(empty)
+    desiredTop.push(mount.emptyHost)
+    reconcileKeyedChildren(host, desiredTop)
     return
   }
 
+  mount.emptySig = ''
   const isSingleOverall = allDelivery.all.length === 1 && ctx.progressFilter === 'all'
-  host.append(
-    isSingleOverall
-      ? renderSingleContextBar(ctx, allDelivery.all[0]!, rerender)
-      : renderProgressSummaryBar(ctx, allDelivery.all, allDelivery.retired, rerender)
-  )
-  const extPanel = renderExternalAlertsPanel(ctx, rerender)
-  if (extPanel) host.append(extPanel)
+  const topChildren: HTMLElement[] = []
+  if (isSingleOverall) {
+    syncSingleContextBar(ctx, mount, allDelivery.all[0]!)
+    topChildren.push(mount.singleBar)
+  } else {
+    syncProgressSummaryBar(ctx, mount, allDelivery.all, allDelivery.retired)
+    topChildren.push(mount.summaryBar)
+  }
+  if (syncExternalAlertsPanel(ctx, mount)) topChildren.push(mount.extPanel)
 
   if (filteredDelivery.primary.length === 0 && filteredDelivery.archived.length === 0) {
+    host.classList.remove('has-multi-layout')
     const emptyLabels: Partial<Record<ProgressFilter, string>> = allDelivery.retired ? RETIRED_FILTER_LABELS : CURRENT_FILTER_LABELS
-    const emptyBox = element('div', undefined, 'progress-filter-empty muted')
-    emptyBox.append(element('span', `当前筛选下暂无${emptyLabels[ctx.progressFilter] ?? ''}项。`))
-    const resetBtn = element('button', '查看全部', 'link-btn')
-    resetBtn.type = 'button'
-    resetBtn.dataset.action = 'reset-progress-filter'
-    resetBtn.addEventListener('click', () => {
-      ctx.progressFilter = 'all'
-      rerender()
-    })
-    emptyBox.append(resetBtn)
-    host.append(emptyBox)
+    const nextText = `当前筛选下暂无${emptyLabels[ctx.progressFilter] ?? ''}项。`
+    if (mount.filterEmptyText.textContent !== nextText) mount.filterEmptyText.textContent = nextText
+    topChildren.push(mount.filterEmptyBox)
+    reconcileKeyedChildren(host, topChildren)
     return
   }
 
@@ -1556,129 +1903,113 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const relationships = analyzeDeliveryRelationships(ctx.snapshot, allDelivery.all, dispatchGroups)
   const isMultiItem = filteredDelivery.primary.length > 1 || (ctx.archivedProgressExpanded && filteredDelivery.archived.length > 0)
   const hasArchivedBlock = ctx.progressFilter === 'all' && filteredDelivery.archived.length > 0
-  if (isMultiItem) host.classList.add('has-multi-layout')
+  host.classList.toggle('has-multi-layout', isMultiItem)
 
   const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
     ctx.popover.close(false)
+    if (!matchesDeliveryFilter(entry, ctx.progressFilter, allDelivery.retired)) ctx.progressFilter = 'all'
     if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
     ctx.taskSelection = { scope, choice: 'manual', target: entry.id }
     rerender()
     if (focusRow) focusQueueItem(host, entry.id)
   }
 
-  const queueCol = isMultiItem ? element('div', undefined, 'progress-queue-column') : host
-  const detailCol = isMultiItem ? element('div', undefined, 'progress-detail-column') : host
+  const usedRowIds = new Set<string>()
+  const usedForkIds = new Set<string>()
+  const makeQueueRow = (entry: DeliveryEntry, rel: DeliveryRelationTag) => {
+    usedRowIds.add(entry.id)
+    const latestGroup = entry.slice
+      ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
+      : null
+    return syncDeliveryQueueRow(ctx, mount, entry, latestGroup, roster, rel, mount.active === entry, () => selectEntry(entry))
+  }
 
-  const buildArchivedSection = () => {
-    const section = element('section', undefined, 'progress-tier progress-tier-archived')
-    section.dataset.tier = 'archived'
-    const toggle = element('button', undefined, 'retired-toggle progress-archived-toggle')
-    toggle.type = 'button'
-    toggle.dataset.action = 'toggle-archived-progress'
-    toggle.setAttribute('aria-expanded', String(ctx.archivedProgressExpanded))
-    const label = element('span', undefined, 'retired-label')
-    label.append(element('span', '已归档 / 历史'), element('span', String(filteredDelivery.archived.length), 'muted'))
-    const chevron = element('span', undefined, `chevron${ctx.archivedProgressExpanded ? ' is-open' : ''}`)
-    chevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 14))
-    toggle.append(label, chevron)
-    toggle.addEventListener('click', () => {
-      ctx.archivedProgressExpanded = !ctx.archivedProgressExpanded
-      rerender()
-    })
-    section.append(toggle)
-
+  const syncArchivedSection = () => {
+    setProgressAttr(mount.archivedToggle, 'aria-expanded', String(ctx.archivedProgressExpanded))
+    const nextCount = String(filteredDelivery.archived.length)
+    if (mount.archivedCountEl.textContent !== nextCount) mount.archivedCountEl.textContent = nextCount
+    const nextChevronClass = `chevron${ctx.archivedProgressExpanded ? ' is-open' : ''}`
+    if (mount.archivedChevron.className !== nextChevronClass) mount.archivedChevron.className = nextChevronClass
     if (ctx.archivedProgressExpanded) {
-      const stack = element('div', undefined, 'progress-card-stack progress-archived-list')
-      for (const entry of filteredDelivery.archived) {
-        const latestGroup = entry.slice
-          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-          : null
-        const rel = relationships.byEntryId.get(entry.id) ?? null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, rel, mount.active === entry, () => selectEntry(entry)))
-      }
-      section.append(stack)
+      const archivedRowEls = filteredDelivery.archived.map((entry) =>
+        makeQueueRow(entry, relationships.byEntryId.get(entry.id) ?? null)
+      )
+      reconcileKeyedChildren(mount.archivedStack, archivedRowEls)
+      reconcileKeyedChildren(mount.archivedSection, [mount.archivedToggle, mount.archivedStack])
+    } else {
+      reconcileKeyedChildren(mount.archivedSection, [mount.archivedToggle])
     }
-    return section
+    return mount.archivedSection
   }
 
   const humanPending = allDelivery.all.filter((e) => e.attention === 'human')
   const exceptionPending = allDelivery.all.filter((e) => e.attention === 'exception')
-  if (isMultiItem && ctx.progressFilter !== 'all' && ctx.progressFilter !== 'pending' && humanPending.length > 0) {
-    const jumpPending = element('button', `有 ${humanPending.length} 项等你决定 ›`, 'link-btn queue-pending-alert')
-    jumpPending.type = 'button'
-    jumpPending.dataset.action = 'jump-pending-filter'
-    jumpPending.addEventListener('click', () => {
-      ctx.progressFilter = 'pending'
-      selectEntry(humanPending[0]!, false)
-    })
-    queueCol.append(jumpPending)
-  }
 
   if (isMultiItem) {
+    const queueColChildren: HTMLElement[] = []
+    if (ctx.progressFilter !== 'all' && ctx.progressFilter !== 'pending' && humanPending.length > 0) {
+      const nextJumpText = `有 ${humanPending.length} 项等你决定 ›`
+      if (mount.jumpPendingBtn.textContent !== nextJumpText) mount.jumpPendingBtn.textContent = nextJumpText
+      mount.onJumpPending = () => {
+        ctx.progressFilter = 'pending'
+        selectEntry(humanPending[0]!, false)
+      }
+      queueColChildren.push(mount.jumpPendingBtn)
+    } else {
+      mount.onJumpPending = null
+    }
+
     ctx.queueCollapsed ??= ctx.surface === 'panel' && ctx.isDrawerViewport() && allDelivery.primary.length > 6
-    const queueWrap = element('div', undefined, `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`)
-    queueWrap.setAttribute('aria-label', '任务列表')
+    if (ctx.queueCollapsed) handoffFocus(mount.queueBody, mount.collapseQueueBtn)
+    const nextQueueWrapClass = `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`
+    if (mount.queueWrap.className !== nextQueueWrapClass) mount.queueWrap.className = nextQueueWrapClass
 
     const activeIdx = mount.active ? selectable.findIndex((e) => e.id === mount.active?.id) : 0
-    const compactBar = element('div', undefined, 'delivery-queue-compact-bar')
-    const compactInfo = element('div', undefined, 'delivery-queue-compact-info')
-    const compactTitle = element(
-      'span',
-      ctx.queueCollapsed
-        ? `${mount.active?.title ?? '任务列表'}（${Math.max(1, activeIdx + 1)}/${selectable.length}）`
-        : `任务队列 · ${selectable.length} 项`,
-      'delivery-queue-compact-title'
-    )
-    compactInfo.append(compactTitle)
+    const nextCompactTitle = ctx.queueCollapsed
+      ? `${mount.active?.title ?? '任务列表'}（${Math.max(1, activeIdx + 1)}/${selectable.length}）`
+      : `任务队列 · ${selectable.length} 项`
+    if (mount.compactTitle.textContent !== nextCompactTitle) mount.compactTitle.textContent = nextCompactTitle
+
+    const compactInfoChildren: HTMLElement[] = [mount.compactTitle]
     const urgentTarget = humanPending[0] ?? exceptionPending[0] ?? null
     if (ctx.queueCollapsed && urgentTarget) {
       const urgentLabel = humanPending.length > 0 ? `等你决定 ${humanPending.length}` : `有异常 ${exceptionPending.length}`
-      const urgentBtn = element('button', urgentLabel, `queue-urgent-pill is-${humanPending.length > 0 ? 'human' : 'exception'}`)
-      urgentBtn.type = 'button'
-      urgentBtn.dataset.action = 'queue-jump-urgent'
-      urgentBtn.addEventListener('click', () => {
+      const urgentClass = `queue-urgent-pill is-${humanPending.length > 0 ? 'human' : 'exception'}`
+      if (mount.urgentBtn.textContent !== urgentLabel) mount.urgentBtn.textContent = urgentLabel
+      if (mount.urgentBtn.className !== urgentClass) mount.urgentBtn.className = urgentClass
+      mount.onUrgent = () => {
         if (ctx.progressFilter !== 'all' && ctx.progressFilter !== urgentTarget.lane) ctx.progressFilter = 'all'
         selectEntry(urgentTarget, false)
-      })
-      compactInfo.append(urgentBtn)
+      }
+      compactInfoChildren.push(mount.urgentBtn)
+    } else {
+      mount.onUrgent = null
     }
+    reconcileKeyedChildren(mount.compactInfo, compactInfoChildren)
 
-    const compactControls = element('div', undefined, 'delivery-queue-compact-controls')
+    const compactControlChildren: HTMLElement[] = []
     if (ctx.queueCollapsed && selectable.length > 1) {
-      const prevBtn = element('button', '‹', 'queue-nav-btn')
-      prevBtn.type = 'button'
-      prevBtn.dataset.action = 'queue-prev'
-      prevBtn.setAttribute('aria-label', '上一项任务')
-      prevBtn.title = '上一项任务'
-      prevBtn.addEventListener('click', () => {
+      mount.onPrev = () => {
         const nextIdx = (activeIdx - 1 + selectable.length) % selectable.length
         selectEntry(selectable[nextIdx]!, false)
-      })
-      const nextBtn = element('button', '›', 'queue-nav-btn')
-      nextBtn.type = 'button'
-      nextBtn.dataset.action = 'queue-next'
-      nextBtn.setAttribute('aria-label', '下一项任务')
-      nextBtn.title = '下一项任务'
-      nextBtn.addEventListener('click', () => {
+      }
+      mount.onNext = () => {
         const nextIdx = (activeIdx + 1) % selectable.length
         selectEntry(selectable[nextIdx]!, false)
-      })
-      compactControls.append(prevBtn, nextBtn)
+      }
+      compactControlChildren.push(mount.prevBtn, mount.nextBtn)
+    } else {
+      mount.onPrev = null
+      mount.onNext = null
     }
-    const collapseQueueBtn = element('button', ctx.queueCollapsed ? '展开队列' : '收起队列', 'link-btn queue-collapse-toggle')
-    collapseQueueBtn.type = 'button'
-    collapseQueueBtn.dataset.action = 'toggle-queue-collapse'
-    collapseQueueBtn.setAttribute('aria-expanded', String(!ctx.queueCollapsed))
-    collapseQueueBtn.addEventListener('click', () => {
-      ctx.queueCollapsed = !ctx.queueCollapsed
-      rerender()
-    })
-    compactControls.append(collapseQueueBtn)
-    compactBar.append(compactInfo, compactControls)
-    queueWrap.append(compactBar)
+    const nextCollapseLabel = ctx.queueCollapsed ? '展开队列' : '收起队列'
+    if (mount.collapseQueueBtn.textContent !== nextCollapseLabel) mount.collapseQueueBtn.textContent = nextCollapseLabel
+    setProgressAttr(mount.collapseQueueBtn, 'aria-expanded', String(!ctx.queueCollapsed))
+    compactControlChildren.push(mount.collapseQueueBtn)
+    reconcileKeyedChildren(mount.compactControls, compactControlChildren)
 
-    const queueBody = element('div', undefined, 'delivery-queue-body')
-    queueBody.hidden = ctx.queueCollapsed
+    if (mount.queueBody.hidden !== ctx.queueCollapsed) mount.queueBody.hidden = ctx.queueCollapsed
+
     const pendingItems = filteredDelivery.primary.filter((e) => e.lane === 'pending')
     const activeItems = filteredDelivery.primary.filter((e) => e.lane === 'active')
     const passedItems = filteredDelivery.primary.filter((e) => e.lane === 'passed')
@@ -1688,6 +2019,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
     const renderTierItems = (stack: HTMLElement, items: readonly DeliveryEntry[]) => {
       const renderedForks = new Set<string>()
+      const desiredStackChildren: HTMLElement[] = []
       for (const entry of items) {
         const rel = relationships.byEntryId.get(entry.id) ?? null
         if (rel?.kind === 'parallel') {
@@ -1696,59 +2028,78 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
           if (group && siblingsInTier.length >= 2) {
             if (renderedForks.has(group.id)) continue
             renderedForks.add(group.id)
-            const forkWrap = element('div', undefined, 'queue-fork-group')
-            forkWrap.dataset.forkGroupId = group.id
-            const forkHead = element('div', undefined, 'queue-fork-head muted')
-            forkHead.append(
-              treeIcon('branch', 13, 'queue-fork-icon'),
-              element('span', `${group.parentTitle} · ${siblingsInTier.length} 项并行`, 'queue-fork-label')
-            )
-            const forkList = element('div', undefined, 'queue-fork-branches')
-            for (const sib of siblingsInTier) {
-              const branch = element('div', undefined, 'queue-fork-branch')
-              const latestGroup = sib.slice
-                ? resolveSliceLatestGroup(sib.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-                : null
-              branch.append(renderDeliveryQueueRow(ctx, sib, latestGroup, roster, rel, mount.active === sib, () => selectEntry(sib)))
-              forkList.append(branch)
+            usedForkIds.add(group.id)
+            let forkDom = mount.forkGroups.get(group.id)
+            if (!forkDom) {
+              const wrap = element('div', undefined, 'queue-fork-group')
+              wrap.dataset.forkGroupId = group.id
+              const forkHead = element('div', undefined, 'queue-fork-head muted')
+              const labelEl = element('span', '', 'queue-fork-label')
+              forkHead.append(treeIcon('branch', 13, 'queue-fork-icon'), labelEl)
+              const list = element('div', undefined, 'queue-fork-branches')
+              wrap.append(forkHead, list)
+              forkDom = { wrap, labelEl, list, branches: new Map() }
+              mount.forkGroups.set(group.id, forkDom)
             }
-            forkWrap.append(forkHead, forkList)
-            stack.append(forkWrap)
+            const nextForkLabel = `${group.parentTitle} · ${siblingsInTier.length} 项并行`
+            if (forkDom.labelEl.textContent !== nextForkLabel) forkDom.labelEl.textContent = nextForkLabel
+            const activeSibIds = new Set<string>()
+            const desiredBranches: HTMLElement[] = []
+            for (const sib of siblingsInTier) {
+              activeSibIds.add(sib.id)
+              let branch = forkDom.branches.get(sib.id)
+              if (!branch) {
+                branch = element('div', undefined, 'queue-fork-branch')
+                forkDom.branches.set(sib.id, branch)
+              }
+              const rowEl = makeQueueRow(sib, rel)
+              reconcileKeyedChildren(branch, [rowEl])
+              desiredBranches.push(branch)
+            }
+            for (const id of [...forkDom.branches.keys()]) {
+              if (!activeSibIds.has(id)) forkDom.branches.delete(id)
+            }
+            reconcileKeyedChildren(forkDom.list, desiredBranches)
+            desiredStackChildren.push(forkDom.wrap)
             continue
           }
         }
-        const latestGroup = entry.slice
-          ? resolveSliceLatestGroup(entry.slice, dispatchGroups, ctx.snapshot.tasks, roster, ctx.snapshot.slices)
-          : null
-        stack.append(renderDeliveryQueueRow(ctx, entry, latestGroup, roster, rel, mount.active === entry, () => selectEntry(entry)))
+        desiredStackChildren.push(makeQueueRow(entry, rel))
       }
+      reconcileKeyedChildren(stack, desiredStackChildren)
     }
 
-    const appendTier = (tier: ProgressTier, title: string, items: readonly DeliveryEntry[]) => {
+    const queueBodyChildren: HTMLElement[] = []
+    const syncTier = (tier: ProgressTier, title: string, items: readonly DeliveryEntry[]) => {
       if (!items.length) return
-      const section = element('section', undefined, `progress-tier progress-tier-${tier}`)
-      section.dataset.tier = tier
-      const head = element('div', undefined, 'progress-tier-head')
-      head.append(element('h2', title, 'progress-tier-title'))
-      const stack = element('div', undefined, 'progress-card-stack delivery-queue-stack')
-      renderTierItems(stack, items)
-      section.append(head, stack)
-      queueBody.append(section)
+      const tierDom = mount.tiers[tier]
+      if (tierDom.titleEl.textContent !== title) tierDom.titleEl.textContent = title
+      renderTierItems(tierDom.stack, items)
+      queueBodyChildren.push(tierDom.section)
     }
 
-    appendTier('pending', '待处理', pendingItems)
-    appendTier('active', '进行中', activeItems)
-    appendTier('passed', '已通过 / 执行者已回报', passedItems)
-    appendTier('archived', '已归档 / 历史', archivedPrimaryItems)
-    if (hasArchivedBlock) queueBody.append(buildArchivedSection())
-    queueWrap.append(queueBody)
-    queueCol.append(queueWrap)
+    syncTier('pending', '待处理', pendingItems)
+    syncTier('active', '进行中', activeItems)
+    syncTier('passed', '已通过 / 执行者已回报', passedItems)
+    syncTier('archived', '已归档 / 历史', archivedPrimaryItems)
+    if (hasArchivedBlock) queueBodyChildren.push(syncArchivedSection())
+    reconcileKeyedChildren(mount.queueBody, queueBodyChildren)
+
+    queueColChildren.push(mount.queueWrap)
+    reconcileKeyedChildren(mount.queueCol, queueColChildren)
+    topChildren.push(mount.queueCol)
   }
 
+  const detailChildren: HTMLElement[] = []
+  const hasOtherActive = syncOtherActiveStrip(ctx, mount, mount.active, allDelivery.all, (target) => selectEntry(target, false))
+  const deferOtherActive = Boolean(hasOtherActive && focusEntry && isMultiItem && ctx.isDrawerViewport() && ctx.queueCollapsed)
+  if (hasOtherActive && !deferOtherActive) detailChildren.push(mount.otherActiveStrip)
+
   if (focusEntry) {
-    const focusSection = element('section', undefined, `progress-tier progress-tier-${focusEntry.lane} is-focus-section`)
-    focusSection.dataset.tier = focusEntry.lane
-    focusSection.append(renderFocusDeliveryCard(ctx, focusEntry, {
+    const nextSectionClass = `progress-tier progress-tier-${focusEntry.lane} is-focus-section`
+    if (mount.focusSection.className !== nextSectionClass) mount.focusSection.className = nextSectionClass
+    setProgressData(mount.focusSection, 'tier', focusEntry.lane)
+    mount.focusCard = syncFocusDeliveryCard(mount.focusCard, ctx, focusEntry, {
       isMultiItem,
       isSelected: false,
       formatTime: formatProgressTime,
@@ -1764,7 +2115,6 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         : undefined,
       onRerender: rerender,
       onRegisterRulerLens: (lens) => {
-        mount.rulerLens?.disconnect()
         mount.rulerLens = lens
       },
       onStageToggle: (stageId, open, twigbox) => {
@@ -1775,64 +2125,316 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
           tracked.height = open ? (twigbox.scrollHeight || twigbox.offsetHeight || 0) : 0
         }
       }
-    }))
-    detailCol.append(focusSection)
+    })
+    reconcileKeyedChildren(mount.focusSection, [mount.focusCard.card])
+    detailChildren.push(mount.focusSection)
+    if (deferOtherActive) detailChildren.push(mount.otherActiveStrip)
   } else if (collapsedTarget) {
-    const bar = element('div', undefined, 'surface-card focus-collapsed-bar')
-    bar.dataset.focusEntryId = collapsedTarget.id
-    bar.append(element('span', `已收起任务详情 · ${collapsedTarget.title}`, 'focus-collapsed-text muted'))
-    const expandBtn = element('button', '展开详情', 'link-btn')
-    expandBtn.type = 'button'
-    expandBtn.dataset.action = 'expand-task-detail'
-    expandBtn.addEventListener('click', () => {
+    setProgressData(mount.collapsedBar, 'focusEntryId', collapsedTarget.id)
+    const nextText = `已收起任务详情 · ${collapsedTarget.title}`
+    if (mount.collapsedText.textContent !== nextText) mount.collapsedText.textContent = nextText
+    mount.onExpandCollapsed = () => {
       ctx.taskSelection = { scope, choice: 'manual', target: collapsedTarget.id }
       rerender()
-    })
-    bar.append(expandBtn)
-    detailCol.append(bar)
+    }
+    detailChildren.push(mount.collapsedBar)
   }
 
-  if (hasArchivedBlock && !isMultiItem) {
-    host.append(buildArchivedSection())
+  for (const id of [...mount.queueRows.keys()]) {
+    if (!usedRowIds.has(id)) mount.queueRows.delete(id)
+  }
+  for (const id of [...mount.forkGroups.keys()]) {
+    if (!usedForkIds.has(id)) mount.forkGroups.delete(id)
   }
 
   if (isMultiItem) {
-    host.append(queueCol, detailCol)
+    reconcileKeyedChildren(mount.detailCol, detailChildren)
+    topChildren.push(mount.detailCol)
+  } else {
+    topChildren.push(...detailChildren)
+    if (hasArchivedBlock) topChildren.push(syncArchivedSection())
   }
+
+  reconcileKeyedChildren(host, topChildren)
+}
+
+function createTierDom(tier: ProgressTier): TierDom {
+  const section = element('section', undefined, `progress-tier progress-tier-${tier}`)
+  section.dataset.tier = tier
+  const head = element('div', undefined, 'progress-tier-head')
+  const titleEl = element('h2', '', 'progress-tier-title')
+  head.append(titleEl)
+  const stack = element('div', undefined, 'progress-card-stack delivery-queue-stack')
+  section.append(head, stack)
+  return { section, titleEl, stack }
+}
+
+function createProgressMount(ctx: SwarmViewContext): ProgressMount {
+  const root = element('div', undefined, 'progress-view')
+  const listHost = element('div', undefined, 'progress-ledger')
+  const worktreesFold = element('details', undefined, 'surface-card worktrees-fold')
+  worktreesFold.id = 'overview-worktrees-fold'
+  const worktreesSummary = element('summary', undefined, 'worktrees-fold-summary')
+  const worktreesBody = element('div', undefined, 'worktrees-fold-body')
+
+  const summaryLeft = element('span', undefined, 'worktrees-fold-title-group')
+  const worktreesMainDot = element('span', undefined, 'main-status-dot is-unattached')
+  worktreesMainDot.setAttribute('aria-hidden', 'true')
+  const worktreesTitleEl = element('strong', '工作树与成员', 'worktrees-fold-title')
+  const worktreesMainEl = element('span', 'main 只读协调', 'worktrees-fold-main muted')
+  summaryLeft.append(worktreesMainDot, worktreesTitleEl, worktreesMainEl)
+
+  const summaryRight = element('span', undefined, 'worktrees-fold-right')
+  const worktreesMetaEl = element('span', '', 'worktrees-fold-meta muted')
+  const worktreesChevron = element('span', undefined, 'worktrees-fold-chevron')
+  worktreesChevron.append(iconSvg('M4.5 6.5 L8 10 L11.5 6.5', 13))
+  summaryRight.append(worktreesMetaEl, worktreesChevron)
+  worktreesSummary.append(summaryLeft, summaryRight)
+
+  worktreesFold.append(worktreesSummary, worktreesBody)
+  worktreesFold.addEventListener('toggle', () => {
+    if (worktreesFold.dataset.syncing === 'true') return
+    ctx.worktreesFoldOpen = worktreesFold.open
+    if (worktreesFold.open) renderMembersInto(ctx, worktreesBody)
+  })
+  root.append(listHost, worktreesFold)
+
+  let mountRef: ProgressMount
+  const triggerRerender = () => mountRef.onRerender()
+
+  const singleBar = element('div', undefined, 'progress-summary-bar is-single')
+  const singleTextEl = element('span', '', 'progress-single-context muted')
+  const singleIndicators = element('div', undefined, 'progress-baseline-indicators')
+  const singleMain = createMainIndicatorDom()
+  const singleExtBtn = createExternalAlertButton(ctx, triggerRerender)
+  singleIndicators.append(singleMain.el)
+  singleBar.append(singleTextEl, singleIndicators)
+
+  const summaryBar = element('div', undefined, 'progress-summary-bar')
+  const filterGroup = element('div', undefined, 'progress-filter-group')
+  filterGroup.setAttribute('role', 'group')
+  const summaryIndicators = element('div', undefined, 'progress-baseline-indicators')
+  const summaryMain = createMainIndicatorDom()
+  const summaryExtBtn = createExternalAlertButton(ctx, triggerRerender)
+  summaryIndicators.append(summaryMain.el)
+  summaryBar.append(filterGroup, summaryIndicators)
+
+  const emptyExtBar = element('div', undefined, 'progress-empty-external-bar')
+  const emptyExtBtn = createExternalAlertButton(ctx, triggerRerender)
+  emptyExtBar.append(emptyExtBtn)
+
+  const extPanel = element('section', undefined, 'progress-external-panel')
+  extPanel.setAttribute('aria-label', '外部工作树提醒')
+  const extPanelHead = element('div', undefined, 'progress-external-panel-head')
+  const extPanelTitle = element('strong', '', 'progress-external-panel-title')
+  const extCloseBtn = element('button', '收起', 'link-btn')
+  extCloseBtn.type = 'button'
+  extCloseBtn.dataset.action = 'close-external-alerts'
+  extCloseBtn.addEventListener('click', () => {
+    ctx.externalAlertsExpanded = false
+    triggerRerender()
+  })
+  extPanelHead.append(extPanelTitle, extCloseBtn)
+  const extPanelList = element('ul', undefined, 'progress-external-list')
+  extPanel.append(extPanelHead, extPanelList)
+
+  const emptyHost = element('div', undefined, 'progress-empty-host')
+
+  const filterEmptyBox = element('div', undefined, 'progress-filter-empty muted')
+  const filterEmptyText = element('span', '')
+  const filterResetBtn = element('button', '查看全部', 'link-btn')
+  filterResetBtn.type = 'button'
+  filterResetBtn.dataset.action = 'reset-progress-filter'
+  filterResetBtn.addEventListener('click', () => {
+    ctx.progressFilter = 'all'
+    triggerRerender()
+  })
+  filterEmptyBox.append(filterEmptyText, filterResetBtn)
+
+  const otherActiveStrip = element('section', undefined, 'other-active-strip')
+  otherActiveStrip.setAttribute('aria-label', '同运行正在执行的任务')
+  const otherActiveHead = element('div', undefined, 'other-active-head')
+  const otherActiveHeading = element('span', '同运行正在执行', 'other-active-heading')
+  const otherActiveViewing = element('span', '', 'other-active-viewing muted')
+  const otherActiveToggleBtn = element('button', '', 'link-btn other-active-toggle')
+  otherActiveToggleBtn.type = 'button'
+  otherActiveToggleBtn.dataset.action = 'toggle-other-active'
+  otherActiveToggleBtn.hidden = true
+  otherActiveToggleBtn.addEventListener('click', () => {
+    mountRef.otherActiveExpanded = !mountRef.otherActiveExpanded
+    triggerRerender()
+  })
+  otherActiveHead.append(otherActiveHeading, otherActiveViewing, otherActiveToggleBtn)
+  const otherActiveList = element('div', undefined, 'other-active-list')
+  otherActiveStrip.append(otherActiveHead, otherActiveList)
+
+  const queueCol = element('div', undefined, 'progress-queue-column')
+  const jumpPendingBtn = element('button', '', 'link-btn queue-pending-alert')
+  jumpPendingBtn.type = 'button'
+  jumpPendingBtn.dataset.action = 'jump-pending-filter'
+  jumpPendingBtn.addEventListener('click', () => mountRef.onJumpPending?.())
+
+  const queueWrap = element('div', undefined, 'delivery-queue')
+  queueWrap.setAttribute('aria-label', '任务列表')
+  const compactBar = element('div', undefined, 'delivery-queue-compact-bar')
+  const compactInfo = element('div', undefined, 'delivery-queue-compact-info')
+  const compactTitle = element('span', '', 'delivery-queue-compact-title')
+  const urgentBtn = element('button', '', 'queue-urgent-pill')
+  urgentBtn.type = 'button'
+  urgentBtn.dataset.action = 'queue-jump-urgent'
+  urgentBtn.addEventListener('click', () => mountRef.onUrgent?.())
+  compactInfo.append(compactTitle)
+
+  const compactControls = element('div', undefined, 'delivery-queue-compact-controls')
+  const prevBtn = element('button', '‹', 'queue-nav-btn')
+  prevBtn.type = 'button'
+  prevBtn.dataset.action = 'queue-prev'
+  prevBtn.setAttribute('aria-label', '上一项任务')
+  prevBtn.title = '上一项任务'
+  prevBtn.addEventListener('click', () => mountRef.onPrev?.())
+
+  const nextBtn = element('button', '›', 'queue-nav-btn')
+  nextBtn.type = 'button'
+  nextBtn.dataset.action = 'queue-next'
+  nextBtn.setAttribute('aria-label', '下一项任务')
+  nextBtn.title = '下一项任务'
+  nextBtn.addEventListener('click', () => mountRef.onNext?.())
+
+  const collapseQueueBtn = element('button', '收起队列', 'link-btn queue-collapse-toggle')
+  collapseQueueBtn.type = 'button'
+  collapseQueueBtn.dataset.action = 'toggle-queue-collapse'
+  collapseQueueBtn.addEventListener('click', () => {
+    ctx.queueCollapsed = !ctx.queueCollapsed
+    triggerRerender()
+  })
+  compactControls.append(collapseQueueBtn)
+  compactBar.append(compactInfo, compactControls)
+  const queueBody = element('div', undefined, 'delivery-queue-body')
+  queueWrap.append(compactBar, queueBody)
+
+  const tiers: Record<ProgressTier, TierDom> = {
+    pending: createTierDom('pending'),
+    active: createTierDom('active'),
+    passed: createTierDom('passed'),
+    archived: createTierDom('archived')
+  }
+
+  const archivedSection = element('section', undefined, 'progress-tier progress-tier-archived')
+  archivedSection.dataset.tier = 'archived'
+  const archivedToggle = element('button', undefined, 'retired-toggle progress-archived-toggle')
+  archivedToggle.type = 'button'
+  archivedToggle.dataset.action = 'toggle-archived-progress'
+  const archivedLabel = element('span', undefined, 'retired-label')
+  const archivedCountEl = element('span', '0', 'muted')
+  archivedLabel.append(element('span', '已归档 / 历史'), archivedCountEl)
+  const archivedChevron = element('span', undefined, 'chevron')
+  archivedChevron.append(iconSvg('M4.5 10 L8 6.5 L11.5 10', 14))
+  archivedToggle.append(archivedLabel, archivedChevron)
+  archivedToggle.addEventListener('click', () => {
+    ctx.archivedProgressExpanded = !ctx.archivedProgressExpanded
+    triggerRerender()
+  })
+  const archivedStack = element('div', undefined, 'progress-card-stack progress-archived-list')
+  archivedSection.append(archivedToggle)
+
+  const detailCol = element('div', undefined, 'progress-detail-column')
+  const focusSection = element('section', undefined, 'progress-tier is-focus-section')
+  const collapsedBar = element('div', undefined, 'surface-card focus-collapsed-bar')
+  const collapsedText = element('span', '', 'focus-collapsed-text muted')
+  const collapsedExpandBtn = element('button', '展开详情', 'link-btn')
+  collapsedExpandBtn.type = 'button'
+  collapsedExpandBtn.dataset.action = 'expand-task-detail'
+  collapsedExpandBtn.addEventListener('click', () => mountRef.onExpandCollapsed?.())
+  collapsedBar.append(collapsedText, collapsedExpandBtn)
+
+  mountRef = {
+    root,
+    listHost,
+    worktreesFold,
+    worktreesSummary,
+    worktreesBody,
+    worktreesMainDot,
+    worktreesMainEl,
+    worktreesMetaEl,
+    rulerLens: null,
+    entries: [],
+    active: undefined,
+    motion: { entryId: null, calloutSig: '', stages: new Map() },
+    singleBar,
+    singleTextEl,
+    singleIndicators,
+    singleMain,
+    singleExtBtn,
+    summaryBar,
+    filterGroup,
+    filterPills: new Map(),
+    summaryIndicators,
+    summaryMain,
+    summaryExtBtn,
+    emptyExtBar,
+    emptyExtBtn,
+    extPanel,
+    extPanelTitle,
+    extPanelList,
+    extPanelSig: '',
+    emptyHost,
+    emptySig: '',
+    filterEmptyBox,
+    filterEmptyText,
+    filterResetBtn,
+    otherActiveStrip,
+    otherActiveViewing,
+    otherActiveHeading,
+    otherActiveToggleBtn,
+    otherActiveExpanded: false,
+    otherActiveList,
+    otherActivePills: new Map(),
+    queueCol,
+    jumpPendingBtn,
+    onJumpPending: null,
+    queueWrap,
+    compactBar,
+    compactInfo,
+    compactTitle,
+    urgentBtn,
+    onUrgent: null,
+    compactControls,
+    prevBtn,
+    nextBtn,
+    onPrev: null,
+    onNext: null,
+    collapseQueueBtn,
+    queueBody,
+    tiers,
+    queueRows: new Map(),
+    forkGroups: new Map(),
+    archivedSection,
+    archivedToggle,
+    archivedCountEl,
+    archivedChevron,
+    archivedStack,
+    detailCol,
+    focusSection,
+    focusCard: null,
+    collapsedBar,
+    collapsedText,
+    collapsedExpandBtn,
+    onExpandCollapsed: null,
+    onRerender: () => ctx.renderActiveTab(),
+    cleanup() {
+      this.focusCard?.cleanup()
+      this.focusCard = null
+      this.rulerLens = null
+    }
+  }
+  return mountRef
 }
 
 export function renderProgress(ctx: SwarmViewContext) {
   if (!ctx.progressMount || !ctx.contentEl.contains(ctx.progressMount.root)) {
-    const root = element('div', undefined, 'progress-view')
-    const listHost = element('div', undefined, 'progress-ledger')
-    const worktreesFold = element('details', undefined, 'surface-card worktrees-fold')
-    worktreesFold.id = 'overview-worktrees-fold'
-    const worktreesSummary = element('summary', undefined, 'worktrees-fold-summary')
-    const worktreesBody = element('div', undefined, 'worktrees-fold-body')
-    worktreesFold.append(worktreesSummary, worktreesBody)
-    worktreesFold.addEventListener('toggle', () => {
-      if (worktreesFold.dataset.syncing === 'true') return
-      ctx.worktreesFoldOpen = worktreesFold.open
-      if (worktreesFold.open) renderMembersInto(ctx, worktreesBody)
-    })
-    root.append(listHost, worktreesFold)
-    const mount: ProgressMount = {
-      root,
-      listHost,
-      worktreesFold,
-      worktreesSummary,
-      worktreesBody,
-      rulerLens: null,
-      entries: [],
-      active: undefined,
-      motion: { entryId: null, calloutSig: '', stages: new Map() },
-      cleanup() {
-        this.rulerLens?.disconnect()
-        this.rulerLens = null
-      }
-    }
-    ctx.progressMount = mount
-    ctx.contentEl.replaceChildren(root)
+    ctx.progressMount?.cleanup()
+    ctx.progressMount = createProgressMount(ctx)
+    replaceViewChildren(ctx.contentEl, ctx.progressMount.root)
   }
   const { listHost } = ctx.progressMount
   const prevMotion = captureMotionState(listHost)
@@ -1848,7 +2450,7 @@ export function renderProgress(ctx: SwarmViewContext) {
   ctx.progressMount.motion = nextMotion
   if (scope !== ctx.taskSelection.scope) return
   if (scrollHost && scrollTop !== undefined && scrollHost.scrollTop !== scrollTop) scrollHost.scrollTop = scrollTop
-  if (focused && (action || progressFilter || stageKey || role)) {
+  if (focused && !focused.isConnected && (action || progressFilter || stageKey || role)) {
     const replacement = Array.from(listHost.querySelectorAll<HTMLButtonElement>('button')).find((control) =>
       control.dataset.action === action &&
       control.dataset.progressFilter === progressFilter &&

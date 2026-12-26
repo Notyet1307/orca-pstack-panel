@@ -1234,15 +1234,21 @@ await viewport(340, 800)
 await page.click('.ownership-capsule[data-role="reviewer"]')
 await page.click('#lg-popover [data-action="popover-open-routes"]')
 await page.waitForSelector(routesPanel)
-const ownershipRepainted = await page.evaluate(() => {
+const ownershipUpdatedInPlace = await page.evaluate(() => {
   const reviewer = document.querySelector('.ownership-capsule[data-role="reviewer"]')
+  const beforeText = reviewer?.textContent ?? ''
   window.advanceDelivery('review-1')
-  return reviewer !== document.querySelector('.ownership-capsule[data-role="reviewer"]')
+  const afterReviewer = document.querySelector('.ownership-capsule[data-role="reviewer"]')
+  return {
+    sameNode: reviewer === afterReviewer,
+    changed: (afterReviewer?.textContent ?? '') !== beforeText
+  }
 })
-ensure(ownershipRepainted, 'return-role: fixture must replace the original ownership control')
+ensure(ownershipUpdatedInPlace.sameNode && ownershipUpdatedInPlace.changed,
+  'return-role: live update must preserve the ownership control in place while updating its provenance')
 await page.keyboard.press('Escape')
 ensure(await page.evaluate(() => document.activeElement.matches('.ownership-capsule[data-role="reviewer"]')),
-  'return-role: routes return must disambiguate the reviewer from the implementer after repaint')
+  'return-role: routes return must disambiguate the reviewer from the implementer after live update')
 log.journeys.push({ name: 'return-role', width: 340 })
 
 await navigate(URL + 'canvas?theme=light')

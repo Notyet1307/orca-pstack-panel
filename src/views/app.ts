@@ -1,4 +1,6 @@
-import { element, renderRuns, snapshotOrder } from '../frame.ts'
+import { element, reconcileSelectOptions, renderRuns, snapshotOrder } from '../frame.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
+import type { SelectOptionSpec } from '../frame.ts'
 import {
   initialUiState,
   reduceUiState
@@ -33,6 +35,103 @@ import { buildDeliveryEntries, isRetiredDeliveryRun, progressScope, resolveDeliv
 import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
+
+type ActionFeedbackKind = 'report' | 'canvas' | 'unlock' | 'focus'
+type FeedbackScope = Pick<Snapshot, 'stream' | 'project' | 'selectedRun'>
+type FeedbackEntry = {
+  text: string
+  scope: FeedbackScope
+  seq: number
+}
+export type FeedbackController = {
+  beginRequest(): number
+  isCurrentRequest(seq: number, scope: FeedbackScope): boolean
+  nextPushSeq(): number
+  recordRendered(snapshot: Pick<Snapshot, 'availability' | 'stream' | 'project' | 'selectedRun'>, seq: number): boolean
+  recordFetchFailure(reqSeq: number, scope: FeedbackScope, text: string): boolean
+  beginAction(kind: ActionFeedbackKind, scope: FeedbackScope): number
+  isCurrentAction(kind: ActionFeedbackKind, seq: number, scope: FeedbackScope): boolean
+  finishAction(kind: ActionFeedbackKind, actionSeq: number, scope: FeedbackScope, text: string): boolean
+  getText(): string
+}
+
+function snapshotFeedbackScope(snapshot: FeedbackScope): FeedbackScope {
+  return { stream: snapshot.stream, project: snapshot.project, selectedRun: snapshot.selectedRun }
+}
+
+function sameFeedbackScope(a: FeedbackScope, b: FeedbackScope): boolean {
+  return a.stream === b.stream && a.project === b.project && a.selectedRun === b.selectedRun
+}
+
+export function createFeedbackController(initialScope: FeedbackScope = { stream: '', project: null, selectedRun: null }): FeedbackController {
+  let seq = 0
+  let lastRenderedSeq = 0
+  let lastRenderedScope: FeedbackScope = { ...initialScope }
+  let fetchError: FeedbackEntry | null = null
+  let latestRequest = 0
+  const actions = new Map<ActionFeedbackKind, FeedbackEntry>()
+
+  function isCurrentRequest(request: number, scope: FeedbackScope) {
+    return request === latestRequest && request >= lastRenderedSeq && sameFeedbackScope(scope, lastRenderedScope)
+  }
+
+  function isCurrentAction(kind: ActionFeedbackKind, actionSeq: number, scope: FeedbackScope) {
+    const current = actions.get(kind)
+    return current?.seq === actionSeq && sameFeedbackScope(current.scope, scope) && sameFeedbackScope(scope, lastRenderedScope)
+  }
+
+  function beginAction(kind: ActionFeedbackKind, scope: FeedbackScope) {
+    actions.set(kind, { seq: ++seq, scope: { ...scope }, text: '' })
+    return seq
+  }
+
+  function latestFeedback() {
+    let latest: FeedbackEntry | null = null
+    for (const entry of actions.values()) {
+      if (entry.text && (!latest || latest.seq < entry.seq)) latest = entry
+    }
+    return latest
+  }
+
+  return {
+    beginRequest() {
+      latestRequest = ++seq
+      return latestRequest
+    },
+    isCurrentRequest,
+    nextPushSeq() {
+      return ++seq
+    },
+    recordRendered(snapshot, renderSeq) {
+      const nextScope = snapshotFeedbackScope(snapshot)
+      if (!sameFeedbackScope(lastRenderedScope, nextScope)) {
+        actions.clear()
+        if (nextScope.project !== null && fetchError && !sameFeedbackScope(fetchError.scope, nextScope)) fetchError = null
+        latestRequest = 0
+        lastRenderedScope = nextScope
+      }
+      if (snapshot.availability === 'loading' || snapshot.availability === 'unavailable') return false
+      lastRenderedSeq = Math.max(renderSeq, lastRenderedSeq)
+      if (fetchError && (!sameFeedbackScope(fetchError.scope, nextScope) || renderSeq >= fetchError.seq)) fetchError = null
+      return true
+    },
+    recordFetchFailure(reqSeq, scope, text) {
+      if (!isCurrentRequest(reqSeq, scope)) return false
+      fetchError = { text, scope: { ...scope }, seq: reqSeq }
+      return true
+    },
+    beginAction,
+    isCurrentAction,
+    finishAction(kind, actionSeq, scope, text) {
+      if (!isCurrentAction(kind, actionSeq, scope)) return false
+      actions.get(kind)!.text = text
+      return true
+    },
+    getText() {
+      return fetchError?.text || latestFeedback()?.text || ''
+    }
+  }
+}
 
 export function refreshWhileVisible(page: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
   frame: EventTarget, snapshotAt: () => number | null, refresh: () => void) {
@@ -148,6 +247,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   const boardCountEl = document.querySelector<HTMLElement>('#count-board')
 
   const accept = snapshotOrder()
+  const feedback = createFeedbackController()
   let pending = false
   let sourceRequest = 0
   let inspectorState: OnDemandInspectorState = initialOnDemandInspectorState()
@@ -155,6 +255,21 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   let routesReturnFocus: DrawerFocusTarget | null = null
   const tabLens = tabsNavEl ? attachSlidingGlassLens(tabsNavEl, '[role="tab"]') : null
   const headerToolbar = headerActionGroupEl ? wireGlassToolbarNavigation(headerActionGroupEl) : null
+  let statusDotEl = statusPill.querySelector<HTMLElement>('.status-dot')
+  let statusLabelEl = statusDotEl?.nextElementSibling instanceof HTMLElement ? statusDotEl.nextElementSibling : null
+  if (!statusDotEl || !statusLabelEl) {
+    statusDotEl = element('span', undefined, 'status-dot')
+    statusLabelEl = element('span', statusPill.textContent ?? '空闲')
+    statusPill.replaceChildren(statusDotEl, statusLabelEl)
+  }
+  let snapshotTimePrefixEl: Text | null = null
+  let snapshotTimeClockEl: HTMLElement | null = null
+  let sourcePillNodes: {
+    dot: HTMLElement
+    main: HTMLElement
+    ratio: HTMLElement
+    warn: HTMLElement
+  } | null = null
   const syncHeaderScrolled = () => {
     if (!headerEl || !innerEl) return
     headerEl.classList.toggle('is-scrolled', innerEl.scrollTop > 6)
@@ -222,9 +337,32 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     }, { toggleOnClick: true, setAriaExpanded: true, popoverKey: 'header-source-pill' })
   }
 
-  function setStatus(text: string) {
-    feedbackEl.textContent = text
-    feedbackEl.hidden = !text
+  function syncFeedbackEl() {
+    const text = feedback.getText()
+    if (feedbackEl.textContent !== text) feedbackEl.textContent = text
+    const nextHidden = !text
+    if (feedbackEl.hidden !== nextHidden) feedbackEl.hidden = nextHidden
+  }
+
+  function beginAction(kind: ActionFeedbackKind) {
+    const scope = snapshotFeedbackScope(ctx.snapshot)
+    const seq = feedback.beginAction(kind, scope)
+    syncFeedbackEl()
+    return {
+      current: (next: Snapshot) => sameFeedbackScope(scope, next) && feedback.isCurrentAction(kind, seq, scope),
+      status(text: string) {
+        if (feedback.finishAction(kind, seq, scope, text)) syncFeedbackEl()
+      }
+    }
+  }
+
+  function beginRead() {
+    const scope = snapshotFeedbackScope(ctx.snapshot)
+    const seq = feedback.beginRequest()
+    return {
+      receive: (next: Snapshot) => feedback.isCurrentRequest(seq, scope) && redraw(next, seq),
+      fail: () => feedback.recordFetchFailure(seq, scope, '无法读取项目进度，请刷新后重试。')
+    }
   }
 
   function currentInspectorScope(): InspectorScope {
@@ -302,12 +440,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
     if (sourceNoticeEl) {
       if (headerSource.showUnavailableBanner && headerSource.unavailableText) {
-        sourceNoticeEl.textContent = headerSource.unavailableText
+        if (sourceNoticeEl.textContent !== headerSource.unavailableText) {
+          sourceNoticeEl.textContent = headerSource.unavailableText
+        }
         sourceNoticeEl.classList.add('is-error')
-        sourceNoticeEl.hidden = false
+        if (sourceNoticeEl.hidden) sourceNoticeEl.hidden = false
       } else {
-        sourceNoticeEl.hidden = true
-        sourceNoticeEl.textContent = ''
+        if (!sourceNoticeEl.hidden) sourceNoticeEl.hidden = true
+        if (sourceNoticeEl.textContent !== '') sourceNoticeEl.textContent = ''
         sourceNoticeEl.classList.remove('is-error')
       }
     }
@@ -315,25 +455,35 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (sourcePillEl) {
       const pill = headerSource.compactPill
       if (!pill) {
-        sourcePillEl.hidden = true
-        sourcePillEl.replaceChildren()
-        sourcePillEl.setAttribute('aria-expanded', 'false')
-        sourcePillEl.removeAttribute('aria-label')
+        handoffFocus(sourcePillEl)
+        if (!sourcePillEl.hidden) sourcePillEl.hidden = true
+        if (sourcePillEl.getAttribute('aria-expanded') !== 'false') sourcePillEl.setAttribute('aria-expanded', 'false')
+        if (sourcePillEl.hasAttribute('aria-label')) sourcePillEl.removeAttribute('aria-label')
         if (popover.isOpen('header-source-pill')) popover.close(false)
       } else {
-        sourcePillEl.hidden = false
-        sourcePillEl.className = `source-coverage-pill${pill.hasPartialWarning ? ' has-warning' : ''}`
+        if (sourcePillEl.hidden) sourcePillEl.hidden = false
+        const nextClass = `source-coverage-pill${pill.hasPartialWarning ? ' has-warning' : ''}`
+        if (sourcePillEl.className !== nextClass) sourcePillEl.className = nextClass
         const detailSummary = [pill.summary, ...sourceDetailLines(ctx.snapshot)].filter(Boolean).join(' · ')
-        sourcePillEl.setAttribute('aria-label', detailSummary)
-        const dot = element('span', undefined, `source-pill-dot${pill.hasPartialWarning ? ' is-warn' : pill.mainLabel === '主控在线' ? ' is-online' : ' is-idle'}`)
-        dot.setAttribute('aria-hidden', 'true')
-        const mainText = element('span', pill.mainLabel, 'source-pill-main')
-        const ratio = element('span', formatCompactCoverage(pill.runCoverage, pill.taskCoverage), 'source-pill-ratio mono')
-        const children: HTMLElement[] = [dot, mainText, ratio]
-        if (pill.hasPartialWarning) {
-          children.push(element('span', '不完整', 'source-pill-warn'))
+        if (sourcePillEl.getAttribute('aria-label') !== detailSummary) {
+          sourcePillEl.setAttribute('aria-label', detailSummary)
         }
-        sourcePillEl.replaceChildren(...children)
+        if (!sourcePillNodes || !sourcePillEl.contains(sourcePillNodes.main)) {
+          const dot = element('span', undefined, 'source-pill-dot')
+          dot.setAttribute('aria-hidden', 'true')
+          const main = element('span', '', 'source-pill-main')
+          const ratio = element('span', '', 'source-pill-ratio mono')
+          const warn = element('span', '不完整', 'source-pill-warn')
+          sourcePillEl.replaceChildren(dot, main, ratio, warn)
+          sourcePillNodes = { dot, main, ratio, warn }
+        }
+        const dotClass = `source-pill-dot${pill.hasPartialWarning ? ' is-warn' : pill.mainLabel === '主控在线' ? ' is-online' : ' is-idle'}`
+        if (sourcePillNodes.dot.className !== dotClass) sourcePillNodes.dot.className = dotClass
+        if (sourcePillNodes.main.textContent !== pill.mainLabel) sourcePillNodes.main.textContent = pill.mainLabel
+        const ratioText = formatCompactCoverage(pill.runCoverage, pill.taskCoverage)
+        if (sourcePillNodes.ratio.textContent !== ratioText) sourcePillNodes.ratio.textContent = ratioText
+        const warnHidden = !pill.hasPartialWarning
+        if (sourcePillNodes.warn.hidden !== warnHidden) sourcePillNodes.warn.hidden = warnHidden
       }
     }
   }
@@ -426,18 +576,28 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
     popover.close(false)
-    const wasSelectFocused = activeControl()?.classList.contains('inspector-slice-select')
+    const active = activeControl()
+    const wasSelectFocused = Boolean(active?.closest('.inspector-slice-select'))
     if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
     const savedFocus = drawerReturnFocus
     if (sliceKey) targetWorktree(ctx, sliceKey)
-    if (ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key) renderActiveTab()
+    if (ctx.ui.tab === 'progress' && sliceKey !== ctx.progressMount?.active?.slice?.key) {
+      syncSourceNotice()
+      if (ctx.snapshot.availability === 'ready') {
+        ctx.boardMount?.cleanup()
+        ctx.boardMount = null
+        renderProgress(ctx)
+      }
+    }
     syncInspectorContext()
     updateInspector({ type: 'open-evidence' })
     drawerReturnFocus = savedFocus
     renderInspector()
+    popover.refresh()
     if (ctx.inspectorDrawerOpen) {
-      if (wasSelectFocused && inspectorEl?.querySelector('.inspector-slice-select')) {
-        focusInspectorControl('.inspector-slice-select')
+      if (wasSelectFocused) {
+        const selectEl = inspectorEl?.querySelector<HTMLElement>('.inspector-slice-select')
+        if (selectEl && document.activeElement !== selectEl) selectEl.focus()
       } else {
         focusInspectorControl('[data-action="inspector-back"], .drawer-close-btn')
       }
@@ -539,7 +699,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (unavailableBody) {
       resetMounts()
       workbenchEl?.classList.add('is-empty')
-      contentEl.replaceChildren(element('p', unavailableBody, 'empty-state'))
+      replaceViewChildren(contentEl, element('p', unavailableBody, 'empty-state'))
       renderInspector()
       return
     }
@@ -563,13 +723,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const activeProject = ctx.snapshot.projects.find((p) => p.key === ctx.snapshot.project)
     const activeRun = ctx.snapshot.selectedRun ? ctx.snapshot.runs.find((r) => r.id === ctx.snapshot.selectedRun) : null
     if (titleEl) {
-      if (ctx.snapshot.availability === 'non-pstack') {
-        titleEl.textContent = '非 pstack 工作流项目'
-      } else if (ctx.snapshot.availability === 'no-project') {
-        titleEl.textContent = '协作画布'
-      } else {
-        titleEl.textContent = ctx.snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : '协作画布')
-      }
+      const nextTitle = ctx.snapshot.availability === 'non-pstack'
+        ? '非 pstack 工作流项目'
+        : ctx.snapshot.availability === 'no-project'
+          ? '协作画布'
+          : ctx.snapshot.goal || activeRun?.label || (activeProject ? `${activeProject.label} · 并发交付与审核进展` : '协作画布')
+      if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle
     }
 
     const ledger = buildProgressLedger(ctx.snapshot)
@@ -582,59 +741,71 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN).kind === 'stall'
       )
     const headerTone = allActiveStalled ? 'warn' : pill.tone
-    statusPill.className = `status-pill is-${headerTone}`
-    statusPill.dataset.tone = headerTone
-    if (allActiveStalled) statusPill.dataset.stalled = 'true'
-    else delete statusPill.dataset.stalled
-    statusPill.replaceChildren(element('span', undefined, 'status-dot'), element('span', pill.text))
+    const nextPillClass = `status-pill is-${headerTone}`
+    if (statusPill.className !== nextPillClass) statusPill.className = nextPillClass
+    if (statusPill.dataset.tone !== headerTone) statusPill.dataset.tone = headerTone
+    if (allActiveStalled) {
+      if (statusPill.dataset.stalled !== 'true') statusPill.dataset.stalled = 'true'
+    } else if (statusPill.dataset.stalled !== undefined) {
+      delete statusPill.dataset.stalled
+    }
+    if (statusLabelEl!.textContent !== pill.text) statusLabelEl!.textContent = pill.text
 
     if (snapshotTimeEl) {
-      snapshotTimeEl.replaceChildren()
       if (ctx.snapshot.at !== null && ctx.snapshot.availability === 'ready') {
-        snapshotTimeEl.append(document.createTextNode('快照 '), element('span', formatClock(ctx.snapshot.at), 'mono'))
-      } else {
+        const nextClock = formatClock(ctx.snapshot.at)
+        if (!snapshotTimePrefixEl || !snapshotTimeClockEl || !snapshotTimeEl.contains(snapshotTimeClockEl)) {
+          snapshotTimePrefixEl = document.createTextNode('快照 ')
+          snapshotTimeClockEl = element('span', nextClock, 'mono')
+          snapshotTimeEl.replaceChildren(snapshotTimePrefixEl, snapshotTimeClockEl)
+        } else if (snapshotTimeClockEl.textContent !== nextClock) {
+          snapshotTimeClockEl.textContent = nextClock
+        }
+      } else if (snapshotTimeEl.childNodes.length > 0 || snapshotTimeEl.textContent !== '') {
+        snapshotTimePrefixEl = null
+        snapshotTimeClockEl = null
         snapshotTimeEl.textContent = ''
       }
       const goalTip = ctx.snapshot.goal || activeRun?.label || activeProject?.label || ''
-      if (goalTip) snapshotTimeEl.title = goalTip
-      else snapshotTimeEl.removeAttribute('title')
+      if (goalTip) {
+        if (snapshotTimeEl.title !== goalTip) snapshotTimeEl.title = goalTip
+      } else if (snapshotTimeEl.hasAttribute('title')) {
+        snapshotTimeEl.removeAttribute('title')
+      }
     }
 
     renderRuns(runSelect, ctx.snapshot)
-    runSelect.disabled = pending || !ctx.snapshot.runs.length
+    const runDisabled = pending || !ctx.snapshot.runs.length
+    if (runSelect.disabled !== runDisabled) runSelect.disabled = runDisabled
     syncRoutesButton()
-    if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+    syncCanvasButton()
 
     if (projectSelect) {
-      const follow = element('option', activeProject && !ctx.snapshot.pinned ? `跟随 · ${activeProject.label}` : '跟随聚焦项目')
-      follow.value = ''
-      const options = ctx.snapshot.projects.map((item) => {
-        const option = element('option', item.label)
-        option.value = item.key
-        return option
-      })
-      if (ctx.snapshot.pinned && !options.some((o) => o.value === ctx.snapshot.pinned)) {
-        const unavailable = element('option', '固定项目不可用')
-        unavailable.value = ctx.snapshot.pinned
-        unavailable.disabled = true
-        options.push(unavailable)
+      const projectOptions: SelectOptionSpec[] = [
+        { value: '', label: activeProject && !ctx.snapshot.pinned ? `跟随 · ${activeProject.label}` : '跟随聚焦项目' },
+        ...ctx.snapshot.projects.map((item) => ({ value: item.key, label: item.label }))
+      ]
+      if (ctx.snapshot.pinned && !projectOptions.some((o) => o.value === ctx.snapshot.pinned)) {
+        projectOptions.push({ value: ctx.snapshot.pinned, label: '固定项目不可用', disabled: true })
       }
-      projectSelect.replaceChildren(follow, ...options)
-      projectSelect.value = ctx.snapshot.pinned ?? ''
-      projectSelect.disabled = pending
+      reconcileSelectOptions(projectSelect, projectOptions, ctx.snapshot.pinned ?? '')
+      if (projectSelect.disabled !== pending) projectSelect.disabled = pending
     }
 
-    const deliveryCount = allEntries.length
-    if (progressCountEl) progressCountEl.textContent = deliveryCount ? String(deliveryCount) : ''
-    if (boardCountEl) boardCountEl.textContent = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
+    const deliveryCount = allEntries.length ? String(allEntries.length) : ''
+    if (progressCountEl && progressCountEl.textContent !== deliveryCount) progressCountEl.textContent = deliveryCount
+    const boardCount = ctx.snapshot.board.length ? String(ctx.snapshot.board.length) : ''
+    if (boardCountEl && boardCountEl.textContent !== boardCount) boardCountEl.textContent = boardCount
     tabLens?.sync()
     headerToolbar?.sync()
   }
 
-  function redraw(next: Snapshot) {
-    if (!accept(ctx.snapshot, next)) return
+  function redraw(next: Snapshot, seq?: number): boolean {
+    if (!accept(ctx.snapshot, next)) return false
+    const renderSeq = seq ?? feedback.nextPushSeq()
     ctx.unlock.update(next)
     if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
+      intentRequest += 1
       postDetail.invalidate()
       updateInspector({ type: 'close' })
       popover.close(false)
@@ -697,32 +868,51 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     renderHeader()
     renderActiveTab()
     routes.update(next)
+    feedback.recordRendered(next, renderSeq)
+    syncFeedbackEl()
+    return true
   }
 
   function selectTab(tab: TabId) {
     dispatch({ type: 'switchTab', tab })
   }
 
+  let activeCanvas: ReturnType<typeof beginAction> | null = null
+  let intentRequest = 0
+
+  function syncCanvasButton() {
+    if (activeCanvas && !activeCanvas.current(ctx.snapshot)) activeCanvas = null
+    if (openCanvasBtn) openCanvasBtn.disabled = pending || Boolean(activeCanvas) || ctx.snapshot.availability !== 'ready'
+  }
+
   async function openCanvas(intent: CanvasIntent = {}) {
     if (ctx.snapshot.availability !== 'ready') return
-    if (openCanvasBtn) openCanvasBtn.disabled = true
+    const action = beginAction('canvas')
+    activeCanvas = action
+    syncCanvasButton()
     try {
       const { opened } = await orca.plugin.request('swarm.openCanvas', intent)
-      if (!opened) setStatus('无法打开全宽画布，请检查工作树及 .orca 指针。')
+      action.status(opened ? '' : '无法打开全宽画布，请检查工作树及 .orca 指针。')
     } catch {
-      setStatus('无法打开全宽画布。')
+      action.status('无法打开全宽画布。')
     } finally {
-      if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+      if (activeCanvas === action) {
+        activeCanvas = null
+        syncCanvasButton()
+      }
     }
   }
 
   async function consumeCanvasIntent() {
     try {
+      const request = ++intentRequest
       const navigation = await orca.plugin.request('swarm.consumeIntent')
-      if (!navigation || navigation.expiresAt <= Date.now()) return
+      if (request !== intentRequest || !navigation || navigation.expiresAt <= Date.now()) return
       const { stream, project, revision, intent } = navigation
       if (stream !== ctx.snapshot.stream || revision > ctx.snapshot.revision) {
-        redraw(await orca.plugin.request('swarm.get'))
+        const read = beginRead()
+        const next = await orca.plugin.request('swarm.get')
+        if (request !== intentRequest || !read.receive(next)) return
       }
       if (stream !== ctx.snapshot.stream || project !== ctx.snapshot.project ||
           revision !== ctx.snapshot.revision || navigation.expiresAt <= Date.now()) return
@@ -755,19 +945,23 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   async function openReport(key: string) {
-    const revision = ctx.snapshot.revision
-    setStatus('')
+    const { revision } = ctx.snapshot
+    const action = beginAction('report')
     try {
       const { opened } = await orca.plugin.request('swarm.openReport', { revision, key })
-      if (opened) return
+      if (opened) return action.status('')
     } catch {}
-    setStatus('终审报告暂时无法打开，请刷新后核对。')
+    action.status('终审报告暂时无法打开，请刷新后核对。')
   }
 
   const unlock = unlockConfirmation(
     () => ctx.snapshot,
-    redraw,
-    setStatus,
+    () => beginAction('unlock'),
+    async (action) => {
+      const read = beginRead()
+      const next = await orca.plugin.request('swarm.refresh')
+      if (action.current(next)) read.receive(next)
+    },
     (dialogState) => {
       if (dialogState === 'open') {
         popover.close(false)
@@ -817,7 +1011,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     boardMount: null,
     membersMount: null,
     isDrawerViewport: isDrawerBreakpoint,
-    setStatus,
+    beginFocus: () => beginAction('focus').status,
     dispatch,
     renderActiveTab,
     renderInspector,
@@ -855,6 +1049,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       if (ctx.inspectorDrawerOpen && inspectorEl) wrapDrawerTab(event, inspectorEl)
       return
     }
+    try {
+      if (document.querySelector('select:open')) return
+    } catch {}
     if (popover.isOpen() || !inspectorState.open) return
     event.preventDefault()
     dismissInspector()
@@ -886,16 +1083,17 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   async function request(load: () => Promise<Snapshot>) {
     if (pending) return
     pending = true
+    const read = beginRead()
     syncRoutesButton()
     refreshBtn.disabled = true
     runSelect.disabled = true
     if (projectSelect) projectSelect.disabled = true
     if (openCanvasBtn) openCanvasBtn.disabled = true
     try {
-      setStatus('')
-      redraw(await load())
+      read.receive(await load())
     } catch {
-      setStatus('无法读取项目进度，请刷新后重试。')
+      if (!read.fail()) return
+      syncFeedbackEl()
       runSelect.value = ctx.snapshot.selectedRun ?? ''
       if (projectSelect) projectSelect.value = ctx.snapshot.pinned ?? ''
     } finally {
@@ -904,7 +1102,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       refreshBtn.disabled = false
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false
-      if (openCanvasBtn) openCanvasBtn.disabled = ctx.snapshot.availability !== 'ready'
+      syncCanvasButton()
       headerToolbar?.sync()
     }
   }
@@ -924,7 +1122,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     openCanvasBtn.addEventListener('click', () => void openCanvas())
   }
 
-  orca.plugin.on('swarm.snapshot', redraw)
+  orca.plugin.on('swarm.snapshot', (next) => { redraw(next) })
   if (!isSidebar) orca.plugin.on('swarm.intent', () => void consumeCanvasIntent())
   syncTabAttributes()
   redraw(ctx.snapshot)
@@ -935,8 +1133,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   refreshWhileVisible(document, window, () => ctx.snapshot.at, () => {
     if (document.visibilityState !== 'visible' || pending || softPending || ctx.ui.unlockDialog !== 'closed') return
     softPending = true
-    void orca.plugin.request('swarm.refresh', { force: false }).then(redraw).catch(() => {}).finally(() => {
-      softPending = false
-    })
+    const read = beginRead()
+    void orca.plugin.request('swarm.refresh', { force: false })
+      .then(read.receive)
+      .catch(() => {})
+      .finally(() => {
+        softPending = false
+      })
   })
 }

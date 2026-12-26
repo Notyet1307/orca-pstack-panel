@@ -2,7 +2,7 @@
 
 ## Sub-features
 
-`项目总览` focus delivery card with 5 px 6-segment sliding glow stage ruler (`.lg-stage-ruler`), curved-elbow execution tree (`.delivery-tree`), single-row `.ownership-capsule-bar`, top-level `.focus-root-cause` (`circuit`, `human-decision`, `rework`, `stall`, `verify-issue`, `normal`), 4 px queue microbars (`.queue-stage-microbar`), bottom collapsible `#overview-worktrees-fold` (`src/views/members.ts`), and 2+1 on-demand `#inspector` (`open-evidence` for verification checks, review rounds, report links, and TSV decision rows; `open-source` for structured message headers, rework HEAD comparisons, and lazy-fetched full body).
+`项目总览` focus delivery card with 5 px 6-segment sliding glow stage ruler (`.lg-stage-ruler`), curved-elbow execution tree (`.delivery-tree`), single-row `.ownership-capsule-bar`, top-level `.focus-root-cause` (`circuit`, `human-decision`, `rework`, `stall`, `verify-issue`, `normal`), Slice 2 execution status strip (`.focus-execution-strip`, `.other-active-strip`, `.focus-prior-attempts`, `.focus-worktree-visibility`), 4 px queue microbars (`.queue-stage-microbar`), bottom collapsible `#overview-worktrees-fold` (`src/views/members.ts`), and 2+1 on-demand `#inspector` with decoupled topbar/persistent worktree `<select class="inspector-slice-select">` (`open-evidence` for verification checks, review rounds, report links, and TSV decision rows; `open-source` for structured message headers, rework HEAD comparisons, and lazy-fetched full body).
 
 ## How to get to it (user POV)
 

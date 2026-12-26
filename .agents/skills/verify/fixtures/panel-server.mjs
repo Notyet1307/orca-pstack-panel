@@ -1234,6 +1234,84 @@ switch (scenario) {
     snapshot.decisions = []
     break
   }
+  case 'slice2-execution': {
+    noAlert()
+    const nowTs = Date.now()
+    const dispatchedAt = nowTs - 43 * 60_000
+    const s1Head = '6f5d9d70'
+    const s2Head = '7a8b9c0d'
+    const s1 = {
+      ...passed,
+      key:'slice-s1', label:'swarm-r2-state', head:s1Head, pr:61, tier:'L2', stage:5,
+      verify:'pass', verifyHead:s1Head, crossReview:'pass', receiptHead:s1Head,
+      lastRound:{ round:2, head:s1Head, status:'VERIFIED', verdict:'PASS', reasonCode:null, at:nowTs - 12 * 60_000 },
+      ci:{ status:'ready', at:nowTs - 8 * 60_000, armedAt:nowTs - 14 * 60_000 },
+      decisions:3
+    }
+    const s2 = {
+      ...passed, ...ordinary,
+      key:'slice-s2', label:'swarm-r2-ui', head:s2Head, pr:null, tier:'L2', stage:1,
+      runScope:'current', verify:'unknown', verifyHead:null, crossReview:'unknown', receiptHead:null,
+      lastRound:null, ci:null, blockingFindings:[], decisions:2
+    }
+    snapshot.at = nowTs
+    snapshot.goal = 'Pstack Swarm 第二轮修复 · 双切片执行视图验收'
+    snapshot.slices = [{ ...mainSlice }, s1, s2]
+    snapshot.alerts = [{ slice:'slice-s1', kind:'gate2' }]
+    snapshot.roster = [
+      { key:'m-s1', slice:'slice-s1', label:'swarm-r2-state', role:'implementer', engine:'codex', model:'gpt-6.2-sol', state:'done', since:nowTs - 70 * 60_000, retired:true, jump:null },
+      { key:'m-s2', slice:'slice-s2', label:'swarm-r2-ui', role:'implementer', engine:'antigravity', model:'gemini-4-neon', state:'working', since:null, observedAt:nowTs - 20 * 60_000, retired:false, jump:'terminal' }
+    ]
+    snapshot.tasks = [
+      {
+        id:'t-s1', title:'Slice 1 状态收口（PR #61 待放行）', summary:'本地验证、独立终审与 CI 均已通过', state:'waiting',
+        members:['m-s1'], dependsOn:[], at:nowTs - 70 * 60_000, completedAt:null,
+        detail:{
+          sliceKey:'slice-s1', attemptMember:'m-s1', goal:'收口状态模型与 40 项状态文案', report:'已完成状态收口并等待合并确认。', gateQuestion:null, canPreviewReview:false, recentPosts:[],
+          attempt:{
+            dispatchId:'ctx-s1', dispatchedAt:nowTs - 70 * 60_000, worktreeKey:'slice-s1',
+            events:[
+              { kind:'report', at:nowTs - 10 * 60_000, outcome:'succeeded' },
+              { kind:'pr', at:nowTs - 11 * 60_000, pr:61 },
+              { kind:'review-pass', at:nowTs - 12 * 60_000, head:s1Head, round:2 },
+              { kind:'verify-pass', at:nowTs - 15 * 60_000, head:s1Head },
+              { kind:'dispatch', at:nowTs - 70 * 60_000 }
+            ],
+            previous:[]
+          }
+        }
+      },
+      {
+        id:'t-s2-old', title:'初版交互稳定尝试', summary:'首轮尝试提前退出', state:'failed',
+        members:['m-s2-old'], dependsOn:[], at:dispatchedAt - 30 * 60_000, completedAt:dispatchedAt - 5 * 60_000
+      },
+      {
+        id:'t-s2', title:'Slice 2 交互稳定与下拉框修复', summary:'正在执行中', state:'running',
+        members:['m-s2'], dependsOn:['t-s1'], at:dispatchedAt, completedAt:null,
+        detail:{
+          sliceKey:'slice-s2', attemptMember:'m-s2', goal:'消除悬停闪烁、稳定工作树下拉框并自动撤下旧读取错误', report:null, gateQuestion:null, canPreviewReview:false, recentPosts:[],
+          attempt:{
+            dispatchId:'ctx-s2', dispatchedAt, worktreeKey:'slice-s2',
+            events:[{ kind:'dispatch', at:dispatchedAt }],
+            previous:[{ taskId:'t-s2-old', dispatchId:'ctx-s2-old', outcome:'failed', completedAt:dispatchedAt - 5 * 60_000 }]
+          }
+        }
+      }
+    ]
+    snapshot.board = [
+      { ...postDefaults, id:'p-s2-disp', sequence:1, at:dispatchedAt, type:'dispatch', subject:'派发 Slice 2',
+        body:'基于 Slice 1 继续完成 UI 交互稳定与错误恢复修复。',
+        from:'@main', to:'@implementer', member:'m-main', recipient:'m-s2', taskId:'t-s2', dispatchId:'ctx-s2', sliceKey:'slice-s2', outcome:null }
+    ]
+    snapshot.threads = [{ id:'th-s2', subject:'双切片执行流', posts:['p-s2-disp'] }]
+    snapshot.timeline = [
+      { slice:'slice-s1', at:nowTs - 15 * 60_000, kind:'verify-pass', head:s1Head, round:null },
+      { slice:'slice-s1', at:nowTs - 12 * 60_000, kind:'review-pass', head:s1Head, round:2 },
+      { slice:'slice-s1', at:nowTs - 8 * 60_000, kind:'ci-ready', head:s1Head, round:null }
+    ]
+    snapshot.decisions = []
+    break
+  }
 }
 const fullPost = '完整中文交接\n- 已核对审查结果。\n- ' + '确认记录已脱敏。'.repeat(100) +
   '\n<script>window.__xss=2</script>\n- 保留最后一项。'
