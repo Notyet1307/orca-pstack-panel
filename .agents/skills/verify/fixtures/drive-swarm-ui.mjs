@@ -2415,7 +2415,16 @@ await page.evaluate(() => {
   }
 })
 await page.waitForFunction(() => document.querySelector('#lg-popover')?.hidden === true)
-await page.evaluate(() => { const inner = document.querySelector('.canvas-inner'); if (inner) inner.scrollTop = 0 })
+assert(await page.evaluate(async () => {
+  const inner = document.querySelector('.canvas-inner')
+  const pill = document.querySelector('#source-pill')
+  if (!inner.scrollTop) return false
+  inner.scrollTop = 0
+  pill.focus()
+  await new Promise((resolve) => requestAnimationFrame(resolve))
+  return document.activeElement === pill && !document.querySelector('#lg-popover').hidden
+}), 'a queued scroll from before keyboard focus must not dismiss the new source popover')
+await page.keyboard.press('Escape')
 await page.click('.ownership-capsule[data-role="implementer"]')
 await page.waitForSelector('#lg-popover:not([hidden])')
 await page.click('.focus-root-cause .unlock-offer')

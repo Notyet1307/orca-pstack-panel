@@ -121,6 +121,8 @@ export function createPopoverController(deps: {
   let activeKey: string | null = null
   let activeTrigger: HTMLElement | null = null
   let expandedTrigger: HTMLElement | null = null
+  let scrollTopAtOpen = 0
+  let scrollLeftAtOpen = 0
   let locked = false
   let prevRect: PopoverRect | null = null
   let prevTriggerSig = ''
@@ -315,6 +317,10 @@ export function createPopoverController(deps: {
 
     if (expandedTrigger && expandedTrigger !== nextExpandedTarget) {
       setExpanded(expandedTrigger, false)
+    }
+    if (scrollHost && (!wasOpen || activeTrigger !== trigger || activeId !== payload.id)) {
+      scrollTopAtOpen = scrollHost.scrollTop
+      scrollLeftAtOpen = scrollHost.scrollLeft
     }
     activeId = payload.id
     activeKey = nextKey
@@ -560,6 +566,8 @@ export function createPopoverController(deps: {
   const onScroll = (event: Event) => {
     if (shell.hidden) return
     if (event.target instanceof Node && shell.contains(event.target)) return
+    if (scrollHost && event.currentTarget === scrollHost &&
+        scrollHost.scrollTop === scrollTopAtOpen && scrollHost.scrollLeft === scrollLeftAtOpen) return
     close(false)
   }
   const onResize = () => {
