@@ -678,7 +678,7 @@ test('pickPrimarySituation follows pending priority and counts secondary items',
   }, now)
   assert.equal(idlePendingVerify.kind, 'idle')
   assert.equal(idlePendingVerify.tone, 'neutral')
-  assert.equal(idlePendingVerify.title, '已全部交卷 · 1 项待验审')
+  assert.equal(idlePendingVerify.title, '执行者已回报 · 1 项待验审')
 
   const retired = pickPrimarySituation({
     ...base,
@@ -1348,7 +1348,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.doesNotMatch(card2.body, /等待终审结论|终审进行中/)
 
   const views2 = renderSidebarViews(step2.snapshot, 'child')
-  assert.match(views2.evidenceText, /独立终审未通过/)
+  assert.match(views2.evidenceText, /独立终审审查未通过/)
   assert.match(views2.evidenceText, /报告判定未通过，待核验入账/)
   assert.match(views2.evidenceText, /连续失败 0 \/ 3 轮/)
   assert.match(nextStepSuggestion(step2.slice), /先核验入账或根据终审意见修复代码/)
@@ -1386,7 +1386,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.doesNotMatch(card3.body, /等待终审结论|终审进行中|待核验入账/)
 
   const views3 = renderSidebarViews(step3.snapshot, 'child')
-  assert.match(views3.evidenceText, /独立终审未通过/)
+  assert.match(views3.evidenceText, /独立终审审查未通过/)
   assert.match(views3.evidenceText, /审查未通过，需核对退回原因/)
   assert.match(views3.evidenceText, /连续失败 1 \/ 3 轮/)
   assert.equal(nextStepSuggestion(step3.slice), '审查未通过，需核对退回原因。 处理后重新检查和送审。')
@@ -7850,8 +7850,8 @@ test('Swarm state copy matrix 01–40', async (t) => {
     [review({ status: 'UNVERIFIED_PASS' }).label, review({ status: 'UNVERIFIED_PASS' }).detail, '审查结果待确认', /审查意见为通过/],
     [judgment({ reviewRestartRequired: true }).label, judgment({ reviewRestartRequired: true }).detail, '需重新审查', /重新发起独立终审/],
     [review({ ...pass, currentAssessment: 'invalid' }).label, review({ ...pass, currentAssessment: 'invalid' }).detail, '审查记录异常', /原审查意见通过.*无法用于本版/],
-    [review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).label, review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).detail, '审查未得出结论', /本轮作废/],
-    [review({ status: 'TAMPERED' }).label, review({ status: 'TAMPERED' }).detail, '审查期间有改动', /本轮作废/],
+    [review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).label, review({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' }).detail, '审查未得出结论', /^审查报告没有明确结论，本轮作废/],
+    [review({ status: 'TAMPERED' }).label, review({ status: 'TAMPERED' }).detail, '审查期间有改动', /^审查期间有改动，本轮作废/],
     [review({ status: 'HEAD_MISMATCH' }).label, review({ status: 'HEAD_MISMATCH' }).detail, '送审版本已变更', /发生变化/],
     [review(reject).label, review(reject).detail, '审查未通过', /核对退回原因/],
     [review(rejection).label, review(rejection).detail, '审查过程违规', /核对审查过程与访问限制/],
@@ -7938,4 +7938,82 @@ test('memory-doc-repo replay preserves two explicit process failures, unlock, R3
   assert.equal(merged.view.entry.result, 'merged')
   assert.match(merged.view.tree, /PR #2 已合并.*已合入main/)
   assert.match(merged.view.inspector, /目标分支main/)
+})
+
+test('an unlocked review cannot authorize sending a version with outstanding checks or an invalid review record', () => {
+  const head = 'abcd1234'
+  const unlocked = mkSlice({ head, stage: 3, verify: 'pass', crossReview: 'fail', lastUnlockAt: redlineTime,
+    lastRound: { head, at: redlineTime - 5_000, round: 2, status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL' } })
+  assert.equal(resolveSliceReviewJudgment(unlocked).label, '可重新送审')
+  assert.match(nextStepSuggestion(unlocked), /暂停已解除/)
+  for (const [overrides, label, action] of [
+    [{ verify: 'fail' }, '检查未通过', /处理后重新检查/],
+    [{ verify: 'stale' }, '新版待检查', /重新.*验证/],
+    [{ verify: 'pending' }, '检查结果待确认', /是否覆盖本版/],
+    [{ baselineStatus: 'base_behind', verify: 'stale' }, '待同步目标分支', /目标基线/],
+    [{ verify: 'invalid', verifyHead: head, deliveryGaps: ['工作树有未提交的产品改动'] }, '有未提交改动', /提交后/]
+  ] satisfies [Partial<Slice>, string, RegExp][]) {
+    const slice = { ...unlocked, ...overrides }
+    const snap = redlineSnapshot({ slices: [slice], roster: [redlineMember(slice, 'worker', 'working')] })
+    assert.equal(formatSliceStageSummary(slice, snap), label)
+    assert.match(nextStepSuggestion(slice, snap), action)
+    assert.doesNotMatch(nextStepSuggestion(slice, snap), /暂停已解除/)
+  }
+  const invalid = { ...unlocked, crossReview: 'invalid', receiptHead: head, lastRound: {
+    ...unlocked.lastRound!, status: 'VERIFIED', verdict: 'PASS', reasonCode: null
+  } } satisfies Slice
+  assert.equal(resolveSliceReviewJudgment(invalid).label, '审查记录异常')
+  assert.match(nextStepSuggestion(invalid), /原审查意见通过/)
+})
+
+test('explicit review process violations keep their classification and guidance through all delivery surfaces', () => {
+  const head = 'abcd1234'
+  const failure = mkSlice({ head, stage: 3, verify: 'pass', crossReview: 'fail',
+    lastRound: { head, at: redlineTime, round: 1, status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL',
+      processViolation: '审查记录明确记载越权读取受限输入', rejectionReason: '受限访问边界' },
+    blockingFindings: ['受限访问边界'] })
+  for (const timeline of [[], [{ slice: failure.key, kind: 'review-fail', at: redlineTime, head, round: 1 }]] satisfies Snapshot['timeline'][]) {
+    const snap = redlineSnapshot({ slices: [failure], timeline, roster: [redlineMember(failure, 'worker', 'working')],
+      tasks: [redlineTask('task', 'running', { members: ['worker'] })] })
+    const view = renderDeliveryEvidence(snap)
+    assert.equal(view.stage.label, '审查过程违规')
+    assert.match(pickPrimarySituation(snap).title, /审查过程违规/)
+    assert.match(buildDispatchGroups(snap)[0]?.badge.label ?? '', /审查过程违规/)
+    assert.match(view.entry.guidance.action, /核对审查过程与访问限制/)
+    assert.doesNotMatch(view.entry.guidance.owner, /执行者/)
+    assert.match(view.hero + view.inspector, /审查过程违规/)
+    assert.doesNotMatch(view.hero + view.tree, /接手未确认|修复阻塞项|返工提交/)
+    assert.match(sliceReviewHistory(snap, failure)[0]?.desc.label ?? '', /审查过程违规/)
+    assert.ok(view.entry.progress?.chain.some((item) => item.title.includes('审查过程违规')))
+  }
+  const ordinary = { ...failure, lastRound: { ...failure.lastRound!, processViolation: undefined } }
+  assert.equal(resolveSliceReviewJudgment(ordinary).label, '审查未通过')
+  const updated = { ...failure, head: 'dcba4321', crossReview: 'stale' as const, blockingFindings: [] }
+  const historical = renderDeliveryEvidence(redlineSnapshot({ slices: [updated] }))
+  assert.match(historical.tree, /历史 · 第 1 轮退回/)
+  assert.match(historical.tree, /越权读取受限输入/)
+  assert.doesNotMatch(historical.tree, /返工提交|重新验证|接手未确认/)
+})
+
+test('review fallback and overview display the same canonical state labels', () => {
+  const noVerdict = describeReviewState({ status: 'FORMAT_ERROR', verdict: 'MISSING_VERDICT' })
+  assert.match(noVerdict.detail, /报告没有明确结论/)
+  const tampered = describeReviewState({ status: 'TAMPERED' })
+  assert.match(tampered.detail, /^审查期间有改动/)
+  const circuit = mkSlice({ stage: 3, verify: 'pass', crossReview: 'fail', circuitOpen: true })
+  const incomplete = mkSlice({ stage: 5, verify: 'pass', crossReview: 'unknown',
+    ci: { status: 'ready', at: redlineTime, armedAt: redlineTime - 1 } })
+  const surface = (slice: Slice) => withStubDocument(() => {
+    const snap = redlineSnapshot({ slices: [slice], timeline: [{ slice: slice.key, kind: 'ci-ready',
+      head: slice.head, at: redlineTime, round: null }] })
+    const ctx = makeStubCtx(snap)
+    renderMembers(ctx)
+    return ctx.contentEl.textContent ?? ''
+  })
+  assert.match(surface(circuit), /自动重试已暂停/)
+  assert.doesNotMatch(surface(circuit), /已熔断/)
+  assert.match(surface(incomplete), /本版验收未完成/)
+  assert.doesNotMatch(surface(incomplete), /CI 就绪·未验审/)
+  assert.equal(verificationStatus(mkSlice({ stage: 1, verify: 'unknown', deliveryGaps: ['缺失检查 · doctor'] })).label,
+    '提交后检查')
 })

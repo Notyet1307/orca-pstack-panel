@@ -236,7 +236,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
         }
       : filteredTaskBadge
         ? {
-            label: resolveTaskBadgePalette(filteredTaskBadge) === 'submitted' ? '◎ 已交卷' : filteredTaskBadge.label,
+            label: resolveTaskBadgePalette(filteredTaskBadge) === 'submitted' ? `◎ ${filteredTaskBadge.label}` : filteredTaskBadge.label,
             tone: filteredTaskBadge.tone,
             palette: resolveTaskBadgePalette(filteredTaskBadge)
           }

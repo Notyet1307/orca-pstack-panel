@@ -245,6 +245,7 @@ function inboxPosts(
     const subject = redactText(row.subject, 144, postRole)
     const body = redactText(row.body, 384, postRole)
     const detail = body.text ? row.body : row.subject
+    const atLatest = latestInboxTime(row, at)
     const slices = watch ? pullRequests?.slices.filter((slice) => !slice.main && slice.pr === watch.number) : null
     const recheck: InboxPostSource['recheck'] = (rows) => {
       // A sequence is run-local. Keep the envelope and ownership of the row offered by the frame.
@@ -256,7 +257,7 @@ function inboxPosts(
         ? checked.source : undefined
     }
     return [{
-      id, sequence, at, type, subject: subject.text || type, body: body.text,
+      id, sequence, at, ...(atLatest > at && { atLatest }), type, subject: subject.text || type, body: body.text,
       from: postRole(from), to: role(to), member: sender ? rosterKey(key, sender) : null,
       recipient: recipient ? rosterKey(key, recipient) : null, taskId, dispatchId, endpoints,
       outcome: publicLabel(payload.outcome, '') || null,
@@ -472,13 +473,15 @@ function taskCandidates(run: RunObservation, byId: ReadonlyMap<string, Record<st
     const archived = memberKey ? roster.get(memberKey)?.retired === true
       : completeInventory && ![...taskWorkspaceIds(input), ...assigned.map(({ workspace }) => workspace)]
         .some((workspace) => typeof workspace === 'string' && trees.has(workspace))
-    const history = bound ? delivery.history ?? [] : []
+    const chain = delivery ? [...(delivery.history ?? []), delivery.dispatch] : []
+    const chainIndex = current ? chain.findIndex((item) =>
+      item.run === run.id && item.task === task && item.dispatch === current.dispatch) : -1
+    const history = chainIndex > 0 ? chain.slice(0, chainIndex) : []
     const previous = current ? observations.filter((old) => old !== current && old.task && old.settled &&
       old.workspace === current.workspace && dispatchCounts.get(old.dispatch) === 1 &&
       (old.history?.next === current || history.some((past) =>
         past.run === old.run && past.task === old.task && past.dispatch === old.dispatch))) : []
-    const handedOff = !!(current?.settled && (current.history?.next || (delivery && !bound && delivery.history?.some((past) =>
-      past.run === run.id && past.task === task && past.dispatch === current.dispatch))))
+    const handedOff = !!(current?.settled && (current.history?.next || (chainIndex >= 0 && chainIndex < chain.length - 1)))
     return {
       id: taskKey(key, run.id, task), input, current, archived, handedOff, previous,
       recycled: !!(current && completeInventory && !tree), gate: gates.get(task),

@@ -540,7 +540,7 @@ export function findRejectedRoundPost(
 
 function repairAcknowledgment(snapshot: Snapshot, entry: DeliveryTarget, judgment: ReturnType<typeof resolveSliceReviewJudgment>) {
   const { task, slice } = entry
-  if (entry.ended || !task?.detail?.attemptMember || taskOutcome(task) !== 'active' ||
+  if (judgment.processViolation || entry.ended || !task?.detail?.attemptMember || taskOutcome(task) !== 'active' ||
       !slice?.head || slice.lastRound?.head !== slice.head || judgment.kind !== 'settled-fail' || judgment.at === null) return null
   return findReworkAckForRound(snapshot, entry, slice.head, judgment.at)
 }
@@ -603,7 +603,7 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
         decisionKind: null
       }
     }
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, snapshot)
     if (isSliceCircuitOpen(slice)) {
       return {
         owner: '负责人',
@@ -613,6 +613,15 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
         isWaitingOnHuman: true,
         decisionHeadline: slice.blockingFindings[0] ?? '连续终审未通过，已触发熔断保护。',
         decisionKind: 'circuit'
+      }
+    }
+    if (judgment.processViolation) {
+      return {
+        owner: '主控 / 终审成员',
+        action: judgment.detail,
+        isWaitingOnHuman: false,
+        decisionHeadline: judgment.label,
+        decisionKind: 'blocker'
       }
     }
     if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed' || hasBlockingDeliveryGap(slice)) {
@@ -1197,10 +1206,10 @@ export function buildExecutionTree(
     const priorRounds = detail.rounds.filter((r) => r.head === priorHead)
     const priorFailed = priorRounds.find((r) => r.desc.countsForBreaker || r.desc.code === 'REJECTED')
     const priorPassed = !priorFailed ? priorRounds.find((r) => r.desc.code === 'VERIFIED/PASS') : undefined
-    hasPriorRejection = Boolean(priorFailed)
+    hasPriorRejection = Boolean(priorFailed && !priorFailed.desc.processViolation)
     const priorVerify = snapshot.timeline.some((ev) => ev.slice === slice.key && ev.head === priorHead && ev.kind === 'verify-pass')
     const { post: priorReasonPost, nextCommitAt } = findRejectedRoundPost(snapshot, entry, slice, priorHead, priorFailed)
-    const priorReworkPost = priorFailed && priorFailed.at !== null
+    const priorReworkPost = priorFailed && hasPriorRejection && priorFailed.at !== null
       ? findReworkAckForRound(snapshot, entry, priorHead, priorFailed.at, nextCommitAt)
       : null
     const twigs: ExecutionTwig[] = [
@@ -1668,7 +1677,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
     ? slice.lastRound.attribution?.priorBlockingResolved ?? null : null
   const heroReportPost = entry.ended ? findHeroReportPost(snapshot, entry) : null
-  const repair = slice && review && isFailedReview(review) ? {
+  const repair = slice && review && !review.processViolation && isFailedReview(review) ? {
     acknowledgment: repairAcknowledgment(snapshot, entry, review),
     reason: slice.blockingFindings[0] ?? null
   } : null

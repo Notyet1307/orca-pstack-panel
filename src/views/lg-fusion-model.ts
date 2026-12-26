@@ -144,11 +144,11 @@ function findRework(
   snapshot: Snapshot, entry: DeliveryEntry, slice: Slice, review: SliceReviewJudgment,
   dirtyWorktree: boolean, runningCheck: boolean, detail?: LgFusionDeliveryDetail
 ): ReworkCause | null {
-  if (slice.explore || isSliceCircuitOpen(slice) || review.kind === 'pass') return null
+  if (slice.explore || isSliceCircuitOpen(slice) || review.kind === 'pass' || review.processViolation) return null
 
   const last = slice.lastRound
   const lastDescription = last ? describeReviewState(last) : null
-  const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker
+  const rejectedCurrentRound = last?.head === slice.head && lastDescription?.countsForBreaker && !lastDescription.processViolation
   const currentFailed = (['settled-fail', 'unsettled-fail'].includes(review.kind) && (!last?.head || last.head === slice.head)) ||
     (dirtyWorktree && rejectedCurrentRound)
   const canBeReworking = dirtyWorktree || runningCheck || review.kind === 'stale' || review.kind === 'not-started'
@@ -163,7 +163,7 @@ function findRework(
   const priorFailed = priorOutcome?.desc.countsForBreaker ? priorOutcome : null
   const prior = priorFailed ?? (last && last.head === previousHead && lastDescription?.countsForBreaker && !priorOutcome
     ? { ...last, id: '', desc: lastDescription } : null)
-  if (!currentFailed && !prior) return null
+  if (!currentFailed && (!prior || prior.desc.processViolation)) return null
 
   const rejectedHead = currentFailed ? review.sourceHead ?? slice.head : previousHead ?? null
   const round = currentFailed ? review.round ?? (rejectedCurrentRound ? last?.round : null) ?? null : prior?.round ?? null
@@ -340,21 +340,28 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
         (!attempt || candidate.slice === attempt.worktreeKey)) ?? null
     : null
   const reported = attempt?.events.find((event) => event.kind === 'report' || event.kind === 'merged')
+  const blocked = task?.state.trim().toLowerCase() === 'blocked'
   const outcome = reported?.kind === 'merged' || reported?.outcome === 'succeeded' ? 'passed'
     : reported?.outcome === 'failed' ? 'failed' : task ? taskOutcome(task) : 'active'
   const ended = entryIsFinished(snapshot, entry) || outcome === 'passed' ||
-    (outcome === 'failed' && (reported != null || task?.completedAt != null || task?.state.trim().toLowerCase() !== 'blocked'))
+    (outcome === 'failed' && (reported != null || task?.completedAt != null || !blocked))
   const status = ended ? 'ended' : member?.offline ? 'offline'
-    : !member || member.retired || member.state === 'done' ? 'unknown' : member.state
+    : blocked ? 'blocked' : !member || member.retired || member.state === 'done' ? 'unknown' : member.state
   const latest: TaskDeliveryEvent | null = attempt?.events[0] ??
     (!attempt && member && task?.at != null ? { kind: 'dispatch', at: task.at } : null)
   const label = latest?.kind === 'dispatch' ? '已派工，尚无新提交' : latest ? formatTaskDeliveryEvent(latest) : null
   const now = snapshot.at ?? Date.now()
+  const afterHandoff = Boolean(attempt?.previous.length)
+  const currentPhaseEvent = attempt?.events.find((event) => event.head === slice?.head &&
+    (event.kind.startsWith('verify-') || event.kind.startsWith('review-')))
+  const blocker = slice && sliceBlockingKind(slice, snapshot)
   const phase = slice && isSliceCircuitOpen(slice) ? 'paused'
     : reported?.outcome === 'failed' ? 'ended'
-    : slice && isRunningVerification(slice) ? 'checking'
-    : slice && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress' ? 'reviewing'
-    : slice && (sliceBlockingKind(slice, snapshot) || slice.verify === 'pass') ? 'result'
+    : slice && isRunningVerification(slice) && (!afterHandoff || currentPhaseEvent?.kind === 'verify-start') ? 'checking'
+    : slice && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress' &&
+      (!afterHandoff || currentPhaseEvent?.kind === 'review-start') ? 'reviewing'
+    : slice && (blocker && (!afterHandoff || currentPhaseEvent?.kind === blocker) ||
+      isSliceVerifiedPass(slice) && (!attempt || currentPhaseEvent?.kind === 'review-pass')) ? 'result'
     : ended ? 'ended' : outcome === 'failed' ? 'result' : 'execution'
   const minutes = latest ? Math.floor((now - latest.at) / 60_000) : null
   const stall = snapshot.availability === 'ready' && status === 'working' && phase === 'execution' &&
@@ -378,7 +385,7 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
 export function deriveOtherActiveTasks(snapshot: Snapshot, selected: DeliveryEntry | null, entries: readonly DeliveryEntry[]) {
   return entries.filter((entry) => entry.task && entry.task.id !== selected?.task?.id &&
     entry.id !== selected?.id && !entry.guidance.isWaitingOnHuman &&
-    !entry.ended && taskOutcome(entry.task) === 'active' && /^(running|working|in_progress|started|open|waiting|blocked)$/i.test(entry.task.state.trim()))
+    !entry.ended && /^(dispatched|running|working|in_progress|started|open|waiting|blocked)$/i.test(entry.task.state.trim()))
     .map((entry) => deriveTaskExecution(snapshot, entry))
     .filter(({ status, phase }) => status !== 'ended' || phase === 'checking' || phase === 'reviewing')
 }
@@ -450,7 +457,7 @@ function rootCause(
   if (decision) return decision
 
   if (slice && facts && !facts.finished) {
-    if (facts.rework && !facts.review.processViolation) return facts.rework
+    if (facts.rework) return facts.rework
     if (facts.review.processViolation) {
       return { kind: 'normal', requiresHuman: false, post: currentReviewPost(snapshot, slice),
         summary: facts.review.label, nextStageHint: facts.review.detail }

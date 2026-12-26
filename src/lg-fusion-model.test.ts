@@ -1203,3 +1203,31 @@ test('task execution separates selected work, owned events, observation and the 
   assert.equal(recycled.statusLabel, '已结束')
   assert.match(recycled.worktreeVisibility ?? '', /交付结果待确认/)
 })
+
+test('after re-dispatch an earlier check pass cannot replace execution, but known current states are retained', () => {
+  const at = NOW - 43 * MINUTE
+  const slice = worktree({ stage: 3, verify: 'pass', crossReview: 'unknown', verifyHead: HEAD })
+  const old = { taskId: 'old', dispatchId: 'old-dispatch', outcome: 'failed' as const, completedAt: at - MINUTE }
+  const current = task({ id: 'new', at, state: 'dispatched',
+    detail: taskDetail({ attempt: {
+      dispatchId: 'new-dispatch', dispatchedAt: at, worktreeKey: slice.key,
+      events: [{ kind: 'dispatch', at }], previous: [old]
+    } }) })
+  const snap = snapshot(slice, { roster: [member()], tasks: [current], timeline: [
+    { slice: slice.key, at: at - 2 * MINUTE, kind: 'verify-pass', round: null, head: HEAD }
+  ] })
+  const dispatched = entry(slice, { id: current.id, task: current })
+  const execution = deriveTaskExecution(snap, dispatched)
+  assert.equal(execution.phase, 'execution')
+  assert.equal(execution.stall?.label, '43 分钟没有新的推进记录')
+  assert.equal(assertKind(deriveRootCauseModel(snap, dispatched), 'stall').lastEventAt, at)
+  const reviewPassed = { ...dispatched, slice: { ...slice, crossReview: 'pass' as const } }
+  assert.equal(deriveTaskExecution(snap, reviewPassed).phase, 'execution')
+  const attempt = current.detail!.attempt!
+  const finishedReview = { ...current, detail: { ...current.detail!, attempt: { ...attempt,
+    events: [{ kind: 'review-pass' as const, head: HEAD, at: NOW - MINUTE }, ...attempt.events] } } }
+  assert.equal(deriveTaskExecution(snap, { ...reviewPassed, task: finishedReview }).phase, 'result')
+  assert.deepEqual(deriveOtherActiveTasks(snap, null, [dispatched]).map((item) => item.taskId), [current.id])
+  const blocked = { ...dispatched, task: { ...current, state: 'blocked' } }
+  assert.equal(deriveOtherActiveTasks({ ...snap, roster: [member({ state: 'blocked' })] }, null, [blocked])[0]?.statusLabel, '已阻塞')
+})

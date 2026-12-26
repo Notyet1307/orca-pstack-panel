@@ -192,6 +192,7 @@ export function taskOutcome(task: Pick<SwarmTask, 'state' | 'completedAt'>): Tas
 export type SwarmThread = { id: string; subject: string; posts: string[] }
 export type BoardPost = {
   id: string; sequence: number | null; at: number; type: string; subject: string; body: string
+  atLatest?: number
   from: string; to: string; member: string | null; recipient: string | null
   taskId: string | null; dispatchId: string | null; outcome: string | null
   kind: 'inbox' | 'review' | 'unlock'; truncated: boolean; reasonCode: string | null

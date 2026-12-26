@@ -7,7 +7,8 @@ import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource } from './swarm.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
-import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, resolveEffectiveTaskState } from './views/format.ts'
+import { partitionTaskAttemptChains } from './task-attempts.ts'
+import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
@@ -453,4 +454,63 @@ test('same-worktree re-dispatch retains explicit previous failure and binds only
   const gone = (await projectAttempt(false, true)).tasks.find(({ id }) => id === key(`task:${newest}:${active.id}`))?.detail?.attempt
   assert.equal(gone?.worktreeRecycled, true)
   assert.doesNotMatch(JSON.stringify(gone), /merged|verify-pass/)
+})
+
+test('ordered dispatch history groups every explicitly related attempt and leaves other same-worktree tasks separate', async () => {
+  const fixture = taskCoverage()
+  const { at, active, input, newest, workers, workspace } = fixture
+  const settled = [1, 2, 3].map((number) => ({
+    ...active, id: `task-${number}`, dispatch_id: `dispatch-${number}`, status: 'failed',
+    created_at: at - 50_000 + number * 10_000, completed_at: at - 45_000 + number * 10_000
+  }))
+  const [first, unrelated, second] = settled
+  input.tasks = [...settled, { ...active, created_at: at }]
+  input.mail = []
+  workers.splice(1, workers.length - 1, ...settled.map((row) => ({
+    ...workers[0], taskId: row.id, dispatchId: row.dispatch_id,
+    agentTerminalHandle: `tty_${row.id}`, dispatchStatus: 'failed'
+  })))
+  Object.assign(workers[0], { dispatchedAt: at })
+
+  const { view } = await project(fixture, newest, false, linkedTree(workspace, active, [first, second]))
+  const ids = [first, second, active].map(({ id }) => key(`task:${newest}:${id}`))
+  const { chains } = partitionTaskAttemptChains(view.tasks, view.roster)
+  assert.ok(chains.some((chain) => chain.tasks.map(({ id }) => id).join(',') === ids.join(',')))
+  assert.ok(chains.some((chain) => chain.tasks.length === 1 && chain.tasks[0].id === key(`task:${newest}:${unrelated.id}`)))
+  for (const id of ids.slice(0, -1)) {
+    const prior = view.tasks.find((task) => task.id === id)
+    assert.equal(prior?.detail?.history, 'superseded')
+    assert.equal(prior.detail.sliceKey, null)
+    assert.ok(prior.detail.attempt?.events.every((event) => event.kind === 'dispatch'))
+  }
+})
+
+test('whole-second inbox records retain exact attempt ownership at millisecond dispatch boundaries', async () => {
+  const fixture = taskCoverage()
+  const { at, active, input, newest, workers, workspace } = fixture
+  const second = Math.floor(at / 1_000) * 1_000
+  const sqliteTime = (time: number) => new Date(time).toISOString().slice(0, 19).replace('T', ' ')
+  const dispatchedAt = second + 500
+  Object.assign(workers[0], { dispatchedAt })
+  input.tasks = [{ ...active, created_at: dispatchedAt }]
+  const mail = { ...input.mail[0], type: 'message' }
+  const source = await readOrchestration(fixture.cli, fixture.project, new AbortController().signal)
+  const projected = swarmView(source, newest, new Map([[workspace, linkedTree(workspace, active, [])]]),
+    parseMetrics(null), new Map([[newest, [
+      { ...mail, created_at: sqliteTime(second) },
+      { ...mail, id: 'message-before', sequence: 2, created_at: sqliteTime(second - 1_000) },
+      { ...mail, id: 'message-exact', sequence: 3, created_at: second + 250 }
+    ]]]), key, true)
+  const task = projected.tasks.find(({ id }) => id === key(`task:${newest}:${active.id}`))!
+  const snapshot = { ...emptySnapshot(), ...projected }
+  const sameSecond = projected.board.find((post) => post.sequence === 1)!
+  assert.equal(sameSecond.at, second)
+  assert.equal(sameSecond.atLatest, second + 999)
+  assert.ok(task.detail?.recentPosts.includes(sameSecond.id))
+  assert.equal(postConflictsWithTaskAttempt(snapshot, sameSecond, task), false)
+  assert.equal(postConflictsWithTaskAttempt(snapshot, { ...sameSecond, dispatchId: 'foreign-attempt' }, task), true)
+  for (const sequence of [2, 3]) {
+    const post = projected.board.find((post) => post.sequence === sequence)!
+    assert.equal(postConflictsWithTaskAttempt(snapshot, post, task), true)
+  }
 })

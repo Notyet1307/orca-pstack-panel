@@ -415,6 +415,10 @@ export function buildCausalChain(
     if (ev.kind === 'review-start' || ev.kind === 'review-pass' || ev.kind === 'review-fail') {
       if (ev.round !== null && coveredReviews.has(reviewEventKey(ev.round, ev.head, ev.kind))) return
       const isFail = ev.kind === 'review-fail'
+      const lastRound = slice.lastRound
+      const roundDescription = isFail && lastRound?.at === ev.at && lastRound.head === ev.head && lastRound.round === ev.round
+        ? describeReviewState({ ...lastRound, currentHead: slice.head, currentAssessment: slice.crossReview })
+        : null
       const isCurrentPass = ev.kind === 'review-pass' && bothPass && (!ev.head || ev.head === slice.head)
       const isLatestFail = isFail && !latestReviewPostId &&
         (slice.lastRound?.round === null || slice.lastRound?.round === undefined || ev.round === slice.lastRound.round)
@@ -423,12 +427,13 @@ export function buildCausalChain(
         kind: 'review',
         at: ev.at,
         tone: isFail ? 'danger' : isCurrentPass ? 'pass' : ev.kind === 'review-start' ? 'active' : 'neutral',
-        title: ev.head && slice.head && ev.head !== slice.head && ev.kind !== 'review-start'
+        title: roundDescription?.processViolation ? roundDescription.label
+          : ev.head && slice.head && ev.head !== slice.head && ev.kind !== 'review-start'
           ? ev.kind === 'review-pass' ? '历史 · 审查通过' : `历史 · ${ev.round === null ? '审查' : `第 ${ev.round} 轮`}退回`
           : ev.round !== null ? `终审 R${ev.round} · ${EVENT_LABELS[ev.kind]}` : EVENT_LABELS[ev.kind],
         reviewStarted: ev.kind === 'review-start',
         meta: ev.head,
-        detail: null,
+        detail: roundDescription?.processViolation ? clipPathLine(roundDescription.detail, 110) : null,
         blockingExcerpt: isFail ? boundBlockingExcerpt(slice, ev.round, ev.head, isLatestFail) : null,
         head: ev.head,
         round: ev.round,
@@ -457,12 +462,7 @@ export function buildCausalChain(
   if (slice.lastRound && !raw.some((item) => item.kind === 'review' &&
     item.at === slice.lastRound?.at && item.head === slice.lastRound?.head && item.round === slice.lastRound?.round)) {
     const desc = describeReviewState({
-      status: slice.lastRound.status,
-      verdict: slice.lastRound.verdict,
-      reasonCode: slice.lastRound.reasonCode,
-      attribution: slice.lastRound.attribution,
-      round: slice.lastRound.round,
-      head: slice.lastRound.head,
+      ...slice.lastRound,
       currentHead: slice.head,
       currentAssessment: slice.crossReview,
       reusedFrom: slice.reviewReusedFrom,
