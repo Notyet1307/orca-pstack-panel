@@ -1,4 +1,5 @@
 import { element, reconcileSelectOptions, renderRuns, snapshotOrder } from '../frame.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
 import type { SelectOptionSpec } from '../frame.ts'
 import {
   initialUiState,
@@ -478,6 +479,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (sourcePillEl) {
       const pill = headerSource.compactPill
       if (!pill) {
+        handoffFocus(sourcePillEl)
         if (!sourcePillEl.hidden) sourcePillEl.hidden = true
         if (sourcePillEl.getAttribute('aria-expanded') !== 'false') sourcePillEl.setAttribute('aria-expanded', 'false')
         if (sourcePillEl.hasAttribute('aria-label')) sourcePillEl.removeAttribute('aria-label')
@@ -599,7 +601,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
     popover.close(false)
     const active = activeControl()
-    const wasSelectFocused = active?.classList.contains('inspector-slice-select')
+    const wasSelectFocused = Boolean(active?.closest('.inspector-slice-select'))
     if (!inspectorState.open || triggerEl) captureDrawerFocus(triggerEl)
     const savedFocus = drawerReturnFocus
     if (sliceKey) targetWorktree(ctx, sliceKey)
@@ -721,7 +723,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (unavailableBody) {
       resetMounts()
       workbenchEl?.classList.add('is-empty')
-      contentEl.replaceChildren(element('p', unavailableBody, 'empty-state'))
+      replaceViewChildren(contentEl, element('p', unavailableBody, 'empty-state'))
       renderInspector()
       return
     }

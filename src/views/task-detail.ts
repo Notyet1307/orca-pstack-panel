@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { BoardPost, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -1787,6 +1788,7 @@ function prefersReducedMotion(): boolean {
 }
 
 export function animateTwigboxToggle(twigbox: HTMLElement, opening: boolean, prevHeight?: number) {
+  if (!opening) handoffFocus(twigbox, twigbox.previousElementSibling)
   if (typeof twigbox.getAnimations === 'function') {
     for (const anim of twigbox.getAnimations()) anim.cancel()
   }
@@ -1809,6 +1811,7 @@ export function animateTwigboxToggle(twigbox: HTMLElement, opening: boolean, pre
   anim.onfinish = () => {
     const bar = twigbox.previousElementSibling
     if (!opening && bar?.getAttribute('aria-expanded') === 'false') {
+      handoffFocus(twigbox, bar)
       twigbox.hidden = true
     }
   }
@@ -2872,6 +2875,7 @@ function syncFooterButton(
   }
   if (dom.labelEl.textContent !== spec.label) dom.labelEl.textContent = spec.label
   const nextDisabled = Boolean(spec.disabled)
+  if (nextDisabled) handoffFocus(dom.btn)
   if (dom.btn.disabled !== nextDisabled) dom.btn.disabled = nextDisabled
   if (spec.ariaExpanded !== undefined) setAttr(dom.btn, 'aria-expanded', String(spec.ariaExpanded))
   else setAttr(dom.btn, 'aria-expanded', null)
@@ -3301,10 +3305,12 @@ export function syncFocusDeliveryCard(
       setDataAttr(railDom.rail, 'stageOpen', String(open))
       setDataAttr(railDom.bar, 'stageId', node.id)
       setAttr(railDom.bar, 'aria-expanded', String(open && hasDetails))
+      if (!hasDetails) handoffFocus(railDom.bar)
       if (railDom.bar.disabled !== !hasDetails) railDom.bar.disabled = !hasDetails
       setAttr(railDom.bar, 'aria-controls', twigboxId)
       if (railDom.twigbox.id !== twigboxId) railDom.twigbox.id = twigboxId
       const nextHidden = !open || !hasDetails
+      if (nextHidden) handoffFocus(railDom.twigbox, railDom.bar)
       if (railDom.twigbox.hidden !== nextHidden) railDom.twigbox.hidden = nextHidden
 
       if (railDom.mark !== node.mark) {
@@ -3383,7 +3389,7 @@ export function syncFocusDeliveryCard(
           }
           boxChildren.push(explain)
         }
-        railDom.twigbox.replaceChildren(...boxChildren)
+        replaceViewChildren(railDom.twigbox, ...boxChildren)
       }
 
       const domRef = railDom
@@ -3505,7 +3511,7 @@ export function syncFocusDeliveryCard(
       if (entry.ended) {
         children.push(element('p', '仅展示当时留存的模型记录，切换路由预览不会改写历史。', 'focus-boundary-note muted'))
       }
-      mount.assignmentSection.replaceChildren(...children)
+      replaceViewChildren(mount.assignmentSection, ...children)
     }
     supportChildren.push(mount.assignmentSection)
   } else {
@@ -3561,7 +3567,7 @@ export function syncFocusDeliveryCard(
         li.append(timeEl, dot, textWrap)
         ol.append(li)
       })
-      mount.eventsSection.replaceChildren(eventsHead, ol)
+      replaceViewChildren(mount.eventsSection, eventsHead, ol)
     }
     supportChildren.push(mount.eventsSection)
   } else {
@@ -3596,7 +3602,7 @@ export function syncFocusDeliveryCard(
         }
         ul.append(li)
       }
-      mount.priorSection.replaceChildren(priorHead, ul)
+      replaceViewChildren(mount.priorSection, priorHead, ul)
     }
     supportChildren.push(mount.priorSection)
   } else {
@@ -3724,7 +3730,7 @@ export function syncFocusDeliveryCard(
     ])
     if (mount.chainSig !== nextChainSig || mount.chainWrap.childNodes.length === 0) {
       mount.chainSig = nextChainSig
-      mount.chainWrap.replaceChildren(cb.renderCausalChain(ctx, progress))
+      replaceViewChildren(mount.chainWrap, cb.renderCausalChain(ctx, progress))
     }
     cardChildren.push(mount.chainWrap)
   } else {

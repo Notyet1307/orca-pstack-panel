@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
@@ -1272,7 +1273,7 @@ function syncExternalAlertsPanel(ctx: SwarmViewContext, mount: ProgressMount): b
       )
       return li
     })
-    mount.extPanelList.replaceChildren(...items)
+    replaceViewChildren(mount.extPanelList, ...items)
   }
   return true
 }
@@ -1311,6 +1312,7 @@ function syncOtherActiveStrip(
   const extraCount = Math.max(0, otherActive.length - 1)
   if (extraCount === 0) mount.otherActiveExpanded = false
   const toggleHidden = extraCount === 0
+  if (toggleHidden) handoffFocus(mount.otherActiveToggleBtn)
   if (mount.otherActiveToggleBtn.hidden !== toggleHidden) mount.otherActiveToggleBtn.hidden = toggleHidden
   if (!toggleHidden) {
     const toggleLabel = mount.otherActiveExpanded ? '收起' : `展开其余 ${extraCount} 项`
@@ -1830,6 +1832,7 @@ function renderWorktreesFold(
   const shouldOpen = ctx.worktreesFoldOpen ?? (allEntries.length === 0)
   if (mount.worktreesFold.open !== shouldOpen) {
     mount.worktreesFold.dataset.syncing = 'true'
+    if (!shouldOpen) handoffFocus(mount.worktreesBody, mount.worktreesFold.querySelector('summary'))
     mount.worktreesFold.open = shouldOpen
     delete mount.worktreesFold.dataset.syncing
   }
@@ -1869,14 +1872,14 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     if (mount.emptySig !== nextEmptySig || mount.emptyHost.childNodes.length === 0) {
       mount.emptySig = nextEmptySig
       if (main) {
-        mount.emptyHost.replaceChildren(renderReadOnlyMainCard(ctx, main))
+        replaceViewChildren(mount.emptyHost, renderReadOnlyMainCard(ctx, main))
       } else {
         const empty = element('div', undefined, 'surface-card board-empty-guide')
         empty.append(
           element('h3', '当前运行暂无交付线程', 'empty-guide-title'),
           element('p', '尚未发现子工作树或交付任务。可在下方工作树与成员折叠区或交接与审计页签查看全局状态。', 'empty-guide-body')
         )
-        mount.emptyHost.replaceChildren(empty)
+        replaceViewChildren(mount.emptyHost, empty)
       }
     }
     desiredTop.push(mount.emptyHost)
@@ -1968,6 +1971,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     }
 
     ctx.queueCollapsed ??= ctx.surface === 'panel' && ctx.isDrawerViewport() && allDelivery.primary.length > 6
+    if (ctx.queueCollapsed) handoffFocus(mount.queueBody, mount.collapseQueueBtn)
     const nextQueueWrapClass = `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`
     if (mount.queueWrap.className !== nextQueueWrapClass) mount.queueWrap.className = nextQueueWrapClass
 
@@ -2441,7 +2445,7 @@ export function renderProgress(ctx: SwarmViewContext) {
   if (!ctx.progressMount || !ctx.contentEl.contains(ctx.progressMount.root)) {
     ctx.progressMount?.cleanup()
     ctx.progressMount = createProgressMount(ctx)
-    ctx.contentEl.replaceChildren(ctx.progressMount.root)
+    replaceViewChildren(ctx.contentEl, ctx.progressMount.root)
   }
   const { listHost } = ctx.progressMount
   const prevMotion = captureMotionState(listHost)

@@ -1,4 +1,5 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
+import { handoffFocus } from './focus.ts'
 import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
@@ -3513,7 +3514,10 @@ export function reconcileKeyedChildren(parent: HTMLElement, desired: readonly HT
   const desiredSet = new Set<ChildNode>(desired)
   for (let child = parent.firstChild; child;) {
     const next = child.nextSibling
-    if (!desiredSet.has(child)) child.remove()
+    if (!desiredSet.has(child)) {
+      handoffFocus(child)
+      child.remove()
+    }
     child = next
   }
   let cursor = parent.firstChild

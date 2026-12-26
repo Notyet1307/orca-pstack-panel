@@ -2966,36 +2966,50 @@ for (const [label, path, width] of [
     `${label}: inspector report button focus/scroll lost on decision update: ${JSON.stringify(reportFocusAudit)}`
   )
 
-  // Option add, reorder, and removing a genuinely keyboard-highlighted option while open
-  await page.evaluate(async () => {
-    const baseSnap = await window.orca.plugin.request('swarm.get')
-    const added = structuredClone(baseSnap)
-    const extraSlice = structuredClone(added.slices.find((s) => s.key === 'slice-a'))
-    extraSlice.key = 'slice-c'
-    extraSlice.label = 'issue-1c'
-    added.slices = [added.slices[0], added.slices[1], added.slices[2], extraSlice]
-    added.revision += 40
-    window.__r2BaseSnap = baseSnap
-    window.replaySnapshot(added)
-  })
-  await page.focus('.inspector-slice-select')
-  await page.keyboard.press('Space')
-  await page.keyboard.press('ArrowDown')
-  await page.keyboard.press('Enter')
-  await page.waitForFunction(() => document.querySelector('.inspector-slice-select')?.value === 'slice-a')
+  await page.evaluate(() => { window.__r2BaseSnap = structuredClone(snapshot) })
+  const mutations = []
+  for (const key of ['Escape', 'Enter']) {
+    await page.focus('.inspector-slice-select')
+    await page.keyboard.press('Space')
+    await page.keyboard.press('ArrowDown')
+    const changes = await page.evaluate(() => {
+      const select = document.querySelector('.inspector-slice-select')
+      const highlighted = document.activeElement
+      const order = () => select.matches(':open') && highlighted === document.activeElement &&
+        highlighted.tagName === 'OPTION' && highlighted.value === 'slice-a'
+        ? Array.from(select.options, (option) => option.value).join(',') : null
+      const before = order()
+      const next = structuredClone(snapshot)
+      const sibling = next.slices.find((slice) => slice.key === 'slice-a')
+      next.slices.push({ ...sibling, key: 'slice-c', label: 'issue-1c' })
+      window.replaySnapshot(next)
+      const added = order()
+      next.at += 60_000
+      next.timeline.push({ slice: 'slice-c', at: next.at, kind: 'commit', head: sibling.head, round: null })
+      window.replaySnapshot(next)
+      return { before, added, reordered: order() }
+    })
+    assert(changes.before === 'slice,slice-a' && changes.added === 'slice,slice-a,slice-c' &&
+      changes.reordered === 'slice,slice-c,slice-a', `${label} ${key}: open picker mutations: ${JSON.stringify(changes)}`)
+    await page.keyboard.press(key)
+    const expected = key === 'Enter' ? 'slice-a' : 'slice'
+    await page.waitForFunction((value) => {
+      const select = document.querySelector('.inspector-slice-select')
+      return select === window.__r2Sel && !select.matches(':open') && select.value === value &&
+        document.querySelector('.delivery-queue-row.is-selected')?.dataset.sliceKey === value &&
+        document.querySelector('.focus-task-card')?.dataset.sliceKey === value &&
+        document.querySelector('.inspector-slice-title')?.textContent === select.selectedOptions[0].textContent
+    }, expected)
+    mutations.push({ key, ...changes, expected })
+    if (key === 'Escape') await page.evaluate(() => window.replaySnapshot(window.__r2BaseSnap))
+  }
 
   await page.focus('.inspector-slice-select')
   await page.keyboard.press('Space')
-  await page.keyboard.press('ArrowDown')
-  const highlightedThird = await page.evaluate(() => ({
-    tag: document.activeElement?.tagName,
-    value: document.activeElement?.value,
-    isOpen: document.querySelector('.inspector-slice-select')?.matches(':open') ?? false
-  }))
-  assert(
-    highlightedThird.tag === 'OPTION' && highlightedThird.value === 'slice-c' && highlightedThird.isOpen,
-    `${label}: expected keyboard highlight on 3rd option slice-c: ${JSON.stringify(highlightedThird)}`
-  )
+  await page.keyboard.press('ArrowUp')
+  assert(await page.evaluate(() => document.activeElement.tagName === 'OPTION' &&
+    document.activeElement.value === 'slice-c' && document.querySelector('.inspector-slice-select').matches(':open')),
+    `${label}: expected slice-c to have keyboard focus before removal`)
 
   const afterRemoveFocused = await page.evaluate(() => {
     const sel = document.querySelector('.inspector-slice-select')
@@ -3012,7 +3026,7 @@ for (const [label, path, width] of [
     }
   })
   assert(
-    afterRemoveFocused.sameSelect && afterRemoveFocused.removedCleanly && afterRemoveFocused.activeInsideSelect,
+    afterRemoveFocused.sameSelect && afterRemoveFocused.removedCleanly && afterRemoveFocused.activeInsideSelect && afterRemoveFocused.stillOpen,
     `${label}: removing keyboard-focused option dropped focus: ${JSON.stringify(afterRemoveFocused)}`
   )
   await page.keyboard.press('ArrowUp')
@@ -3021,6 +3035,37 @@ for (const [label, path, width] of [
     document.querySelector('.inspector-slice-select')?.value === 'slice' &&
     document.querySelector('.focus-task-card')?.dataset.sliceKey === 'slice'
   )
+
+  const handoffs = []
+  for (const open of [false, true]) {
+    await page.focus('.inspector-slice-select')
+    if (open) {
+      await page.keyboard.press('Space')
+      await page.keyboard.press('ArrowDown')
+    }
+    const handoff = await page.evaluate(() => {
+      const inspector = document.querySelector('#inspector')
+      const select = inspector.querySelector('.inspector-slice-select')
+      const before = document.activeElement
+      const opened = select.matches(':open')
+      const back = inspector.querySelector('[data-action="inspector-back"]')
+      let beforeRemoval = false
+      back.addEventListener('focus', () => { beforeRemoval = select.isConnected }, { once: true })
+      const next = structuredClone(snapshot)
+      next.slices = next.slices.filter((slice) => slice.key !== 'slice-a')
+      window.replaySnapshot(next)
+      return {
+        from: before.tagName, highlighted: before.value, opened, beforeRemoval,
+        kept: !select.isConnected && document.activeElement === back && !inspector.hidden,
+        modal: inspector.getAttribute('aria-modal') === 'true' && document.querySelector('#content').inert
+      }
+    })
+    assert(handoff.opened === open && (open ? handoff.from === 'OPTION' && handoff.highlighted === 'slice-a' : handoff.from === 'SELECT') &&
+      handoff.beforeRemoval && handoff.kept && handoff.modal === (width < 960),
+      `${label}: picker downgrade lost inspector focus: ${JSON.stringify(handoff)}`)
+    handoffs.push(handoff)
+    await page.evaluate(() => window.replaySnapshot(window.__r2BaseSnap))
+  }
 
   // Cross-run switch while open closes stale evidence panel and invalidates stale interaction
   const selPos3 = await page.evaluate(() => {
@@ -3048,7 +3093,7 @@ for (const [label, path, width] of [
       crossRunAudit.inspectorClosedOnRunSwitch && crossRunAudit.staleRejected,
     `${label}: cross-run invalidation failed: ${JSON.stringify(crossRunAudit)}`
   )
-  selectAudit.push({ label, width, afterPushes, afterEsc, sameAfterSwitch, reportFocusAudit, afterRemoveFocused, crossRunAudit })
+  selectAudit.push({ label, width, afterPushes, afterEsc, sameAfterSwitch, reportFocusAudit, mutations, afterRemoveFocused, handoffs, crossRunAudit })
 }
 
 // Journey C: Scoped fetch error recovery (all 6 scenarios in real Chromium)

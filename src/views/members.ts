@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -84,7 +85,7 @@ export function renderMembersInto(ctx: SwarmViewContext, container: HTMLElement)
     renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
     return
   }
-  container.replaceChildren()
+  replaceViewChildren(container)
   ctx.membersMount = createMembersMount(ctx)
   container.append(ctx.membersMount.root)
   renderMemberLists(ctx, ctx.membersMount.listHost, normalizedRoster(ctx.snapshot), newestBoard(ctx.snapshot))
@@ -764,7 +765,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   if (!hasTreeContent && !retiredMembers.length && !ctx.snapshot.externalAlerts.length) {
     cache.memberRows.clear()
     cache.childCards.clear()
-    host.replaceChildren(element('p', roster.length || slices.length ? '没有匹配的成员或工作树。' : '当前运行暂无工作树或活跃成员。', 'empty-inline'))
+    replaceViewChildren(host, element('p', roster.length || slices.length ? '没有匹配的成员或工作树。' : '当前运行暂无工作树或活跃成员。', 'empty-inline'))
     return
   }
 
@@ -804,7 +805,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
         if (showMainRoot) {
           const entry = cache.childCards.get(plan.slice.key)!
           const branch = entry.branchEl ?? element('div', undefined, 'tree-branch')
-          if (card.parentNode !== branch) branch.replaceChildren(card)
+          if (card.parentNode !== branch) replaceViewChildren(branch, card)
           entry.branchEl = branch
           desiredChildNodes.push(branch)
         } else {

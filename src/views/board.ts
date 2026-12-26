@@ -1,4 +1,5 @@
 import { element } from '../frame.ts'
+import { replaceViewChildren } from './focus.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Snapshot } from '../protocol.ts'
 import { appendFormattedText } from '../safe-text.ts'
@@ -317,7 +318,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     })
     actions.append(backBtn)
     card.append(main, actions)
-    mount.situationHost.replaceChildren(card)
+    replaceViewChildren(mount.situationHost, card)
     return
   }
 
@@ -365,7 +366,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
   actions.append(inspectBtn)
 
   card.append(main, actions)
-  mount.situationHost.replaceChildren(card)
+  replaceViewChildren(mount.situationHost, card)
 }
 
 function roleChipForPost(from: string, memberKey: string | null, roster: RosterMember[]): { text: string; variant: RoleChipVariant } | null {
@@ -454,7 +455,7 @@ function renderPostContent(
   attachedPosts: readonly BoardPost[],
   onToggleExpand: () => void
 ) {
-  article.replaceChildren()
+  replaceViewChildren(article)
   const depthClass = depth === 0 ? 'is-tree-root' : depth === 1 ? 'is-tree-branch' : 'is-tree-leaf'
   article.className = `board-post ${depthClass}`
   article.dataset.postId = post.id
@@ -870,7 +871,7 @@ function updateFilterHost(
   if (mount.filterSig === nextFilterSig) return
   mount.filterSig = nextFilterSig
 
-  mount.filterHost.replaceChildren()
+  replaceViewChildren(mount.filterHost)
   if (!ctx.boardFiltersOpen && !hasFilter) return
 
   const panel = element('div', undefined, 'filter-panel')
@@ -1053,7 +1054,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
   if (!visiblePosts.length) {
     mount.postCache.clear()
     mount.threadCache.clear()
-    mount.feedHost.replaceChildren()
+    replaceViewChildren(mount.feedHost)
     if (!allPosts.length) {
       const guide = element('div', undefined, 'surface-card board-empty-guide')
       const slices = visibleSlices(ctx.snapshot)
@@ -1202,7 +1203,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     const section = cachedThread?.el ?? element('section', undefined, 'surface-card board-thread')
     section.className = `surface-card board-thread${thread.nodes.length === 1 && !thread.hasSyntheticTrunk ? ' is-singleton' : ''}`
     section.dataset.threadKey = thread.key
-    section.replaceChildren()
+    replaceViewChildren(section)
 
     let childNodes: BoardThreadNode[]
     if (thread.hasSyntheticTrunk) {
@@ -1274,7 +1275,7 @@ export function renderBoard(ctx: SwarmViewContext) {
     return
   }
   ctx.boardMount?.cleanup()
-  ctx.contentEl.replaceChildren()
+  replaceViewChildren(ctx.contentEl)
   ctx.boardMount = createBoardMount(ctx)
   ctx.contentEl.append(ctx.boardMount.root)
   updateBoardMount(ctx, ctx.boardMount)

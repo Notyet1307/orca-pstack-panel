@@ -52,11 +52,16 @@ export function reconcileSelectOptions(
       Boolean(opt.disabled) === Boolean(spec.disabled)
   })
 
-  const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-  let removedFocusedOpt = false
-  let nextNodes: HTMLOptionElement[] = existing
-
   if (!exactMatch) {
+    const focused = existing.find((opt) => opt === select.ownerDocument?.activeElement)
+    if (focused && !desired.some((spec) => spec.value === focused.value && !spec.disabled)) {
+      const retained = existing.filter((opt) => !opt.disabled && desired.some((spec) => spec.value === opt.value && !spec.disabled))
+      const fallback = retained.find((opt) => opt.value === select.value) ??
+        retained.find((opt) => opt.value === selectedValue) ?? retained[0]
+      fallback?.focus({ preventScroll: true })
+      if (select.ownerDocument.activeElement !== fallback) select.focus({ preventScroll: true })
+    }
+
     const byValue = new Map<string, HTMLOptionElement[]>()
     for (const opt of existing) {
       const bucket = byValue.get(opt.value)
@@ -64,7 +69,7 @@ export function reconcileSelectOptions(
       else byValue.set(opt.value, [opt])
     }
 
-    nextNodes = []
+    const nextNodes: HTMLOptionElement[] = []
     const kept = new Set<Node>()
     for (const spec of desired) {
       const pool = byValue.get(spec.value)
@@ -76,14 +81,6 @@ export function reconcileSelectOptions(
       kept.add(opt)
       nextNodes.push(opt)
     }
-
-    removedFocusedOpt = Boolean(
-      activeEl &&
-      activeEl !== select &&
-      typeof select.contains === 'function' &&
-      select.contains(activeEl) &&
-      (!kept.has(activeEl) || Boolean((activeEl as HTMLOptionElement).disabled))
-    )
 
     for (let child = select.firstChild; child;) {
       const next = child.nextSibling
@@ -107,18 +104,6 @@ export function reconcileSelectOptions(
   )
   if (!hasCurrentValid && select.value !== selectedValue) {
     select.value = selectedValue
-  }
-
-  if (removedFocusedOpt) {
-    const fallbackOpt =
-      nextNodes.find((opt) => !opt.disabled && opt.value === select.value) ??
-      nextNodes.find((opt) => !opt.disabled && opt.value === selectedValue) ??
-      nextNodes.find((opt) => !opt.disabled)
-    fallbackOpt?.focus?.()
-    const nextActive = typeof document !== 'undefined' ? document.activeElement : null
-    const stillInside = nextActive === select ||
-      Boolean(nextActive && typeof select.contains === 'function' && select.contains(nextActive))
-    if (!stillInside) select.focus?.()
   }
 }
 

@@ -1,4 +1,5 @@
 import { element, moveOrInsertBefore, reconcileSelectOptions } from '../frame.ts'
+import { handoffFocus, replaceViewChildren } from './focus.ts'
 import type { SelectOptionSpec } from '../frame.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT } from '../protocol.ts'
@@ -79,7 +80,7 @@ type TaskGroupEntry = {
 type PersistentSliceSwitcher = {
   selectEl: HTMLSelectElement
   nameEl: HTMLSpanElement
-  sync(ctx: SwarmViewContext, activeSlice: Slice | null, parent: HTMLElement, before: Node | null): HTMLElement
+  sync(ctx: SwarmViewContext, activeSlice: Slice | null, parent: HTMLElement, before: Node | null): void
   reset(): void
 }
 
@@ -335,7 +336,7 @@ function createPersistentSliceSwitcher(): PersistentSliceSwitcher {
     const interactionScope = openedScope ?? currentScope
     interacting = false
     openedScope = null
-    if (!currentCtx || interactionScope !== currentScope || !chosen) {
+    if (!currentCtx || !selectEl.parentNode || interactionScope !== currentScope || !chosen) {
       if (selectEl.value !== committedValue) selectEl.value = committedValue
       return
     }
@@ -360,20 +361,23 @@ function createPersistentSliceSwitcher(): PersistentSliceSwitcher {
         currentScope = nextScope
         interacting = false
         openedScope = wasInteracting && staleScope ? staleScope : null
-        if (openNow) selectEl.blur?.()
+        if (openNow) handoffFocus(selectEl)
       }
       currentCtx = ctx
       const choices = pickerSlices(ctx)
       const showSelect = choices.length > 0 && !(activeSlice && choices.length === 1)
       if (!showSelect) {
-        if (selectEl.parentNode === parent) selectEl.remove()
+        if (selectEl.parentNode === parent) {
+          handoffFocus(selectEl)
+          selectEl.remove()
+        }
         const label = activeSlice?.label ?? ''
         if (nameEl.textContent !== label) nameEl.textContent = label
         if (nameEl.parentNode !== parent) moveOrInsertBefore(parent, nameEl, before)
         interacting = false
         openedScope = null
         committedValue = activeSlice?.key ?? ''
-        return nameEl
+        return
       }
 
       if (nameEl.parentNode === parent) nameEl.remove()
@@ -394,7 +398,6 @@ function createPersistentSliceSwitcher(): PersistentSliceSwitcher {
       if (selectEl.parentNode !== parent) {
         moveOrInsertBefore(parent, selectEl, before)
       }
-      return selectEl
     },
     reset() {
       interacting = false
@@ -418,17 +421,15 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
     state.focusSwitcher = createPersistentSliceSwitcher()
     state.focusBodyEl = element('div', undefined, 'inspector-focus-body')
     state.focusBodySig = ''
-    host.replaceChildren(state.focusHeadEl, state.focusBodyEl)
+    replaceViewChildren(host, state.focusHeadEl, state.focusBodyEl)
   }
 
   const situation = pickPrimarySituation(ctx.snapshot)
   const { slice, stagePalette } = focus
-  const pickerHadFocus = activeControlIn(state.focusHeadEl)?.classList.contains('inspector-slice-select')
-
-  let pickerEl: HTMLElement | null = null
   if (slice || focus.empty) {
-    pickerEl = state.focusSwitcher.sync(ctx, slice, state.focusHeadEl, null)
+    state.focusSwitcher.sync(ctx, slice, state.focusHeadEl, null)
   } else {
+    handoffFocus(state.focusSwitcher.selectEl)
     state.focusSwitcher.selectEl.remove()
     state.focusSwitcher.nameEl.remove()
     state.focusSwitcher.reset()
@@ -483,7 +484,8 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
   if (state.focusBodySig !== bodySig || state.focusBodyEl.childNodes.length === 0) {
     state.focusBodySig = bodySig
     const bodyEl = state.focusBodyEl
-    bodyEl.replaceChildren()
+    const previousAction = activeControlIn(bodyEl)?.dataset.action
+    replaceViewChildren(bodyEl)
     if (unmapped) bodyEl.append(element('strong', situation.title), element('p', situation.body, 'inspector-note'))
     if (!slice) {
       if (!unmapped) bodyEl.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
@@ -549,8 +551,9 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
       const inspectBtn = element('button', '核对证据 →', 'primary-btn inspector-primary-btn')
       inspectBtn.type = 'button'
       inspectBtn.dataset.action = 'inspector-open-evidence'
+      const sliceKey = slice.key
       inspectBtn.addEventListener('click', () => {
-        ctx.inspectSliceEvidence(slice.key, inspectBtn)
+        ctx.inspectSliceEvidence(sliceKey, inspectBtn)
       })
       actions.append(inspectBtn)
       card.append(actions)
@@ -563,17 +566,12 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
 
     const ext = renderExternalAlertsBox(ctx)
     if (ext) bodyEl.append(ext)
-  }
-
-  if (pickerHadFocus && pickerEl?.tagName !== 'SELECT') {
-    const target = host.querySelector<HTMLElement>('[data-action="inspector-open-evidence"]') ??
-      host.closest('#inspector')?.querySelector<HTMLElement>('.drawer-close-btn')
-    target?.focus({ preventScroll: true })
+    if (previousAction) bodyEl.querySelector<HTMLElement>(`[data-action="${previousAction}"]`)?.focus({ preventScroll: true })
   }
 }
 
 function mountDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom) {
-  inspectorEl.replaceChildren()
+  replaceViewChildren(inspectorEl)
   state.taskGroups.clear()
   state.renderedKind = 'default'
   state.focusHeadEl = null
@@ -617,10 +615,11 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
   state.taskCountEl!.textContent = formatDispatchHeaderCounter(groups)
 
   if (!groups.length) {
+    handoffFocus(state.taskListEl!)
     state.taskListEl!.hidden = true
     state.taskEmptyEl!.hidden = false
     state.taskGroups.clear()
-    state.taskListEl!.replaceChildren()
+    replaceViewChildren(state.taskListEl!)
   } else {
     state.taskListEl!.hidden = false
     state.taskEmptyEl!.hidden = true
@@ -700,10 +699,11 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
         ])
         if (!entry.priorDetailsEl) {
           const details = element('details', undefined, 'inspector-prior-attempts')
-          details.open = state.openPriorGroups.has(group.key)
+          const groupKey = group.key
+          details.open = state.openPriorGroups.has(groupKey)
           details.addEventListener('toggle', () => {
-            if (details.open) state.openPriorGroups.add(group.key)
-            else state.openPriorGroups.delete(group.key)
+            if (details.open) state.openPriorGroups.add(groupKey)
+            else state.openPriorGroups.delete(groupKey)
           })
           const summary = element('summary', '', 'inspector-prior-summary')
           const list = element('div', undefined, 'inspector-prior-list')
@@ -714,6 +714,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
           entry.priorListEl = list
           entry.priorSig = ''
         }
+        if (!state.openPriorGroups.has(group.key)) handoffFocus(entry.priorListEl!, entry.priorSummaryEl)
         entry.priorDetailsEl.open = state.openPriorGroups.has(group.key)
         if (entry.priorSig !== priorSig) {
           entry.priorSig = priorSig
@@ -734,14 +735,16 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
             btn.append(main, renderStatusBadge({
               label: prior.badge.label, palette: prior.palette, tone: prior.badge.tone
             }))
+            const { id, title } = prior.task
             btn.addEventListener('click', () => {
-              toggleTaskFilter(ctx, [prior.task.id], prior.task.title)
+              toggleTaskFilter(ctx, [id], title)
             })
             priorBtns.push(btn)
           }
-          entry.priorListEl!.replaceChildren(...priorBtns)
+          replaceViewChildren(entry.priorListEl!, ...priorBtns)
         }
       } else if (entry.priorDetailsEl) {
+        handoffFocus(entry.priorDetailsEl, entry.rowEl)
         entry.priorDetailsEl.remove()
         entry.priorDetailsEl = null
         entry.priorSummaryEl = null
@@ -811,8 +814,8 @@ function ensureEvidenceShell(ctx: SwarmViewContext, inspectorEl: HTMLElement, st
   if (!state.evidenceBodyEl) {
     state.evidenceBodyEl = element('div', undefined, 'inspector-evidence-body')
   }
-  state.evidenceBodyEl.replaceChildren()
-  inspectorEl.replaceChildren(state.evidenceTopbarEl, state.evidenceBodyEl)
+  replaceViewChildren(state.evidenceBodyEl)
+  replaceViewChildren(inspectorEl, state.evidenceTopbarEl, state.evidenceBodyEl)
 }
 
 function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom, focus: InspectorFocus) {
@@ -821,6 +824,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const showClose = ctx.isDrawerViewport() || ctx.ui.tab === 'progress'
   const nextCloseClass = `drawer-close-btn${showClose ? ' is-always-visible' : ''}`
   if (state.evidenceCloseBtn!.className !== nextCloseClass) {
+    if (!showClose) handoffFocus(state.evidenceCloseBtn!, state.evidenceBackBtn)
     state.evidenceCloseBtn!.className = nextCloseClass
   }
   state.evidenceSwitcher!.sync(ctx, slice, state.evidenceTopRightEl!, state.evidenceCloseBtn!)
@@ -831,7 +835,7 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     const emptySig = JSON.stringify({ empty: emptyText })
     if (state.evidenceSig === emptySig && bodyHost.childNodes.length > 0) return
     state.evidenceSig = emptySig
-    bodyHost.replaceChildren(element('div', emptyText, 'inspector-card inspector-unbound'))
+    replaceViewChildren(bodyHost, element('div', emptyText, 'inspector-card inspector-unbound'))
     return
   }
 
@@ -1045,13 +1049,14 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
 
   const unlock = ctx.unlock.offer(slice)
   if (unlock || slice.reportRef || ctx.canOpenCanvas) {
+    const sliceKey = slice.key
     const actions = element('div', undefined, 'inspector-actions inspector-evidence-actions')
     if (unlock) actions.append(unlock)
     if (slice.reportRef) {
       const report = element('button', '打开终审报告', 'situation-btn')
       report.type = 'button'
       report.dataset.action = 'inspector-open-report'
-      report.addEventListener('click', () => void ctx.openReport(slice.key))
+      report.addEventListener('click', () => void ctx.openReport(sliceKey))
       actions.append(report)
     }
     if (ctx.canOpenCanvas) {
@@ -1059,13 +1064,13 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
       fullBtn.type = 'button'
       fullBtn.dataset.action = 'inspector-open-canvas'
       fullBtn.disabled = ctx.snapshot.availability !== 'ready'
-      fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey: slice.key, tab: 'progress', detail: true }))
+      fullBtn.addEventListener('click', () => void ctx.openCanvas({ sliceKey, tab: 'progress', detail: true }))
       actions.append(fullBtn)
     }
     card.append(actions)
   }
 
-  bodyHost.replaceChildren(card)
+  replaceViewChildren(bodyHost, card)
   if (prevScrollTop > 0) inspectorEl.scrollTop = prevScrollTop
   if (activeBodyEl) {
     const target = (focusedAction
@@ -1130,8 +1135,8 @@ function ensureSourceShell(ctx: SwarmViewContext, inspectorEl: HTMLElement, stat
   if (!state.sourceBodyEl) {
     state.sourceBodyEl = element('div', undefined, 'inspector-source-body-host')
   }
-  state.sourceBodyEl.replaceChildren()
-  inspectorEl.replaceChildren(state.sourceTopbarEl, state.sourceBodyEl)
+  replaceViewChildren(state.sourceBodyEl)
+  replaceViewChildren(inspectorEl, state.sourceTopbarEl, state.sourceBodyEl)
 }
 
 function renderSourceInspector(
@@ -1202,7 +1207,7 @@ function renderSourceInspector(
   actions.append(closeBtn)
 
   card.append(header, body, actions)
-  bodyHost.replaceChildren(card)
+  replaceViewChildren(bodyHost, card)
   if (prevScrollTop > 0) inspectorEl.scrollTop = prevScrollTop
   if (activeBodyEl) {
     const target = (focusedAction
@@ -1278,7 +1283,7 @@ export function renderCanvasInspector(
     state.focusSwitcher?.reset()
     state.focusSwitcher = null
     state.evidenceSwitcher?.reset()
-    inspectorEl.replaceChildren()
+    replaceViewChildren(inspectorEl)
   }
 
   const inspector = ctx.inspectorState
@@ -1288,7 +1293,9 @@ export function renderCanvasInspector(
     : { drawerOpen: false, inlineOpen: false }
   const effectiveMode = ready ? inspector.kind ?? 'default' : 'default'
   syncInspectorDrawer(ctx, inspectorEl, workbenchEl, backdropEl, effectiveMode, visibility)
-  inspectorEl.hidden = !visibility.drawerOpen && !visibility.inlineOpen
+  const hidden = !visibility.drawerOpen && !visibility.inlineOpen
+  if (hidden) handoffFocus(inspectorEl)
+  inspectorEl.hidden = hidden
   inspectorEl.classList.toggle('is-dismissible', inspector.open)
   if (inspectorEl.hidden) {
     resetInspectorDom()
@@ -1345,11 +1352,13 @@ const stripStates = new WeakMap<HTMLElement, StripState>()
 export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement | null) {
   if (!stripEl) return
   if (ctx.snapshot.availability !== 'ready') {
+    handoffFocus(stripEl)
     stripEl.hidden = true
     return
   }
   if (ctx.ui.tab === 'progress' && (ctx.progressMount?.entries.length ??
     buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all.length) > 0) {
+    handoffFocus(stripEl)
     stripEl.hidden = true
     return
   }
@@ -1402,7 +1411,7 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
     evidenceBtn.addEventListener('click', () => {
       if (ref.evidence) openSituationTarget(ctx, ref.evidence, evidenceBtn)
     })
-    stripEl.replaceChildren(left, moreBtn, evidenceBtn, btn)
+    replaceViewChildren(stripEl, left, moreBtn, evidenceBtn, btn)
     stripStates.set(stripEl, state)
   }
 
@@ -1420,6 +1429,8 @@ export function renderSituationStrip(ctx: SwarmViewContext, stripEl: HTMLElement
   state.btn.textContent = actionLabel
   state.btn.disabled = false
   state.moreBtn.textContent = moreLabel
+  if (!moreLabel) handoffFocus(state.moreBtn, state.btn)
+  if (!evidence) handoffFocus(state.evidenceBtn, state.btn)
   state.moreBtn.hidden = !moreLabel
   state.evidenceBtn.hidden = !evidence
 }
