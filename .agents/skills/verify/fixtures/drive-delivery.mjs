@@ -60,6 +60,163 @@ async function phase(name) {
   })
 }
 
+const reviewFrames = []
+await viewport(1440, 900)
+await navigate(URL + 'canvas?scenario=d11-replay&theme=light')
+await page.waitForSelector(row('replay-lead'))
+await clickVisible(row('replay-lead') + ' .delivery-queue-main')
+for (const [step, scope, expected] of [
+  ['review-1', 'solo', '审查中'], ['unverified', 'solo', '等待审查'], ['offline', 'solo', '等待审查'],
+  ['retired', 'solo', '等待审查'], ['reported', 'others-done', '待核对'], ['reported', 'solo', '待核对'],
+  ['reported', 'stale-worker', '待核对'], ['reported', 'parallel', '待核对'], ['review-2', 'recheck', '审查中']
+]) {
+  const running = expected === '审查中'
+  const parallel = scope === 'parallel'
+  await phase(step === 'reported' || step === 'review-2' ? step : 'review-1')
+  if (!parallel && scope !== 'recheck') await page.evaluate(async ([step, scope]) => {
+    const snapshot = await window.orca.plugin.request('swarm.get')
+    const reviewer = snapshot.roster.find((member) => member.role === 'reviewer')
+    if (step === 'unverified') reviewer.activityUnverified = true
+    if (step === 'offline') reviewer.offline = true
+    if (step === 'retired') reviewer.retired = true
+    if (scope === 'stale-worker') {
+      reviewer.state = 'working'
+      snapshot.deliveryCatalog.records.find((record) => record.id === 'replay-lead').reviews[0].status = 'pending'
+    }
+    if (scope === 'solo' || scope === 'stale-worker') {
+      snapshot.roster = snapshot.roster.filter((member) => member.key !== 'm-replay-sibling')
+      snapshot.tasks = snapshot.tasks.filter((task) => task.id !== 't-replay-sibling')
+      snapshot.slices = snapshot.slices.filter((slice) => slice.key !== 'slice-replay-sibling')
+      snapshot.deliveryCatalog.records = snapshot.deliveryCatalog.records.filter((record) => record.id !== 'replay-sibling')
+      snapshot.deliveryCatalog.scope.raw--
+    } else {
+      snapshot.roster.forEach((member) => { member.state = 'done' })
+      snapshot.tasks.forEach((task) => { task.state = 'done'; task.completedAt = snapshot.at })
+    }
+    window.replaySnapshot(snapshot)
+  }, [step, scope])
+  const overview = await page.evaluate(() => ({
+    selected: document.querySelector('.focus-task-card')?.dataset.focusEntryId,
+    label: document.querySelector('.delivery-queue-row.is-selected .delivery-review-shortcut')?.textContent,
+    stage: document.querySelector('.focus-task-card [data-stage-key="review"]')?.innerText,
+    action: document.querySelector('.focus-callout-title')?.textContent,
+    pulses: document.querySelectorAll('.focus-task-card .lg-stage-seg.is-glow').length,
+    other: document.querySelector('.other-active-pill')?.dataset.entryId,
+    pill: document.querySelector('#live-pill').innerText
+  }))
+  await page.click('#tab-board')
+  await page.waitForSelector('#inspector .inspector-task-row')
+  const audit = await page.evaluate(() => {
+    const badge = document.querySelector('#inspector [data-task-id="t-lc"] .sb-badge')
+    return {
+      badge: badge?.textContent, palette: badge?.dataset.palette,
+      strip: document.querySelector('#situation-strip .strip-main').innerText,
+      banner: document.querySelector('.canvas-situation-card').innerText,
+      pill: document.querySelector('#live-pill').innerText,
+      decision: !document.querySelector('#personal-decisions').hidden
+    }
+  })
+  await page.click('[data-action="card-inspect-evidence"]')
+  await page.waitForSelector('.inspector-evidence-card')
+  const evidence = await page.evaluate(() => ({
+    tree: document.querySelector('#inspector .inspector-slice-select')?.value,
+    text: document.querySelector('.inspector-evidence-card').innerText
+  }))
+  await page.click('[data-action="inspector-back"]')
+  const frame = { step, scope, overview, audit, evidence }
+  reviewFrames.push(frame)
+  const check = (ok) => assert(ok, JSON.stringify(frame))
+  check(overview.selected === 'replay-lead' && overview.label.includes(expected) &&
+    overview.pulses === Number(running) && overview.stage.includes(running ? '进行中' : expected))
+  check(overview.pill === audit.pill && !audit.decision && audit.palette === (running ? 'active' : 'neutral') &&
+    audit.badge.includes(running ? (step === 'review-2' ? 'R2' : 'R1') : expected))
+  if (parallel) {
+    await page.click('#inspector .inspector-task-row[data-task-id="t-lc"]')
+    check(await page.evaluate(() => document.querySelector('.canvas-situation-card .sb-badge')?.innerText.includes('待核对')))
+    await page.click('[data-action="clear-task-filter"]')
+    check(overview.other === 'replay-sibling' && audit.strip.includes('索引工作树') &&
+      audit.banner.includes('校正独立任务') && audit.banner.includes('1 人工作中') &&
+      evidence.tree === 'slice-replay-sibling' && evidence.text.includes('bb01f9c1'))
+  } else if (running) {
+    check(audit.pill === '进行中' && /审查中|复审中/.test(evidence.text) && overview.action.includes('终审'))
+  } else {
+    check(!/进行中|正在推进|已完成|通过|审查中/.test([audit.pill, audit.strip, audit.banner].join()) &&
+      /等待|待核/.test(audit.strip) && evidence.text.includes(expected) && !/审查中|复审中/.test(evidence.text) &&
+      overview.action.includes(step === 'reported' ? '已收到' : '等待'))
+  }
+  await page.click('#tab-progress')
+  await page.waitForSelector(card)
+  if (parallel) {
+    check(await page.evaluate(() => document.querySelector('.focus-task-card').dataset.focusEntryId === 'replay-lead'))
+    await clickVisible('.other-active-pill')
+    check(await page.evaluate(() => document.querySelector('.focus-task-card').dataset.focusEntryId === 'replay-sibling' &&
+      !document.querySelector('.other-active-pill')))
+    await phase('review-2')
+    await page.waitForSelector('.other-active-pill[data-entry-id="replay-lead"]')
+    await clickVisible('.other-active-pill')
+  }
+}
+await writeFile(OUTPUT + '/review-frames.json', JSON.stringify(reviewFrames, null, 2) + '\n')
+
+await viewport(340, 820)
+await navigate(URL + '?scenario=d11-replay&theme=dark')
+await page.waitForSelector(row('replay-lead'))
+await phase('review-1')
+await clickVisible(row('replay-lead') + ' .delivery-review-shortcut')
+await clickVisible(round(1))
+await page.click('#tab-board')
+await phase('reported')
+const strip = '#situation-strip [data-action="strip-inspect-evidence"]'
+await page.focus(strip)
+await page.keyboard.press('Enter')
+await page.waitForSelector('.inspector-evidence-card')
+assert(await page.evaluate(() => document.querySelector('.inspector-evidence-card').innerText.includes('bb01f9c1')),
+  'The narrow strip must open the parallel task after the first review reports')
+await page.keyboard.press('Escape')
+await page.waitForFunction((selector) => document.activeElement?.matches(selector), strip)
+await page.click('#tab-progress')
+await page.waitForSelector(card)
+assert(await page.evaluate(() => document.querySelector('.focus-task-card').dataset.focusEntryId === 'replay-lead' &&
+  document.querySelector('.delivery-round-comparison')?.innerText.includes('第 1 轮 · 待核对')),
+  'The audit round trip lost the selected delivery or its reviewed round')
+
+const titleChecks = []
+for (const width of [320, 340, 960, 1440, 240]) {
+  await viewport(width, 820)
+  await navigate(URL + (width < 500 ? '' : 'canvas') + '?scenario=d11-replay&theme=dark')
+  await page.waitForSelector(row('replay-lead'))
+  await phase('merged')
+  const sizes = await page.evaluate(async () => {
+    const snapshot = await window.orca.plugin.request('swarm.get')
+    for (const [i, record] of snapshot.deliveryCatalog.records.entries()) {
+      const title = '多端同步改造与回归验证 ' + (i ? '离线索引与消息排序' : '草稿恢复与键盘导航') + '及异常重试结果'
+      const task = snapshot.tasks.find(({ id }) => id === record.taskId)
+      task.title = title
+      task.detail.sliceKey = null
+      task.detail.attempt.worktreeRecycled = true
+      record.attempts[0].title = title
+    }
+    snapshot.slices = []
+    window.replaySnapshot(snapshot)
+    return [...document.querySelectorAll('.delivery-queue-row')].map((item) => {
+      const title = item.querySelector('strong')
+      const badge = item.querySelector('.delivery-review-shortcut')
+      const fits = (el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1
+      const a = title.getBoundingClientRect()
+      const b = badge?.getBoundingClientRect()
+      return { title: title.innerText, fits: [item, title, item.querySelector('.delivery-queue-meta')].every(fits) &&
+        (!b || a.right <= b.left || a.bottom <= b.top || b.bottom <= a.top),
+        singleLine: !badge || fits(badge) && badge.clientHeight < 2 * parseFloat(getComputedStyle(badge).lineHeight) }
+    })
+  })
+  assert(sizes.length === 2 && sizes.every((size) => size.fits && size.singleLine) &&
+    sizes.some(({ title }) => title.includes('离线索引')) && sizes.some(({ title }) => title.includes('草稿恢复')),
+    JSON.stringify({ width, sizes }))
+  titleChecks.push({ width, sizes })
+  await noOverflow()
+}
+await writeFile(OUTPUT + '/queue-readability.json', JSON.stringify(titleChecks, null, 2) + '\n')
+
 const results = []
 for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [340, 780, 'light'], [960, 720, 'dark'], [1440, 900, 'light'], [1440, 900, 'dark']]) {
   const scale = await viewport(width, height)

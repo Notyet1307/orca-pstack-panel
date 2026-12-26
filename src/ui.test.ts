@@ -87,7 +87,10 @@ import {
   enhanceGlassSearchField
 } from './views/glass.ts'
 import { compactKeyThreadStage1, evictKeyThreadStage2 } from './views/key-handoffs.ts'
-import { deriveRootCauseModel, deriveStageRulerModel, deriveInspectorVisibility, initialOnDemandInspectorState, reduceOnDemandInspector } from './views/lg-fusion-model.ts'
+import {
+  deriveIdleWorktreesFold, deriveOtherActiveTasks, deriveRootCauseModel, deriveStageRulerModel,
+  deriveInspectorVisibility, initialOnDemandInspectorState, reduceOnDemandInspector
+} from './views/lg-fusion-model.ts'
 import { renderMemberLists, renderMembers } from './views/members.ts'
 import { createNoopPopoverController } from './views/popover.ts'
 import { renderProgress } from './views/progress.ts'
@@ -1325,7 +1328,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.equal(step1.ev.crossReview, 'pending')
   assert.equal(step1.ev.lastRound?.status, 'STARTED')
   assert.equal(step1.ev.failures, 0)
-  assert.equal(resolveSliceReviewJudgment(step1.slice).kind, 'in-progress')
+  assert.equal(resolveSliceReviewJudgment(step1.slice, step1.snapshot).kind, 'in-progress')
   const card1 = pickPrimarySituation(step1.snapshot, createdAt + 1_000)
   assert.equal(card1.kind, 'active')
   const views1 = renderSidebarViews(step1.snapshot, 'child')
@@ -1342,7 +1345,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.equal(step2.ev.report?.verdict, 'fail')
   assert.equal(step2.ev.lastRound?.status, 'STARTED')
   assert.equal(step2.ev.failures, 0)
-  assert.equal(resolveSliceReviewJudgment(step2.slice).kind, 'unsettled-fail')
+  assert.equal(resolveSliceReviewJudgment(step2.slice, step2.snapshot).kind, 'unsettled-fail')
 
   const card2 = pickPrimarySituation(step2.snapshot, createdAt + 30_000)
   assert.equal(card2.kind, 'review-fail')
@@ -1363,7 +1366,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
 
   await writeActivity('FINISHED')
   const finished = await buildStageSnapshot([startedMetric], [startedPost], createdAt + 30_000)
-  assert.equal(resolveSliceReviewJudgment(finished.slice).kind, 'unsettled-fail')
+  assert.equal(resolveSliceReviewJudgment(finished.slice, finished.snapshot).kind, 'unsettled-fail')
   assert.equal(finished.ev.failures, 0)
 
   await writeActivity('REJECTED')
@@ -1381,7 +1384,7 @@ test('three-step review lifecycle keeps primary card, sidebar home, evidence vie
   assert.equal(step3.ev.crossReview, 'fail')
   assert.equal(step3.ev.lastRound?.status, 'REJECTED')
   assert.equal(step3.ev.failures, 1)
-  assert.equal(resolveSliceReviewJudgment(step3.slice).kind, 'settled-fail')
+  assert.equal(resolveSliceReviewJudgment(step3.slice, step3.snapshot).kind, 'settled-fail')
 
   const card3 = pickPrimarySituation(step3.snapshot, settledAt)
   assert.equal(card3.kind, 'review-fail')
@@ -1468,7 +1471,7 @@ test('re-signing verify receipt on same HEAD invalidates prior PASS receipt with
     slices: [slice]
   }
 
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   assert.equal(judgment.kind, 'invalid-receipt')
   const card = pickPrimarySituation(snapshot, now)
   assert.equal(card.title, '审查记录异常 · issue-4b')
@@ -1497,7 +1500,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     report: { verdict: 'pass', independent: true, decisions: false, gaps: false },
     lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now }
   })
-  assert.equal(resolveSliceReviewJudgment(passReportArrived).kind, 'unverified-pass')
+  assert.equal(resolveSliceReviewJudgment(passReportArrived, baseSnap).kind, 'unverified-pass')
   assert.equal(sliceStatus(passReportArrived).label, '审查结果待确认')
   const passArrivedCard = pickPrimarySituation({ ...baseSnap, slices: [passReportArrived] }, now)
   assert.equal(passArrivedCard.kind, 'stale-head')
@@ -1514,7 +1517,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     report: { verdict: 'invalid', independent: false, decisions: false, gaps: false },
     lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now }
   })
-  assert.equal(resolveSliceReviewJudgment(invalidReportArrived).kind, 'invalid-report')
+  assert.equal(resolveSliceReviewJudgment(invalidReportArrived, baseSnap).kind, 'invalid-report')
   assert.doesNotMatch(nextStepSuggestion(invalidReportArrived), /修复代码|提交新 HEAD/)
 
   const tamperedPending = mkSlice({
@@ -1524,7 +1527,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     crossReview: 'pending',
     lastRound: { round: 1, head: '11112222', status: 'TAMPERED', verdict: null, reasonCode: 'TAMPERED', at: now }
   })
-  assert.equal(resolveSliceReviewJudgment(tamperedPending).kind, 'settled-void')
+  assert.equal(resolveSliceReviewJudgment(tamperedPending, baseSnap).kind, 'settled-void')
   assert.equal(sliceStatus(tamperedPending).label, '审查期间有改动')
   const tamperedViews = renderSidebarViews({ ...baseSnap, slices: [tamperedPending] }, 's-1')
   assert.doesNotMatch(tamperedViews.evidenceText, /等待终审结论|终审进行中/)
@@ -1537,7 +1540,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     failures: 1,
     lastRound: { round: 1, head: '11112222', status: 'REJECTED', verdict: 'MISSING_REPORT', reasonCode: 'MISSING_REPORT', at: now }
   })
-  assert.equal(resolveSliceReviewJudgment(missingReportRejected).kind, 'settled-fail')
+  assert.equal(resolveSliceReviewJudgment(missingReportRejected, baseSnap).kind, 'settled-fail')
   assert.equal(sliceStatus(missingReportRejected).label, '终审缺少报告')
   assert.equal(pickPrimarySituation({ ...baseSnap, slices: [missingReportRejected] }, now).kind, 'review-fail')
 
@@ -1549,7 +1552,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     receiptHead: null,
     lastRound: { round: 1, head: '11112222', status: 'STARTED', verdict: 'PENDING', reasonCode: null, at: now - 10_000 }
   })
-  assert.equal(resolveSliceReviewJudgment(staleOverStarted).kind, 'stale')
+  assert.equal(resolveSliceReviewJudgment(staleOverStarted, baseSnap).kind, 'stale')
   const staleViews = renderSidebarViews({ ...baseSnap, slices: [staleOverStarted] }, 's-1')
   assert.match(staleViews.evidenceText, /本版尚未送审/)
   assert.match(staleViews.evidenceText, /11112222/)
@@ -1563,7 +1566,7 @@ test('resolveSliceReviewJudgment reconciles pass-report arrival, void metrics, s
     crossReview: 'pass',
     lastRound: { round: 3, head: '1e2f3a4b', status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL', at: now - 20_000 }
   })
-  const passJudgment = resolveSliceReviewJudgment(passWithForeignHistory)
+  const passJudgment = resolveSliceReviewJudgment(passWithForeignHistory, baseSnap)
   assert.equal(passJudgment.kind, 'pass')
   assert.equal(passJudgment.round, 1)
   const passViews = renderSidebarViews({ ...baseSnap, slices: [passWithForeignHistory] }, 's-1')
@@ -5122,7 +5125,7 @@ test('review format errors override a PASS report and historical actions retain 
     crossReview: 'pending', verify: 'pass', report: { verdict: 'pass', independent: false, decisions: false, gaps: false },
     lastRound: { round: 1, head: 'abcdef01', at: null, status: 'FORMAT_ERROR', verdict: 'MISSING_EXPLICIT_INDEPENDENT_VERIFICATION', reasonCode: null }
   })
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, emptySnapshot())
   assert.equal(judgment.kind, 'settled-void')
   assert.match(judgment.detail, /显式独立验证/)
   assert.match(nextStepSuggestion(slice), /重新发起独立终审/)
@@ -5199,7 +5202,7 @@ test('a historical UNVERIFIED_PASS metric cannot override a required review rest
     lastRound: { round: 1, head: redlineSlice.head, status: 'UNVERIFIED_PASS', verdict: 'PASS', reasonCode: null, at: redlineTime }
   }
   const snapshot = redlineSnapshot({ slices: [slice] })
-  assert.equal(resolveSliceReviewJudgment(slice).kind, 'not-started')
+  assert.equal(resolveSliceReviewJudgment(slice, snapshot).kind, 'not-started')
   assert.match(sliceStatus(slice).label, /重新审查/)
   assert.match(pickPrimarySituation(snapshot).body, /按当前授权重新发起独立终审/)
   assert.doesNotMatch(nextStepSuggestion(slice), /核验命令/)
@@ -5612,7 +5615,7 @@ test('unstarted checks use neutral evidence labels across progress, inspectors a
       }
     }
   }
-  assert.equal(resolveSliceReviewJudgment(slice).label, '本版尚未送审')
+  assert.equal(resolveSliceReviewJudgment(slice, emptySnapshot()).label, '本版尚未送审')
   assert.equal(formatCompactActiveStage(slice), '实现中')
   const initial = { ...slice, stage: null }
   assert.equal(formatSliceStageSummary(initial), '准备开始')
@@ -7719,7 +7722,7 @@ test('Swarm conflict 18 — original reviewer opinion survives receipt invalidat
   assert.doesNotMatch(view.hero + view.tree + view.inspector, /审查员未通过/)
   const failed = { ...passed, crossReview: 'fail', receiptHead: null,
     lastRound: { ...passed.lastRound!, status: 'REJECTED', verdict: 'FAIL' } } satisfies Slice
-  assert.equal(resolveSliceReviewJudgment(failed).label, '审查未通过')
+  assert.equal(resolveSliceReviewJudgment(failed, emptySnapshot()).label, '审查未通过')
 })
 
 test('Swarm conflict 26 — paused retries use one status across task and project views', () => {
@@ -7750,7 +7753,7 @@ test('Swarm conflict 29 — history gives no current-version instructions', () =
     assert.match(desc!.detail, /0b16c0da.*当时通过/)
     assert.doesNotMatch(desc!.detail, /重新|需重|当前 HEAD/)
   }
-  assert.equal(resolveSliceReviewJudgment(mkSlice({ head, crossReview: 'stale', receiptHead: old.head, verify: 'pass' })).label,
+  assert.equal(resolveSliceReviewJudgment(mkSlice({ head, crossReview: 'stale', receiptHead: old.head, verify: 'pass' }), emptySnapshot()).label,
     '新版待审查')
 })
 
@@ -7787,7 +7790,7 @@ test('Swarm state copy matrix 01–40', async (t) => {
   const pass = { status: 'VERIFIED', verdict: 'PASS', head, currentHead: head }
   const reject = { status: 'REJECTED', verdict: 'FAIL' }
   const review = (input: Parameters<typeof describeReviewState>[0]) => describeReviewState(input)
-  const judgment = (overrides: Partial<Slice>) => resolveSliceReviewJudgment(mkSlice({ head, ...overrides }))
+  const judgment = (overrides: Partial<Slice>) => resolveSliceReviewJudgment(mkSlice({ head, ...overrides }), emptySnapshot())
   const verify = (overrides: Partial<Slice>) => {
     const slice = mkSlice({ head, stage: 2, ...overrides })
     return verificationStatus(slice)
@@ -7948,7 +7951,7 @@ test('an unlocked review cannot authorize sending a version with outstanding che
   const head = 'abcd1234'
   const unlocked = mkSlice({ head, stage: 3, verify: 'pass', crossReview: 'fail', lastUnlockAt: redlineTime,
     lastRound: { head, at: redlineTime - 5_000, round: 2, status: 'REJECTED', verdict: 'FAIL', reasonCode: 'FAIL' } })
-  assert.equal(resolveSliceReviewJudgment(unlocked).label, '可重新送审')
+  assert.equal(resolveSliceReviewJudgment(unlocked, emptySnapshot()).label, '可重新送审')
   assert.match(nextStepSuggestion(unlocked), /暂停已解除/)
   for (const [overrides, label, action] of [
     [{ verify: 'fail' }, '检查未通过', /处理后重新检查/],
@@ -7966,7 +7969,7 @@ test('an unlocked review cannot authorize sending a version with outstanding che
   const invalid = { ...unlocked, crossReview: 'invalid', receiptHead: head, lastRound: {
     ...unlocked.lastRound!, status: 'VERIFIED', verdict: 'PASS', reasonCode: null
   } } satisfies Slice
-  assert.equal(resolveSliceReviewJudgment(invalid).label, '审查记录异常')
+  assert.equal(resolveSliceReviewJudgment(invalid, emptySnapshot()).label, '审查记录异常')
   assert.match(nextStepSuggestion(invalid), /原审查意见通过/)
 })
 
@@ -7991,7 +7994,7 @@ test('explicit review process violations keep their classification and guidance 
     assert.ok(view.entry.progress?.chain.some((item) => item.title.includes('审查过程违规')))
   }
   const ordinary = { ...failure, lastRound: { ...failure.lastRound!, processViolation: undefined } }
-  assert.equal(resolveSliceReviewJudgment(ordinary).label, '审查未通过')
+  assert.equal(resolveSliceReviewJudgment(ordinary, emptySnapshot()).label, '审查未通过')
   const updated = { ...failure, head: 'dcba4321', crossReview: 'stale' as const, blockingFindings: [] }
   const historical = renderDeliveryEvidence(redlineSnapshot({ slices: [updated] }))
   assert.match(historical.tree, /历史 · 第 1 轮退回/)
@@ -8720,4 +8723,56 @@ test('catalog review exposes the corroborated round report when metrics have no 
     assert.match(ctx.contentEl.textContent ?? '', /独审报告已送达/)
     assert.ok(rows.some((node) => node.dataset.action === 'open-delivery-round-post'))
   })
+})
+
+test('the current review alone can supply activity to its delivery and its dispatch rows', async () => {
+  for (const state of ['working', 'unverified', 'reported', 'other-head', 'other-attempt', 'missing'] as const) {
+    const f = deliveryCatalogFixture(0)
+    f.metrics.rows.pop()
+    if (state !== 'reported') {
+      Object.assign(f.review, { status: 'running', completed_at: null, result: {} })
+      f.input.mail.pop()
+    }
+    const { view, slices } = await f.projectView(true, true, { reports: new Map(), prClaims: new Map() })
+    const snapshot = redlineSnapshot({ ...view, slices })
+    const record = snapshot.deliveryCatalog!.records[0]!
+    const review = record.reviews[0]!
+    const reviewer = snapshot.roster.find((member) => member.key === review.member)!
+    const slice = slices[0]!
+    Object.assign(slice, { verify: 'pass', crossReview: 'pending',
+      lastRound: { status: 'STARTED', round: review.round, at: review.at, head: slice.head } })
+    if (state === 'unverified') reviewer.activityUnverified = true
+    if (state === 'reported') {
+      assert.ok(review.postId)
+      reviewer.state = 'working'
+      snapshot.tasks.find((task) => task.id === review.taskId)!.state = 'running'
+    }
+    if (state === 'other-head') review.head = 'ef'.repeat(20)
+    if (state === 'other-attempt') review.attemptId = 'previous'
+    if (state === 'missing') {
+      snapshot.deliveryCatalog!.records = []
+      snapshot.roster = []
+    }
+    const live = state === 'working'
+    const entries = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all
+    const judgment = resolveSliceReviewJudgment(slice, snapshot)
+    assert.equal(judgment.kind, live ? 'in-progress' : 'awaiting-review-evidence', state)
+    if (state === 'reported') assert.match(judgment.label, /已收到/)
+    assert.equal(pickPrimarySituation(snapshot).kind, live ? 'active' : 'waiting', state)
+    assert.equal(hasSliceLiveRunEvidence(snapshot, slice), live, state)
+    assert.equal(resolveSliceStagePalette(slice, snapshot), live ? 'active' : 'neutral', state)
+    assert.equal(buildDispatchGroups(snapshot).some((group) => group.badge.palette === 'active'), live, state)
+    assert.equal(deriveIdleWorktreesFold(snapshot, []).idleWorktrees.length, live ? 0 : 1, state)
+    assert.equal(deriveOtherActiveTasks(snapshot, null, entries).length, live ? 1 : 0, state)
+    assert.equal(sliceReviewHistory(snapshot, slice).some((item) => item.desc.tone === 'active'), live, state)
+    withStubDocument(() => {
+      const ctx = makeStubCtx(snapshot)
+      renderMembers(ctx)
+      const row = redlineNodes(ctx.contentEl).find((item) => item.dataset.memberKey === reviewer.key)
+      if (state !== 'missing') {
+        assert.ok(row)
+        assert.equal(row.textContent.includes('工作中'), live, state)
+      }
+    })
+  }
 })

@@ -186,8 +186,10 @@ function dispatchSubline(ctx: SwarmViewContext, group: DispatchGroup, rosterByKe
 
 function inspectorFocus(ctx: SwarmViewContext) {
   const progress = ctx.ui.tab === 'progress' && ctx.progressMount?.entries.length ? ctx.progressMount : null
-  const entry = progress?.active
-  const slice = progress ? entry?.slice ?? null : resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
+  const slice = progress ? progress.active?.slice ?? null : resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
+  const entry = !progress && slice && ctx.snapshot.deliveryCatalog
+    ? buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all').all.find((item) => item.slice?.key === slice.key)
+    : progress?.active
   if (!slice) {
     const empty = entry ? deriveTaskExecution(ctx.snapshot, entry).worktreeVisibility ?? NO_WORKTREE_EVIDENCE : '当前筛选下没有待核对的任务。'
     return { slice: null, entry, empty: progress ? empty : null }

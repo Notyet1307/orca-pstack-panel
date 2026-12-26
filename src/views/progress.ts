@@ -1,7 +1,7 @@
 import { element, reconcileSelectOptions } from '../frame.ts'
-import { deliveryIndex, reportedVersionApplies } from './delivery-state.ts'
+import { deliveryIndex, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
-import { attachedMainMembers, displayHandle, isExecuting, mainActivity, normalizedRoster } from '../graph-state.ts'
+import { attachedMainMembers, displayHandle, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
@@ -186,6 +186,8 @@ type QueueRowDom = {
   microbar: HTMLElement
   stageSegs: HTMLElement[]
   metaLine: HTMLElement
+  footer: HTMLElement
+  context: HTMLElement
   right: HTMLElement
   jumpBtn: HTMLButtonElement
   reviewBtn: HTMLButtonElement
@@ -666,9 +668,9 @@ export function formatProgressTime(latestAt: number | null, waitingSince: number
   return waitingSince === null ? `最近进展 ${duration}前` : `已等待 ${duration}`
 }
 
-function stageWaitingSince(slice: Slice, events: Snapshot['timeline'], snapshot?: Snapshot): number | null {
+function stageWaitingSince(slice: Slice, events: Snapshot['timeline'], snapshot: Snapshot): number | null {
   if (isDirtyWorktreeInProgress(slice, snapshot)) return null
-  if (slice.crossReview === 'pending' && resolveSliceReviewJudgment(slice).kind === 'in-progress') {
+  if (slice.crossReview === 'pending' && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress') {
     const round = slice.lastRound
     if (round?.status === 'STARTED' && round.head === slice.head && round.at !== null) return round.at
     const starts = events.filter((event) => event.kind === 'review-start' && event.head === slice.head &&
@@ -758,7 +760,7 @@ function formatActiveStageWithMeta(
   snapshot: Snapshot
 ): string {
   const { slice } = item
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   let stage = formatCompactActiveStage(slice, snapshot)
   if (judgment.kind === 'in-progress') {
     stage = judgment.label
@@ -868,13 +870,13 @@ function buildProgressSummary(
   slice: Slice,
   chain: readonly CausalChainItem[],
   tasks: readonly SwarmTask[],
-  snapshot?: Snapshot
+  snapshot: Snapshot
 ): string {
   if (slice.mergeRestriction || slice.ci?.status === 'unconfirmed') return nextStepSuggestion(slice, snapshot)
   if (isReadOnlyMainSlice(slice)) {
     return '主工作树仅用于只读协调与派发，不在 main 上直接提交或验审。'
   }
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (
     (judgment.kind === 'settled-fail' || judgment.kind === 'unsettled-fail' ||
       isSliceCircuitOpen(slice)) &&
@@ -928,14 +930,14 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
   const archived: ProgressItem[] = []
 
   for (const slice of nonReadOnlySlices) {
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, snapshot)
     const intervention = interventions.find((item) => item.slice?.key === slice.key)
     const candidate = slicePending.get(slice.key)
     const members = roster.filter((m) => m.slice === slice.key)
     const nonMainKeys = new Set(members.filter((m) => m.role !== 'main').map((m) => m.key))
     const tasks = tasksForSlice(snapshot, slice, nonMainKeys)
     const taskKinds = tasks.map((t) => resolveEffectiveTaskState(t, deliveryIndex(snapshot).taskList, roster, snapshot.slices).kind)
-    const hasActiveMember = members.some((m) => !m.retired && (m.state === 'working' || m.state === 'waiting'))
+    const hasActiveMember = members.some((m) => !m.retired && (isMemberWorking(snapshot, m) || m.state === 'waiting'))
     const hasActiveTask = taskKinds.some((k) => k === 'active' || k === 'waiting' || k === 'pending')
     const hasReportedTask = tasks.length > 0 && taskKinds.some((k) => k === 'reported')
     const allTasksReported = tasks.length > 0 && taskKinds.every((k) => k === 'reported' || k === 'superseded' || k === 'cancelled')
@@ -954,7 +956,7 @@ export function buildProgressLedger(snapshot: Snapshot): ProgressLedger {
     const blocked = taskKinds.includes('blocked') || members.some((member) => !member.retired && member.state === 'blocked')
     const needsIntervention = Boolean(candidate || intervention || blocked)
     const verifiedPass = isSliceVerifiedPass(slice)
-    const ongoing = judgment.kind === 'in-progress' || slice.verify === 'pending' || slice.ci?.status === 'waiting' ||
+    const ongoing = judgment.kind === 'in-progress' || judgment.kind === 'awaiting-review-evidence' || slice.verify === 'pending' || slice.ci?.status === 'waiting' ||
       hasActiveMember || hasActiveTask || (slice.ci?.merged && isDirtyWorktreeInProgress(slice, snapshot))
 
     let tier: ProgressTier
@@ -1397,7 +1399,8 @@ function syncOtherActiveStrip(
     if (pill.titleEl.textContent !== item.title) pill.titleEl.textContent = item.title
     const nextStatusClass = `other-active-status is-${item.status}`
     if (pill.statusEl.className !== nextStatusClass) pill.statusEl.className = nextStatusClass
-    if (pill.statusEl.textContent !== item.statusLabel) pill.statusEl.textContent = item.statusLabel
+    const label = item.phase === 'reviewing' ? '独审中' : item.phase === 'checking' ? '检查中' : item.statusLabel
+    if (pill.statusEl.textContent !== label) pill.statusEl.textContent = label
     const metaText = [item.recentLabel, item.stall?.label].filter(Boolean).join(' · ')
     if (pill.metaEl.textContent !== metaText) pill.metaEl.textContent = metaText
     const metaHidden = !metaText
@@ -1423,7 +1426,7 @@ function syncDeliveryQueueRow(
   isSelected: boolean,
   onSelect: () => void
 ): HTMLElement {
-  const { slice, progress } = entry
+  const { slice, progress, delivery: record } = entry
   const tierClass = entry.lane === 'pending'
     ? 'progress-row-pending'
     : entry.lane === 'active'
@@ -1444,7 +1447,7 @@ function syncDeliveryQueueRow(
     ? (progress?.verifiedPass ? 'pass' : 'neutral')
     : effectiveStagePalette
 
-  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = entry.ended
+  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = record || entry.ended
     ? { label: stageLabel, palette: effectiveStagePalette }
     : entry.lane === 'pending'
       ? {
@@ -1463,7 +1466,8 @@ function syncDeliveryQueueRow(
         : null
 
   const metaParts: string[] = []
-  if (entry.worktreeLabel && entry.worktreeLabel !== entry.title) metaParts.push(entry.worktreeLabel)
+  const tree = entry.worktreeLabel !== entry.title ? entry.worktreeLabel : null
+  if (!record && tree) metaParts.push(tree)
   if (relation?.kind === 'sequential') {
     metaParts.push(`${relation.parentDone ? '接续' : '依赖'} ${clipPathLine(relation.parentTitle, 28)}`)
   } else if (relation?.kind === 'succession') {
@@ -1482,6 +1486,11 @@ function syncDeliveryQueueRow(
       (cause.kind === 'circuit' || cause.kind === 'verify-issue' ? clipPathLine(cause.summary, 64) : null) ||
       (slice ? formatPendingAuditHint(slice) : null)
     if (hint) metaParts.push(hint)
+  } else if (record) {
+    const pr = slice ? formatSlicePr(slice) : record.pr !== null ? `PR #${record.pr}` : null
+    if (pr) metaParts.push(pr)
+    if (record.currentHead) metaParts.push(record.currentHead.slice(0, 8))
+    if (cause.kind === 'stall' && entry.waitingSince === null) metaParts.push(cause.summary)
   } else if (entry.lane === 'active' && progress && slice) {
     const role = entry.guidance.owner === '终审成员' ? entry.participants.reviewer
       : entry.guidance.owner === 'PR 监听' ? entry.participants.watchPr : entry.participants.implementer
@@ -1513,23 +1522,21 @@ function syncDeliveryQueueRow(
   } else if (entry.task && !badgeSpec) {
     metaParts.push(resolveEffectiveTaskState(entry.task, deliveryIndex(ctx.snapshot).taskList, roster, ctx.snapshot.slices).label)
   }
-  const record = entry.delivery
   const review = deliveryReviewLabel(ctx.snapshot, entry)
+  const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
+  const contextParts: string[] = []
   if (record) {
     const owner = entry.participants.implementer ?? entry.participants.member
-    if (owner) {
-      const name = displayHandle(owner)
-      if (name !== entry.worktreeLabel && name !== entry.title) metaParts.unshift(name)
-    }
-    if (entry.ended && !slice && record.pr !== null) metaParts.push(`PR #${record.pr}`)
-    if (entry.ended && !slice && record.currentHead) metaParts.push(record.currentHead.slice(0, 8))
+    const name = owner && displayHandle(owner)
+    if (name && name !== tree && name !== entry.title) contextParts.push(name)
+    if (tree) contextParts.push(tree)
+    if (entry.task?.detail?.attempt?.worktreeRecycled) contextParts.push('工作树已回收')
     if (record.attempts.length) metaParts.push(`派工 ${record.attempts.length} · 独审 ${record.reviews.length}`)
-    if (entry.task?.detail?.attempt?.worktreeRecycled) metaParts.push('工作树已回收')
   }
-  const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
-  if (timeText) metaParts.push(timeText)
+  if (timeText && (!record || !entry.ended)) metaParts.push(timeText)
+  const contextText = contextParts.join(' · ')
   const metaText = metaParts.join(' · ')
-  const titleClass = entry.worktreeLabel && entry.worktreeLabel !== entry.title ? 'delivery-queue-title' : 'progress-row-label'
+  const titleClass = ctx.snapshot.deliveryCatalog || tree ? 'delivery-queue-title' : 'progress-row-label'
   const jumpKind = entry.jumpMember?.jump ?? null
   const jumpLabel = jumpKind === 'terminal'
     ? `定位 ${entry.worktreeLabel ?? entry.title} 终端`
@@ -1556,6 +1563,7 @@ function syncDeliveryQueueRow(
     ruler.currentStageIndex,
     ruler.stages.map((s) => [s.key, s.state]),
     metaText,
+    contextText,
     jumpKind,
     entry.jumpMember?.key ?? null,
     jumpLabel,
@@ -1605,6 +1613,8 @@ function syncDeliveryQueueRow(
       microbar,
       stageSegs,
       metaLine,
+      footer: element('span', undefined, 'delivery-queue-footer'),
+      context: element('span', '', 'muted'),
       right,
       jumpBtn,
       reviewBtn,
@@ -1670,10 +1680,8 @@ function syncDeliveryQueueRow(
     ) {
       renderStatusBadge({ ...badgeSpec, target: dom.badgeEl })
     }
-    reconcileKeyedChildren(dom.head, [dom.lead, dom.badgeEl])
-  } else {
-    reconcileKeyedChildren(dom.head, [dom.lead])
   }
+  reconcileKeyedChildren(dom.head, !record && badgeSpec && dom.badgeEl ? [dom.lead, dom.badgeEl] : [dom.lead])
 
   ruler.stages.forEach((stage, idx) => {
     const seg = dom.stageSegs[idx]!
@@ -1683,12 +1691,17 @@ function syncDeliveryQueueRow(
     setProgressData(seg, 'stageState', stage.state)
   })
 
+  const lines = [dom.head, dom.microbar]
   if (metaText) {
     if (dom.metaLine.textContent !== metaText) dom.metaLine.textContent = metaText
-    reconcileKeyedChildren(dom.mainBtn, [dom.head, dom.microbar, dom.metaLine])
-  } else {
-    reconcileKeyedChildren(dom.mainBtn, [dom.head, dom.microbar])
+    lines.push(dom.metaLine)
   }
+  if (record && dom.badgeEl) {
+    if (dom.context.textContent !== contextText) dom.context.textContent = contextText
+    reconcileKeyedChildren(dom.footer, contextText ? [dom.context, dom.badgeEl] : [dom.badgeEl])
+    lines.push(dom.footer)
+  }
+  reconcileKeyedChildren(dom.mainBtn, lines)
 
   const actions: HTMLElement[] = []
   if (review) {
@@ -1915,7 +1928,7 @@ function renderWorktreesFold(
 ) {
   const foldModel = deriveIdleWorktreesFold(ctx.snapshot, allEntries)
   const roster = normalizedRoster(ctx.snapshot)
-  const activeCount = roster.filter((member) => !member.retired && isExecuting(member)).length
+  const activeCount = roster.filter((member) => isMemberWorking(ctx.snapshot, member)).length
   const completedCount = roster.filter((member) => !member.retired && member.state === 'done').length
   const { members: attachedMains, working, label } = mainActivity(ctx.snapshot)
   const mainLabel = attachedMains.length || label === '主控已结束'

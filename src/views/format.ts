@@ -1,6 +1,6 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
 import { handoffFocus } from './focus.ts'
-import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, isDeliveryReviewExecuting, sameVersion } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking, sameVersion } from './delivery-state.ts'
 import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
@@ -273,7 +273,7 @@ function reviewerExcerpt(snapshot: Snapshot, slice: Slice): string | null {
 }
 
 export function unlockFailureSummary(snapshot: Snapshot, slice: Slice): string {
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   const reasonCode = slice.lastRound?.reasonCode
   const knownReason = judgment.kind === 'settled-fail' && reasonCode && reasonCode !== 'FAIL' ? judgment.detail : null
   return slice.blockingFindings[0] || reviewerExcerpt(snapshot, slice) || knownReason ||
@@ -311,7 +311,7 @@ export function renderReviewExcerpts(container: HTMLElement, snapshot: Snapshot,
     }
   }
   if (slice.crossReview === 'fail' || slice.report?.verdict === 'fail' ||
-      resolveSliceReviewJudgment(slice).kind === 'settled-fail') {
+      resolveSliceReviewJudgment(slice, snapshot).kind === 'settled-fail') {
     if (slice.blockingFindings.length) list('阻塞项', slice.blockingFindings)
     else {
       const known = slice.report?.verdict === 'fail' ? '已知：报告结论为 FAIL' : '已知：终审轮次失败'
@@ -505,6 +505,11 @@ export function postConflictsWithTaskAttempt(snapshot: Snapshot, post: BoardPost
   if (oldMembers.some((member) => member === post.member || member === post.recipient)) return true
   if (!post.dispatchId) return !!detail.attempt && post.member !== detail.attemptMember && post.recipient !== detail.attemptMember
   return Boolean(currentDispatch && post.dispatchId !== currentDispatch)
+}
+
+function taskIsRunning(snapshot: Snapshot, task: SwarmTask, roster: ReadonlyMap<string, RosterMember>) {
+  if (snapshot.deliveryCatalog) return hasTaskActivity(snapshot, task)
+  return !areAllTaskMembersWaiting(task, roster)
 }
 
 function areAllTaskMembersWaiting(
@@ -1060,7 +1065,7 @@ function formatSettledStreak(slice: Pick<Slice, 'failures' | 'failuresLowerBound
   return ''
 }
 
-export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): SliceReviewJudgment {
+export function resolveSliceReviewJudgment(slice: Slice, snapshot: Snapshot | undefined): SliceReviewJudgment {
   const head = slice.head ?? 'HEAD 未知'
   const lastRound = slice.lastRound
   if (slice.reviewRestartRequired && slice.crossReview !== 'invalid' && slice.crossReview !== 'fail') {
@@ -1254,7 +1259,8 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
 
   const delivery = snapshot && deliveryIndex(snapshot).bySlice.get(slice.key)
   const currentReview = currentDeliveryReview(delivery)
-  if (slice.crossReview === 'pending' || (slice.crossReview === 'unknown' && currentReview?.status === 'unconfirmed')) {
+  if (slice.crossReview === 'pending' || (slice.crossReview === 'unknown' &&
+      (currentReview?.status === 'unconfirmed' || currentReview?.status === 'pending'))) {
     if (slice.reviewTargetStatus === 'pending') return unverifiedPass(true)
     if (currentRoundEvent?.countsForBreaker) {
       const streak = formatSettledStreak(slice, false)
@@ -1295,7 +1301,7 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
         cardBody: `${currentRoundEvent.detail}，请重新发起独立终审。`
       }
     }
-    if (snapshot && delivery && !isDeliveryReviewExecuting(snapshot, currentReview)) {
+    if (snapshot?.deliveryCatalog && !isDeliveryReviewExecuting(snapshot, currentReview)) {
       const reported = Boolean(currentReview?.postId)
       const waiting = currentReview?.status === 'pending' && !reported
       const round = currentReview?.round ?? currentRoundNum
@@ -1385,7 +1391,7 @@ export function resolveSliceReviewJudgment(slice: Slice, snapshot?: Snapshot): S
 export function isSliceVerifiedPass(slice: Slice): boolean {
   return !slice.explore && slice.ci?.status !== 'unconfirmed' && !slice.mergeRestriction && !slice.circuitOpen && !slice.deliveryGaps.length &&
     slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale' &&
-    slice.verify === 'pass' && resolveSliceReviewJudgment(slice).kind === 'pass'
+    slice.verify === 'pass' && slice.crossReview === 'pass' && !slice.reviewRestartRequired
 }
 
 export function hasBlockingDeliveryGap(slice: Slice): boolean {
@@ -1403,7 +1409,7 @@ export function isDirtyWorktreeInProgress(slice: Slice, snapshot?: Snapshot): bo
   if (slice.verify !== 'invalid') return false
   if (!slice.head || slice.verifyHead !== slice.head) return false
   if (!slice.deliveryGaps.length || !slice.deliveryGaps.every((gap) => gap.includes(DIRTY_WORKTREE_GAP))) return false
-  if (resolveSliceReviewJudgment(slice).pendingKind === 'review-fail') return false
+  if (resolveSliceReviewJudgment(slice, snapshot).pendingKind === 'review-fail') return false
   if (slice.failures !== null && slice.failures > 0) return false
   if (slice.verifyChecks.some((check) => check.status === 'FAIL')) return false
   if (slice.verifySummary?.exitCode != null && slice.verifySummary.exitCode !== 0) return false
@@ -1520,13 +1526,13 @@ export function hasSliceLiveRunEvidence(
 ): boolean {
   if (isReadOnlyMainSlice(slice)) return false
   if (isRunningVerification(slice) || resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress') return true
-  if (roster.some((m) => !m.retired && m.slice === slice.key && m.state === 'working')) return true
+  if (roster.some((m) => m.slice === slice.key && isMemberWorking(snapshot, m))) return true
   const rosterByKey = new Map(roster.map((m) => [m.key, m]))
   const sliceByKey = new Map(snapshot.slices.map((s) => [s.key, s]))
   return snapshot.tasks.some((t) => {
     if (resolveTaskChildSliceKey(t, rosterByKey, sliceByKey) !== slice.key) return false
     const eff = resolveEffectiveTaskState(t, snapshot.tasks, roster, snapshot.slices)
-    return eff.kind === 'active' && !areAllTaskMembersWaiting(t, rosterByKey)
+    return eff.kind === 'active' && taskIsRunning(snapshot, t, rosterByKey)
   })
 }
 
@@ -1542,7 +1548,7 @@ export function resolveSliceStagePalette(slice: Slice, snapshot?: Snapshot): Bad
   if (status.tone === 'idle') return 'neutral'
   if (status.tone === 'pass') return 'pass'
   if (status.tone === 'warn') {
-    const judgment = resolveSliceReviewJudgment(slice)
+    const judgment = resolveSliceReviewJudgment(slice, snapshot)
     const staleOnly = (slice.verify === 'stale' || judgment.kind === 'stale') &&
       slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale' &&
       slice.reviewTargetStatus !== 'stale' &&
@@ -1762,7 +1768,7 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
       out.push({ priority: 4, kind: 'ci-unconfirmed', slice })
     } else if (slice.mergeRestriction) {
       out.push({ priority: 4, kind: 'merge-restricted', slice })
-    } else if ((slice.verify === 'stale' || resolveSliceReviewJudgment(slice).pendingKind === 'stale-head') &&
+    } else if ((slice.verify === 'stale' || resolveSliceReviewJudgment(slice, snapshot).pendingKind === 'stale-head') &&
         !isDirtyWorktreeInProgress(slice, snapshot) &&
         !hasSliceLiveRunEvidence(snapshot, slice)) {
       out.push({ priority: 4, kind: 'stale-head', slice })
@@ -1914,7 +1920,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     return { member: null, slice: null }
   }
 
-  const workingMembers = roster.filter((m) => !m.retired && m.state === 'working')
+  const workingMembers = roster.filter((m) => isMemberWorking(snapshot, m))
   const waitingMembers = roster.filter((m) => !m.retired && m.state === 'waiting')
   const blockedMembers = roster.filter((m) => !m.retired && m.state === 'blocked')
   const effectiveTaskKinds = new Map(
@@ -1922,13 +1928,16 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   )
   const activeTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'active')
   const waitingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'waiting')
-  const runningTasks = activeTasks.filter((t) => !areAllTaskMembersWaiting(t, rosterByKey))
+  const runningTasks = activeTasks.filter((t) => taskIsRunning(snapshot, t, rosterByKey))
   const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
   const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
   const pending = buildSituationQueue(snapshot, posts, roster, blockedTasks, now)
   const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
-  const liveRunningSlices = currentSlices.filter((s) => !s.main &&
-    (resolveSliceReviewJudgment(s).kind === 'in-progress' || isRunningVerification(s)))
+  const reviews = currentSlices.filter((s) => !s.main).map((slice) => ({
+    slice, judgment: resolveSliceReviewJudgment(slice, snapshot)
+  }))
+  const liveStage = reviews.find(({ slice, judgment }) => judgment.kind === 'in-progress' || isRunningVerification(slice))
+  const awaiting = reviews.find(({ judgment }) => judgment.kind === 'awaiting-review-evidence')
   const waitingCi = currentSlices.find((s) => !s.main && s.ci?.status === 'waiting' && !isCurrentDeliveryMerged(s, snapshot))
 
   const selectedRun = snapshot.selectedRun ? snapshot.runs.find((r) => r.id === snapshot.selectedRun) ?? null : null
@@ -1996,7 +2005,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'review-fail') {
-      const judgment = resolveSliceReviewJudgment(slice)
+      const judgment = resolveSliceReviewJudgment(slice, snapshot)
       const roundNum = judgment.round ?? refPost?.round ?? slice.review
       const at = judgment.at ?? refPost?.at ?? null
       const sourceLabel = judgment.kind === 'invalid-receipt'
@@ -2041,7 +2050,7 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
 
     if (top.kind === 'stale-head') {
-      const judgment = resolveSliceReviewJudgment(slice)
+      const judgment = resolveSliceReviewJudgment(slice, snapshot)
       const outdatedBase = slice.baselineStatus === 'baseline_stale' || slice.baselineStatus === 'base_behind'
       const useJudgment = judgment.pendingKind === 'stale-head' &&
         (judgment.kind === 'settled-void' || slice.verify !== 'stale' || outdatedBase)
@@ -2110,16 +2119,16 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
   }
 
-  if (!isRetiredRun && (workingMembers.length > 0 || runningTasks.length > 0 || liveRunningSlices.length > 0)) {
+  if (!isRetiredRun && (workingMembers.length > 0 || runningTasks.length > 0 || liveStage)) {
     const activeTask = runningTasks[0] ?? null
     const activeOwner = resolveOwnerForTask(activeTask)
     const workingChildSlice = workingMembers
       .map((m) => resolveSliceForMember(m))
       .find((s): s is Slice => Boolean(s && !isReadOnlyMainSlice(s))) ?? null
-    const fallbackChildSlice = liveRunningSlices[0] ?? currentSlices.find((s) => !isReadOnlyMainSlice(s)) ?? null
+    const legacyChild = snapshot.deliveryCatalog ? null : currentSlices.find((s) => !isReadOnlyMainSlice(s))
     const primarySlice = activeTask
       ? activeOwner.slice
-      : (workingChildSlice ?? fallbackChildSlice ?? resolveSliceForMember(workingMembers[0]) ?? null)
+      : workingChildSlice ?? liveStage?.slice ?? legacyChild ?? resolveSliceForMember(workingMembers[0])
     const latestPost = posts.find((post) => activeTask ? post.taskId === activeTask.id
       : primarySlice && (post.sliceKey === primarySlice.key ||
         (!post.taskOmitted && post.member && rosterByKey.get(post.member)?.slice === primarySlice.key))) ?? null
@@ -2171,6 +2180,14 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
     }
   }
 
+  if (awaiting) {
+    const { slice, judgment } = awaiting
+    return {
+      kind: 'waiting', tone: 'neutral', title: `${judgment.badgeLabel} · ${slice.label}`,
+      body: judgment.label, sourceLine: judgment.sourceLabel, slice, target: null, otherPending: [],
+      postId: currentDeliveryReview(deliveryIndex(snapshot).bySlice.get(slice.key))?.postId ?? null, externalAlertCount
+    }
+  }
   const groups = buildDispatchGroups(snapshot)
   const allClosed = groups.length > 0 && groups.every((g) => g.closed)
   const waiting = waitingTasks[0] ?? activeTasks.find((t) => areAllTaskMembersWaiting(t, rosterByKey))
@@ -2784,7 +2801,7 @@ function resolveAuthoritativeTrack(
   ownedSlice: Slice | null,
   worktreeRemoved: boolean,
   latestKind: TaskStateKind
-): DispatchBadge | null {
+): (DispatchBadge & { stage?: 'review' | 'verification' }) | null {
   if (ownedSlice) {
     if (ownedSlice.explore) {
       return { label: EXPLORE_LABEL, palette: latestKind === 'reported' ? 'submitted' : 'neutral',
@@ -2794,7 +2811,7 @@ function resolveAuthoritativeTrack(
     if (blocker === 'circuit') {
       return { label: circuitBadgeText(ownedSlice), palette: 'circuit', tone: 'danger', source: 'authoritative' }
     }
-    const judgment = resolveSliceReviewJudgment(ownedSlice)
+    const judgment = resolveSliceReviewJudgment(ownedSlice, snapshot)
     if (blocker === 'review-fail') {
       const label = judgment.processViolation || judgment.kind === 'invalid-receipt' || judgment.kind === 'invalid-report'
         ? judgment.label
@@ -2823,12 +2840,13 @@ function resolveAuthoritativeTrack(
     if (!live && (judgment.kind === 'settled-void' || judgment.kind === 'unverified-pass')) {
       return { label: '待复核', palette: 'warn', tone: 'warn', source: 'authoritative' }
     }
-    if (judgment.kind === 'in-progress') {
-      const label = judgment.round !== null ? `独立审查中 R${judgment.round}` : '独立审查中'
-      return { label, palette: 'active', tone: 'active', source: 'authoritative' }
+    if (judgment.kind === 'in-progress' || judgment.kind === 'awaiting-review-evidence') {
+      const status = judgment.kind === 'in-progress' ? '独立审查中' : judgment.badgeLabel
+      const label = judgment.round !== null ? `${status} R${judgment.round}` : status
+      return { label, palette: judgment.tone, tone: judgment.tone, source: 'authoritative', stage: 'review' }
     }
     if (isRunningVerification(ownedSlice)) {
-      return { label: verifyBadgeLabel(ownedSlice, snapshot), palette: 'active', tone: 'active', source: 'authoritative' }
+      return { label: verifyBadgeLabel(ownedSlice, snapshot), palette: 'active', tone: 'active', source: 'authoritative', stage: 'verification' }
     }
     if (hasBlockingDeliveryGap(ownedSlice)) {
       return { label: '交付条件未齐', palette: 'warn', tone: 'warn', source: 'authoritative' }
@@ -2932,14 +2950,13 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
     const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, snapshot.slices)
     const intervention = interventions.find(({ post, slice }) => post.taskId === latest.id ||
       (post.taskId === null && (post.member !== null ? latestMembers.includes(post.member) : slice?.key === sliceKey)))
-    const allMembersWaiting = areAllTaskMembersWaiting(latest, rosterByKey)
-    const running = latestEffective.kind === 'active' && !allMembersWaiting
+    const running = latestEffective.kind === 'active' && taskIsRunning(snapshot, latest, rosterByKey)
     let executionBadge: DispatchBadge
     if (intervention && !['reported', 'cancelled', 'archived-failed'].includes(latestEffective.kind)) {
       executionBadge = { label: intervention.label, palette: intervention.tone, tone: intervention.tone, source: 'execution' }
     } else if (running) {
       executionBadge = { label: '执行中', palette: 'active', tone: 'active', source: 'execution' }
-    } else if (latestEffective.kind === 'waiting' || (latestEffective.kind === 'active' && allMembersWaiting)) {
+    } else if (latestEffective.kind === 'waiting' || latestEffective.kind === 'active') {
       executionBadge = { label: '等待中', palette: 'neutral', tone: 'neutral', source: 'execution' }
     } else if (latestEffective.kind === 'blocked') {
       executionBadge = { label: '受阻', palette: 'danger', tone: 'danger', source: 'execution' }
@@ -2961,7 +2978,7 @@ export function buildDispatchGroups(snapshot: Snapshot): DispatchGroup[] {
       badge = executionBadge
     } else if (worktreeRemoved && authoritativeBadge.label === '✓ 已收尾') {
       badge = authoritativeBadge
-    } else if ((!intervention && ownedSlice && isRunningVerification(ownedSlice)) ||
+    } else if ((!intervention && authoritativeBadge.stage) ||
         PALETTE_PRIORITY[authoritativeBadge.palette] > PALETTE_PRIORITY[executionBadge.palette] ||
         (!intervention && PALETTE_PRIORITY[authoritativeBadge.palette] === PALETTE_PRIORITY[executionBadge.palette])) {
       badge = authoritativeBadge
@@ -3065,7 +3082,7 @@ export function isCurrentCiReady(slice: Slice, snapshot?: Snapshot): boolean {
 
 export function acceptanceGaps(slice: Slice, snapshot?: Snapshot): string[] {
   const gaps = localAcceptanceGaps(slice)
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (slice.crossReview === 'pass' && judgment.kind !== 'pass' && !gaps.includes('待独立审查')) gaps.push('待独立审查')
   if ((slice.ci || slice.pr != null) && !isCurrentCiReady(slice, snapshot)) {
     gaps.push(slice.ci?.status === 'waiting' ? CI_WAITING_LABEL : CI_UNCONFIRMED_LABEL)
@@ -3534,6 +3551,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
       at: slice.lastRound.at,
       desc: describeReviewState({
         ...slice.lastRound,
+        isLiveOpenRound: resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress',
         currentHead: slice.head,
         currentAssessment: slice.crossReview,
         unlockLimit: slice.unlockLimit

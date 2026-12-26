@@ -40,6 +40,8 @@ Run `bun .agents/skills/verify/fixtures/panel-server.mjs` from this checkout and
 
 `drive-delivery.mjs` uses the same replay to check both themes, the six stages, historical review selection across updates, message sources, personal decisions, separate workspace and terminal request keys, project switching, and the worktree picker during twenty pushes at 340, 960 and 1440 px. Drive captures screenshots and `delivery-drive.json` under `.audit/drive-run-*`.
 
+For cross-tab review status, push `review-1` and then `reported` without clearing the original pending marker. The review should stop moving and remain unverified in the overview, the audit task row, and evidence. The situation strip must open the still-working sibling. A later `review-2` starts one indicator. Drive records these transitions in `review-frames.json` and measures long titles and review shortcuts in `queue-readability.json` at 240, 320, 340, 960 and 1440 px.
+
 The isolated fixture server serves `/?scenario=single-lifecycle&theme=light` and `/canvas`. On a fresh load, `window.editDuringVerification()` switches the same receipt to a dirty worktree before first review. Reload before continuing `window.advanceDelivery(scene)` with `review-1`, `returned`, `rework`, `submitted`, `reverify`, `review-2`, `ci`, `gate`, and `merged`.
 
 ## Gotchas

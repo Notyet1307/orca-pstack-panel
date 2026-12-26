@@ -48,7 +48,14 @@ import type { BadgePalette, SemanticTone } from './format.ts'
 import { createGlassButtonGroup, enhanceGlassSearchField } from './glass.ts'
 import type { GlassButtonGroupItem, SearchFieldHandle } from './glass.ts'
 import { locateDelivery } from './progress.ts'
-import { deliveryIndex } from './task-detail.ts'
+import { deliveryIndex, isMemberWorking } from './delivery-state.ts'
+
+function liveMemberBadge(snapshot: SwarmViewContext['snapshot'], member: RosterMember) {
+  if (!member.retired && member.state === 'working' && !isMemberWorking(snapshot, member)) {
+    return { label: member.offline ? '已离线' : '活动未核实', tone: 'unknown' as const }
+  }
+  return memberStatusBadge(member)
+}
 
 function memberDelivery(snapshot: SwarmViewContext['snapshot'], key: string) {
   const index = deliveryIndex(snapshot)
@@ -129,7 +136,7 @@ function makeMemberRow(
   row.dataset.memberKey = member.key
 
   const { task, target } = memberDelivery(ctx.snapshot, member.key)
-  const status = memberStatusBadge(member)
+  const status = liveMemberBadge(ctx.snapshot, member)
   const statusPalette = resolveMemberStatePalette(status.tone)
   const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
   glyphEl.setAttribute('aria-hidden', 'true')
@@ -308,7 +315,7 @@ function renderMainRootCard(
   const stagePalette = mainSlice ? resolveSliceStagePalette(mainSlice, ctx.snapshot) : 'neutral'
   const stageTone = paletteToSemanticTone(stagePalette)
   const attachedMain = allAttachedMain[0] ?? null
-  const headTone: SemanticTone = attachedMain?.state === 'working'
+  const headTone: SemanticTone = attachedMain && isMemberWorking(ctx.snapshot, attachedMain)
     ? 'active'
     : attachedMain?.state === 'blocked'
       ? 'danger'
@@ -336,7 +343,7 @@ function renderMainRootCard(
   if (readOnly) {
     if (mainSlice?.head) metaRow.append(document.createTextNode(' · '))
     if (attachedMain) {
-      const status = memberStatusBadge(attachedMain)
+      const status = liveMemberBadge(ctx.snapshot, attachedMain)
       const mainStatePalette = resolveMemberStatePalette(status.tone)
       const mainRoleVariant = resolveRoleChipVariant(attachedMain.role, attachedMain)
       const mainRoleChip = element('span', formatRoleEngineChip(attachedMain), `role-chip role-${mainRoleVariant}`)
@@ -353,7 +360,7 @@ function renderMainRootCard(
       metaRow.append(element('span', '主控会话未附着', 'muted'))
     }
   } else if (mainSlice) {
-    const judgment = resolveSliceReviewJudgment(mainSlice)
+    const judgment = resolveSliceReviewJudgment(mainSlice, ctx.snapshot)
     const vTone = verifyBadgeTone(mainSlice, ctx.snapshot)
     const rPalette = resolveReviewBadgePalette(mainSlice, ctx.snapshot)
     const verifyLabel = verifyBadgeLabel(mainSlice, ctx.snapshot)
@@ -613,7 +620,7 @@ function memberRowSignature(
   newestPosts: BoardPost[]
 ): string {
   const { task, target } = memberDelivery(ctx.snapshot, member.key)
-  const status = memberStatusBadge(member)
+  const status = liveMemberBadge(ctx.snapshot, member)
   const label = memberLabels.get(member.key) ?? displayHandle(member)
   const completion = member.state === 'done'
     ? newestPosts.find((p) => p.member === member.key && p.type === 'worker_done') : undefined
@@ -691,7 +698,7 @@ export function renderMemberLists(ctx: SwarmViewContext, host: HTMLElement, rost
   const matchesMember = (member: RosterMember) => {
     if (!needle) return true
     const { task, target } = memberDelivery(ctx.snapshot, member.key)
-    const status = memberStatusBadge(member)
+    const status = liveMemberBadge(ctx.snapshot, member)
     const label = memberLabels.get(member.key) ?? displayHandle(member)
     const model = member.modelEvidence ? formatModelEvidence(member.modelEvidence).join(' ') : formatEngineModel(member)
     const hay = `${label} ${member.label} ${sliceName(ctx.snapshot, member.slice)} ${member.role} ${member.state} ${status.label} ${model} ${task?.title ?? ''} ${target?.reviewId ?? ''}`.toLowerCase()

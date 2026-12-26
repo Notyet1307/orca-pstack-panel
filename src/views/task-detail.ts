@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
@@ -285,7 +285,7 @@ function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, '
     const failed = attempt?.outcome === 'failed' || (report?.state === 'delivered' && report.outcome === 'failed') ||
       (task && taskOutcome(task) === 'failed')
     if (failed) return ended ? 'unfinished' : null
-    if (!slice && delivery.reviews.find((round) => round.applicability === 'current')?.status === 'pass') return 'reviewed'
+    if (!slice && currentDeliveryReview(delivery)?.status === 'pass') return 'reviewed'
     if (report?.state === 'delivered' && report.outcome === 'succeeded') return 'reported'
     return ended ? 'unconfirmed' : null
   }
@@ -934,7 +934,7 @@ function resolveParticipants(snapshot: Snapshot, entry: DeliveryTarget) {
   const implementer = pick('implementer', assigned) ??
     (task?.detail?.attemptMember === undefined ? pick('implementer', team) : undefined)
   const reviewTeam = team.filter((person) => person.role === 'reviewer')
-  const currentRound = delivery?.reviews.find(({ applicability }) => applicability === 'current')
+  const currentRound = currentDeliveryReview(delivery)
   const reviewer = task?.detail?.canPreviewReview ? undefined : delivery
     ? roster.find(({ key }) => key === currentRound?.member)
     : pick('reviewer', assigned) ?? (slice ? reviewParticipant(snapshot, slice, reviewTeam, task) : undefined)
@@ -945,7 +945,7 @@ function resolveParticipants(snapshot: Snapshot, entry: DeliveryTarget) {
 }
 
 function reviewParticipant(snapshot: Snapshot, slice: Slice, reviewers: readonly RosterMember[], task: SwarmTask | null) {
-  const judgment = resolveSliceReviewJudgment(slice)
+  const judgment = resolveSliceReviewJudgment(slice, snapshot)
   if (judgment.kind === 'stale' || judgment.kind === 'not-started' || !slice.head) return undefined
   const sourceHead = judgment.kind === 'pass' ? slice.reviewReusedFrom : null
   const matchesHead = (post: BoardPost) => post.head === slice.head || (sourceHead !== null && post.head === sourceHead)
@@ -1138,11 +1138,12 @@ export function analyzeDeliveryRelationships(
 
   const isLiveExecutingNow = (entry: DeliveryEntry): boolean => {
     if (entry.ended || !entry.task || taskOutcome(entry.task) !== 'active' || !hasBoundAttribution(entry)) return false
+    if (snapshot.deliveryCatalog) return hasTaskActivity(snapshot, entry.task) || Boolean(entry.slice && isRunningVerification(entry.slice))
     const impl = entry.participants.implementer
     if (impl && !impl.retired && impl.state === 'working') return true
     const rev = entry.participants.reviewer
     if (rev && !rev.retired && rev.state === 'working') return true
-    if (entry.slice && (isRunningVerification(entry.slice) || resolveSliceReviewJudgment(entry.slice).kind === 'in-progress')) return true
+    if (entry.slice && (isRunningVerification(entry.slice) || resolveSliceReviewJudgment(entry.slice, snapshot).kind === 'in-progress')) return true
     const attemptKey = entry.task.detail?.attemptMember
     const attemptMember = attemptKey ? rosterByKey.get(attemptKey) : undefined
     return Boolean(attemptMember && !attemptMember.retired && attemptMember.state === 'working')
@@ -1261,8 +1262,8 @@ export function analyzeDeliveryRelationships(
       })
       continue
     }
-    if (entry.slice && resolveSliceReviewJudgment(entry.slice).kind === 'in-progress') {
-      const judgment = resolveSliceReviewJudgment(entry.slice)
+    const judgment = entry.slice && resolveSliceReviewJudgment(entry.slice, snapshot)
+    if (judgment?.kind === 'in-progress') {
       byEntryId.set(entry.id, { kind: 'review', round: judgment.round })
       continue
     }
@@ -1841,7 +1842,7 @@ export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry):
   if (!delivery) return live.map(liveRound)
   const current = currentDeliveryReview(delivery)
   const executing = !entry.ended && isDeliveryReviewExecuting(snapshot, current)
-
+  const judgment = slice && resolveSliceReviewJudgment(slice, snapshot)
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const history = live.filter((item) => {
     const post = posts.get(item.id)
@@ -1861,9 +1862,11 @@ export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry):
       id: metric?.id ?? round.id, reviewId: round.id, kind: 'review', round: round.round, head, at: round.at,
       roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]),
       report, reportSummary: round.reportSummary || report?.body,
-      desc: exceptional ? metric.desc : describeReviewState({ status, verdict, round: round.round, head,
-        currentHead: delivery.currentHead?.slice(0, 8) ?? null, historical: round.applicability === 'historical',
-        rejectionReason: round.reason ?? undefined, isLiveOpenRound: round === current && executing }, entry.result === 'merged')
+      desc: exceptional ? metric.desc : round === current && judgment?.kind === 'awaiting-review-evidence'
+        ? { code: status, label: judgment.badgeLabel, detail: judgment.detail, tone: judgment.tone, isVoid: false, countsForBreaker: false }
+        : describeReviewState({ status, verdict, round: round.round, head,
+          currentHead: delivery.currentHead?.slice(0, 8) ?? null, historical: round.applicability === 'historical',
+          rejectionReason: round.reason ?? undefined, isLiveOpenRound: round === current && executing }, entry.result === 'merged')
     })
   }
   return history.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
@@ -1927,7 +1930,7 @@ function syncDeliveryReviewSection(
     button.append(element('strong', item.round === null ? '独审' : `第 ${item.round} 轮独审`),
       element('span', item.head ?? '提交待核', 'mono'),
       element('span', attempt === 0 ? '首次实施' : attempt > 0 ? `接手实施 ${attempt}` : '派工待核', 'muted'),
-      element('span', item.desc.label, `delivery-review-status is-${review.status}`))
+      element('span', item.desc.label, `delivery-review-status is-${review.status === 'pending' ? item.desc.tone : review.status}`))
     button.addEventListener('click', () => {
       ctx.deliveryReviewId = expanded ? null : review.id
       rerender()
@@ -2293,13 +2296,14 @@ function buildNormalCallout(
 
   const implName = entry.participants.implementer?.engine?.trim() || null
   const revName = entry.participants.reviewer?.engine?.trim() || null
+  const sub = entry.delivery ? null : '暂不需要你答复。'
   if (slice) {
     if (isDirtyWorktreeInProgress(slice, snapshot)) {
       return {
         tone: entry.tone === 'active' ? 'run' : 'neutral',
         headline: implName ? `${implName} 开发中` : '开发中',
         body: guidance.action,
-        sub: '暂不需要你答复。',
+        sub,
         reportPost: null
       }
     }
@@ -2313,7 +2317,7 @@ function buildNormalCallout(
           ? `${implName ? `${implName} 正在运行 ` : '正在运行 '}${running.join(' / ')}`
           : `${implName ? `${implName} 正在验证` : '正在运行本地验证'}`,
         body: missing.length ? `待当前检查结束后补齐 ${missing.join(' / ')}。` : guidance.action,
-        sub: '暂不需要你答复。',
+        sub,
         reportPost: null
       }
     }
@@ -2323,7 +2327,7 @@ function buildNormalCallout(
         tone: 'run',
         headline: `${revName ? `${revName} 正在进行` : '正在进行'}独立终审${roundTag}`,
         body: guidance.action,
-        sub: '暂不需要你答复。',
+        sub,
         reportPost: null
       }
     }
@@ -3063,9 +3067,9 @@ function buildCalloutElement(
     if (isDirtyActive) {
       callout.append(
         element('strong', implName ? `${implName} 开发中` : '开发中', 'focus-callout-title'),
-        element('p', `${rootCause.summary} · ${guidance.action}`, 'focus-callout-body'),
-        element('p', '暂不需要你答复。', 'focus-callout-sub muted')
+        element('p', `${rootCause.summary} · ${guidance.action}`, 'focus-callout-body')
       )
+      if (!entry.delivery) callout.append(element('p', '暂不需要你答复。', 'focus-callout-sub muted'))
     } else if (isCompactPrev && delivery.previousChecks) {
       callout.append(
         element('strong', `新版待检查，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`, 'focus-callout-title'),
@@ -3334,7 +3338,7 @@ export function syncFocusDeliveryCard(
 
   if (mount.titleEl.textContent !== entry.title) mount.titleEl.textContent = entry.title
 
-  const heroChildren: HTMLElement[] = [mount.head, mount.titleEl]
+  const heroChildren = entry.delivery ? [mount.titleEl, mount.head] : [mount.head, mount.titleEl]
 
   if (slice?.head || slice?.diffScope) {
     const metaChildren: HTMLElement[] = []

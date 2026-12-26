@@ -1,5 +1,6 @@
 import { isExecuting, normalizedRoster } from '../graph-state.ts'
-import type { DeliveryRecord, DeliveryReview, Slice, Snapshot } from '../protocol.ts'
+import { currentTaskMemberKeys } from '../task-attempts.ts'
+import type { DeliveryRecord, DeliveryReview, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 
 export function sameVersion(a?: string | null, b?: string | null) {
   return !!a && !!b && Math.min(a.length, b.length) >= 7 && (a.startsWith(b) || b.startsWith(a))
@@ -19,12 +20,21 @@ export function currentAttempt(record?: DeliveryRecord) {
 
 export function currentDeliveryReview(record?: DeliveryRecord) {
   const attempt = record?.currentAttemptId
-  return attempt ? record?.reviews.find((round) => round.attemptId === attempt && round.applicability === 'current') : undefined
+  return attempt ? record?.reviews.find((round) => round.attemptId === attempt &&
+    round.applicability === 'current' && sameVersion(round.head, record.currentHead)) : undefined
 }
 
 export function isDeliveryReviewExecuting(snapshot: Snapshot, review?: DeliveryReview) {
-  return snapshot.availability === 'ready' && review?.applicability === 'current' && review.status === 'pending' &&
-    !review.postId && normalizedRoster(snapshot).some((member) => member.key === review.member && !member.retired && isExecuting(member))
+  return !!review && deliveryIndex(snapshot).runningReviews.has(review)
+}
+
+export function isMemberWorking(snapshot: Snapshot, member: RosterMember) {
+  return snapshot.deliveryCatalog ? deliveryIndex(snapshot).working.has(member.key) : !member.retired && isExecuting(member)
+}
+
+export function hasTaskActivity(snapshot: Snapshot, task: SwarmTask) {
+  const { byTask, working, workingTasks } = deliveryIndex(snapshot)
+  return byTask.has(task.id) ? workingTasks.has(task.id) : currentTaskMemberKeys(task).some((key) => working.has(key))
 }
 
 export function currentReception(record?: DeliveryRecord) {
@@ -108,7 +118,29 @@ function indexDeliveries(snapshot: Snapshot) {
     const slice = slices.get(key)!
     slices.set(key, scopedEvidence(slice, record, blocked.has(record.id), reviewOwners))
   }
-  return { tasks, taskList, byTask, byId, byMember, bySlice, slices }
+  const active = new Set(normalizedRoster(snapshot).filter((member) => !member.retired && isExecuting(member)).map((m) => m.key))
+  const working = new Set([...active].filter((key) => !byMember.has(key)))
+  const workingTasks = new Set<string>()
+  const runningReviews = new Set<DeliveryReview>()
+  for (const record of byId.values()) {
+    const detail = tasks.get(record.taskId)?.detail
+    const attempt = currentAttempt(record)
+    if (!attempt || detail?.attempt?.dispatchId !== attempt.dispatchId || detail.attempt.worktreeRecycled ||
+        currentReception(record) || detail.sliceKey && bySlice.get(detail.sliceKey) !== record) continue
+    if (attempt.report.state !== 'delivered' && active.has(attempt.member)) {
+      working.add(attempt.member)
+      workingTasks.add(record.taskId)
+    }
+    const review = currentDeliveryReview(record)
+    const slice = detail.sliceKey ? slices.get(detail.sliceKey) : null
+    if (!review || review.status !== 'pending' || review.postId || !active.has(review.member) ||
+        snapshot.availability !== 'ready' || slice?.circuitOpen || slice?.reviewRestartRequired) continue
+    runningReviews.add(review)
+    working.add(review.member)
+    workingTasks.add(record.taskId)
+    workingTasks.add(review.taskId)
+  }
+  return { tasks, taskList, byTask, byId, byMember, bySlice, slices, working, workingTasks, runningReviews }
 }
 
 export function deliveryIndex(snapshot: Snapshot) {
