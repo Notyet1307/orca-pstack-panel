@@ -971,6 +971,6 @@ export function commits(text: string, slice: string): TimelineEvent[] {
   return text.split('\n').slice(-30).flatMap((line) => {
     const match = line.match(/^[a-f\d]{40,64} ([a-f\d]{40,64}) .+ (\d{10}) [+-]\d{4}\tcommit(?: \([^)]+\))?:/)
     const at = match ? timestamp(Number(match[2]) * 1000) : null
-    return match && at !== null ? [{ slice, at, kind: 'commit', head: match[1].slice(0, 8), round: null }] : []
+    return match && at !== null ? [{ slice, at, kind: 'commit', head: match[1], round: null }] : []
   })
 }

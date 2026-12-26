@@ -237,12 +237,12 @@ export function queryDeliveryEntries(entries: DeliveryEntries, options: {
   const searchable = (entry: DeliveryEntry) => !needle || [
     entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead,
     entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
-    ...(entry.delivery?.attempts.flatMap(({ heads, title }) => [title, ...heads]) ?? []),
+    ...(entry.delivery?.attempts.flatMap(({ version, title }) => [title, version?.reported, ...(version?.commits ?? [])]) ?? []),
     entry.delivery?.acceptance?.acceptedHead, entry.delivery?.acceptance?.sourceHead, entry.delivery?.acceptance?.targetHead,
     ...(entry.delivery?.acceptance?.rewritten?.flatMap(({ from, to }) => [from, to]) ?? []),
     entry.delivery?.pr == null ? (entry.slice?.pr == null ? null : `#${entry.slice.pr}`) : `#${entry.delivery.pr}`,
     ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
-    ...(entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [])
+    ...(!entry.delivery ? entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [] : [])
   ].some((value) => value?.toLocaleLowerCase().includes(needle))
   const matches = entries.all.filter((entry) => searchable(entry) && matchesDeliveryFilter(entry, filter, entries.retired))
   const size = Math.min(48, Math.max(1, options.pageSize ?? 10))
@@ -2018,7 +2018,7 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
     const outcome = attempt.outcome === 'failed' ? '执行未完成' : attempt.ended ? '执行已结束' : '执行未结束或待核'
     const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工'
       : i === 0 ? '首次实施' : '接手实施'
-    const head = attempt.heads.at(-1)?.slice(0, 8)
+    const head = attempt.version?.reported?.slice(0, 8) ?? (report.state === 'delivered' ? '版本待核' : null)
     const item = element('li')
     item.append(element('strong', role),
       element('span', [outcome, text, head, attempt.startedAt !== null ? formatClock(attempt.startedAt) : null].filter(Boolean).join(' · '), 'muted'))
