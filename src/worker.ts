@@ -19,6 +19,8 @@ import { createUnlockRunner, registerUnlock, unlockAudit, unlockMetrics } from '
 import type { UnlockRunner, UnlockTarget } from './unlock.ts'
 import { canConfirmMerge } from './views/format.ts'
 import { readInbox, rosterKey, swarmView, taskKey, watchPrHandoff } from './swarm.ts'
+import { applyDeliveryReceptions, readDeliveryHistory, readDeliverySources } from './deliveries.ts'
+import type { DeliverySources } from './deliveries.ts'
 import type { InboxPostSource, InboxRead, WorktreeView } from './swarm.ts'
 
 type ProjectRow = { id: string; name: string; path: string }
@@ -127,7 +129,8 @@ function assertCaller(context: PanelRequestContext) {
 
 function canvasTargetsPresent(snapshot: Snapshot, intent: CanvasIntent): boolean {
   return (!intent.sliceKey || snapshot.slices.some((slice) => slice.key === intent.sliceKey)) &&
-    (!intent.taskId || snapshot.tasks.some((task) => task.id === intent.taskId))
+    (!intent.taskId || snapshot.tasks.some((task) => task.id === intent.taskId) ||
+      snapshot.deliveryCatalog?.extraTasks.some((task) => task.id === intent.taskId) === true)
 }
 
 function limitExcerpts(snapshot: Snapshot) {
@@ -264,6 +267,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
     details: Map<MemberObservation, WorkerDetail | null>
   } | null = null
   let historyCache: Orchestration['history']
+  let deliveryHistory: { key: string; at: number; history: Awaited<ReturnType<typeof readDeliveryHistory>> } | null = null
   const agentRetries = new Map<string, number>()
   const agentCache = new Map<string, { at: number; agents: HostResult<'agents.list'>['agents'] }>()
   let listCache: { at: number; data: NonNullable<ReturnType<typeof inventory>> } | null = null
@@ -431,6 +435,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
       workspaceIds = new Set()
       listCache = null
       memberCache = null
+      deliveryHistory = null
       agentRetries.clear()
       agentCache.clear()
       inboxCache.clear()
@@ -479,7 +484,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           nextWorkspaceIds.add(tree.workspaceId)
         }
         const mainCheckout = await gitCheckout(mainRoot, mainRoot)
-        const mainHead = mainCheckout ? (await readHead(mainCheckout)).head : null
+        const primaryHead = mainCheckout ? await readHead(mainCheckout) : null
+        const mainHead = primaryHead?.head ?? null
         const gitInputs = mainCheckout ? ['packed-refs', 'config', 'refs/remotes/origin/HEAD',
           'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/remotes/upstream/main']
           .map((path) => ({ root: mainCheckout.common, path: join(mainCheckout.common, path) })) : []
@@ -591,7 +597,9 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         for (const [runId, gates] of orchestration.gateScope?.pending ?? []) for (const gate of gates) {
           const evidence = checkoutById.get(gate.workspace)?.evidence
           const dispatch = evidence?.dispatch
-          const bound = (!dispatch?.run || dispatch.run === runId) && (!dispatch?.task || dispatch.task === gate.task)
+          const exact = dispatch?.run === runId && dispatch.task === gate.task
+          const bound = exact || (!evidence?.explore && (!dispatch?.run || dispatch.run === runId) &&
+            (!dispatch?.task || dispatch.task === gate.task))
           const tier = dispatch?.run === runId && dispatch.task === gate.task ? evidence?.dispatchTier : undefined
           if (tier && tier !== 'L3') continue
           const id = opaque(JSON.stringify(['gate1', runId, gate.task, gate.gate ?? null]))
@@ -854,8 +862,25 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
+        const deliverySources: DeliverySources = { ...await readDeliverySources(homeDir, visibleRun ? [visibleRun] : orchestration.runs, metrics),
+          prClaims: new Map() }
+        if (!current()) return
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
-          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details, reviewAuthors)
+          { repository: prRepository, slices: rows.map(({ slice }) => slice) }, memberCache?.details, reviewAuthors, deliverySources)
+        if (view.deliveryCatalog && deliverySources.prClaims?.size && mainCheckout && prRepository &&
+            githubRepository(project.id, configText, true) === prRepository) {
+          const originHead = (await readFile(mainCheckout.common, join(mainCheckout.common, 'refs/remotes/origin/HEAD'), 4096))?.text.trim()
+          const branch = originHead?.match(/^ref: refs\/remotes\/origin\/(.+)$/)?.[1] ??
+            primaryHead?.ref?.match(/^refs\/heads\/(main|master)$/)?.[1]
+          if (branch) {
+            const key = JSON.stringify([mainRoot, prRepository, branch, mainHead, gitFingerprint])
+            if (deliveryHistory?.key !== key || force || Date.now() - deliveryHistory.at >= ORCHESTRATION_INTERVAL) {
+              deliveryHistory = { key, at: Date.now(), history: await readDeliveryHistory(homeDir, mainRoot, branch, signal) }
+            }
+            applyDeliveryReceptions(view.deliveryCatalog.records, deliverySources.prClaims, deliveryHistory.history)
+          }
+        }
+        if (!current()) return
         Object.assign(next, view)
         if (next.runCoverage) {
           next.runCoverage.gatesComplete = allGatesKnown

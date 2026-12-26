@@ -37,6 +37,10 @@ export type SwarmViewContext = {
   worktreesFoldOpen: boolean | null
   queueCollapsed: boolean | null
   progressFilter: ProgressFilter
+  deliveryQuery?: string
+  deliveryPage?: number
+  deliveryReviewId?: string | null
+  deliveryLocate?: { id: string; reviewId: string | null }
   taskSelection: TaskSelection
   inspectedStage: InspectedStageState | null
   readonly stageToggleOverrides: Map<string, boolean>

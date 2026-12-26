@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
+import { deliveryCatalogFixture, deliveryResumptionFixture } from './fixtures/delivery-catalog.ts'
+import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
 import type { InboxPostSource, InboxRead } from './swarm.ts'
@@ -10,6 +12,7 @@ import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import { partitionTaskAttemptChains } from './task-attempts.ts'
 import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
+import { buildDeliveryEntries, deliveryIndex, deliveryStage, queryDeliveryEntries } from './views/task-detail.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
 
@@ -513,4 +516,167 @@ test('whole-second inbox records retain exact attempt ownership at millisecond d
     const post = projected.board.find((post) => post.sequence === sequence)!
     assert.equal(postConflictsWithTaskAttempt(snapshot, post, task), true)
   }
+})
+
+test('delivery ownership precedes the raw activity window for either order and Run scope', async () => {
+  const fixture = deliveryCatalogFixture()
+  let deliveryId: string | undefined
+  for (const selected of [true, false]) {
+    for (const swapped of [true, false]) {
+      fixture.input.rows.splice(-2, 2, ...(swapped ? [fixture.review, fixture.parent] : [fixture.parent, fixture.review]))
+      const { view } = await fixture.projectView(selected)
+      const catalog = view.deliveryCatalog!
+      assert.equal(catalog.scope.raw, 49)
+      assert.equal(view.tasks.length, 48)
+      assert.equal(catalog.records.length, 48)
+      const delivery = catalog.records.find(({ reviews }) => reviews.length)!
+      assert.ok(delivery)
+      deliveryId ??= delivery.id
+      assert.equal(delivery.id, deliveryId)
+      assert.deepEqual(delivery.reviews.map(({ id, round, status }) => [id, round, status]), [[fixture.reviewId, 1, 'pass']])
+      assert.equal(delivery.attempts[0]?.report.state, 'delivered')
+      const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+      const index = deliveryIndex(snapshot)
+      const review = delivery.reviews[0]!
+      assert.equal(index.tasks.get(review.taskId)?.parentId, delivery.taskId)
+      assert.deepEqual(index.tasks.get(review.taskId)?.dependsOn, [])
+      assert.deepEqual(index.byMember.get(review.member), [{ deliveryId, reviewId: fixture.reviewId }])
+      assert.equal(snapshot.board.find(({ id }) => id === review.postId)?.deliveryId, deliveryId)
+      const list = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+      assert.equal(list.all.length, 48)
+      assert.equal(queryDeliveryEntries(list, { query: fixture.reviewId, page: 0, filter: 'all' }).rows[0]?.id, deliveryId)
+    }
+  }
+})
+
+test('delivery pages preserve selection and search archived versions across the raw window', async () => {
+  const fixture = deliveryCatalogFixture(55)
+  const { view, sources } = await fixture.projectView(false)
+  const catalog = view.deliveryCatalog!
+  const target = 'refs/remotes/origin/main'
+  const accepted = 'ae'.repeat(20)
+  const history = parseTargetHistory(target, [accepted, fixture.base + ' ' + fixture.head,
+    String(fixture.at / 1000 + 40), 'Merge pull request #101 from demo/topic'].join('\t'))
+  applyDeliveryReceptions(catalog.records, sources.prClaims!, history)
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const list = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  assert.equal(list.all.length, 56)
+  const found = queryDeliveryEntries(list, { query: fixture.head.slice(0, 8), filter: 'merged', page: 0 })
+  assert.equal(found.total, 1)
+  const selected = found.rows[0]!
+  assert.equal(selected.title, fixture.title)
+  assert.equal(selected.result, 'merged')
+  assert.equal(deliveryStage(snapshot, selected).label, '已合并')
+  const other = queryDeliveryEntries(list, { query: '普通归档', filter: 'all', page: 5, selectedId: selected.id, locateId: selected.id })
+  assert.equal(other.rows.length, 5)
+  assert.equal(other.selected, selected)
+  assert.equal(other.locate, 'filtered')
+  const locate = queryDeliveryEntries(list, { query: '', filter: 'all', page: 0, locateId: selected.id })
+  assert.ok(locate.rows.includes(selected))
+  assert.equal(queryDeliveryEntries(list, { query: '查无此项', filter: 'all', page: 50 }).total, 0)
+  const live = await fixture.projectView(true, true)
+  assert.deepEqual(live.view.deliveryCatalog!.records.find(({ id }) => id === selected.id)?.reviews.map(({ id, status }) => [id, status]),
+    [[fixture.reviewId, 'pass']])
+})
+
+test('ambiguous attribution and unverified delivery reports are retained without changing delivery conclusions', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.input.wrongCreator = true
+  let { view } = await fixture.projectView(true)
+  assert.equal(view.deliveryCatalog?.records.length, 2)
+  assert.equal(view.deliveryCatalog?.records.find(({ kind }) => kind === 'unresolved')?.unresolvedReview?.id, fixture.reviewId)
+  fixture.input.wrongCreator = false
+  const original = fixture.input.mail[1]!
+  fixture.input.mail.push({ ...original, id: 'fixture-late-report', sequence: 3, created_at: fixture.at + 20_000 })
+  ;({ view } = await fixture.projectView(true))
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.status, 'pass')
+  fixture.input.mail.push({ ...original, body: '冲突回报' })
+  ;({ view } = await fixture.projectView(true))
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.status, 'unconfirmed')
+  assert.equal(view.deliveryCatalog?.records[0]?.reviews[0]?.postId, null)
+  fixture.input.mail.pop()
+  fixture.review.parent_id = null
+  ;({ view } = await fixture.projectView(true))
+  assert.ok(view.deliveryCatalog?.records.some(({ gaps }) => gaps.includes('审查派工、父任务或送审版本待核实')))
+  fixture.parent.spec = '[Explore] 只读排查'
+  ;({ view } = await fixture.projectView(true))
+  assert.ok(view.deliveryCatalog?.records.some(({ kind }) => kind === 'explore'))
+})
+
+test('reception verifies the task, dispatch, target transition and exact rewritten range for each method', async () => {
+  const { view } = await deliveryCatalogFixture(0).projectView(true)
+  const entry = view.deliveryCatalog!.records[0]!
+  const [attempt] = entry.attempts
+  const id = (token: string) => token.repeat(40)
+  const before = id('1'), orig1 = id('2'), orig2 = id('3'), out1 = id('4'), out2 = id('5')
+  const at = attempt!.completedAt! + 1000
+  const target = 'refs/remotes/origin/main'
+  const row = (head: string, ...parents: string[]) => ({ head, parents, at, subject: '合入' })
+  const original = { target: 'refs/heads/topic', rows: [row(orig2, orig1), row(orig1, before)] }
+  const proof = { taskId: entry.taskId, dispatchId: attempt!.dispatchId, target, before, after: out2,
+    sourceHead: orig2, sourceBase: before, pr: 101, at }
+  const mergeHistory = { target, rows: [row(out2, before, orig2)] }
+  const squashHistory = { target, rows: [row(out2, before)] }
+  const rebaseHistory = { target, rows: [row(out2, out1), row(out1, before)] }
+  const rebase = { ...proof, method: 'rebase' as const, original,
+    commits: [{ from: orig1, to: out1 }, { from: orig2, to: out2 }] }
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'merge' }, mergeHistory)?.sourceHead, orig2)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'merge', dispatchId: 'wrong' }, mergeHistory), null)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'squash', original }, squashHistory)?.acceptedHead, out2)
+  assert.equal(resolveDeliveryReception(entry, { ...proof, method: 'squash', original, sourceHead: out2 }, squashHistory), null)
+  assert.equal(resolveDeliveryReception(entry, rebase, rebaseHistory)?.sourceBase, before)
+  assert.equal(resolveDeliveryReception(entry, { ...rebase, commits: rebase.commits.slice(1) }, rebaseHistory), null)
+  const local = 'refs/heads/main'
+  const ff = { ...proof, method: 'fast-forward' as const, pr: null, target: local, after: orig2 }
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, { ...original, target: local })?.targetHead, orig2)
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, { ...ff, taskId: 'wrong' }, { ...original, target: local }), null)
+  assert.equal(resolveDeliveryReception({ ...entry, pr: null }, ff, original), null)
+})
+
+test('archive replay keeps two deliveries, three attempts and five reviews before and after reclamation', async () => {
+  const f = deliveryResumptionFixture()
+  const target = 'refs/remotes/origin/main'
+  const receivedFirst = 'aa'.repeat(20)
+  const receivedSecond = 'bb'.repeat(20)
+  const time = f.at / 1000 + 100
+  const history = parseTargetHistory(target, [
+    [receivedSecond, `${receivedFirst} ${f.final.head}`, time + 20, 'Merge pull request #102 from demo/second'],
+    [receivedFirst, `${f.base} ${f.firstPass.head}`, time, 'Merge pull request #101 from demo/first']
+  ].map((line) => line.join('\t')).join('\n'))
+  for (const live of [true, false]) {
+    const { view, sources } = await f.projectView(!live, live, f.proofs)
+    const catalog = view.deliveryCatalog!
+    applyDeliveryReceptions(catalog.records, sources.prClaims!, history)
+    assert.equal(catalog.scope.raw, 8)
+    assert.equal(catalog.records.length, 2)
+    const records = [...catalog.records].sort((a, b) => a.pr! - b.pr!)
+    assert.deepEqual(records.map(({ acceptance, attempts, reviews }) => [acceptance?.pr, attempts.length,
+      reviews.map(({ status, round }) => [status, round])]), [
+      [101, 1, [['pass', 2], ['fail', 1]]],
+      [102, 2, [['pass', 3], ['fail', 2], ['fail', 1]]]
+    ])
+    assert.equal(records[1]!.attempts[0]?.outcome, 'failed')
+    assert.deepEqual(records[1]!.reviews.map(({ applicability }) => applicability), ['current', 'historical', 'historical'])
+  }
+  f.rescue.spec = '同一工作树上的独立派工'
+  const { view } = await f.projectView(true, false, f.proofs)
+  assert.equal(view.deliveryCatalog!.records.length, 3, 'same-tree redispatch is not a takeover')
+})
+
+test('merged delivery and review applicability are independent when the received version is newer', async () => {
+  const f = deliveryCatalogFixture(0)
+  const target = 'refs/remotes/origin/main'
+  const newHead = 'cf'.repeat(20)
+  const received = 'be'.repeat(20)
+  const history = parseTargetHistory(target,
+    [received, `${f.base} ${newHead}`, f.at / 1000 + 60, 'Merge pull request #101 from demo/topic'].join('\t'))
+  let { view, sources } = await f.projectView(true)
+  applyDeliveryReceptions(view.deliveryCatalog!.records, sources.prClaims!, history)
+  assert.equal(view.deliveryCatalog!.records[0]?.acceptance, null, 'wrong received version')
+  f.input.mail[0]!.body = String(f.input.mail[0]!.body).replace(f.head.slice(0, 8), newHead.slice(0, 8))
+  ;({ view, sources } = await f.projectView(true))
+  applyDeliveryReceptions(view.deliveryCatalog!.records, sources.prClaims!, history)
+  assert.equal(view.deliveryCatalog!.records[0]?.acceptance?.sourceHead, newHead)
+  assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.status, 'pass')
+  assert.equal(view.deliveryCatalog!.records[0]?.reviews[0]?.applicability, 'historical')
 })

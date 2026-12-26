@@ -2,7 +2,7 @@ import { element } from '../frame.ts'
 import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
-import type { BoardPost, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
+import type { BoardPost, DeliveryRecord, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
 import {
   acceptanceDetail,
@@ -11,6 +11,7 @@ import {
   clipPathLine,
   currentTaskDispatch,
   currentTaskMemberKeys,
+  describeReviewState,
   formatClock,
   formatEngineModel,
   formatSlicePr,
@@ -106,6 +107,7 @@ export type DeliveryEntry = {
   progress: ProgressItem | null
   unmapped: UnmappedProgressItem | null
   task: SwarmTask | null
+  delivery?: DeliveryRecord
   intervention: OpenIntervention | null
   latestAt: number | null
   waitingSince: number | null
@@ -221,12 +223,73 @@ function taskHeading(text: string | undefined): string {
 type DeliveryTarget = Omit<DeliveryEntry, 'attention' | 'guidance' | 'participants' | 'jumpMember'>
 type DeliveryEntries = { primary: DeliveryEntry[]; archived: DeliveryEntry[]; all: DeliveryEntry[]; retired: boolean }
 
+type DeliveryLocation = { deliveryId: string; reviewId: string | null }
+const deliveryIndexes = new WeakMap<Snapshot, ReturnType<typeof indexDeliveries>>()
+
+function indexDeliveries(snapshot: Snapshot) {
+  const tasks = new Map([...snapshot.tasks, ...snapshot.deliveryCatalog?.extraTasks ?? []].map((task) => [task.id, task]))
+  const byTask = new Map<string, DeliveryRecord>()
+  const byMember = new Map<string, DeliveryLocation[]>()
+  const byId = new Map<string, DeliveryRecord>()
+  const link = (member: string, location: DeliveryLocation) => {
+    const locations = byMember.get(member) ?? []
+    if (!locations.some((item) => item.deliveryId === location.deliveryId && item.reviewId === location.reviewId)) locations.push(location)
+    byMember.set(member, locations)
+  }
+  for (const record of snapshot.deliveryCatalog?.records ?? []) {
+    byId.set(record.id, record)
+    byTask.set(record.taskId, record)
+    for (const attempt of record.attempts) {
+      byTask.set(attempt.taskId, record)
+      link(attempt.member, { deliveryId: record.id, reviewId: null })
+    }
+    for (const review of record.reviews) {
+      byTask.set(review.taskId, record)
+      link(review.member, { deliveryId: record.id, reviewId: review.id })
+    }
+  }
+  return { tasks, byTask, byId, byMember }
+}
+
+export function deliveryIndex(snapshot: Snapshot) {
+  const cached = deliveryIndexes.get(snapshot)
+  if (cached) return cached
+  const index = indexDeliveries(snapshot)
+  deliveryIndexes.set(snapshot, index)
+  return index
+}
+
+export function queryDeliveryEntries(entries: DeliveryEntries, options: {
+  query: string; filter: ProgressFilter; page: number; pageSize?: number; selectedId?: string; locateId?: string
+}) {
+  const { filter, query, selectedId, locateId } = options
+  const needle = query.trim().toLocaleLowerCase()
+  const searchable = (entry: DeliveryEntry) => !needle || [
+    entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead,
+    entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
+    ...(entry.delivery?.attempts.flatMap(({ heads, title }) => [title, ...heads]) ?? []),
+    entry.delivery?.acceptance?.acceptedHead, ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
+    ...(entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [])
+  ].some((value) => value?.toLocaleLowerCase().includes(needle))
+  const matches = entries.all.filter((entry) => searchable(entry) && matchesDeliveryFilter(entry, filter, entries.retired))
+  const size = Math.min(48, Math.max(1, options.pageSize ?? 10))
+  const locateIndex = locateId ? matches.findIndex(({ id }) => id === locateId) : -1
+  const target = locateId ? entries.all.find(({ id }) => id === locateId) : undefined
+  const pages = Math.max(1, Math.ceil(matches.length / size))
+  const page = locateIndex >= 0 ? Math.floor(locateIndex / size) : Math.min(pages - 1, Math.max(0, options.page))
+  const rows = matches.slice(page * size, (page + 1) * size)
+  return { rows, matches, page, pages, total: matches.length,
+    selected: selectedId ? entries.all.find(({ id }) => id === selectedId) : undefined,
+    locate: !locateId ? null : locateIndex >= 0 ? 'found' : target ? 'filtered' : 'missing' }
+}
+
 export function isRetiredDeliveryRun(snapshot: Snapshot): boolean {
   return snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)
 }
 
 export function matchesDeliveryFilter(entry: DeliveryEntry, filter: ProgressFilter, retired: boolean): boolean {
   if (filter === 'all') return true
+  if (entry.delivery && ['reported', 'verified', 'merged', 'unfinished', 'unconfirmed'].includes(filter)) return entry.result === filter
   if (!retired) return entry.lane === filter
   return entry.result === filter
 }
@@ -238,9 +301,18 @@ export function filterDeliveryEntries(entries: DeliveryEntries, filter: Progress
 }
 
 function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, 'result'>): DeliveryResult | null {
-  const { slice, progress, task, ended } = entry
+  const { slice, progress, task, ended, delivery } = entry
   if (slice && isCurrentDeliveryMerged(slice, snapshot)) return 'merged'
+  if (delivery?.acceptance) return 'merged'
   if (slice && isSliceVerifiedPass(slice)) return 'verified'
+  if (delivery && (!slice || delivery.kind !== 'implementation')) {
+    if (delivery.kind === 'implementation' &&
+      delivery.reviews.find((round) => round.applicability === 'current')?.status === 'pass') return 'verified'
+    if (delivery.attempts.some((attempt) => attempt.taskId === delivery.taskId &&
+      attempt.dispatchId === task?.detail?.attempt?.dispatchId && attempt.report.state === 'delivered')) return 'reported'
+    if (!ended) return null
+    return task && taskOutcome(task) === 'failed' ? 'unfinished' : 'unconfirmed'
+  }
   const failed = task && taskOutcome(task) === 'failed'
   const reported = task
     ? taskOutcome({ state: task.state, completedAt: null }) === 'passed' ||
@@ -252,14 +324,26 @@ function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, '
   return failed ? 'unfinished' : 'unconfirmed'
 }
 
+const deliveryEntriesCache = new WeakMap<Snapshot, DeliveryEntries>()
+
 export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger, filter: ProgressFilter): DeliveryEntries {
+  const cached = snapshot.deliveryCatalog && deliveryEntriesCache.get(snapshot)
+  if (cached) return filterDeliveryEntries(cached, filter)
   const roster = normalizedRoster(snapshot)
   const interventions = openInterventions(snapshot)
   const isRetiredRun = isRetiredDeliveryRun(snapshot)
   const usedTaskIds = new Set<string>()
+  const catalog = snapshot.deliveryCatalog ? deliveryIndex(snapshot) : null
+  const currentTask = (task: SwarmTask) => {
+    const record = catalog?.byTask.get(task.id)
+    return !record || record.taskId === task.id
+  }
 
   const makeFromProgress = (item: ProgressItem): Omit<DeliveryTarget, 'result'> => {
-    const task = bestTaskForProgressItem(snapshot, item, roster)
+    const eligible = catalog ? { ...item, tasks: item.tasks.filter((task) =>
+      currentTask(task) && (!task.detail || task.detail.sliceKey === item.slice.key)) } : item
+    const task = bestTaskForProgressItem(snapshot, eligible, roster)
+    const delivery = task ? catalog?.byTask.get(task.id) : undefined
     if (task) usedTaskIds.add(task.id)
     const intervention = item.intervention ??
       (task ? interventions.find((entry) => entry.task?.id === task.id) ?? null : null)
@@ -269,9 +353,9 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     const lane: ProgressTier = promotedPending ? 'pending' : item.tier
     const tone: SemanticTone = promotedPending && item.tone !== 'danger' ? 'warn' : item.tone
     const ended = isRetiredRun || lane === 'archived' || merged
-    const title = taskHeading(task?.title) || item.slice.label
+    const title = taskHeading(delivery ? catalog?.tasks.get(delivery.id)?.title : task?.title) || taskHeading(task?.title) || item.slice.label
     return {
-      id: task?.detail ? task.id : `slice:${item.slice.key}`,
+      id: delivery?.id ?? (task?.detail ? task.id : `slice:${item.slice.key}`),
       lane,
       tone,
       title,
@@ -280,6 +364,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       progress: item,
       unmapped: null,
       task,
+      ...(delivery && { delivery }),
       intervention,
       latestAt: task?.detail?.attempt ? task.detail.attempt.events[0]?.at ?? null
         : item.latestAt ?? task?.completedAt ?? task?.at ?? null,
@@ -291,8 +376,9 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
 
   const makeFromUnmapped = (item: UnmappedProgressItem): Omit<DeliveryTarget, 'result'> => {
     if (item.task) usedTaskIds.add(item.task.id)
+    const delivery = item.task && catalog?.byTask.get(item.task.id)
     return {
-      id: `post:${item.post.id}`,
+      id: delivery?.id ?? `post:${item.post.id}`,
       lane: 'pending',
       tone: item.tone,
       title: item.title,
@@ -301,6 +387,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       progress: null,
       unmapped: item,
       task: item.task,
+      ...(delivery && { delivery }),
       intervention: {
         post: item.post,
         task: item.task,
@@ -324,8 +411,9 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
   for (const row of ledger.passed) targets.push(makeFromProgress(row))
   for (const row of ledger.archived) targets.push(makeFromProgress(row))
 
-  for (const task of snapshot.tasks) {
-    if (!task.detail || usedTaskIds.has(task.id)) continue
+  for (const task of catalog?.tasks.values() ?? snapshot.tasks) {
+    if (!task.detail || usedTaskIds.has(task.id) || !currentTask(task)) continue
+    const delivery = catalog?.byTask.get(task.id)
     const intervention = interventions.find((entry) => entry.task?.id === task.id) ?? null
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
     const ongoing = state === 'active' || state === 'waiting' || state === 'pending'
@@ -344,19 +432,20 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
         ? (state === 'active' ? 'active' : 'neutral')
         : 'neutral'
     targets.push({
-      id: task.id,
+      id: delivery?.id ?? task.id,
       lane,
       tone,
-      title: taskHeading(task.title) || '任务',
+      title: taskHeading(delivery ? catalog?.tasks.get(delivery.id)?.title : task.title) || taskHeading(task.title) || '任务',
       worktreeLabel: null,
       slice: null,
       progress: null,
       unmapped: null,
       task,
+      ...(delivery && { delivery }),
       intervention,
       latestAt: task.detail.attempt ? task.detail.attempt.events[0]?.at ?? null : task.completedAt ?? task.at ?? null,
       waitingSince: lane === 'pending' && intervention?.tone === 'warn' ? intervention.post.at : null,
-      ended: isRetiredRun || lane === 'archived',
+      ended: isRetiredRun || lane === 'archived' || Boolean(delivery?.acceptance),
       priority: lanePriority(lane)
     })
   }
@@ -391,18 +480,21 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     a.priority - b.priority ||
     (a.lane === 'pending' ? severityRank(a.tone) - severityRank(b.tone) : 0) ||
     Number(Boolean(b.progress)) - Number(Boolean(a.progress)) ||
-    (b.latestAt ?? -1) - (a.latestAt ?? -1)
+    (b.latestAt ?? -1) - (a.latestAt ?? -1) ||
+    (catalog ? a.id.localeCompare(b.id) : 0)
   )
 
   const liveEntries = raw.filter((entry) => entry.lane !== 'archived')
   const archivedEntries = raw.filter((entry) => entry.lane === 'archived')
 
-  return filterDeliveryEntries({
+  const entries = {
     primary: liveEntries.length ? liveEntries : archivedEntries,
     archived: liveEntries.length ? archivedEntries : [],
     all: raw,
     retired: isRetiredRun
-  }, filter)
+  }
+  if (catalog) deliveryEntriesCache.set(snapshot, entries)
+  return filterDeliveryEntries(entries, filter)
 }
 
 export function resolveDeliverySelection(
@@ -791,9 +883,12 @@ function verifiedDeliveryConclusion(slice: Slice | null): string {
 }
 
 function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
-  const { slice, ended, result } = entry
-  if (slice?.explore) return null
+  const { slice, delivery, ended, result } = entry
+  if (slice?.explore || delivery?.kind === 'explore') return null
   if (!ended && entry.lane !== 'passed') return null
+  if (delivery?.acceptance) return delivery.acceptance.pr !== null
+    ? `#${delivery.acceptance.pr} 已合并入目标分支` : '本地交付已验收'
+  if (result === 'verified' && !slice) return '独审通过 · 合入待核实'
   if (result === 'merged') return '已合并 · PR 已合并入目标分支'
   if (result === 'verified') return `已通过 · ${verifiedDeliveryConclusion(slice)}`
   if (result === 'reported') {
@@ -807,7 +902,7 @@ function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
 }
 
 function resolveParticipants(snapshot: Snapshot, entry: DeliveryTarget) {
-  const { task, slice } = entry
+  const { task, slice, delivery } = entry
   const roster = normalizedRoster(snapshot)
   const keys = task ? currentTaskMemberKeys(task) : []
   const assigned = roster.filter((person) => keys.includes(person.key))
@@ -821,7 +916,9 @@ function resolveParticipants(snapshot: Snapshot, entry: DeliveryTarget) {
   const implementer = pick('implementer', assigned) ??
     (task?.detail?.attemptMember === undefined ? pick('implementer', team) : undefined)
   const reviewTeam = team.filter((person) => person.role === 'reviewer')
-  const reviewer = task?.detail?.canPreviewReview ? undefined
+  const currentRound = delivery?.reviews.find(({ applicability }) => applicability === 'current')
+  const reviewer = task?.detail?.canPreviewReview ? undefined : delivery?.reviews.length
+    ? roster.find(({ key }) => key === currentRound?.member)
     : pick('reviewer', assigned) ?? (slice ? reviewParticipant(snapshot, slice, reviewTeam, task) : undefined)
       ?? (task?.detail ? undefined : pick('reviewer', reviewTeam))
   const watchTeam = !task?.detail || entry.ended ? team : slice?.ci ? team.filter((person) => !person.retired) : []
@@ -1684,7 +1781,18 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     reason: slice.blockingFindings[0] ?? null
   } : null
   const verification = slice ? verificationCheckViews(slice, snapshot) : []
-  const rounds = slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
+  const record = entry.delivery
+  const rounds = record?.reviews.length ? record.reviews.map((round) => {
+    const status = { pass: 'VERIFIED', fail: 'REJECTED', pending: 'STARTED', unconfirmed: 'UNKNOWN' }[round.status]
+    const verdict = { pass: 'PASS', fail: 'FAIL', pending: 'PENDING', unconfirmed: null }[round.status]
+    const head = round.head.slice(0, 8)
+    return {
+      id: round.id, kind: 'review' as const, round: round.round, head, at: round.at,
+      roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]),
+      desc: describeReviewState({ status, verdict, round: round.round, head, currentHead: record.currentHead?.slice(0, 8) ?? null,
+        historical: round.applicability === 'historical', rejectionReason: round.reason ?? undefined }, record.acceptance !== null)
+    }
+  }) : slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
     ...item,
     roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
   })) : []
@@ -1703,6 +1811,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     : null
   return {
     attention: entry.attention,
+    record: record ?? null,
     execution: deriveTaskExecution(snapshot, entry),
     guidance,
     verification,
@@ -1718,6 +1827,65 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
     recent: buildRecentProgressEvents(snapshot, entry, heroReportPost, repair?.acknowledgment ?? null),
     conclusion: buildDeliveryConclusion(entry)
   }
+}
+
+export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEntry): HTMLElement | null {
+  const record = entry.delivery
+  if (!record) return null
+  const root = element('section', undefined, 'inspector-subblock')
+  root.append(element('h3', entry.title, 'inspector-subheading'))
+  if (record.kind === 'explore') root.append(element('p', '只读演练', 'muted'))
+  const attempts = element('ol')
+  for (const [i, attempt] of record.attempts.entries()) {
+    const report = attempt.report
+    const text = report.state === 'delivered' ? '报告已送达' : report.state === 'unconfirmed' ? '报告待核' : '待回报'
+    const outcome = attempt.ended ? '执行已结束' : '执行未结束或待核'
+    const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工' : '实施'
+    const item = element('li', `${role} ${i + 1} · ${outcome} · ${text}`)
+    if (report.state === 'delivered') item.append(element('p', report.summary, 'muted'))
+    attempts.append(item)
+  }
+  if (attempts.childNodes.length) root.append(attempts)
+  const rounds = element('ol')
+  for (const review of record.reviews) {
+    const outcome = { pass: '通过', fail: '退回', pending: '审查中', unconfirmed: '待核实' }[review.status]
+    const applicability = { current: '覆盖当前版本', historical: '历史版本', unknown: '适用性待核' }[review.applicability]
+    const item = element('li', `独审${review.round === null ? '' : ` R${review.round}`} · ${outcome} · ${applicability}`)
+    item.dataset.reviewId = review.id
+    if (ctx.deliveryReviewId === review.id) item.setAttribute('aria-current', 'true')
+    item.append(element('p', `${review.id} · ${review.head.slice(0, 12)}`, 'mono'))
+    if (review.reason) item.append(element('p', review.reason, 'muted'))
+    const post = ctx.snapshot.board.find(({ id }) => id === review.postId)
+    if (post) {
+      const button = element('button', '查看该轮回报', 'link-btn')
+      button.type = 'button'
+      button.addEventListener('click', () => void ctx.openPostDetail(post, null, button))
+      item.append(button)
+    }
+    rounds.append(item)
+  }
+  if (rounds.childNodes.length) root.append(rounds)
+  if (record.unresolvedReview) {
+    const { id, head } = record.unresolvedReview
+    root.append(element('p', `待核实的审查 · ${id} · ${head.slice(0, 12)}`))
+  }
+  const accepted = record.acceptance
+  if (accepted) {
+    const target = accepted.target.replace(/^refs\/(?:remotes\/origin|heads)\//, '')
+    root.append(element('p', `${accepted.pr === null ? '本地验收' : `#${accepted.pr} 已合并`} · ${target} · ${accepted.targetHead.slice(0, 12)}`))
+    if (accepted.sourceBase && accepted.targetBase) {
+      root.append(element('p', `接收范围 ${accepted.sourceBase.slice(0, 12)}…${accepted.sourceHead.slice(0, 12)} → ${accepted.targetBase.slice(0, 12)}…${accepted.acceptedHead.slice(0, 12)}`, 'mono'))
+    }
+    for (const { from, to } of accepted.rewritten ?? []) {
+      root.append(element('p', `${from.slice(0, 12)} → ${to.slice(0, 12)}`, 'mono'))
+    }
+    if (!record.reviews.some(({ head, status }) => head === accepted.sourceHead && status === 'pass')) {
+      root.append(element('p', '接收版本未见通过的独审。', 'muted'))
+    }
+  } else if (record.pr !== null) root.append(element('p', `#${record.pr} · 合入待核实`))
+  if (!entry.slice && record.kind === 'implementation') root.append(element('p', '本地检查与远端检查结果待核实。', 'muted'))
+  for (const gap of record.gaps) root.append(element('p', gap, 'muted'))
+  return root
 }
 
 function checkTwigLabel(row: VerificationCheckView): string {
@@ -1841,6 +2009,9 @@ export type FocusCardCallbacks = {
 
 export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label: string; palette: BadgePalette } {
   const { slice, task, result } = entry
+  if (!slice && entry.delivery?.kind === 'explore') return { label: '只读演练', palette: 'neutral' }
+  if (!slice && entry.delivery?.kind === 'unresolved') return { label: '归属待核实', palette: 'warn' }
+  if (!slice && result === 'verified') return { label: '独审通过', palette: 'pass' }
   if (slice && isSliceCircuitOpen(slice)) return { label: RETRY_PAUSED_LABEL, palette: 'circuit' }
   if (entry.guidance.decisionKind === 'question' &&
       !(slice?.crossReview === 'invalid' && sliceBlockingKind(slice, snapshot))) {
@@ -3565,11 +3736,11 @@ export function syncFocusDeliveryCard(
   }
 
   if (execution.previous.length > 0) {
-    const taskTitleById = new Map(ctx.snapshot.tasks.map((t) => [t.id, taskHeading(t.title) || t.title]))
+    const index = deliveryIndex(ctx.snapshot)
     const priorItems = execution.previous.map((prev) => ({
       taskId: prev.taskId,
       dispatchId: prev.dispatchId,
-      title: taskTitleById.get(prev.taskId) ?? prev.taskId,
+      title: taskHeading(index.tasks.get(prev.taskId)?.title) || '前序实施',
       outcome: prev.outcome,
       outcomeLabel: prev.outcome === 'failed' ? '前序失败' : prev.outcome === 'succeeded' ? '前序已回报' : '前序结果待确认',
       timeLabel: prev.completedAt !== null ? formatClock(prev.completedAt) : null
@@ -3578,7 +3749,7 @@ export function syncFocusDeliveryCard(
     if (mount.priorSig !== nextPriorSig || mount.priorSection.childNodes.length === 0) {
       mount.priorSig = nextPriorSig
       const priorHead = element('div', undefined, 'focus-section-head')
-      priorHead.append(element('h3', `同工作树前序尝试（${priorItems.length}）`, 'focus-section-title'))
+      priorHead.append(element('h3', `${entry.delivery ? '前序尝试' : '同工作树前序尝试'}（${priorItems.length}）`, 'focus-section-title'))
       const ul = element('ul', undefined, 'focus-prior-list')
       for (const item of priorItems) {
         const li = element('li', undefined, `focus-prior-item is-${item.outcome}`)
@@ -3654,8 +3825,8 @@ export function syncFocusDeliveryCard(
     }))
   }
 
-  if (slice) {
-    const sliceKey = slice.key
+  if (slice || entry.delivery) {
+    const sliceKey = slice?.key ?? null
     desiredActionBtns.push(syncFooterButton(mount, {
       key: 'progress-inspect-evidence',
       label: '核对证据',

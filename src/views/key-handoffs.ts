@@ -125,7 +125,7 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
   const settledRoundsBySlice = new Map<string, { rounds: Set<number>; maxRound: number; maxAt: number }>()
   for (const { post } of nodes) {
     if (!isSettledReviewPost(post)) continue
-    const sk = post.sliceKey ?? '__default__'
+    const sk = post.reviewId ?? post.sliceKey ?? '__default__'
     let entry = settledRoundsBySlice.get(sk)
     if (!entry) {
       entry = { rounds: new Set(), maxRound: -1, maxAt: -Infinity }
@@ -140,7 +140,7 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
 
   const isPrunedStarted = (post: BoardPost): boolean => {
     if (post.kind !== 'review' || post.type.trim().toUpperCase() !== 'STARTED') return false
-    const sk = post.sliceKey ?? '__default__'
+    const sk = post.reviewId ?? post.sliceKey ?? '__default__'
     const settled = settledRoundsBySlice.get(sk)
     if (!settled) return false
     if (post.round !== null && (settled.rounds.has(post.round) || settled.maxRound >= post.round)) return true
@@ -253,7 +253,7 @@ export function compactKeyThreadStage1(thread: BoardThread, context: KeyThreadCo
   for (const { post } of nodes) {
     if (post.kind !== 'review' && post.kind !== 'unlock') continue
     if (isPrunedStarted(post)) continue
-    const sk = post.sliceKey ?? '__default__'
+    const sk = post.deliveryId ?? post.sliceKey ?? '__default__'
     const list = reviewsBySlice.get(sk)
     if (list) list.push(post)
     else reviewsBySlice.set(sk, [post])

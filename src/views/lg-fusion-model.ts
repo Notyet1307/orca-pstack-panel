@@ -339,7 +339,12 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
     ? normalizedRoster(snapshot).find((candidate) => candidate.key === task.detail?.attemptMember &&
         (!attempt || candidate.slice === attempt.worktreeKey)) ?? null
     : null
-  const reported = attempt?.events.find((event) => event.kind === 'report' || event.kind === 'merged')
+  const record = entry.delivery
+  const currentAttempt = record?.attempts.find(({ dispatchId }) => dispatchId === attempt?.dispatchId)
+  const receipt = currentAttempt?.report
+  const events = record ? attempt?.events.filter((event) => event.kind !== 'report' ||
+    (receipt?.state === 'delivered' && receipt.at === event.at && receipt.outcome === event.outcome)) : attempt?.events
+  const reported = events?.find((event) => event.kind === 'report' || event.kind === 'merged')
   const blocked = task?.state.trim().toLowerCase() === 'blocked'
   const outcome = reported?.kind === 'merged' || reported?.outcome === 'succeeded' ? 'passed'
     : reported?.outcome === 'failed' ? 'failed' : task ? taskOutcome(task) : 'active'
@@ -347,11 +352,13 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
     (outcome === 'failed' && (reported != null || task?.completedAt != null || !blocked))
   const status = ended ? 'ended' : member?.offline ? 'offline'
     : blocked ? 'blocked' : !member || member.retired || member.state === 'done' ? 'unknown' : member.state
-  const latest: TaskDeliveryEvent | null = attempt?.events[0] ??
+  const latest: TaskDeliveryEvent | null = events?.[0] ??
     (!attempt && member && task?.at != null ? { kind: 'dispatch', at: task.at } : null)
   const label = latest?.kind === 'dispatch' ? '已派工，尚无新提交' : latest ? formatTaskDeliveryEvent(latest) : null
   const now = snapshot.at ?? Date.now()
-  const afterHandoff = Boolean(attempt?.previous.length)
+  const previous = record ? record.attempts.filter(({ dispatchId }) => dispatchId !== attempt?.dispatchId)
+    .map(({ taskId, dispatchId, outcome, completedAt }) => ({ taskId, dispatchId, outcome, completedAt })) : attempt?.previous ?? []
+  const afterHandoff = previous.length > 0
   const currentPhaseEvent = attempt?.events.find((event) => event.head === slice?.head &&
     (event.kind.startsWith('verify-') || event.kind.startsWith('review-')))
   const blocker = slice && sliceBlockingKind(slice, snapshot)
@@ -371,14 +378,15 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
       detail: '未见本次派工的新提交、检查、审查或执行回报。'
     } : null
   const worktreeVisibility = attempt?.worktreeRecycled
-    ? '工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。' : null
+    ? entry.delivery ? '工作树已回收。可核对已保留的交付证据。' :
+      '工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。' : null
   return {
     taskId: task?.id ?? null, entryId: entry.id, title: entry.title,
     status, statusLabel: EXECUTOR_STATUS[status], phase,
     activityAt: status !== 'ended' && !member?.retired ? member?.since ?? null : null,
     observedAt: member?.observedAt ?? null,
     latest, recentLabel: latest && label ? `最近记录 · ${formatClock(latest.at, now)} ${label}` : null,
-    stall, previous: attempt?.previous ?? [], worktreeVisibility
+    stall, previous, worktreeVisibility
   }
 }
 
@@ -670,6 +678,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
     : coverage(scope?.recent ?? snapshot.runs.length, scope?.identified ?? runTotal)
   const taskCoverage = coverage(snapshot.tasks.length, snapshot.taskScope?.total ?? null)
   const { inboxScope, taskScope } = snapshot
+  const catalog = snapshot.deliveryCatalog
   const warnings = [
     snapshot.orchestration !== 'available' ? '编排来源覆盖不全' : null,
     snapshot.metricsReason === 'malformed' ? '指标含无效行' : snapshot.metricsReason === 'size-limit' ? '指标超出上限'
@@ -679,6 +688,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
     !scope && taskCoverage.total !== null && taskCoverage.loaded < taskCoverage.total ? '任务窗口已截断' : null,
     !scope && taskScope && taskScope.total === null ? '任务窗口总数待确认' : null,
     taskScope?.readFailures ? `${taskScope.readFailures} 次运行任务读取不全` : null,
+    catalog?.scope.limited ? '交付检索范围达到读取上限' : null,
     !scope && (inboxScope.truncated || inboxScope.totalKnown === false) ? '运行消息覆盖不全' : null,
     inboxScope.failedRuns ? `${inboxScope.failedRuns} 次运行消息读取失败` : null,
     inboxScope.limitedRuns ? `${inboxScope.limitedRuns} 次运行消息读取范围有限` : null,
@@ -701,6 +711,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
           taskScope ? `${snapshot.selectedRun ? '当前运行' : '全部运行'}任务 ${taskCoverage.loaded}${taskCoverage.total === null
             ? ' 项，总数待核对' : ` / ${taskCoverage.total}`}（上限 ${taskScope.limit}）` : '任务范围待核对'
         ] : [`运行列表 · ${runCoverage.label}`, `任务窗口 · ${taskCoverage.label}`]),
+        ...(catalog ? [`原始记录已读取 ${catalog.scope.raw} 条 · 可查交付 ${catalog.records.length} 项${catalog.scope.known ? '' : ' · 来源待核全'}`] : []),
         `运行消息 · ${inboxScope.loadedRuns}${inboxScope.totalKnown === false ? ' 次运行已读取，范围待核对'
           : `/${inboxScope.totalRuns} 次运行`}`,
         ...decisions.map((decision) => `${decision.kind === 'gate1' ? '待 Gate 1' : '待 Gate 2'} · ${decision.label}${decision.question ? ` · ${decision.question}` : ''}`),

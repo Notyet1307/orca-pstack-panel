@@ -2081,6 +2081,11 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     assert.equal((await read()).snapshot.runCoverage?.gatesComplete, false, 'a tier without a run and task cannot classify the gate')
     explicitGate = true
     assert.equal((await read()).snapshot.projectDecisions?.length, 1, 'an explicit Gate 1 survives an unbound local tier')
+    await writeContext({ tier: 'explore' })
+    const explore = await read()
+    assert.equal(explore.slice.explore, true)
+    assert.deepEqual(explore.snapshot.projectDecisions?.map(({ sliceKey, kind }) => [sliceKey, kind]), [[null, 'gate1']])
+    assert.ok(!explore.alerts.includes('gate1'), 'an unrelated Explore checkout is not a decision target')
     await writeContext(dispatchContext)
     questionTask = null
 

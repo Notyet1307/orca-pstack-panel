@@ -53,7 +53,7 @@ import type { DispatchGroup, PendingTarget, StatusBadgeOptions } from './format.
 import { buildProgressLedger, targetWorktree } from './progress.ts'
 import type { RoutesController } from './routes.ts'
 import type { SwarmSurfaceConfig } from './surface.ts'
-import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE } from './task-detail.ts'
+import { buildDeliveryEntries, deliveryStage, NO_WORKTREE_EVIDENCE, renderDeliveryEvidence } from './task-detail.ts'
 
 export const CANVAS_SURFACE: SwarmSurfaceConfig = {
   id: 'canvas',
@@ -190,11 +190,12 @@ function inspectorFocus(ctx: SwarmViewContext) {
   const slice = progress ? entry?.slice ?? null : resolveFocusedSlice(ctx.snapshot, ctx.inspectorSliceKey)
   if (!slice) {
     const empty = entry ? deriveTaskExecution(ctx.snapshot, entry).worktreeVisibility ?? NO_WORKTREE_EVIDENCE : '当前筛选下没有待核对的任务。'
-    return { slice: null, empty: progress ? empty : null }
+    return { slice: null, entry, empty: progress ? empty : null }
   }
   const stage = entry && deliveryStage(ctx.snapshot, entry)
   return {
     slice,
+    entry,
     empty: null,
     stagePalette: stage?.palette ?? resolveSliceStagePalette(slice, ctx.snapshot),
     stageSummary: stage?.label ?? formatSliceStageSummary(slice, ctx.snapshot),
@@ -820,7 +821,7 @@ function ensureEvidenceShell(ctx: SwarmViewContext, inspectorEl: HTMLElement, st
 
 function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement, state: InspectorDom, focus: InspectorFocus) {
   ensureEvidenceShell(ctx, inspectorEl, state)
-  const { slice, stageSummary, stagePalette, nextStep } = focus
+  const { slice, entry, stageSummary, stagePalette, nextStep } = focus
   const showClose = ctx.isDrawerViewport() || ctx.ui.tab === 'progress'
   const nextCloseClass = `drawer-close-btn${showClose ? ' is-always-visible' : ''}`
   if (state.evidenceCloseBtn!.className !== nextCloseClass) {
@@ -832,14 +833,17 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
   const bodyHost = state.evidenceBodyEl!
   if (!slice) {
     const emptyText = focus.empty ?? '当前运行暂无可核对工作树。'
-    const emptySig = JSON.stringify({ empty: emptyText })
+    const emptySig = JSON.stringify({ empty: emptyText, title: entry?.title, delivery: entry?.delivery, round: ctx.deliveryReviewId })
     if (state.evidenceSig === emptySig && bodyHost.childNodes.length > 0) return
     state.evidenceSig = emptySig
-    replaceViewChildren(bodyHost, element('div', emptyText, 'inspector-card inspector-unbound'))
+    const card = element('div', emptyText, 'inspector-card inspector-unbound')
+    const evidence = entry && renderDeliveryEvidence(ctx, entry)
+    if (evidence) card.append(evidence)
+    replaceViewChildren(bodyHost, card)
     return
   }
 
-  const history = sliceReviewHistory(ctx.snapshot, slice)
+  const history = entry?.delivery?.reviews.length ? [] : sliceReviewHistory(ctx.snapshot, slice)
   const decisionRows = ctx.snapshot.decisions.filter((d) => d.slice === slice.key)
   const judgment = resolveSliceReviewJudgment(slice, ctx.snapshot)
   const readOnly = isReadOnlyMainSlice(slice)
@@ -899,6 +903,8 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     diffScope: slice.diffScope,
     lastRound: slice.lastRound,
     historyTotal: history.length,
+    delivery: entry?.delivery,
+    selectedRound: ctx.deliveryReviewId,
     rounds: roundItems.map(({ item, roundPalette }) => [
       item.id,
       item.kind,
@@ -1030,7 +1036,8 @@ function renderEvidenceInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement
     }
     roundsSection.append(list)
   }
-  card.append(roundsSection)
+  const deliveryEvidence = entry && renderDeliveryEvidence(ctx, entry)
+  card.append(deliveryEvidence ?? roundsSection)
 
   const decisionsSection = element('div', undefined, 'inspector-subblock')
   decisionsSection.append(element('h3', `决策记录（${decisionTotal} 条）`, 'inspector-subheading'))

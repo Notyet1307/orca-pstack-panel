@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { taskCoverage } from '../../../../src/fixtures/task-coverage.ts'
+import { deliveryCatalogFixture } from '../../../../src/fixtures/delivery-catalog.ts'
+import { applyDeliveryReceptions, parseTargetHistory } from '../../../../src/deliveries.ts'
 import { redactText } from '../../../../src/redaction.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
 import { routeResponse } from '../../../../src/fixtures/routes.ts'
@@ -122,6 +124,16 @@ async function taskCoverageFixtures() {
   return { recent, overflow, details, views: { all, [key(newest)]: recent, [key(older)]: old } }
 }
 
+async function archivedDeliveryFixture() {
+  const fixture = deliveryCatalogFixture(55)
+  const { view, sources } = await fixture.projectView(true)
+  const history = parseTargetHistory('refs/remotes/origin/main', [
+    'ae'.repeat(20), `${fixture.base} ${fixture.head}`, fixture.at / 1000 + 40, 'Merge pull request #101 from demo/topic'
+  ].join('\t'))
+  applyDeliveryReceptions(view.deliveryCatalog.records, sources.prClaims, history)
+  return view
+}
+
 async function modelFixtures() {
   const live = 'run_live_models'
   const history = 'run_retired_models'
@@ -211,9 +223,9 @@ async function entry(name) {
   )
   return { html, bundle: result.outputs[0] }
 }
-const [panel, canvas, checkGaps, coverageFixtures, modelViews, taskViews, explicitBases] = await Promise.all([
+const [panel, canvas, checkGaps, coverageFixtures, modelViews, taskViews, explicitBases, archivedDelivery] = await Promise.all([
   entry('panel'), entry('swarm-canvas'), checkGapFixtures(), runCoverageFixtures(), modelFixtures(), taskCoverageFixtures(),
-  explicitBaseFixtures(process.env.PSTACK_VERIFY_OUTPUT)
+  explicitBaseFixtures(process.env.PSTACK_VERIFY_OUTPUT), archivedDeliveryFixture()
 ])
 const watchedHead = 'af1249ee'.repeat(5)
 const newHead = 'd8e6a510'.repeat(5)
@@ -339,6 +351,7 @@ const scenario = new URL(location).searchParams.get('scenario')
 const coverageFixtures = ${JSON.stringify(coverageFixtures)}
 const modelViews = ${JSON.stringify(modelViews)}
 const taskViews = ${JSON.stringify(taskViews)}
+const archivedDelivery = ${JSON.stringify(archivedDelivery)}
 const checkEvidence = ${JSON.stringify(checkGaps)}
 const explicitBaseEvidence = ${JSON.stringify(explicitBases)}
 const projectRoutes = ${JSON.stringify(parseRoutes(routeResponse()))}
@@ -765,6 +778,12 @@ switch (scenario) {
   case 'task-coverage':
   case 'task-overflow': {
     Object.assign(snapshot, structuredClone(scenario === 'task-overflow' ? taskViews.overflow : taskViews.recent), {
+      slices: [], members: [], alerts: [], externalAlerts: [], timeline: [], decisions: []
+    })
+    break
+  }
+  case 'delivery-catalog': {
+    Object.assign(snapshot, structuredClone(archivedDelivery), {
       slices: [], members: [], alerts: [], externalAlerts: [], timeline: [], decisions: []
     })
     break

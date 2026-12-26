@@ -398,5 +398,5 @@ export async function readHead(checkout: NonNullable<Awaited<ReturnType<typeof g
       }
     }
   }
-  return { head, targets }
+  return { head, ref: gitRef(ref) ? ref : null, targets }
 }
