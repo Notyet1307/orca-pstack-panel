@@ -812,18 +812,48 @@ test('header summarizes live main, run and task coverage, and partial sources wi
     orchestration: 'partial', metrics: 'unknown', inventoryTruncated: true
   })
   const compact = deriveHeaderSourceModel(ready).compactPill!
-  assert.equal(compact.mainLabel, '主控在线')
+  assert.equal(compact.mainLabel, '主控执行中')
   assert.equal(compact.runCoverage.label, '16/31')
   assert.equal(compact.taskCoverage.label, '48/52')
   assert.equal(compact.hasPartialWarning, true)
-  assert.match(compact.summary, /主控在线.*16\/31.*48\/52.*数据不完整/)
+  assert.match(compact.summary, /主控执行中.*16\/31.*48\/52.*数据不完整/)
   assert.match(compact.popoverLines.join('\n'), /编排来源覆盖不全/)
   assert.match(compact.popoverLines.join('\n'), /工作树清单已截断/)
   assert.match(compact.popoverLines.join('\n'), /任务窗口已截断/)
+  const disconnected = deriveHeaderSourceModel({ ...ready,
+    members: [{ ...main, state: 'unknown' }],
+    roster: [{ ...main, label: 'main', retired: false, state: 'working', offline: true, activityUnverified: true }]
+  }).compactPill!
+  assert.equal(disconnected.mainLabel, '主控会话可识别')
+  assert.equal(disconnected.mainWorking, false)
   const unbound = deriveHeaderSourceModel({ ...ready, members: [{ ...main, engine: null, model: null, state: 'unknown', jump: null }] }).compactPill!
   assert.equal(unbound.mainLabel, '主控会话未附着')
   assert.doesNotMatch(unbound.summary + unbound.popoverLines.join(), /未知/)
   assert.equal(deriveHeaderSourceModel(snapshot()).compactPill?.hasPartialWarning, false)
+})
+
+test('history coverage and a finished coordinator do not produce a pending decision', () => {
+  const runCoverage = { identified: 33, identifiedComplete: true, recent: 16, gatesChecked: 20, gatesComplete: false }
+  const source = snapshot(null, {
+    members: [member({ role: 'main', key: 'main', slice: 'main', state: 'done' })],
+    runCount: 33, runCoverage, taskScope: { limit: 48, total: 3, readFailures: 0 },
+    tasks: Array.from({ length: 3 }, (_, i) => task({ id: `task_${i}` })),
+    inboxScope: { loadedRuns: 1, totalRuns: 1, truncated: false }
+  })
+  const partial = deriveHeaderSourceModel(source).compactPill!
+  assert.equal(partial.mainLabel, '主控已结束')
+  assert.equal(partial.mainWorking, false)
+  assert.equal(partial.runCoverage.label, '16/33')
+  assert.equal(partial.taskCoverage.label, '3/3')
+  assert.equal(partial.decisionCount, 0)
+  assert.equal(partial.hasPartialWarning, false)
+  assert.match(partial.popoverLines.join('\n'), /待办范围未核全/)
+  assert.match(partial.popoverLines.join('\n'), /运行消息 · 1\/1 次运行/)
+  const open = deriveHeaderSourceModel({ ...source, projectDecisions: [{
+    id: 'old-gate', kind: 'gate1', runId: 'older', taskId: 'old-task', sliceKey: null, label: '历史工作树'
+  }] }).compactPill!
+  assert.equal(open.decisionCount, 1)
+  assert.match(open.summary, /需要我处理 1 项/)
 })
 
 test('ownership rejects historical attempts and preserves explicit role and review preview', () => {

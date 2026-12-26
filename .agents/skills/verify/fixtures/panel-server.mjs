@@ -72,7 +72,7 @@ async function runCoverageFixtures() {
   const cases = [
     ['16', 16], ['17', 17], ['18', 18], ['fault', 18, 'tasks'], ['paged', 18, 'run-page'],
     ['missing-list', 18, 'run-list'], ['worker-page', 18, 'worker-page'], ['sources', 18],
-    ['all', 18], ['other', 18]
+    ['all', 18], ['other', 18], ['old-decision', 17]
   ]
   return Object.fromEntries(await Promise.all(cases.map(async ([name, count, fault]) => {
     const project = name === 'other' ? 'other' : 'demo'
@@ -86,7 +86,11 @@ async function runCoverageFixtures() {
     const view = swarmView(source, selected, new Map(), metrics, inbox, (id) => id, !inventoryTruncated)
     return [name, {
       ...view, project, orchestration: source.state,
-      inventoryTruncated, metrics: metrics.state, metricsReason: metrics.reason
+      inventoryTruncated, metrics: metrics.state, metricsReason: metrics.reason,
+      projectDecisions: name === 'old-decision' ? [{
+        id: 'old-gate', kind: 'gate1', runId: 'run_history_0', taskId: 'old-task',
+        sliceKey: null, label: '历史工作树', question: '旧运行等待确认'
+      }] : []
     }]
   })))
 }

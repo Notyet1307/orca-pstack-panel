@@ -21,7 +21,7 @@ export const INBOX_LIMIT = 200
 
 export type CliQuery =
   | { kind: 'trees'; projectPath: string }
-  | { kind: 'runs' }
+  | { kind: 'runs'; cursor?: string }
   | { kind: 'workers'; id?: string; cursor?: string }
   | { kind: 'worker'; dispatch: string }
   | { kind: 'gates' | 'run' | 'tasks' | 'inbox'; id: string }
@@ -32,7 +32,10 @@ export function cliArguments(query: CliQuery): string[] {
     if (!isAbsolute(query.projectPath) || /[\x00-\x1f]/.test(query.projectPath)) throw new Error('invalid project path')
     return ['worktree', 'list', '--repo', `path:${query.projectPath}`, '--limit', '100', ...local]
   }
-  if (query.kind === 'runs') return ['orchestration', 'run-list', '--limit', '100', '--full', ...local]
+  if (query.kind === 'runs') {
+    if (query.cursor !== undefined && !readCursor(query.cursor)) throw new Error('invalid run cursor')
+    return ['orchestration', 'run-list', '--limit', '100', ...(query.cursor ? ['--cursor', query.cursor] : []), '--full', ...local]
+  }
   if (query.kind === 'worker') {
     if (!dispatchId(query.dispatch)) throw new Error('invalid dispatch id')
     return ['orchestration', 'worker-show', '--dispatch', query.dispatch, '--full', ...local]
@@ -40,7 +43,7 @@ export function cliArguments(query: CliQuery): string[] {
   if (query.kind === 'workers') {
     const { id, cursor } = query
     if (id !== undefined && !runId(id)) throw new Error('invalid run id')
-    if (cursor !== undefined && !/^[A-Za-z0-9_+/.=-]{1,2048}$/.test(cursor)) throw new Error('invalid worker cursor')
+    if (cursor !== undefined && !readCursor(cursor)) throw new Error('invalid worker cursor')
     return ['orchestration', 'worker-list', ...(id ? ['--run', id] : []), '--limit', '100',
       ...(cursor ? ['--cursor', cursor] : []), '--full', ...local]
   }
@@ -52,6 +55,16 @@ export function cliArguments(query: CliQuery): string[] {
 
 }
 
+export function readCursor(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_+/.=-]{1,2048}$/.test(value)
+}
+
+export function listIsIncomplete(envelope: Record<string, unknown>, length: number): boolean {
+  return [envelope, asRecord(envelope.page)].some((page) =>
+    page.truncated === true || page.hasMore === true || Boolean(page.nextCursor) ||
+    [page.count, page.total].some((count) => count != null && count !== length))
+}
+
 export function runId(value: unknown): value is string {
   return typeof value === 'string' && /^run_[a-z0-9_]{1,50}$/.test(value)
 }
@@ -61,6 +74,23 @@ export function dispatchId(value: unknown): value is string {
 }
 
 export type ReadCli = (query: CliQuery, signal: AbortSignal) => Promise<Record<string, unknown>>
+
+export function limitCli(cli: ReadCli, concurrency = 4): ReadCli {
+  let active = 0
+  const waiting: (() => void)[] = []
+  return async (query, signal) => {
+    if (active < concurrency) active++
+    else await new Promise<void>((resolve) => waiting.push(resolve))
+    try {
+      signal.throwIfAborted()
+      return await cli(query, signal)
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else active--
+    }
+  }
+}
 
 export const readCli: ReadCli = (query, signal) => new Promise((resolveResult, reject) => {
   execFile(ORCA, cliArguments(query), {

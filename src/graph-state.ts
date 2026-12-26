@@ -69,16 +69,36 @@ export function attachedMainMembers(snapshot: Snapshot): RosterMember[] {
     if (!isAttachedMainSource(member) || seen.has(member.key)) continue
     seen.add(member.key)
     const matched = rosterByKey.get(member.key)
+    const activity = member.state === 'unknown' ? matched ?? member : member
     out.push({
       ...member,
       label: matched?.label || sliceNames.get(member.slice) || 'main',
-      state: member.state !== 'unknown' ? member.state : (matched?.state ?? 'unknown'),
+      state: activity.state,
+      ...(activity.offline && { offline: true }),
+      ...(activity.activityUnverified && { activityUnverified: true }),
       since: member.since ?? matched?.since ?? null,
       jump: member.jump === 'terminal' ? 'terminal' : (member.jump ?? matched?.jump ?? null),
       retired: false
     })
   }
   return out
+}
+
+export function isExecuting(member: Member) {
+  return member.state === 'working' && !member.offline && !member.activityUnverified
+}
+
+export function mainActivity(snapshot: Snapshot) {
+  const members = attachedMainMembers(snapshot)
+  const observed = members.length ? members : snapshot.roster.filter((member) => member.role === 'main')
+  const working = members.some(isExecuting)
+  const finished = observed.length > 0 && observed.every((member) => member.state === 'done')
+  const identified = observed.length || snapshot.runs.some((run) =>
+    run.coordinatorKnown && (!snapshot.selectedRun || run.id === snapshot.selectedRun))
+  return {
+    members, working, label: working ? '主控执行中' : finished ? '主控已结束'
+      : identified ? '主控会话可识别' : '主控会话未附着'
+  }
 }
 
 function mergeRosterIntoLive(existing: RosterMember, row: RosterMember): RosterMember {
@@ -96,6 +116,8 @@ function mergeRosterIntoLive(existing: RosterMember, row: RosterMember): RosterM
     label: row.label || existing.label,
     role,
     state: existing.state !== 'unknown' ? existing.state : row.state,
+    activityUnverified: existing.state !== 'unknown' ? existing.activityUnverified : row.activityUnverified,
+    offline: existing.state !== 'unknown' ? existing.offline : row.offline,
     since: existing.since ?? row.since,
     retired: existing.retired && row.retired,
     jump

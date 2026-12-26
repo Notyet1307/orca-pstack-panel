@@ -367,7 +367,8 @@ export const ALERT_LABELS = {
 export const EXTERNAL_ALERT_REASONS: Record<ExternalAlert['reason'], string> = {
   'other-run': '不属于本运行',
   'shared-worktree': '归属不唯一',
-  'unassigned-worktree': '未关联运行'
+  'unassigned-worktree': '未关联运行',
+  'unavailable-worktree': '工作树定位不可用'
 }
 
 export const ROLE_LABELS: Record<Role, string> = {
@@ -3233,8 +3234,8 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
   const incomplete = snapshot.availability === 'unavailable' ||
     snapshot.orchestration !== 'available' ||
     snapshot.metrics !== 'available' ||
-    snapshot.inboxScope.truncated ||
-    snapshot.inboxScope.postsLimited ||
+    !snapshot.runCoverage && (snapshot.inboxScope.truncated || snapshot.inboxScope.postsLimited) ||
+    snapshot.inboxScope.failedRuns ||
     snapshot.inboxScope.limitedRuns ||
     snapshot.taskScope?.readFailures ||
     snapshot.workerDetailFailures ||
@@ -3252,14 +3253,14 @@ export function renderSourceNotice(snapshot: Snapshot, compact = false): HTMLEle
           ? `指标${SOURCE_LABELS[snapshot.metrics]}`
           : null,
     snapshot.taskScope?.readFailures ? `${snapshot.taskScope.readFailures} 次运行任务读取不全` : null,
-    snapshot.inboxScope.truncated
+    !snapshot.runCoverage && snapshot.inboxScope.truncated
       ? snapshot.inboxScope.totalKnown === false
         ? `已载入 ${snapshot.inboxScope.loadedRuns} 次运行消息，覆盖范围未确认`
         : `仅载入 ${snapshot.inboxScope.loadedRuns} / ${snapshot.inboxScope.totalRuns} 次运行消息`
       : null,
     snapshot.inboxScope.failedRuns ? `${snapshot.inboxScope.failedRuns} 次运行消息读取失败` : null,
     snapshot.inboxScope.limitedRuns ? `${snapshot.inboxScope.limitedRuns} 次运行消息触及读取上限` : null,
-    snapshot.inboxScope.postsLimited ? '部分消息超出展示上限' : null,
+    !snapshot.runCoverage && snapshot.inboxScope.postsLimited ? '部分消息超出展示上限' : null,
     snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
   ].filter(Boolean)
 

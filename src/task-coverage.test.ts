@@ -5,7 +5,7 @@ import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
-import type { InboxPostSource } from './swarm.ts'
+import type { InboxPostSource, InboxRead } from './swarm.ts'
 import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import { partitionTaskAttemptChains } from './task-attempts.ts'
 import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
@@ -32,7 +32,7 @@ async function project(fixture: ReturnType<typeof taskCoverage>, selected: strin
   const { cli, workspace } = fixture
   const signal = new AbortController().signal
   const source = await readOrchestration(cli, fixture.project, signal)
-  const inbox = new Map<string, Record<string, unknown>[]>()
+  const inbox = new Map<string, InboxRead>()
   for (const id of selected ? [selected] : [fixture.newest, fixture.older]) {
     inbox.set(id, (await readInbox(cli, id, signal))!)
   }
