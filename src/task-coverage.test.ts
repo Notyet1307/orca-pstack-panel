@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryResumptionFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
@@ -12,7 +12,7 @@ import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import { partitionTaskAttemptChains } from './task-attempts.ts'
 import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
-import { buildDeliveryEntries, deliveryIndex, deliveryStage, queryDeliveryEntries } from './views/task-detail.ts'
+import { buildDeliveryEntries, deliveryIndex, deliveryStage, matchesDeliveryFilter, queryDeliveryEntries } from './views/task-detail.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
 
@@ -661,6 +661,65 @@ test('archive replay keeps two deliveries, three attempts and five reviews befor
   f.rescue.spec = '同一工作树上的独立派工'
   const { view } = await f.projectView(true, false, f.proofs)
   assert.equal(view.deliveryCatalog!.records.length, 3, 'same-tree redispatch is not a takeover')
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const failed = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all.find(({ title }) => title === '第二项交付')!
+  assert.equal(failed.delivery?.attempts[0]?.report.state, 'delivered')
+  assert.equal(failed.result, 'unfinished')
+  assert.equal(matchesDeliveryFilter(failed, 'reported', true), false)
+  assert.equal(matchesDeliveryFilter(failed, 'unfinished', true), true)
+})
+
+test('terminal transfer preserves reviews created by the prior owner within its dispatch window', async () => {
+  const f = deliveryTransferFixture()
+  for (const selected of [false, true]) {
+    for (const omitWorkerDetails of [false, true]) {
+      f.input.omitWorkerDetails = omitWorkerDetails
+      const records = (await f.projectView(selected)).view.deliveryCatalog!.records
+      assert.equal(records.length, 1)
+      const [record] = records
+      assert.equal(record!.attempts.length, 2)
+      assert.equal(record!.reviews[0]?.id, f.reviewId)
+      assert.equal(record!.reviews[0]?.attemptId, record!.attempts[0]?.dispatchId)
+      assert.equal(record!.reviews[0]?.applicability, 'historical')
+    }
+  }
+  f.input.omitWorkerDetails = false
+  f.input.wrongCreator = true
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.input.wrongCreator = false
+  f.input.disputedTransfer = true
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+  f.input.disputedTransfer = false
+  f.parent.completed_at = f.at + 500
+  assert.ok((await f.projectView(true)).view.deliveryCatalog!.records.some(({ kind }) => kind === 'unresolved'))
+})
+
+test('open review questions stay on the current delivery exactly once', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.input.incompleteInventory = true
+  fixture.review.status = 'running'
+  fixture.metrics.rows.splice(1)
+  fixture.input.mail.splice(1)
+  for (const i of [2, 3]) fixture.input.mail.push({
+    id: `question_${i}`, run_id: fixture.run, created_at: fixture.at + i * 1000, sequence: i,
+    from_handle: 'tty_review', to_handle: `run:${fixture.run}`, type: 'question', subject: `范围确认 ${i}`,
+    body: '请确认审查范围', payload: { taskId: fixture.review.id, dispatchId: 'ctx_review' }
+  })
+  const { view } = await fixture.projectView(true)
+  assert.equal(view.board.filter(({ questionState }) => questionState === 'open').length, 2)
+  const snapshot = { ...emptySnapshot(), ...view, availability: 'ready' as const }
+  const { all } = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all')
+  assert.equal(all.length, 1)
+  assert.equal(all[0]?.id, all[0]?.delivery?.id)
+  assert.equal(all[0]?.task?.title, fixture.title)
+  assert.equal(all[0]?.lane, 'pending')
+  assert.deepEqual(all[0]?.linkedInterventions?.map(({ post }) => post.subject), ['范围确认 3', '范围确认 2'])
+  fixture.metrics.rows.push({
+    ...fixture.metrics.rows[0], status: 'REJECTED', verdict: 'FAIL', verified_at: fixture.at + 6000
+  })
+  const late = (await fixture.projectView(true)).view
+  assert.deepEqual(late.board.filter(({ type }) => type === 'question').map(({ questionState }) => questionState),
+    ['historical', 'historical'])
 })
 
 test('merged delivery and review applicability are independent when the received version is newer', async () => {

@@ -2648,7 +2648,7 @@ export function openInterventions(snapshot: Snapshot): readonly OpenIntervention
   if (!snapshot.board.some(interventionPost) ||
       snapshot.runs.some((run) => run.id === snapshot.selectedRun && run.retired)) return []
   const roster = normalizedRoster(snapshot)
-  const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]))
+  const tasks = new Map([...snapshot.tasks, ...snapshot.deliveryCatalog?.extraTasks ?? []].map((task) => [task.id, task]))
   const members = new Map(roster.map((member) => [member.key, member]))
   const posts = new Map(snapshot.board.map((post) => [post.id, post]))
   const ownedSlices = new Map(visibleSlices(snapshot).map((slice) => [slice.key, slice]))
@@ -3430,7 +3430,7 @@ export function sliceReviewHistory(snapshot: Snapshot, slice: Slice): SliceRevie
       head: post.head,
       at: post.at,
       desc: describeReviewState({
-        status: post.type,
+        status: post.kind === 'unlock' && post.type === 'RESET' ? 'CIRCUIT_UNLOCK' : post.type,
         verdict: post.outcome,
         reasonCode: post.reasonCode,
         round: post.round,

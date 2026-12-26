@@ -914,6 +914,7 @@ export function swarmView(
     deliveryInputs.push({ run, row: input, task: projected, member: current, members: valid,
       root: current ? workspacePath(current.workspace) : null, currentHead: delivery?.slice.head ?? null,
       creatorDispatch: launch?.creatorDispatch,
+      workerEvidence,
       identityDisputed: launch === null || (current === undefined && assigned.length > 0 && valid.length === 0),
       explore: readOnlyExercise || delivery?.slice.explore === true || (disk?.delivery?.dispatch.task === input.id && disk?.delivery?.slice.explore === true) ||
         (typeof input.spec === 'string' && /^\s*(?:\[Explore\]|kind\s*=\s*explore\b)/im.test(input.spec.slice(0, 8192))),
@@ -939,6 +940,7 @@ export function swarmView(
   const records = deriveDeliveryRecords(deliveryInputs, deliverySources, metrics, pullRequests?.repository ?? null, key)
   const covered = new Set<string>()
   const links = new Map<string, { deliveryId: string; reviewId?: string }>()
+  const historicalTasks = new Set<string>()
   const reviewLinks = new Map<string, { deliveryId: string; reviewId: string; head: string; sliceKey: string; taskId: string }>()
   const rankedRecords = [...records].sort((a, b) => (priorities.get(b.taskId) ?? 0) - (priorities.get(a.taskId) ?? 0) ||
     a.id.localeCompare(b.id))
@@ -948,9 +950,11 @@ export function swarmView(
     for (const id of ids) {
       covered.add(id)
       links.set(id, { deliveryId: record.id })
+      if (id !== record.taskId) historicalTasks.add(id)
     }
     for (const review of record.reviews) {
       links.set(review.taskId, { deliveryId: record.id, reviewId: review.id })
+      if (review.attemptId === record.currentAttemptId && review.status === 'pending') historicalTasks.delete(review.taskId)
       const workspace = candidatesById.get(review.taskId)?.task.current?.workspace
       if (workspace) reviewLinks.set(review.id, { deliveryId: record.id, reviewId: review.id, head: review.head,
         sliceKey: key(workspace), taskId: review.taskId })
@@ -964,6 +968,9 @@ export function swarmView(
       limited: retainedRecords.length < records.length }
   }
   posts.push(...reviewPosts(paths, orchestration, selectedRun, metrics, trees, roster, key, completeInventory))
+  for (const post of posts) {
+    if (post.questionState === 'open' && post.taskId && historicalTasks.has(post.taskId)) post.questionState = 'historical'
+  }
   const byTime = (a: Post, b: Post) => b.at - a.at || (b.sequence ?? 0) - (a.sequence ?? 0)
   const recent = posts.sort((a, b) => Number(b.questionState === 'open') - Number(a.questionState === 'open') || byTime(a, b))
     .slice(0, MAX_POSTS).sort(byTime)
@@ -992,18 +999,20 @@ export function swarmView(
   view.roster = [...roster.values()].sort((a, b) => rosterRank(b) - rosterRank(a)).slice(0, MAX_ROSTER)
   const memberIds = new Set(view.roster.map(({ key }) => key))
   const taskIds = new Set(view.tasks.map(({ id }) => id))
-  for (const task of view.tasks) {
+  for (const task of [...view.tasks, ...view.deliveryCatalog.extraTasks]) {
     task.members = task.members.filter((id) => memberIds.has(id))
     if (task.detail?.attemptMember && !memberIds.has(task.detail.attemptMember)) {
       task.detail.attemptMember = null
       task.detail.canPreviewReview = false
       reviewAuthors?.delete(task.id)
     }
-    task.dependsOn = task.dependsOn.filter((id) => taskIds.has(id)).slice(0, 6)
+    const dependencyIds = taskIds.has(task.id) ? taskIds : covered
+    task.dependsOn = task.dependsOn.filter((id) => dependencyIds.has(id)).slice(0, 6)
     if (task.detail) task.detail.recentPosts = task.detail.recentPosts.filter((id) => postIds.has(id))
   }
   for (const post of view.board) {
-    if (post.taskId && !taskIds.has(post.taskId)) {
+    const linked = post.taskId && covered.has(post.taskId) && post.deliveryId && (post.reviewId || post.questionState === 'open')
+    if (post.taskId && !taskIds.has(post.taskId) && !linked) {
       post.taskId = null
       post.taskOmitted = true
     }

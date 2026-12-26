@@ -40,15 +40,28 @@ export function deliveryCatalogFixture(historyCount = 47) {
     '## Mandatory Instructions'
   ].join('\n')
   const unrelated = Array.from({ length: historyCount }, (_, i) => task(`task_archive_${i}`, `普通归档记录 ${i + 1}`))
-  const input = { rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false }
+  const input = {
+    rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
+    successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
+    incompleteInventory: false
+  }
+  const terminal = 'tty_shared'
+  const endpoint = 'orca_session_id:d1252950-01a2-4efe-9123-102938475601'
+  const transferResource = { worktreeId: workspace, terminalHandle: terminal, endpointIncarnation: endpoint,
+    ownerDispatchId: 'ctx_successor', priorOwnerDispatchIds: ['ctx_candidate'], originDispatchId: 'ctx_candidate' }
   const worker = (row: typeof parent) => {
     const kind = row.id.slice(5)
+    const prior = input.successor && row === parent
+    const successor = input.successor === row
+    const terminalHandle = prior ? null : successor ? terminal : `tty_${kind}`
     return {
       runId: run, taskId: row.id, dispatchId: `ctx_${kind}`, dispatchStatus: row.status,
-      dispatchedAt: row.created_at, agentTerminalHandle: `tty_${kind}`,
-      resource: { worktreeId: workspace, terminalHandle: `tty_${kind}` },
+      dispatchedAt: row.created_at, agentTerminalHandle: terminalHandle,
+      resource: successor ? transferResource : { worktreeId: workspace, ...(terminalHandle && { terminalHandle }) },
       projection: { runId: run, taskId: row.id, dispatchId: `ctx_${kind}`,
-        host: { id: 'local' }, workspace: { id: workspace }, stage: { activity: 'done' } }
+        host: { id: 'local' }, workspace: { id: workspace }, stage: { activity: row.status === 'running' ? 'working' : 'done' },
+        ...(prior && { resource: { state: 'transferred' } })
+      }
     }
   }
   function report(row: typeof parent, body: string, reportPath?: string, outcome = 'succeeded') {
@@ -79,13 +92,20 @@ export function deliveryCatalogFixture(historyCount = 47) {
     if (query.kind === 'gates') return { runId: run, gates: [] }
     if (query.kind === 'inbox') return { runId: run, messages: input.mail }
     if (query.kind === 'worker') {
+      if (input.omitWorkerDetails) throw new Error('worker detail unavailable')
       const row = input.rows.find((candidate) => worker(candidate).dispatchId === query.dispatch)
       if (!row) return {}
       const found = worker(row)
+      const prior = input.successor && row === parent
+      const transfer = prior || row === input.successor
       return {
         projection: found.projection,
-        worker: { dispatchId: found.dispatchId, worktreeId: workspace, agentTerminalHandle: found.agentTerminalHandle },
+        worker: { dispatchId: found.dispatchId, worktreeId: workspace, stage: 'settled',
+          agentTerminalHandle: found.agentTerminalHandle ?? terminal },
+        ...(transfer && { terminalResource: transferResource }),
+        ...(prior && { handedOnTo: input.disputedTransfer ? 'ctx_unrelated' : 'ctx_successor' }),
         dispatch: { id: found.dispatchId, runId: run, taskId: row.id, dispatchedAt: row.created_at, completedAt: row.completed_at,
+          status: row.status, ...(transfer && { assigneeHandle: terminal, processIncarnation: endpoint }),
           ...(row === review && { creatorDispatchId: input.wrongCreator ? 'ctx_someone_else' : 'ctx_candidate' }) }
       }
     }
@@ -109,10 +129,22 @@ export function deliveryCatalogFixture(historyCount = 47) {
         delivery: { dispatch: { run, task: parent.id, dispatch: 'ctx_candidate' }, slice, reviewUnstarted: false } })
     }
     const view = swarmView(source, selected ? run : null, trees, metrics, new Map([[run, inbox]]),
-      key, true, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
-    return { view, sources }
+      key, !input.incompleteInventory, undefined, { repository, slices: [] }, workerEvidence, undefined, sources)
+    return { view, sources, slices: [...trees.values()].flatMap(({ delivery }) => delivery ? [delivery.slice] : []) }
   }
   return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView }
+}
+
+export function deliveryTransferFixture() {
+  const fixture = deliveryCatalogFixture(0)
+  const { input, parent, review, at } = fixture
+  const successor = fixture.task('task_successor', '后续实施', at + 20_000)
+  input.rows.push(successor)
+  input.successor = successor
+  review.created_by_terminal_handle = 'tty_shared'
+  input.mail[0]!.from_handle = 'tty_shared'
+  parent.result.reportedBy = parent.result.completedBy = 'tty_shared'
+  return fixture
 }
 
 export function deliveryResumptionFixture() {

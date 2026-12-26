@@ -109,6 +109,7 @@ export type DeliveryEntry = {
   task: SwarmTask | null
   delivery?: DeliveryRecord
   intervention: OpenIntervention | null
+  linkedInterventions?: OpenIntervention[]
   latestAt: number | null
   waitingSince: number | null
   ended: boolean
@@ -268,7 +269,10 @@ export function queryDeliveryEntries(entries: DeliveryEntries, options: {
     entry.title, entry.task?.title, entry.slice?.head, entry.delivery?.currentHead,
     entry.delivery?.unresolvedReview?.id, entry.delivery?.unresolvedReview?.head,
     ...(entry.delivery?.attempts.flatMap(({ heads, title }) => [title, ...heads]) ?? []),
-    entry.delivery?.acceptance?.acceptedHead, ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
+    entry.delivery?.acceptance?.acceptedHead, entry.delivery?.acceptance?.sourceHead, entry.delivery?.acceptance?.targetHead,
+    ...(entry.delivery?.acceptance?.rewritten?.flatMap(({ from, to }) => [from, to]) ?? []),
+    entry.delivery?.pr == null ? (entry.slice?.pr == null ? null : `#${entry.slice.pr}`) : `#${entry.delivery.pr}`,
+    ...(entry.delivery?.reviews.flatMap(({ id, head }) => [id, head]) ?? []),
     ...(entry.task?.detail?.attempt?.events.map(({ head }) => head) ?? [])
   ].some((value) => value?.toLocaleLowerCase().includes(needle))
   const matches = entries.all.filter((entry) => searchable(entry) && matchesDeliveryFilter(entry, filter, entries.retired))
@@ -289,7 +293,7 @@ export function isRetiredDeliveryRun(snapshot: Snapshot): boolean {
 
 export function matchesDeliveryFilter(entry: DeliveryEntry, filter: ProgressFilter, retired: boolean): boolean {
   if (filter === 'all') return true
-  if (entry.delivery && ['reported', 'verified', 'merged', 'unfinished', 'unconfirmed'].includes(filter)) return entry.result === filter
+  if (['reported', 'verified', 'merged', 'unfinished', 'unconfirmed'].includes(filter)) return entry.result === filter
   if (!retired) return entry.lane === filter
   return entry.result === filter
 }
@@ -305,13 +309,16 @@ function resolveDeliveryResult(snapshot: Snapshot, entry: Omit<DeliveryTarget, '
   if (slice && isCurrentDeliveryMerged(slice, snapshot)) return 'merged'
   if (delivery?.acceptance) return 'merged'
   if (slice && isSliceVerifiedPass(slice)) return 'verified'
-  if (delivery && (!slice || delivery.kind !== 'implementation')) {
-    if (delivery.kind === 'implementation' &&
-      delivery.reviews.find((round) => round.applicability === 'current')?.status === 'pass') return 'verified'
-    if (delivery.attempts.some((attempt) => attempt.taskId === delivery.taskId &&
-      attempt.dispatchId === task?.detail?.attempt?.dispatchId && attempt.report.state === 'delivered')) return 'reported'
-    if (!ended) return null
-    return task && taskOutcome(task) === 'failed' ? 'unfinished' : 'unconfirmed'
+  if (delivery) {
+    if (delivery.kind !== 'implementation') return ended ? 'unconfirmed' : null
+    const attempt = delivery.attempts.find(({ dispatchId }) => dispatchId === delivery.currentAttemptId)
+    const report = attempt?.report
+    const failed = attempt?.outcome === 'failed' || (report?.state === 'delivered' && report.outcome === 'failed') ||
+      (task && taskOutcome(task) === 'failed')
+    if (failed) return ended ? 'unfinished' : null
+    if (!slice && delivery.reviews.find((round) => round.applicability === 'current')?.status === 'pass') return 'verified'
+    if (report?.state === 'delivered' && report.outcome === 'succeeded') return 'reported'
+    return ended ? 'unconfirmed' : null
   }
   const failed = task && taskOutcome(task) === 'failed'
   const reported = task
@@ -338,20 +345,47 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
     const record = catalog?.byTask.get(task.id)
     return !record || record.taskId === task.id
   }
+  const interventionRecord = (post: BoardPost, task: SwarmTask | null) =>
+    (post.deliveryId ? catalog?.byId.get(post.deliveryId) : undefined) ?? (task ? catalog?.byTask.get(task.id) : undefined)
+  const tasksBySlice = new Map<string, SwarmTask[]>()
+  for (const task of catalog?.tasks.values() ?? []) {
+    const key = task.detail?.sliceKey
+    if (!key || !currentTask(task)) continue
+    const items = tasksBySlice.get(key) ?? []
+    items.push(task)
+    tasksBySlice.set(key, items)
+  }
+  const byDelivery = new Map<string, OpenIntervention[]>()
+  for (const item of interventions) {
+    const record = interventionRecord(item.post, item.task)
+    if (!record || !item.task) continue
+    const taskId = item.task.id
+    const currentReview = record.reviews.some((review) =>
+      review.taskId === taskId && review.attemptId === record.currentAttemptId && review.status === 'pending' &&
+      (item.post.dispatchId ? item.post.dispatchId === review.dispatchId : item.post.member === review.member))
+    if (taskId !== record.taskId && !currentReview) continue
+    const items = byDelivery.get(record.id) ?? []
+    items.push(item)
+    byDelivery.set(record.id, items)
+  }
 
   const makeFromProgress = (item: ProgressItem): Omit<DeliveryTarget, 'result'> => {
-    const eligible = catalog ? { ...item, tasks: item.tasks.filter((task) =>
-      currentTask(task) && (!task.detail || task.detail.sliceKey === item.slice.key)) } : item
+    const eligible = catalog ? { ...item,
+      tasks: tasksBySlice.get(item.slice.key) ?? item.tasks.filter((task) => !task.detail)
+    } : item
     const task = bestTaskForProgressItem(snapshot, eligible, roster)
     const delivery = task ? catalog?.byTask.get(task.id) : undefined
     if (task) usedTaskIds.add(task.id)
-    const intervention = item.intervention ??
+    const linked = delivery && byDelivery.get(delivery.id)
+    const fallback = item.intervention && (!delivery || !interventionRecord(item.intervention.post, item.intervention.task))
+      ? item.intervention : null
+    const intervention = linked?.[0] ?? fallback ??
       (task ? interventions.find((entry) => entry.task?.id === task.id) ?? null : null)
     const merged = isCurrentDeliveryMerged(item.slice, snapshot)
-    const promotedPending = Boolean(task?.detail?.gateQuestion) &&
+    const promotedPending = Boolean(task?.detail?.gateQuestion || linked?.length) &&
       item.tier !== 'archived' && item.tier !== 'pending' && !merged
     const lane: ProgressTier = promotedPending ? 'pending' : item.tier
-    const tone: SemanticTone = promotedPending && item.tone !== 'danger' ? 'warn' : item.tone
+    const tone: SemanticTone = promotedPending && item.tone !== 'danger' ? intervention?.tone ?? 'warn' : item.tone
     const ended = isRetiredRun || lane === 'archived' || merged
     const title = taskHeading(delivery ? catalog?.tasks.get(delivery.id)?.title : task?.title) || taskHeading(task?.title) || item.slice.label
     return {
@@ -366,6 +400,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       task,
       ...(delivery && { delivery }),
       intervention,
+      ...(linked && { linkedInterventions: linked }),
       latestAt: task?.detail?.attempt ? task.detail.attempt.events[0]?.at ?? null
         : item.latestAt ?? task?.completedAt ?? task?.at ?? null,
       waitingSince: ended ? null : item.waitingSince,
@@ -376,9 +411,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
 
   const makeFromUnmapped = (item: UnmappedProgressItem): Omit<DeliveryTarget, 'result'> => {
     if (item.task) usedTaskIds.add(item.task.id)
-    const delivery = item.task && catalog?.byTask.get(item.task.id)
     return {
-      id: delivery?.id ?? `post:${item.post.id}`,
+      id: `post:${item.post.id}`,
       lane: 'pending',
       tone: item.tone,
       title: item.title,
@@ -387,7 +421,6 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       progress: null,
       unmapped: item,
       task: item.task,
-      ...(delivery && { delivery }),
       intervention: {
         post: item.post,
         task: item.task,
@@ -405,7 +438,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
 
   const targets: Omit<DeliveryTarget, 'result'>[] = []
   for (const row of ledger.pending) {
-    targets.push(row.slice ? makeFromProgress(row) : makeFromUnmapped(row))
+    if (row.slice) targets.push(makeFromProgress(row))
+    else if (!interventionRecord(row.post, row.task)) targets.push(makeFromUnmapped(row))
   }
   for (const row of ledger.active) targets.push(makeFromProgress(row))
   for (const row of ledger.passed) targets.push(makeFromProgress(row))
@@ -414,7 +448,8 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
   for (const task of catalog?.tasks.values() ?? snapshot.tasks) {
     if (!task.detail || usedTaskIds.has(task.id) || !currentTask(task)) continue
     const delivery = catalog?.byTask.get(task.id)
-    const intervention = interventions.find((entry) => entry.task?.id === task.id) ?? null
+    const linked = delivery && byDelivery.get(delivery.id)
+    const intervention = linked?.[0] ?? interventions.find((entry) => entry.task?.id === task.id) ?? null
     const state = resolveEffectiveTaskState(task, snapshot.tasks, roster, snapshot.slices).kind
     const ongoing = state === 'active' || state === 'waiting' || state === 'pending'
     const lane: ProgressTier = isRetiredRun || isArchivedTaskState(state)
@@ -443,6 +478,7 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       task,
       ...(delivery && { delivery }),
       intervention,
+      ...(linked && { linkedInterventions: linked }),
       latestAt: task.detail.attempt ? task.detail.attempt.events[0]?.at ?? null : task.completedAt ?? task.at ?? null,
       waitingSince: lane === 'pending' && intervention?.tone === 'warn' ? intervention.post.at : null,
       ended: isRetiredRun || lane === 'archived' || Boolean(delivery?.acceptance),
@@ -1768,10 +1804,48 @@ export function buildExecutionTree(
   return nodes
 }
 
+type DeliveryRoundEntry = SliceReviewEntry & { roundKey: string | null; reviewId?: string }
+
+export function deliveryReviewHistory(snapshot: Snapshot, entry: DeliveryEntry): DeliveryRoundEntry[] {
+  const { slice, delivery } = entry
+  const stageScope = [snapshot.stream, snapshot.project, snapshot.selectedRun, entry.id]
+  const live = slice ? sliceReviewHistory(snapshot, slice) : []
+  const liveRound = (item: SliceReviewEntry): DeliveryRoundEntry => ({
+    ...item,
+    roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
+  })
+  if (!delivery?.reviews.length) return live.map(liveRound)
+
+  const posts = new Map(snapshot.board.map((post) => [post.id, post]))
+  const roundsById = new Map(delivery.reviews.map((round) => [round.id, round]))
+  const represented = new Set<string>()
+  const history = live.flatMap((item) => {
+    const post = posts.get(item.id)
+    if (post?.deliveryId && post.deliveryId !== delivery.id) return []
+    const round = post?.deliveryId === delivery.id && post.reviewId ? roundsById.get(post.reviewId) : undefined
+    if (!round || represented.has(round.id) || (post?.type === 'STARTED' && round.status !== 'pending')) return [liveRound(item)]
+    represented.add(round.id)
+    return [{ ...item, reviewId: round.id, round: round.round ?? item.round,
+      roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]) }]
+  })
+  for (const round of delivery.reviews) {
+    if (represented.has(round.id)) continue
+    const status = { pass: 'VERIFIED', fail: 'REJECTED', pending: 'STARTED', unconfirmed: 'UNKNOWN' }[round.status]
+    const verdict = { pass: 'PASS', fail: 'FAIL', pending: 'PENDING', unconfirmed: null }[round.status]
+    const head = round.head.slice(0, 8)
+    history.push({
+      id: round.id, reviewId: round.id, kind: 'review', round: round.round, head, at: round.at,
+      roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]),
+      desc: describeReviewState({ status, verdict, round: round.round, head, currentHead: delivery.currentHead?.slice(0, 8) ?? null,
+        historical: round.applicability === 'historical', rejectionReason: round.reason ?? undefined }, delivery.acceptance !== null)
+    })
+  }
+  return history.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
+}
+
 export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   const { slice, guidance } = entry
   const review = slice ? resolveSliceReviewJudgment(slice, snapshot) : null
-  const stageScope = [snapshot.stream, snapshot.project, snapshot.selectedRun, entry.id]
   const resolvedPriorBlocking = review?.kind === 'pass' && slice?.head && slice.lastRound?.head === slice.head &&
     slice.lastRound.status === 'VERIFIED' && slice.lastRound.verdict === 'PASS'
     ? slice.lastRound.attribution?.priorBlockingResolved ?? null : null
@@ -1782,21 +1856,8 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   } : null
   const verification = slice ? verificationCheckViews(slice, snapshot) : []
   const record = entry.delivery
-  const rounds = record?.reviews.length ? record.reviews.map((round) => {
-    const status = { pass: 'VERIFIED', fail: 'REJECTED', pending: 'STARTED', unconfirmed: 'UNKNOWN' }[round.status]
-    const verdict = { pass: 'PASS', fail: 'FAIL', pending: 'PENDING', unconfirmed: null }[round.status]
-    const head = round.head.slice(0, 8)
-    return {
-      id: round.id, kind: 'review' as const, round: round.round, head, at: round.at,
-      roundKey: JSON.stringify([...stageScope, round.id, round.attemptId, round.head]),
-      desc: describeReviewState({ status, verdict, round: round.round, head, currentHead: record.currentHead?.slice(0, 8) ?? null,
-        historical: round.applicability === 'historical', rejectionReason: round.reason ?? undefined }, record.acceptance !== null)
-    }
-  }) : slice ? sliceReviewHistory(snapshot, slice).map((item) => ({
-    ...item,
-    roundKey: item.head !== null && item.round !== null ? JSON.stringify([...stageScope, item.head, item.round]) : null
-  })) : []
-  const previousHead = rounds.find((round) => round.head && slice?.head && round.head !== slice.head)?.head ??
+  const rounds = deliveryReviewHistory(snapshot, entry)
+  const previousHead = rounds.find((round) => round.kind === 'review' && round.head && slice?.head && round.head !== slice.head)?.head ??
     (slice?.verify === 'stale' && slice.head && slice.verifyHead !== slice.head ? slice.verifyHead : null) ??
     verification.find((row) => row.applicability === 'previous')?.check?.head ?? null
   const previousChecks = !entry.ended && entry.attention === 'normal' &&
@@ -1829,7 +1890,7 @@ export function buildDeliveryDetail(snapshot: Snapshot, entry: DeliveryEntry) {
   }
 }
 
-export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEntry): HTMLElement | null {
+export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEntry, includeReviews = true): HTMLElement | null {
   const record = entry.delivery
   if (!record) return null
   const root = element('section', undefined, 'inspector-subblock')
@@ -1847,7 +1908,7 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
   }
   if (attempts.childNodes.length) root.append(attempts)
   const rounds = element('ol')
-  for (const review of record.reviews) {
+  for (const review of includeReviews ? record.reviews : []) {
     const outcome = { pass: '通过', fail: '退回', pending: '审查中', unconfirmed: '待核实' }[review.status]
     const applicability = { current: '覆盖当前版本', historical: '历史版本', unknown: '适用性待核' }[review.applicability]
     const item = element('li', `独审${review.round === null ? '' : ` R${review.round}`} · ${outcome} · ${applicability}`)
@@ -1868,6 +1929,14 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
   if (record.unresolvedReview) {
     const { id, head } = record.unresolvedReview
     root.append(element('p', `待核实的审查 · ${id} · ${head.slice(0, 12)}`))
+  }
+  for (const { post, detail } of entry.linkedInterventions ?? []) {
+    const button = element('button', '查看待回复原文', 'link-btn')
+    button.type = 'button'
+    button.addEventListener('click', () => void ctx.openPostDetail(post, null, button))
+    const item = element('p', detail)
+    item.append(button)
+    root.append(item)
   }
   const accepted = record.acceptance
   if (accepted) {

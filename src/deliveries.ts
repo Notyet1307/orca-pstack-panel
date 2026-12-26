@@ -4,8 +4,8 @@ import { archivedReviewVerdict } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { kitEnvironment, PROFILE, SANDBOX } from './kit.ts'
 import { gitHash, gitRef, json, readFile } from './local.ts'
-import { parsePrRef, taskRole, taskTitle } from './orchestration.ts'
-import type { MemberObservation, RunObservation } from './orchestration.ts'
+import { detailFor, parsePrRef, taskRole, taskTitle } from './orchestration.ts'
+import type { MemberObservation, RunObservation, WorkerEvidence } from './orchestration.ts'
 import { asRecord, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, DeliveryAcceptance, DeliveryAttempt, DeliveryRecord, DeliveryReview, SwarmTask } from './protocol.ts'
 import { redact } from './redaction.ts'
@@ -26,6 +26,7 @@ export type DeliveryInput = {
   currentHead: string | null
   creatorDispatch?: string
   identityDisputed?: boolean
+  workerEvidence?: WorkerEvidence
   reports: ReadonlyMap<string, { post: BoardPost; body: unknown }>
 }
 
@@ -80,16 +81,18 @@ function matchesSpec(metric: Row, spec: ReviewSpec) {
 
 export async function readDeliverySources(home: string, runs: readonly RunObservation[], metrics: Metrics): Promise<DeliverySources> {
   const index = reviewMetrics(metrics)
-  const candidates = runs.flatMap((run) => {
+  const matching = runs.flatMap((run) => {
     const workspaceByTask = new Map(run.members.filter(({ task }) => task).map(({ task, workspace }) => [task, workspace]))
     return run.tasks.flatMap((row) => {
       const spec = reviewSpec(row)
       const workspace = typeof row.id === 'string' ? workspaceByTask.get(row.id) : undefined
-      const path = workspace?.slice(workspace.indexOf('::') + 2)
+      const path = workspace?.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : null
       return spec && path === spec.root && path && isAbsolute(path) && normalize(path) === path &&
-        index.get(JSON.stringify([path, spec.id]))?.some((metric) => matchesSpec(metric, spec)) ? [spec] : []
+        index.get(JSON.stringify([path, spec.id]))?.some((metric) =>
+          metric.status !== 'STARTED' && matchesSpec(metric, spec)) ? [spec] : []
     })
-  }).slice(0, REVIEW_READ_LIMIT)
+  })
+  const candidates = [...new Map(matching.map((spec) => [reportKey(spec), spec])).values()].slice(0, REVIEW_READ_LIMIT)
   const reports = new Map<string, 'pass' | 'fail'>()
   const cache = join(home, '.cache/orca-pstack-kit', 'reports')
   await Promise.all(candidates.map(async (spec) => {
@@ -107,10 +110,23 @@ function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpe
   metricIndex: ReadonlyMap<string, Row[]>, key: Key): OwnedReview | null {
   const { row, member, run, root, task } = input
   if (!member || input.identityDisputed || parent.identityDisputed || !root || spec.root !== root ||
-      run.id !== parent.run.id || parent.root !== root || parent.explore) return null
-  const authors = parent.members.filter((candidate) =>
-    (!input.creatorDispatch || candidate.dispatch === input.creatorDispatch) &&
-    typeof row.created_by_terminal_handle === 'string' && candidate.handles.includes(row.created_by_terminal_handle))
+      run.id !== parent.run.id || parent.explore) return null
+  const creatorHandle = row.created_by_terminal_handle
+  if (typeof creatorHandle !== 'string') return null
+  const authors = parent.members.filter((candidate) => {
+    if (candidate.workspace !== member.workspace || (input.creatorDispatch && candidate.dispatch !== input.creatorDispatch)) return false
+    const detail = detailFor(candidate, parent.workerEvidence)
+    if (detail === null) return false
+    if (!candidate.transferred) return candidate.handles.includes(creatorHandle)
+    const history = candidate.history
+    if (!history?.next || history.terminal !== creatorHandle || task.at === null ||
+        (!input.creatorDispatch && parent.members.length !== 1)) return false
+    const start = detail?.startedAt ?? candidate.dispatchedAt ?? (candidate === parent.member ? parent.task.at : null)
+    const end = detail?.completedAt ?? (candidate === parent.member ? parent.task.completedAt : null)
+    const successorStart = detailFor(history.next, parent.workerEvidence)?.startedAt ?? history.next.dispatchedAt
+    return start !== null && end !== null && task.at >= start && task.at <= end &&
+      (successorStart === undefined || task.at < successorStart || (task.at === successorStart && input.creatorDispatch === candidate.dispatch))
+  })
   if (authors.length !== 1) return null
   const author = authors[0]!
   const rows = metricIndex.get(JSON.stringify([root, spec.id])) ?? []
@@ -377,7 +393,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
     const rounds = reviews.filter(({ parent }) => chain.includes(parent))
       .map(({ parent, review }): DeliveryReview => ({
         ...review,
-        applicability: parent !== input || review.attemptId !== currentAttemptId || (current && !review.head.startsWith(current)) ? 'historical'
+        applicability: parent !== input || (currentAttemptId && review.attemptId !== currentAttemptId) || (current && !review.head.startsWith(current)) ? 'historical'
           : current ? 'current' : 'unknown'
       })).sort((a, b) => (b.round ?? -1) - (a.round ?? -1) ||
         (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id))

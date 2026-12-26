@@ -131,7 +131,12 @@ async function archivedDeliveryFixture() {
     'ae'.repeat(20), `${fixture.base} ${fixture.head}`, fixture.at / 1000 + 40, 'Merge pull request #101 from demo/topic'
   ].join('\t'))
   applyDeliveryReceptions(view.deliveryCatalog.records, sources.prClaims, history)
-  return view
+  const navigation = deliveryCatalogFixture(2)
+  navigation.input.incompleteInventory = true
+  const other = navigation.task('task_running', '同时执行的交付', navigation.at + 20_000)
+  other.status = 'running'
+  navigation.input.rows.push(other)
+  return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view }
 }
 
 async function modelFixtures() {
@@ -782,8 +787,9 @@ switch (scenario) {
     })
     break
   }
+  case 'delivery-navigation':
   case 'delivery-catalog': {
-    Object.assign(snapshot, structuredClone(archivedDelivery), {
+    Object.assign(snapshot, structuredClone(archivedDelivery[scenario]), {
       slices: [], members: [], alerts: [], externalAlerts: [], timeline: [], decisions: []
     })
     break

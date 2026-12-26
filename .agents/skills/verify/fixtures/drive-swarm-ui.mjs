@@ -2182,6 +2182,19 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   report.deliveryCatalog.push({ surface, width, selectedAfterPaging: true, idSearch: true, archivedEvidence: true, filterConflict: true })
 }
 
+await navigate(`${URL}canvas?scenario=delivery-navigation`)
+await setViewport(1440, 850)
+const deliverySearch = 'input[aria-label="搜索交付"]'
+await page.fill(deliverySearch, '查无此项')
+await page.click('[data-action="reset-progress-filter"]', { label: 'clear empty delivery search' })
+await page.waitForFunction(() => document.querySelector('input[aria-label="搜索交付"]')?.value === '' &&
+  !document.querySelector('.progress-filter-empty') && Boolean(document.querySelector('.focus-task-card')))
+await page.fill(deliverySearch, '边界交付候选')
+await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
+await page.click('.other-active-pill', { label: 'switch to concurrent delivery' })
+await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('同时执行的交付'))
+report.deliveryNavigation = { emptyReset: true, otherActiveSwitch: true }
+
 report.modelHistory = []
 for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=model-evidence`)

@@ -713,15 +713,16 @@ function workerDetail(member: MemberObservation, result: Record<string, unknown>
   const settings = launchEvidence(worker.startOptions)
   const startedAt = timestamp(dispatch.dispatchedAt)
   const completedAt = timestamp(dispatch.completedAt)
+  const creator = dispatchId(dispatch.creatorDispatchId) ? { creatorDispatch: dispatch.creatorDispatchId } : {}
   if (!member.transferred) return { settings,
-    ...(dispatchId(dispatch.creatorDispatchId) && { creatorDispatch: dispatch.creatorDispatchId }),
+    ...creator,
     ...(startedAt !== null && { startedAt }),
     ...(completedAt !== null && (startedAt === null || completedAt >= startedAt) && { completedAt })
   }
   if (!history?.next || result.handedOnTo !== history.next.dispatch || worker.stage !== 'settled' ||
       (dispatch.status !== 'completed' && dispatch.status !== 'failed') ||
       startedAt === null || completedAt === null || completedAt < startedAt) return null
-  return { settings, startedAt, completedAt }
+  return { settings, ...creator, startedAt, completedAt }
 }
 
 export function parsePrRef(value: unknown) {

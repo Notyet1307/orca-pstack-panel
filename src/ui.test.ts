@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { circuitFailures, circuitState, parseMetrics, readEvidence, reviewEvents } from './evidence.ts'
+import { deliveryCatalogFixture } from './fixtures/delivery-catalog.ts'
 import { watchPrReadiness } from './orchestration.ts'
 import type { MemberObservation, RunObservation } from './orchestration.ts'
 import {
@@ -8512,3 +8513,57 @@ test('R2 review regressions: cross-run filtering, unavailable & stale action fen
   assert.equal(treeAWrapAfter, treeAWrapBefore, 'childrenWrapEl stays mounted across sibling HEAD updates')
   assert.equal(walk(treeAWrapAfter).find((n) => n.textContent.includes('tree-a')), cardABefore, 'unchanged sibling card stays mounted')
 }))
+
+test('live delivery history preserves unlock reasons and void review events in Check', async () => {
+  const fixture = deliveryCatalogFixture(0)
+  fixture.metrics.rows.push({
+    repo: fixture.root, head: fixture.head, status: 'CIRCUIT_UNLOCK', verdict: 'RESET',
+    verified_at: fixture.at + 13_000, reason: '人工解锁依据'
+  }, {
+    repo: fixture.root, head: fixture.head, review_id: 'aa3000ff0001', status: 'TAMPERED',
+    verified_at: fixture.at + 12_000, tamper_kind: 'dirty'
+  })
+  const { view, slices } = await fixture.projectView(true, true)
+  const snapshot = redlineSnapshot({ ...view, slices })
+  withStubDocument(() => {
+    const entry = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all[0]!
+    const detail = buildDeliveryDetail(snapshot, entry)
+    assert.ok(detail.rounds.some((round) => round.kind === 'unlock' && round.desc.detail.includes('人工解锁依据')))
+    assert.ok(detail.rounds.some((round) => round.desc.isVoid))
+    const ctx = makeStubCtx(snapshot, { inspectorState: openedInspector('evidence') })
+    renderProgress(ctx)
+    const inspector = new StubDomNode('aside')
+    renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
+    assert.match(inspector.textContent, /终审与解锁轮次/)
+    assert.match(inspector.textContent, /人工解锁依据/)
+    assert.match(inspector.textContent, /不计入熔断/)
+  })
+})
+
+test('reset and direct active-task navigation recover from a conflicting delivery search', async () => {
+  const fixture = deliveryCatalogFixture(2)
+  fixture.input.incompleteInventory = true
+  const other = fixture.task('task_running', '同时执行的交付', fixture.at + 20_000)
+  other.status = 'running'
+  fixture.input.rows.push(other)
+  const { view } = await fixture.projectView(true)
+  withStubDocument(() => {
+    const ctx = makeStubCtx(redlineSnapshot(view), { deliveryQuery: '查无此项', deliveryPage: 5 })
+    renderProgress(ctx)
+    const reset = redlineNodes(ctx.contentEl).find(({ dataset }) => dataset.action === 'reset-progress-filter')!
+    assert.ok(reset)
+    reset.click()
+    assert.equal(ctx.deliveryQuery, '')
+    assert.equal(ctx.deliveryPage, 0)
+    assert.equal(redlineNodes(ctx.contentEl).some((node) => redlineHasClass(node, 'progress-filter-empty')), false)
+
+    ctx.deliveryQuery = fixture.title
+    renderProgress(ctx)
+    assert.equal(ctx.progressMount?.active?.title, fixture.title)
+    const chip = redlineNodes(ctx.contentEl).find((node) => redlineHasClass(node, 'other-active-pill'))!
+    assert.ok(chip)
+    chip.click()
+    assert.equal(ctx.progressMount?.active?.title, other.task_title)
+    assert.equal(ctx.deliveryQuery, '')
+  })
+})
