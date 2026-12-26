@@ -3104,6 +3104,7 @@ const errorRecoveryAudit = await page.evaluate(async () => {
   const origReq = window.orca.plugin.request.bind(window.orca.plugin)
   let refreshMode = 'ok'
   let deferredReject = null
+  let deferredSuccess = null
   let softCalls = 0
   let reportMode = 'ok'
   let canvasMode = 'ok'
@@ -3113,6 +3114,12 @@ const errorRecoveryAudit = await page.evaluate(async () => {
     if (name === 'swarm.refresh') {
       if (data?.force === false) softCalls += 1
       if (refreshMode === 'fail') throw new Error('simulated fetch failure')
+      if (refreshMode === 'defer-ok') {
+        const old = structuredClone(snapshot)
+        return new Promise((resolve) => {
+          deferredSuccess = () => resolve({ ...old, revision: snapshot.revision })
+        })
+      }
       if (refreshMode === 'defer-fail') {
         return new Promise((_resolve, reject) => {
           deferredReject = () => reject(new Error('late stale failure'))
@@ -3219,6 +3226,16 @@ const errorRecoveryAudit = await page.evaluate(async () => {
   await waitMicro()
   const s4LateReject = fb()
 
+  refreshMode = 'defer-ok'
+  document.querySelector('#refresh').click()
+  await waitMicro()
+  window.replaySnapshot({ ...snapshot, selectedRun: 'retired' })
+  deferredSuccess()
+  await waitMicro()
+  const lateSuccessRun = document.querySelector('#run').value
+  window.replaySnapshot({ ...snapshot, selectedRun: 'active' })
+  await waitMicro()
+
   // Scenario 5: continued failure keeps error visible
   refreshMode = 'fail'
   document.querySelector('#refresh').click()
@@ -3285,7 +3302,7 @@ const errorRecoveryAudit = await page.evaluate(async () => {
     s1Before, s1After,
     s2Before, s2After, s2TriggeredSoft,
     s3Before, s3After,
-    s4Stale, s4Loading, s4Unavailable, s4LateReject,
+    s4Stale, s4Loading, s4Unavailable, s4LateReject, lateSuccessRun,
     s5Continued,
     s6SwitchedRun, s6StaleCanvasKeptNewError, s6StaleReportIgnored,
     s6CanvasKept, s6PartialPillKept, s6ReportKept
@@ -3320,7 +3337,7 @@ assert(
     !errorRecoveryAudit.s2Before.hidden && errorRecoveryAudit.s2TriggeredSoft && errorRecoveryAudit.s2After.hidden &&
     !errorRecoveryAudit.s3Before.hidden && errorRecoveryAudit.s3After.hidden &&
     !errorRecoveryAudit.s4Stale.hidden && !errorRecoveryAudit.s4Loading.hidden &&
-    !errorRecoveryAudit.s4Unavailable.hidden && errorRecoveryAudit.s4LateReject.hidden &&
+    !errorRecoveryAudit.s4Unavailable.hidden && errorRecoveryAudit.s4LateReject.hidden && errorRecoveryAudit.lateSuccessRun === 'retired' &&
     !errorRecoveryAudit.s5Continued.hidden && errorRecoveryAudit.s6SwitchedRun.hidden &&
     !errorRecoveryAudit.s6StaleCanvasKeptNewError.hidden &&
     errorRecoveryAudit.s6StaleCanvasKeptNewError.text.includes('无法打开全宽画布') &&

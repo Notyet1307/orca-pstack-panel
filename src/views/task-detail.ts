@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { handoffFocus, replaceViewChildren } from './focus.ts'
+import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { BoardPost, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -2668,17 +2668,7 @@ function buildCalloutElement(
       const locateBtn = element('button', '定位终端', 'toolbar-btn')
       locateBtn.type = 'button'
       locateBtn.dataset.action = 'stall-locate-terminal'
-      locateBtn.addEventListener('click', async () => {
-        locateBtn.disabled = true
-        try {
-          const res = await orca.plugin.request('swarm.focus', { revision: ctx.snapshot.revision, key: jumpKey })
-          ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-        } catch {
-          ctx.setStatus('定位失败。终端或工作区不可用。')
-        } finally {
-          locateBtn.disabled = false
-        }
-      })
+      locateBtn.addEventListener('click', () => void focusWorkspace(ctx, jumpKey, locateBtn))
       const actionRow = element('div', undefined, 'focus-root-cause-actions')
       actionRow.append(locateBtn)
       callout.append(actionRow)
@@ -3641,17 +3631,7 @@ export function syncFocusDeliveryCard(
         : 'M2.5 4.5 H6.5 L8 6 H13.5 V12 H2.5 Z',
       iconSize: 13,
       className: 'ghost-btn',
-      onClick: async (_event, btn) => {
-        btn.disabled = true
-        try {
-          const res = await orca.plugin.request('swarm.focus', { revision: ctx.snapshot.revision, key: jumpMember.key })
-          ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-        } catch {
-          ctx.setStatus('定位失败。终端或工作区不可用。')
-        } finally {
-          btn.disabled = false
-        }
-      }
+      onClick: (_event, btn) => void focusWorkspace(ctx, jumpMember.key, btn)
     }))
   }
 

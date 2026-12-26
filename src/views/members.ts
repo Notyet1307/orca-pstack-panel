@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { replaceViewChildren } from './focus.ts'
+import { focusWorkspace, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -100,17 +100,10 @@ function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
   const focusBtn = element('button', member.jump === 'terminal' ? '定位终端' : '打开工作区', cls)
   focusBtn.type = 'button'
-  focusBtn.addEventListener('click', async (event) => {
+  const key = member.key
+  focusBtn.addEventListener('click', (event) => {
     event?.stopPropagation()
-    focusBtn.disabled = true
-    try {
-      const res = await orca.plugin.request('swarm.focus', { revision: ctx.snapshot.revision, key: member.key })
-      ctx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-    } catch {
-      ctx.setStatus('定位失败。终端或工作区不可用。')
-    } finally {
-      focusBtn.disabled = false
-    }
+    void focusWorkspace(ctx, key, focusBtn)
   })
   return focusBtn
 }

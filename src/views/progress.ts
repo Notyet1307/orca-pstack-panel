@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { handoffFocus, replaceViewChildren } from './focus.ts'
+import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
@@ -1572,20 +1572,9 @@ function syncDeliveryQueueRow(
     }
     const ref = dom
     mainBtn.addEventListener('click', () => ref.onSelect())
-    jumpBtn.addEventListener('click', async (event) => {
+    jumpBtn.addEventListener('click', (event) => {
       event?.stopPropagation()
-      if (!ref.ctx || !ref.jumpMemberKey) return
-      const key = ref.jumpMemberKey
-      const currentCtx = ref.ctx
-      ref.jumpBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('swarm.focus', { revision: currentCtx.snapshot.revision, key })
-        currentCtx.setStatus(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
-      } catch {
-        currentCtx.setStatus('定位失败。终端或工作区不可用。')
-      } finally {
-        ref.jumpBtn.disabled = false
-      }
+      if (ref.ctx && ref.jumpMemberKey) void focusWorkspace(ref.ctx, ref.jumpMemberKey, ref.jumpBtn)
     })
     mount.queueRows.set(entry.id, dom)
   }

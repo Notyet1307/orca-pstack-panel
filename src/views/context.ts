@@ -62,7 +62,7 @@ export type SwarmViewContext = {
   boardMount: BoardMount | null
   membersMount: MembersMount | null
   isDrawerViewport(): boolean
-  setStatus(text: string): void
+  beginFocus(): (text: string) => void
   dispatch(action: UiAction, skipRender?: boolean): void
   renderActiveTab(): void
   renderInspector(): void

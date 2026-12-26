@@ -1130,7 +1130,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<StubViewContext> = {
     boardMount: null,
     membersMount: null,
     isDrawerViewport: () => false,
-    setStatus() {},
+    beginFocus: () => () => {},
     dispatch() {},
     renderActiveTab() {
       if (this.ui.tab === 'progress') renderProgress(this)
@@ -8250,10 +8250,51 @@ test('createFeedbackController handles all 6 scoped fetch error recovery scenari
     ['canvas', '无法打开全宽画布。'],
     ['unlock', '无法核验解锁条件。']
   ] as const) {
-    fb.setAction(kind, text, scopeB)
+    const action = fb.beginAction(kind, scopeB)
+    assert.equal(fb.finishAction(kind, action, scopeB, text), true)
     fb.recordRendered(snapB, fb.nextPushSeq())
     assert.equal(fb.getText(), text, `${kind} feedback survives same-scope snapshot push`)
   }
+})
+
+test('feedback drops in-flight work across run, project and stream round trips', () => {
+  const scope = { stream: 'first', project: 'demo', selectedRun: 'active' }
+  for (const change of [{ selectedRun: 'retired' }, { project: 'other' }, { stream: 'second' }]) {
+    const fb = createFeedbackController(scope)
+    const read = fb.beginRequest()
+    const pending = (['report', 'canvas', 'unlock', 'focus'] as const).map((kind) =>
+      ({ kind, seq: fb.beginAction(kind, scope) }))
+    fb.recordRendered({ availability: 'ready', ...scope, ...change }, fb.nextPushSeq())
+    fb.recordRendered({ availability: 'ready', ...scope }, fb.nextPushSeq())
+    assert.equal(fb.isCurrentRequest(read, scope), false)
+    for (const { kind, seq } of pending) {
+      assert.equal(fb.finishAction(kind, seq, scope, '迟到的错误'), false)
+      assert.equal(fb.finishAction(kind, seq, scope, ''), false)
+    }
+    assert.equal(fb.getText(), '')
+  }
+})
+
+test('newer attempts supersede only their own feedback and reads require a current sequence', () => {
+  const scope = { stream: 'one', project: 'demo', selectedRun: 'active' }
+  const fb = createFeedbackController(scope)
+  const firstRead = fb.beginRequest()
+  const secondRead = fb.beginRequest()
+  assert.equal(fb.isCurrentRequest(firstRead, scope), false)
+  assert.equal(fb.recordFetchFailure(firstRead, scope, 'late'), false)
+  assert.equal(fb.isCurrentRequest(secondRead, scope), true)
+  const report = fb.beginAction('report', scope)
+  fb.finishAction('report', report, scope, '报告不可用')
+  const older = fb.beginAction('unlock', scope)
+  const newer = fb.beginAction('unlock', scope)
+  fb.finishAction('unlock', newer, scope, '未确认')
+  assert.equal(fb.finishAction('unlock', older, scope, ''), false)
+  assert.equal(fb.finishAction('unlock', older, scope, '过期'), false)
+  fb.recordRendered({ ...scope, availability: 'ready' }, fb.nextPushSeq())
+  assert.equal(fb.getText(), '未确认')
+  const retry = fb.beginAction('unlock', scope)
+  fb.finishAction('unlock', retry, scope, '')
+  assert.equal(fb.getText(), '报告不可用')
 })
 
 test('Slice 2 presentation separates viewing vs other active task, execution status vs recent event, prior attempts, and recycled worktree', () => withStubDocument(() => {

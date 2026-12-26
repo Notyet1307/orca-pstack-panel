@@ -1,3 +1,5 @@
+import type { SwarmViewContext } from './context.ts'
+
 export function handoffFocus(region: Node, preferred?: Element | null) {
   const active = region.ownerDocument?.activeElement
   if (!active || !region.contains(active)) return
@@ -33,4 +35,19 @@ export function replaceViewChildren(parent: HTMLElement, ...children: Node[]) {
     }
   }
   parent.replaceChildren(...children)
+}
+
+export async function focusWorkspace(ctx: SwarmViewContext, key: string, button: HTMLButtonElement) {
+  const { revision } = ctx.snapshot
+  const status = ctx.beginFocus()
+  handoffFocus(button)
+  button.disabled = true
+  try {
+    const res = await orca.plugin.request('swarm.focus', { revision, key })
+    status(res.result === 'unavailable' ? '终端或工作区已不可用。' : '')
+  } catch {
+    status('定位失败。终端或工作区不可用。')
+  } finally {
+    button.disabled = false
+  }
 }

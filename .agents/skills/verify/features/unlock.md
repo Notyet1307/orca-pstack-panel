@@ -12,7 +12,7 @@ Choose Pstack Swarm while the same project's primary worktree is focused. When a
 
 Run `bash scripts/verify.sh`. The real Worker tests in `src/unlock.test.ts` use linked Git metadata, an isolated metrics file and a mock process covering stale HEAD, stale project/worktree identity, concurrent submission, forged requests, expired approval, cancellation, default and explicit actions, and mismatched audit metrics. `src/lg-fusion-model.test.ts` tests `isUnlockReasonVisiblyValid` and `countVisibleUnlockGraphemes`.
 
-Run `node scripts/verify-drive.mjs` (`drive-unlock.mjs`) for the synthetic HTML journey. It checks both themes, focus-card and evidence-drawer unlock entry points (with zero `.unlock-offer` buttons in queue rows), `Escape` cancellation, blocking blank / `8×\u200B` / `3×👨‍👩‍👧‍👦` reasons, resetting `#unlock-action` on reopen, and one keyboard submission per theme using each supported action. Capture actual desktop appearance separately with the skill's `plugin shot` commands.
+Run `node scripts/verify-drive.mjs` (`drive-unlock.mjs`) for the synthetic HTML journey. It checks both themes, focus-card and evidence-drawer unlock entry points (with zero `.unlock-offer` buttons in queue rows), `Escape` cancellation, blocking blank / `8×\u200B` / `3×👨‍👩‍👧‍👦` reasons, resetting `#unlock-action` on reopen, and one keyboard submission per theme using each supported action. The delayed requests in the same fixture cover run, project and stream switches during preparation, confirmation and cancellation, including returning to the same worktree with a new dialog open. Capture actual desktop appearance separately with the skill's `plugin shot` commands.
 
 ## Gotchas
 

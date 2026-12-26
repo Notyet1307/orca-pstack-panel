@@ -36,43 +36,30 @@ import type { SwarmSurfaceConfig } from './surface.ts'
 
 const SOFT_REFRESH_INTERVAL = 30_000
 
-export type FeedbackKind = 'fetch' | 'report' | 'canvas' | 'unlock' | 'focus'
-export type FeedbackScope = {
-  stream: string
-  project: string | null
-  selectedRun: string | null
-}
-export type FeedbackEntry = {
-  kind: FeedbackKind
+type ActionFeedbackKind = 'report' | 'canvas' | 'unlock' | 'focus'
+type FeedbackScope = Pick<Snapshot, 'stream' | 'project' | 'selectedRun'>
+type FeedbackEntry = {
   text: string
   scope: FeedbackScope
   seq: number
 }
-export type ActionFeedbackKind = Exclude<FeedbackKind, 'fetch'>
 export type FeedbackController = {
   beginRequest(): number
+  isCurrentRequest(seq: number, scope: FeedbackScope): boolean
   nextPushSeq(): number
   recordRendered(snapshot: Pick<Snapshot, 'availability' | 'stream' | 'project' | 'selectedRun'>, seq: number): boolean
   recordFetchFailure(reqSeq: number, scope: FeedbackScope, text: string): boolean
   beginAction(kind: ActionFeedbackKind, scope: FeedbackScope): number
+  isCurrentAction(kind: ActionFeedbackKind, seq: number, scope: FeedbackScope): boolean
   finishAction(kind: ActionFeedbackKind, actionSeq: number, scope: FeedbackScope, text: string): boolean
-  setAction(kind: ActionFeedbackKind, text: string, scope: FeedbackScope): void
-  clearAction(kind?: ActionFeedbackKind): void
   getText(): string
-  getState(): {
-    seq: number
-    lastRenderedSeq: number
-    lastRenderedScope: FeedbackScope
-    fetchError: FeedbackEntry | null
-    actionFeedback: FeedbackEntry | null
-  }
 }
 
-export function snapshotFeedbackScope(snapshot: Pick<Snapshot, 'stream' | 'project' | 'selectedRun'>): FeedbackScope {
+function snapshotFeedbackScope(snapshot: FeedbackScope): FeedbackScope {
   return { stream: snapshot.stream, project: snapshot.project, selectedRun: snapshot.selectedRun }
 }
 
-export function sameFeedbackScope(a: FeedbackScope, b: FeedbackScope): boolean {
+function sameFeedbackScope(a: FeedbackScope, b: FeedbackScope): boolean {
   return a.stream === b.stream && a.project === b.project && a.selectedRun === b.selectedRun
 }
 
@@ -81,90 +68,67 @@ export function createFeedbackController(initialScope: FeedbackScope = { stream:
   let lastRenderedSeq = 0
   let lastRenderedScope: FeedbackScope = { ...initialScope }
   let fetchError: FeedbackEntry | null = null
-  let actionFeedback: FeedbackEntry | null = null
-  const latestActionSeq = new Map<ActionFeedbackKind, number>()
+  let latestRequest = 0
+  const actions = new Map<ActionFeedbackKind, FeedbackEntry>()
+
+  function isCurrentRequest(request: number, scope: FeedbackScope) {
+    return request === latestRequest && request >= lastRenderedSeq && sameFeedbackScope(scope, lastRenderedScope)
+  }
+
+  function isCurrentAction(kind: ActionFeedbackKind, actionSeq: number, scope: FeedbackScope) {
+    const current = actions.get(kind)
+    return current?.seq === actionSeq && sameFeedbackScope(current.scope, scope) && sameFeedbackScope(scope, lastRenderedScope)
+  }
+
+  function beginAction(kind: ActionFeedbackKind, scope: FeedbackScope) {
+    actions.set(kind, { seq: ++seq, scope: { ...scope }, text: '' })
+    return seq
+  }
+
+  function latestFeedback() {
+    let latest: FeedbackEntry | null = null
+    for (const entry of actions.values()) {
+      if (entry.text && (!latest || latest.seq < entry.seq)) latest = entry
+    }
+    return latest
+  }
 
   return {
     beginRequest() {
-      seq += 1
-      return seq
+      latestRequest = ++seq
+      return latestRequest
     },
+    isCurrentRequest,
     nextPushSeq() {
-      seq += 1
-      return seq
+      return ++seq
     },
     recordRendered(snapshot, renderSeq) {
-      if (snapshot.availability === 'loading') return false
       const nextScope = snapshotFeedbackScope(snapshot)
-      const scopeChanged = lastRenderedSeq > 0 && !sameFeedbackScope(lastRenderedScope, nextScope)
-      if (snapshot.availability === 'unavailable') {
-        if (scopeChanged) {
-          lastRenderedScope = nextScope
-          if (fetchError && !sameFeedbackScope(fetchError.scope, nextScope)) fetchError = null
-          if (actionFeedback && actionFeedback.scope.stream !== '' && !sameFeedbackScope(actionFeedback.scope, nextScope)) {
-            actionFeedback = null
-          }
-        }
-        return false
+      if (!sameFeedbackScope(lastRenderedScope, nextScope)) {
+        actions.clear()
+        if (nextScope.project !== null && fetchError && !sameFeedbackScope(fetchError.scope, nextScope)) fetchError = null
+        latestRequest = 0
+        lastRenderedScope = nextScope
       }
-      if (renderSeq > lastRenderedSeq) lastRenderedSeq = renderSeq
-      lastRenderedScope = nextScope
-      if (fetchError && (scopeChanged || !sameFeedbackScope(fetchError.scope, nextScope) || renderSeq >= fetchError.seq)) {
-        fetchError = null
-      }
-      if (actionFeedback && actionFeedback.scope.stream !== '' && !sameFeedbackScope(actionFeedback.scope, nextScope)) {
-        actionFeedback = null
-      }
+      if (snapshot.availability === 'loading' || snapshot.availability === 'unavailable') return false
+      lastRenderedSeq = Math.max(renderSeq, lastRenderedSeq)
+      if (fetchError && (!sameFeedbackScope(fetchError.scope, nextScope) || renderSeq >= fetchError.seq)) fetchError = null
       return true
     },
     recordFetchFailure(reqSeq, scope, text) {
-      if (reqSeq < lastRenderedSeq) return false
-      if (lastRenderedSeq > 0 && !sameFeedbackScope(scope, lastRenderedScope)) return false
-      fetchError = { kind: 'fetch', text, scope: { ...scope }, seq: reqSeq }
+      if (!isCurrentRequest(reqSeq, scope)) return false
+      fetchError = { text, scope: { ...scope }, seq: reqSeq }
       return true
     },
-    beginAction(kind, _scope) {
-      seq += 1
-      latestActionSeq.set(kind, seq)
-      return seq
-    },
+    beginAction,
+    isCurrentAction,
     finishAction(kind, actionSeq, scope, text) {
-      const latest = latestActionSeq.get(kind) ?? 0
-      if (actionSeq < latest) return false
-      if (lastRenderedSeq > 0 && !sameFeedbackScope(scope, lastRenderedScope)) return false
-      if (scope.stream === '' && lastRenderedScope.stream !== '') return false
-      if (!text) {
-        if (actionFeedback?.kind === kind && sameFeedbackScope(actionFeedback.scope, scope)) {
-          actionFeedback = null
-        }
-        return true
-      }
-      actionFeedback = { kind, text, scope: { ...scope }, seq: actionSeq }
+      if (!isCurrentAction(kind, actionSeq, scope)) return false
+      actions.get(kind)!.text = text
       return true
-    },
-    setAction(kind, text, scope) {
-      seq += 1
-      latestActionSeq.set(kind, seq)
-      if (!text) {
-        if (actionFeedback?.kind === kind) actionFeedback = null
-        return
-      }
-      actionFeedback = { kind, text, scope: { ...scope }, seq }
-    },
-    clearAction(kind) {
-      if (!kind || actionFeedback?.kind === kind) actionFeedback = null
     },
     getText() {
-      return fetchError?.text || actionFeedback?.text || ''
-    },
-    getState() {
-      return {
-        seq,
-        lastRenderedSeq,
-        lastRenderedScope: { ...lastRenderedScope },
-        fetchError: fetchError ? { ...fetchError, scope: { ...fetchError.scope } } : null,
-        actionFeedback: actionFeedback ? { ...actionFeedback, scope: { ...actionFeedback.scope } } : null
-      }
+      return fetchError?.text || latestFeedback()?.text || ''
     }
   }
 }
@@ -380,13 +344,25 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (feedbackEl.hidden !== nextHidden) feedbackEl.hidden = nextHidden
   }
 
-  function setActionStatus(kind: Exclude<FeedbackKind, 'fetch'>, text: string) {
-    feedback.setAction(kind, text, snapshotFeedbackScope(ctx.snapshot))
+  function beginAction(kind: ActionFeedbackKind) {
+    const scope = snapshotFeedbackScope(ctx.snapshot)
+    const seq = feedback.beginAction(kind, scope)
     syncFeedbackEl()
+    return {
+      current: (next: Snapshot) => sameFeedbackScope(scope, next) && feedback.isCurrentAction(kind, seq, scope),
+      status(text: string) {
+        if (feedback.finishAction(kind, seq, scope, text)) syncFeedbackEl()
+      }
+    }
   }
 
-  function setStatus(text: string) {
-    setActionStatus('focus', text)
+  function beginRead() {
+    const scope = snapshotFeedbackScope(ctx.snapshot)
+    const seq = feedback.beginRequest()
+    return {
+      receive: (next: Snapshot) => feedback.isCurrentRequest(seq, scope) && redraw(next, seq),
+      fail: () => feedback.recordFetchFailure(seq, scope, '无法读取项目进度，请刷新后重试。')
+    }
   }
 
   function currentInspectorScope(): InspectorScope {
@@ -802,14 +778,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const runDisabled = pending || !ctx.snapshot.runs.length
     if (runSelect.disabled !== runDisabled) runSelect.disabled = runDisabled
     syncRoutesButton()
-    if (openCanvasBtn) {
-      if (activeCanvasScope && !sameFeedbackScope(activeCanvasScope, snapshotFeedbackScope(ctx.snapshot))) {
-        activeCanvasSeq = null
-        activeCanvasScope = null
-      }
-      const openDisabled = pending || activeCanvasSeq !== null || ctx.snapshot.availability !== 'ready'
-      if (openCanvasBtn.disabled !== openDisabled) openCanvasBtn.disabled = openDisabled
-    }
+    syncCanvasButton()
 
     if (projectSelect) {
       const projectOptions: SelectOptionSpec[] = [
@@ -836,6 +805,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     const renderSeq = seq ?? feedback.nextPushSeq()
     ctx.unlock.update(next)
     if (next.project !== ctx.snapshot.project || next.stream !== ctx.snapshot.stream || next.selectedRun !== ctx.snapshot.selectedRun) {
+      intentRequest += 1
       postDetail.invalidate()
       updateInspector({ type: 'close' })
       popover.close(false)
@@ -907,39 +877,42 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     dispatch({ type: 'switchTab', tab })
   }
 
-  let activeCanvasSeq: number | null = null
-  let activeCanvasScope: FeedbackScope | null = null
+  let activeCanvas: ReturnType<typeof beginAction> | null = null
+  let intentRequest = 0
+
+  function syncCanvasButton() {
+    if (activeCanvas && !activeCanvas.current(ctx.snapshot)) activeCanvas = null
+    if (openCanvasBtn) openCanvasBtn.disabled = pending || Boolean(activeCanvas) || ctx.snapshot.availability !== 'ready'
+  }
 
   async function openCanvas(intent: CanvasIntent = {}) {
     if (ctx.snapshot.availability !== 'ready') return
-    const actionScope = snapshotFeedbackScope(ctx.snapshot)
-    const actionSeq = feedback.beginAction('canvas', actionScope)
-    activeCanvasSeq = actionSeq
-    activeCanvasScope = actionScope
-    if (openCanvasBtn) openCanvasBtn.disabled = true
+    const action = beginAction('canvas')
+    activeCanvas = action
+    syncCanvasButton()
     try {
       const { opened } = await orca.plugin.request('swarm.openCanvas', intent)
-      feedback.finishAction('canvas', actionSeq, actionScope, opened ? '' : '无法打开全宽画布，请检查工作树及 .orca 指针。')
-      syncFeedbackEl()
+      action.status(opened ? '' : '无法打开全宽画布，请检查工作树及 .orca 指针。')
     } catch {
-      feedback.finishAction('canvas', actionSeq, actionScope, '无法打开全宽画布。')
-      syncFeedbackEl()
+      action.status('无法打开全宽画布。')
     } finally {
-      if (activeCanvasSeq === actionSeq) {
-        activeCanvasSeq = null
-        activeCanvasScope = null
-        if (openCanvasBtn) openCanvasBtn.disabled = pending || ctx.snapshot.availability !== 'ready'
+      if (activeCanvas === action) {
+        activeCanvas = null
+        syncCanvasButton()
       }
     }
   }
 
   async function consumeCanvasIntent() {
     try {
+      const request = ++intentRequest
       const navigation = await orca.plugin.request('swarm.consumeIntent')
-      if (!navigation || navigation.expiresAt <= Date.now()) return
+      if (request !== intentRequest || !navigation || navigation.expiresAt <= Date.now()) return
       const { stream, project, revision, intent } = navigation
       if (stream !== ctx.snapshot.stream || revision > ctx.snapshot.revision) {
-        redraw(await orca.plugin.request('swarm.get'))
+        const read = beginRead()
+        const next = await orca.plugin.request('swarm.get')
+        if (request !== intentRequest || !read.receive(next)) return
       }
       if (stream !== ctx.snapshot.stream || project !== ctx.snapshot.project ||
           revision !== ctx.snapshot.revision || navigation.expiresAt <= Date.now()) return
@@ -972,27 +945,23 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   async function openReport(key: string) {
-    const revision = ctx.snapshot.revision
-    const actionScope = snapshotFeedbackScope(ctx.snapshot)
-    const actionSeq = feedback.beginAction('report', actionScope)
-    feedback.clearAction('report')
-    syncFeedbackEl()
+    const { revision } = ctx.snapshot
+    const action = beginAction('report')
     try {
       const { opened } = await orca.plugin.request('swarm.openReport', { revision, key })
-      if (opened) {
-        feedback.finishAction('report', actionSeq, actionScope, '')
-        syncFeedbackEl()
-        return
-      }
+      if (opened) return action.status('')
     } catch {}
-    feedback.finishAction('report', actionSeq, actionScope, '终审报告暂时无法打开，请刷新后核对。')
-    syncFeedbackEl()
+    action.status('终审报告暂时无法打开，请刷新后核对。')
   }
 
   const unlock = unlockConfirmation(
     () => ctx.snapshot,
-    (next) => { redraw(next) },
-    (text) => setActionStatus('unlock', text),
+    () => beginAction('unlock'),
+    async (action) => {
+      const read = beginRead()
+      const next = await orca.plugin.request('swarm.refresh')
+      if (action.current(next)) read.receive(next)
+    },
     (dialogState) => {
       if (dialogState === 'open') {
         popover.close(false)
@@ -1042,7 +1011,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     boardMount: null,
     membersMount: null,
     isDrawerViewport: isDrawerBreakpoint,
-    setStatus,
+    beginFocus: () => beginAction('focus').status,
     dispatch,
     renderActiveTab,
     renderInspector,
@@ -1114,18 +1083,16 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   async function request(load: () => Promise<Snapshot>) {
     if (pending) return
     pending = true
-    const reqSeq = feedback.beginRequest()
-    const reqScope = snapshotFeedbackScope(ctx.snapshot)
+    const read = beginRead()
     syncRoutesButton()
     refreshBtn.disabled = true
     runSelect.disabled = true
     if (projectSelect) projectSelect.disabled = true
     if (openCanvasBtn) openCanvasBtn.disabled = true
     try {
-      const next = await load()
-      redraw(next, reqSeq)
+      read.receive(await load())
     } catch {
-      feedback.recordFetchFailure(reqSeq, reqScope, '无法读取项目进度，请刷新后重试。')
+      if (!read.fail()) return
       syncFeedbackEl()
       runSelect.value = ctx.snapshot.selectedRun ?? ''
       if (projectSelect) projectSelect.value = ctx.snapshot.pinned ?? ''
@@ -1135,13 +1102,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       refreshBtn.disabled = false
       runSelect.disabled = !ctx.snapshot.runs.length
       if (projectSelect) projectSelect.disabled = false
-      if (openCanvasBtn) {
-        if (activeCanvasScope && !sameFeedbackScope(activeCanvasScope, snapshotFeedbackScope(ctx.snapshot))) {
-          activeCanvasSeq = null
-          activeCanvasScope = null
-        }
-        openCanvasBtn.disabled = activeCanvasSeq !== null || ctx.snapshot.availability !== 'ready'
-      }
+      syncCanvasButton()
       headerToolbar?.sync()
     }
   }
@@ -1172,9 +1133,9 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   refreshWhileVisible(document, window, () => ctx.snapshot.at, () => {
     if (document.visibilityState !== 'visible' || pending || softPending || ctx.ui.unlockDialog !== 'closed') return
     softPending = true
-    const softSeq = feedback.beginRequest()
+    const read = beginRead()
     void orca.plugin.request('swarm.refresh', { force: false })
-      .then((next) => { redraw(next, softSeq) })
+      .then(read.receive)
       .catch(() => {})
       .finally(() => {
         softPending = false
