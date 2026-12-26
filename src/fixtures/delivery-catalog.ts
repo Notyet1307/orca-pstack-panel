@@ -8,18 +8,17 @@ import type { DeliverySources } from '../deliveries.ts'
 import type { CliQuery } from '../local.ts'
 import type { WorktreeView } from '../swarm.ts'
 
-export function deliveryCatalogFixture(historyCount = 47) {
+export function deliveryCatalogFixture(historyCount = 47, {
+  repository = 'demo/change', project = 'demo', root = '/fixture/delivery-catalog'
+} = {}) {
   const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
   const at = Date.UTC(2025, 0, 1)
-  const project = 'demo'
   const run = 'run_archive'
-  const root = '/fixture/delivery-catalog'
   const workspace = `${project}::${root}`
   const head = 'a157bc2345'.repeat(4)
   const reviewId = 'fa71db451004'
   const digest = 'a'.repeat(64)
   const base = 'da'.repeat(20)
-  const repository = 'demo/change'
   const prUrl = ['https:', '', 'github.com', repository, 'pull', '101'].join('/')
   const title = '边界交付候选'
   const reviewer = '独立终审 Cross-Family Review'
@@ -152,7 +151,7 @@ export function deliveryCatalogFixture(historyCount = 47) {
       key, !input.incompleteInventory, undefined, { repository, slices }, workerEvidence, undefined, sources)
     return { view, sources, slices }
   }
-  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff }
+  return { at, root, run, project, parent, review, input, title, head, reviewId, base, metrics, report, task, projectView, handoff, cli }
 }
 
 export function deliveryRevisionFixture() {
@@ -164,7 +163,7 @@ export function deliveryRevisionFixture() {
   const pr = (number: number) => ['https:', '', 'github.com', 'demo/change', 'pull', number].join('/')
   const rejected = '4'.repeat(7)
   const intermediate = 'd7ab3c02'.repeat(5)
-  reportBody(f.parent, `已提交，候选 ${f.firstPass.head.slice(0, 7)}，冻结基线 ${f.base.slice(0, 7)}。已开 PR ${pr(101)}`)
+  reportBody(f.parent, `已提交，候选 ${f.firstPass.head.slice(0, 7)}，冻结基线 ${f.base.slice(0, 7)}。${pr(101)}`)
   reportBody(initial, `候选 ${rejected} 基于 ${f.firstPass.head.slice(0, 7)}。独审退回，保留原文`)
   reportBody(f.rescue, `已修复，从候选 ${f.final.head.slice(0, 7)} 向冻结基线 ${f.firstPass.head.slice(0, 7)} 提交 ${pr(102)}`)
   const slice = createHash('sha256').update(`${f.project}::${f.root}`).digest('hex').slice(0, 24)

@@ -145,8 +145,11 @@ async function archivedDeliveryFixture() {
   const live = await revisions.projectView(true, true, revisions.proofs, revisions.rescue, revisions.final.head)
   const shared = revisions.firstPass.head
   revisions.reportBody(revisions.parent, `候选 ${shared}。已开增量 PR #101 并关联工作树。`)
-  revisions.reportBody(revisions.rescue,
-    `候选 ${shared}。已开增量 PR #102，目标 [#101](${revisions.pr(101)})。\n#101 保持不变。仅在本地模拟验证。`)
+  revisions.reportBody(revisions.rescue, [
+    `候选 ${shared}。已提交 [修订说明](docs/changes.md#101) 的 PR #102，目标 [#101](${revisions.pr(101)})。`,
+    '#101 保持不变。仅在本地模拟验证。另一项已开 PR #101。',
+    '## 参考链接', revisions.pr(101)
+  ].join('\n'))
   const ownership = await revisions.projectView(true, false, revisions.proofs)
   applyDeliveryReceptions(ownership.view.deliveryCatalog.records, ownership.sources.prClaims,
     parseTargetHistory('refs/remotes/origin/main', [

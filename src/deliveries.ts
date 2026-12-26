@@ -218,57 +218,57 @@ function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonl
 }
 
 type DeliveryPrClaim = { number: number; dispatchId: string; reportAt: number }
+type PrOwners = {
+  reports: { record: DeliveryRecord; claim: DeliveryPrClaim }[]
+  links: DeliveryRecord[]
+  disputed: boolean
+}
 
 function attributePrs(records: DeliveryRecord[], byTask: ReadonlyMap<string, DeliveryInput>, repository: string | null,
   claims?: Map<string, DeliveryPrClaim>) {
   claims?.clear()
   if (!repository) return
-  const proposals = new Map<string, DeliveryPrClaim>()
-  const reportedOwners = new Map<number, Set<string>>()
-  const linkedOwners = new Map<number, Set<string>>()
-  const weak = new Map<string, number>()
-  const add = (owners: Map<number, Set<string>>, number: number, task: string) => {
-    const tasks = owners.get(number) ?? new Set<string>()
-    tasks.add(task)
-    owners.set(number, tasks)
+  const byNumber = new Map<number, PrOwners>()
+  const owners = (number: number) => {
+    const entry: PrOwners = byNumber.get(number) ?? { reports: [], links: [], disputed: false }
+    byNumber.set(number, entry)
+    return entry
   }
   for (const record of records) {
     const input = byTask.get(record.taskId)!
     const attempt = record.attempts.find(({ dispatchId }) => dispatchId === record.currentAttemptId)
     if (record.kind !== 'implementation' || !input.member || !attempt) continue
     if (attempt.report.state !== 'delivered') {
-      if (input.linkedPr != null) {
-        add(linkedOwners, input.linkedPr, record.taskId)
-        weak.set(record.taskId, input.linkedPr)
-      }
+      if (input.linkedPr != null && attempt.outcome !== 'failed') owners(input.linkedPr).links.push(record)
       continue
     }
     const raw = input.reports.get(input.member.dispatch)?.body
-    if (attempt.report.outcome !== 'succeeded' || typeof raw !== 'string') continue
+    if (attempt.report.outcome !== 'succeeded' || attempt.outcome === 'failed' ||
+        taskOutcome(input.task) !== 'passed' || typeof raw !== 'string') continue
     const declaration = reportedPr(raw, repository, record.reportedHead != null)
-    for (const number of declaration.disputed) add(reportedOwners, number, record.taskId)
-    if (declaration.number !== null) {
-      add(reportedOwners, declaration.number, record.taskId)
-      proposals.set(record.taskId, { number: declaration.number, dispatchId: attempt.dispatchId, reportAt: attempt.report.at })
-    } else if (!declaration.local) {
+    if (declaration.kind === 'delivered') {
+      const claim = { number: declaration.number, dispatchId: attempt.dispatchId, reportAt: attempt.report.at }
+      owners(claim.number).reports.push({ record, claim })
+    } else if (declaration.kind === 'conflict') {
+      for (const number of declaration.disputed) owners(number).disputed = true
+      record.gaps.push('本次交付的 PR 归属存在冲突')
+    } else if (declaration.kind === 'unknown') {
       record.gaps.push('本次交付的 PR 归属待核实')
     }
   }
-  for (const record of records) {
-    const claim = proposals.get(record.taskId)
-    if (claim) {
-      if (reportedOwners.get(claim.number)?.size !== 1) {
+  for (const [number, { reports, links, disputed }] of byNumber) {
+    for (const { record, claim } of reports) {
+      if (disputed || reports.length !== 1) {
         record.gaps.push('本次交付的 PR 归属存在冲突')
         continue
       }
-      record.pr = claim.number
+      record.pr = number
       record.gaps.push('目标分支接收记录待核实')
       claims?.set(record.taskId, claim)
-    } else {
-      const number = weak.get(record.taskId)
-      if (number === undefined) continue
-      if (reportedOwners.has(number) || linkedOwners.get(number)?.size !== 1) record.gaps.push('本次交付的 PR 归属待核实')
-      else record.pr = number
+    }
+    for (const record of links) {
+      if (!disputed && !reports.length && links.length === 1) record.pr = number
+      else record.gaps.push('本次交付的 PR 归属待核实')
     }
   }
 }

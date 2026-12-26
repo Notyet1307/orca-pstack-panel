@@ -855,6 +855,110 @@ test('a Markdown reference alone cannot restore a receipt for the same commit', 
   }
 })
 
+test('only completed deliveries enter both PR search and ownership conflicts', async () => {
+  for (const [repo, pr] of [['samples/editor', 37], ['test-tools/cli.v2', 812]] as const) {
+    const next = pr + 1
+    const url = (n: number, project: string = repo) => `https://github.com/${project}/pull/${n}`
+    const link = `[#${pr}](${url(pr)})`
+    const foreign = url(pr, repo + '-docs')
+    const cases: [string, number | null][] = [
+      [`已开 PR [#${pr}](${foreign})`, null],
+      [`Opened [PR #${pr}](${foreign})`, null],
+      [`已开 PR [PR #${next}](${foreign})。已开 PR #${next}`, next],
+      [`待开 PR #${pr}`, null],
+      [`本次 PR #${pr} 尚未提交`, null],
+      [`已开始核对 PR #${pr}`, null],
+      [`已开始审查的 PR #${pr}`, null],
+      [`已开 PR ${link}，仅供参考`, null],
+      [`已开 PR #${pr} 是上一轮的`, null],
+      [`已开 PR [#${pr}](docs/guide(v2).md#${pr})`, null],
+      [`已提交说明，其中引用 PR #${pr}`, null],
+      [`同事已开 PR #${pr}`, null],
+      [`候选文件中提到 ${url(pr)}`, null],
+      [`计划提交 PR ${url(pr)}`, null],
+      [`本次尚未创建 PR ${link}`, null],
+      [`本次仅本地交付。\n${url(pr)}`, null],
+      [`${url(pr)}。本次仅交付本地`, null],
+      [`${url(next)}\n${url(next + 1)}`, null],
+      [`${url(next)}\n${repo}#${next}`, next],
+      [`基于 PR #${pr} 已开增量 PR #${next}`, next],
+      [`已开 PR #${next}。参考链接：\n${link}\n${url(pr)}`, next],
+      [`已开 PR #${next}，参考 ${link}`, next],
+      [`已开 PR #${next}（参考 PR #${pr}）`, next],
+      [`基于已提交的 PR #${pr}`, null],
+      [`对照已开 PR ${repo}#${pr}`, null],
+      [`Another task opened PR #${pr}.`, null],
+      [`We have not yet submitted PR ${link}.`, null],
+      [`Planned: open PR ${url(pr)}`, null],
+      [`Based on the submitted PR #${pr}.`, null],
+      [`Previously a worker created PR #${pr}.`, null],
+      [`参考链接：\n[PR #${next}](${url(next)})\n${link}`, null],
+      [`## 参考链接\n${link}`, null],
+      [`### References:\n${url(pr)}`, null],
+      [`## References\n\n- Opened PR #${pr}`, null],
+      [`## 其他任务\n已开 PR #${pr}\n## 本次交付\n已开 PR #${next}`, next],
+      [`> 已开 PR #${pr}`, null],
+      [`示例：\n已开 PR #${next}。\n已开 PR #${pr}。`, null],
+      [`Opened PR #${next} and created PR #${next + 1}.`, null],
+      [`已开 PR #${next} 并提交 PR #${next + 1}`, null],
+      [`参考 [已开 PR #${pr}](${url(pr)})`, null],
+      [`已开增量 PR #${next}，另一项已开 PR ${link}`, next],
+      [`本次 PR：${repo}#${next}。其他任务已提交 PR #${pr}`, next],
+      [`Opened PR #${next}. Another task submitted PR #${pr}.`, next],
+      [`冻结基线 ${'da'.repeat(6)}。${url(next)}`, next],
+      [`向 #${pr} 的冻结基线 ${'da'.repeat(5)} 提交 ${url(next)}`, next],
+      [`已开 PR #${next}。## 参考链接：\n${link}`, next]
+    ]
+    for (const label of ['说明', `[说明](docs/plan.md#${pr})`, 'docs/plan.md', '[docs/plan.md](docs/plan.md)']) {
+      cases.push([`之前的 ${label} 已开 PR #${pr}`, null], [`参考 ${label} 中的已开 PR #${pr}`, null],
+        [`已提交 ${label} 的 PR #${next}`, next])
+    }
+    for (const paired of [false, true]) {
+      const f = deliveryCatalogFixture(0, { repository: repo })
+      const history = parseTargetHistory('refs/remotes/origin/main', ['ae'.repeat(20), f.base + ' ' + f.head,
+        f.at / 1000 + 60, `Merge pull request #${pr} from demo/topic`].join('\t'))
+      const body = (statement: string) => `候选 ${f.head}。${statement}`
+      f.input.mail[0]!.body = body(`已开 PR #${pr}`)
+      const other = paired ? f.task('task_extra', '维护任务', f.at + 15_000) : f.parent
+      if (paired) f.input.rows.push(other)
+      for (const [statement, expected] of cases) {
+        if (paired) {
+          f.input.mail.splice(2)
+          f.report(other, body(statement))
+        } else f.input.mail[0]!.body = body(statement)
+        const projection = await f.projectView(true)
+        applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+        const { entries } = deliveryList(projection)
+        const find = (query: string, filter: 'all' | 'merged' = 'all') =>
+          queryDeliveryEntries(entries, { query, filter, page: 0 }).matches.map(({ title }) => title)
+        const owners = paired ? [f.title] : []
+        const delivery = entries.all.find(({ title }) => title === other.task_title)!.delivery!
+        const observed = [delivery.pr, find('', 'merged'), find('#' + pr), find('#' + next)]
+        const wanted = [expected, owners, owners, expected === next ? [other.task_title] : []]
+        assert.deepEqual(observed, wanted, JSON.stringify({ statement, paired }))
+      }
+    }
+  }
+})
+
+test('a live PR link cannot replace a failed or unconfirmed final report', async () => {
+  for (const state of ['running', 'failed', 'completed']) {
+    const f = deliveryCatalogFixture(0)
+    const number = 83
+    f.input.livePr = number
+    f.input.timeline = []
+    f.parent.status = state
+    f.input.mail[0]!.body = `候选 ${f.head}。已开 PR #${number}`
+    if (state === 'completed') f.parent.result.messageId = 'missing-report'
+    if (state === 'running') Object.assign(f.parent, { completed_at: null })
+    const projection = await f.projectView(true, true)
+    const { entries } = deliveryList(projection)
+    const delivery = entries.all.find(({ title }) => title === f.title)!.delivery!
+    assert.equal(delivery.pr, state === 'running' ? number : null, state)
+    assert.equal(projection.sources.prClaims!.size, 0, state)
+  }
+})
+
 test('a PR claim from a loaded but unselected run can prevent false acceptance without appearing in the view', async () => {
   const f = taskCoverage()
   const head = 'be'.repeat(20)
@@ -877,7 +981,7 @@ test('a PR claim from a loaded but unselected run can prevent false acceptance w
   const signal = new AbortController().signal
   const source = await readOrchestration(f.cli, f.project, signal)
   for (const duplicate of [true, false]) {
-    if (!duplicate) hidden.body = '候选 ' + head + '。已开 PR #102，旧任务见 demo/change#101。'
+    if (!duplicate) hidden.body = '候选 ' + head + '。已开 PR #102，旧任务见 demo/change#101。另一项已开 PR #101。'
     const inbox = new Map(await Promise.all([f.newest, f.older].map(async (id) => [id, await readInbox(f.cli, id, signal)] as const)))
     const sources = { reports: new Map(), prClaims: new Map() }
     const view = swarmView(source, f.newest, new Map(), parseMetrics(null), inbox, key, true,

@@ -20,6 +20,7 @@ import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
 import { runHistory } from './fixtures/run-history.ts'
+import { deliveryCatalogFixture } from './fixtures/delivery-catalog.ts'
 import { transferHistory } from './fixtures/terminal-transfer.ts'
 import { routeResponse } from './fixtures/routes.ts'
 import { parseRoutes } from './route-query.ts'
@@ -2028,6 +2029,7 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
   let questionTask: string | null = taskId
   let explicitGate = false
   let linkedPR: number | null = null
+  let reports: ReturnType<typeof deliveryCatalogFixture> | undefined
   let workspaceStatus = 'in-review'
   let comment = ''
   let messages: Record<string, unknown>[] = []
@@ -2040,8 +2042,9 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     default: (api) => { stopWorker = activateWorker(api, { home, watch: async () => {}, cli: async (query) => {
       if (query.kind === 'trees') return reply([
         { ...cliWorktree(main), isMainWorktree: true },
-        { ...cliWorktree(ws), isArchived: false, isBare: false, linkedPR, workspaceStatus, comment }
+        { ...cliWorktree(ws), isMainWorktree: false, isArchived: false, isBare: false, linkedPR, workspaceStatus, comment }
       ])
+      if (reports) return reports.cli(query)
       if (query.kind === 'runs') return { runs: [{ id: runId }] }
       if (query.kind === 'run') return { run: { id: runId } }
       if (query.kind === 'inbox') return { messages }
@@ -2280,6 +2283,34 @@ test('Gate 1 and watch-pr readiness are scoped to the live dispatch, PR reposito
     await expect(4, 'symlinked worktree path with merge restriction', /BLOCKED/)
     await writeContext({ ...dispatchContext, explore: true })
     await expect(4, 'exploration never enters Gate 2')
+
+    reports = deliveryCatalogFixture(0, { root, project: repo.id, repository: 'demo/alpha' })
+    await writeContext({ tier: 'L2', run_id: reports.run, task_id: reports.parent.id, dispatch_id: 'ctx_candidate' })
+    await write({})
+    for (const [statement, owned] of [
+      [`已开 PR #${linkedPR}`, linkedPR],
+      [`另一项已开 PR #${linkedPR}`, null],
+      [`已提交 [说明](docs/guide.md#${linkedPR}) 的 PR #${linkedPR + 1}`, linkedPR + 1]
+    ] as const) {
+      reports.input.mail[0]!.body = `候选 ${head}。${statement}`
+      const { slice, snapshot, alerts, events } = await read()
+      const current = owned === linkedPR
+      assert.equal(snapshot.tasks.find(({ title }) => title === reports!.title)?.detail?.sliceKey, slice.key)
+      assert.equal(snapshot.deliveryCatalog?.records[0]?.pr, owned, statement)
+      assert.equal(slice.pr, owned, statement)
+      assert.equal(slice.ci?.status, current ? 'ready' : undefined, statement)
+      assert.equal(alerts.includes('gate2'), current, statement)
+      assert.equal(events.includes('ci-ready'), current, statement)
+      assert.equal(events.includes('pr'), current, statement)
+      assert.equal(snapshot.projectDecisions?.some(({ kind }) => kind === 'gate2'), false, 'local acceptance is still missing')
+    }
+    const block = reports.handoff('ci-blocked', head, null, linkedPR)
+    block.created_at = checkedAt + 5000
+    const stale = await read()
+    assert.equal(stale.snapshot.board.find(({ sequence }) => sequence === block.sequence)?.ciState, 'unconfirmed')
+    assert.equal(openInterventions(stale.snapshot).length, 0)
+    reports.input.mail[0]!.body = `候选 ${head}。已开 PR #${linkedPR}`
+    assert.equal(openInterventions((await read()).snapshot).length, 1)
   } finally {
     await worker.deactivate()
   }

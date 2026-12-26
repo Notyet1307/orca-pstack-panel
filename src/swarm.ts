@@ -988,7 +988,7 @@ export function swarmView(
     deliveryInputs.push({ run, row: input, task: projected, member: current, members: valid,
       root: current ? workspacePath(current.workspace) : null, currentHead: delivery?.head ?? delivery?.slice.head ?? null,
       creatorDispatch: launch?.creatorDispatch,
-      linkedPr: freshWatch || (delivery?.exclusiveAttempt !== false && !task.previous.length && !delivery?.history?.length)
+      linkedPr: freshWatch || (!complete && delivery?.exclusiveAttempt !== false && !task.previous.length && !delivery?.history?.length)
         ? delivery?.slice.pr : null,
       rescueHistory: delivery?.dispatch.rescue ? delivery.history : undefined,
       workerEvidence,
