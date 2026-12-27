@@ -1906,16 +1906,17 @@ function deliveryHistoryFold(className: string, label: string): HTMLDetailsEleme
   return fold
 }
 
-function conciseChineseLine(text: string | null | undefined): string | null {
-  const summary = text?.split(/\n+/).map((line) => line.trim())
-    .find((line) => /^[^A-Za-z]{0,6}[\p{Script=Han}]/u.test(line))
-  return summary ? clipPathLine(compactEvidenceText(summary), 112) : null
+function compactReportLine(text: string | null | undefined): string | undefined {
+  const lines = text?.split(/\n+/).map((line) => line.trim()).filter(Boolean) ?? []
+  const line = lines.find((part) => /\p{Script=Han}/u.test(part)) ?? lines[0]
+  return line ? clipPathLine(compactEvidenceText(line), 112) : undefined
 }
 
-function compactReviewSummary(item: DeliveryRoundEntry): string {
-  const summary = item.desc.countsForBreaker || item.desc.processViolation
-    ? null : conciseChineseLine(item.reportSummary)
-  return summary || clipPathLine(compactEvidenceText(item.desc.detail), 112)
+function reviewRoundSummary(item: DeliveryRoundEntry, review: DeliveryReview): string {
+  const { desc } = item
+  if (desc.isVoid || desc.processViolation || desc.code === 'REJECTED/MISSING_REPORT') return desc.detail
+  const reason = review.status === 'fail' ? review.reason?.trim() : null
+  return reason || item.reportSummary || desc.detail
 }
 
 function syncDeliveryReviewSection(
@@ -1934,6 +1935,14 @@ function syncDeliveryReviewSection(
   mount.reviewSig = signature
   const wasOpen = reviewSection.dataset.entryId === entry.id && reviewSection.querySelector<HTMLDetailsElement>('.delivery-review-history')?.open
   reviewSection.dataset.entryId = entry.id
+  const selectRound = (id: string | null, returnTo: string) => {
+    ctx.deliveryReviewId = id
+    rerender()
+    const button = findDeliveryRoundControl(reviewSection, returnTo)
+    const fold = reviewSection.querySelector<HTMLDetailsElement>('.delivery-review-history')
+    if (fold && button && fold.contains(button)) fold.open = true
+    button?.focus()
+  }
   const children: HTMLElement[] = [mount.reviewHeading]
   mount.reviewHeading.textContent = latest ? `独审记录（${rounds.length} 轮）` : '暂无独审记录'
   if (selected && selected !== latest) {
@@ -1943,13 +1952,7 @@ function syncDeliveryReviewSection(
     const reset = element('button', '返回最新', 'link-btn')
     reset.type = 'button'
     reset.dataset.action = 'return-latest-review'
-    reset.addEventListener('click', () => {
-      ctx.deliveryReviewId = null
-      rerender()
-      const fold = reviewSection.querySelector<HTMLDetailsElement>('.delivery-review-history')
-      if (fold) fold.open = true
-      findDeliveryRoundControl(reviewSection, selected.reviewId!)?.focus()
-    })
+    reset.addEventListener('click', () => selectRound(null, selected.reviewId!))
     comparison.append(reset)
     children.push(comparison)
   }
@@ -1971,19 +1974,16 @@ function syncDeliveryReviewSection(
       element('span', attempt === 0 ? '首次实施' : attempt < 0 ? '派工待核'
         : record.attempts[attempt]?.followUpOf ? '续派实施' : `接手实施 ${attempt}`, 'muted'),
       element('span', item.desc.label, `delivery-review-status is-${review.status === 'pending' ? item.desc.tone : review.status}`))
-    button.addEventListener('click', () => {
-      ctx.deliveryReviewId = item === selected ? null : review.id
-      rerender()
-      findDeliveryRoundControl(reviewSection, review.id)?.focus()
-    })
+    button.addEventListener('click', () => selectRound(item === selected ? null : review.id, review.id))
     row.append(button)
     const summary = element('div', undefined, 'delivery-round-body')
-    if (featuredRound) {
-      addRoundReport(ctx, summary, { report: item.report, reportSummary: compactReviewSummary(item) }, '查看原文')
-      if (review.postId && !item.report) summary.append(element('p', '该轮原文未在已读范围内。', 'muted'))
-    } else {
-      if (review.reason) summary.append(element('p', compactEvidenceText(review.reason), 'muted'))
-      addRoundReport(ctx, summary, { report: item.report }, '查看原文')
+    const note = reviewRoundSummary(item, review)
+    const historyNote = review.status === 'fail' ? note : review.reason
+    const reportSummary = featuredRound ? compactReportLine(note)
+      : historyNote ? compactEvidenceText(historyNote) : undefined
+    addRoundReport(ctx, summary, { report: item.report, reportSummary }, '查看原文')
+    if (featuredRound && review.postId && !item.report) {
+      summary.append(element('p', '该轮原文未在已读范围内。', 'muted'))
     }
     if (summary.childNodes.length) row.append(summary)
     return row
@@ -2345,7 +2345,7 @@ function buildNormalCallout(
     const passed = entry.result === 'merged' || entry.result === 'verified' || entry.result === 'reviewed'
     const subject = !entry.delivery && !passed && entry.result !== 'reported' ? reportPost?.subject?.trim() : null
     const headline = subject || detail.conclusion || guidance.action
-    const body = entry.delivery ? null : conciseChineseLine(rawReport ?? reportPost?.body)
+    const body = entry.delivery ? null : compactReportLine(rawReport ?? reportPost?.body)
     return {
       tone: passed ? 'pass' : 'neutral',
       headline,
@@ -2543,7 +2543,6 @@ function stageNodeIcon(stage: StageRulerModel['stages'][number], boundPr: boolea
   const { key, state } = stage
   if (state === 'pass') {
     if (key === 'merge') return 'merged'
-    if (key === 'review') return 'review_passed'
     return 'check_solid'
   }
   if (state === 'danger') return 'circuit'
@@ -3041,7 +3040,7 @@ function buildCalloutElement(
 
     if (isNewCommitReverify && delivery.previousChecks) {
       const oldHead = (rootCause.rejectedHead ?? delivery.previousChecks.head).slice(0, 8)
-      const curHead = rootCause.currentHead ?? slice?.head ?? '未知'
+      const curHead = (rootCause.currentHead ?? slice?.head)?.slice(0, 8) ?? '未知'
       callout.append(
         element(
           'p',

@@ -62,7 +62,8 @@ export function projectDeliveryReplay(snapshot, scene, postDefaults) {
       if (reviewer) reviewer.state = 'done'
     }
     round.postId = 'report-' + round.id
-    round.reportSummary = round.status === 'fail' ? '切换批次后仍显示旧标题。' : '已交回审查记录。'
+    round.reportSummary = round.status === 'fail' ? '切换批次后仍显示旧标题。'
+      : round.status === 'pass' ? 'L2 独审通过，已核对批次标题。' : '已交回审查记录。'
     snapshot.board.push({ ...postDefaults, id: round.postId, at: round.at, type: 'worker_done', outcome: 'succeeded',
       subject: '独审回报', body: round.reportSummary, taskId: round.taskId, dispatchId: round.dispatchId,
       reviewId: round.id, deliveryId: record.id, member: round.member, head: round.head,

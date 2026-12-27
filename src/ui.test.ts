@@ -8734,6 +8734,8 @@ test('settled execution and an actionable CI failure share the delivery, cause, 
 test('catalog review exposes the corroborated round report when metrics have no reason', async () => {
   const fixture = deliveryCatalogFixture(0)
   const [seed] = fixture.input.mail
+  const summary = 'L2 独审报告已送达，已核对批次标题。'
+  fixture.input.mail[1]!.body = `[drive] collecting logs\n${summary}`
   fixture.input.mail.push(...Array.from({ length: 42 }, (_, index) => ({
     ...seed, id: `other-mail-${index}`, type: 'message', sequence: index + 3, payload: null,
     created_at: fixture.at + 12_000 + index, subject: '无关进度', body: '另一个话题的进度。'
@@ -8750,7 +8752,7 @@ test('catalog review exposes the corroborated round report when metrics have no 
     assert.equal(rows.find((node) => node.dataset.action === 'view-delivery-round')?.attributes['aria-expanded'], 'true')
     assert.equal(rows.find((node) => redlineHasClass(node, 'delivery-review-history')), undefined)
     assert.equal(rows.find((node) => redlineHasClass(node, 'delivery-attempt-history'))?.open, false)
-    assert.match(ctx.contentEl.textContent ?? '', /独审报告已送达/)
+    assert.equal(rows.find((node) => redlineHasClass(node, 'delivery-review-summary'))?.textContent, summary)
     assert.ok(rows.some((node) => node.dataset.action === 'open-delivery-round-post'))
   })
 })

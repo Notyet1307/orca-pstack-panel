@@ -437,11 +437,13 @@ const incomplete = await page.evaluate(() => {
   const card = document.querySelector('.focus-task-card')
   return {
     text: card?.textContent ?? '',
+    summary: card?.querySelector('.focus-callout-body')?.innerText ?? '',
     original: Boolean(card?.querySelector('[data-action="focus-open-report-post"], .focus-events [data-action="focus-event-open"]')),
     time: card?.querySelector('.focus-report-time, .focus-event-time')?.textContent ?? ''
   }
 })
-ensure(incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '' && incomplete.time !== '--:--' &&
+ensure(incomplete.summary.startsWith('[done] 仅执行了只读核对') &&
+  incomplete.text.split('仅执行了只读核对').length === 2 && incomplete.original && incomplete.time !== '' && incomplete.time !== '--:--' &&
   !incomplete.text.includes('Kickoff Bar') && !incomplete.text.includes('执行者已回报') &&
   incomplete.text.includes('未见交付完成记录') && incomplete.text.includes('暂无可归属'), `incomplete history: ${JSON.stringify(incomplete)}`)
 log.journeys.push({ name: 'incomplete-history', ...incomplete })

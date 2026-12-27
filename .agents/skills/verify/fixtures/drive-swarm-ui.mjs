@@ -2314,7 +2314,6 @@ async function auditLgFusionGeometry(label, width, height) {
     }
     const intersects = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1)
 
-    // The view tabs keep their lens. Each stage uses a node centered on the rail.
     const tabsNav = document.querySelector('.swarm-tabs')
     const tabLens = rectObj(tabsNav?.querySelector('.glass-sliding-lens'))
     const activeTabLabel = rectObj(tabsNav?.querySelector('[role="tab"][aria-selected="true"]'))

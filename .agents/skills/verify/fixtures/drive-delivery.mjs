@@ -521,6 +521,12 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
     reported.reviewStage !== 'running' && reported.hero?.includes('已收到'), JSON.stringify(reported))
   const returned = await phase('returned')
   assert(returned.lead.includes('退回') && returned.motion.length === 0 && returned.pulses === 0, JSON.stringify(returned))
+  const rejectedRound = '.delivery-round[data-review-id="replay-review-1"]'
+  const reviewNote = '.delivery-review-summary'
+  const rejection = '切换批次后仍显示旧标题。'
+  const selectedRejection = `${card} ${rejectedRound}[aria-current="true"] ${reviewNote}`
+  assert(await page.evaluate((selector) => document.querySelector(selector)?.innerText, selectedRejection) === rejection,
+    'current rejected round did not show the loaded reason')
   await clickVisible(round(1))
   await page.waitForSelector(`${round(1)}[aria-expanded="true"]`)
   await clickVisible(`${card} .delivery-round[data-review-id="replay-review-1"] [data-action="open-delivery-round-post"]`)
@@ -539,6 +545,8 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   const gate = await phase('gate')
   assert(ci.decision === '' && gate.decision === '需要我处理 1' && gate.current.includes('当前 第 2 轮 · 通过'),
     JSON.stringify({ ci, gate }))
+  assert(await page.evaluate((selector) => document.querySelector(selector)?.innerText, selectedRejection) === rejection,
+    'selecting a historical rejection discarded the loaded reason')
   await page.click('#personal-decisions')
   await page.waitForFunction(() => document.querySelector('#lg-popover:not([hidden])')?.textContent.includes('是否放行已核对的当前提交'))
   await page.keyboard.press('Escape')
@@ -547,6 +555,21 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
 
   await clickVisible('[data-action="return-latest-review"]')
   assert(await page.evaluate(() => document.activeElement?.dataset.reviewRound === 'replay-review-1'), 'return lost the round control')
+  const historicalRejection = `${reviewHistory}[open] ${rejectedRound} ${reviewNote}`
+  assert(await page.evaluate((selector) => document.querySelector(selector)?.innerText, historicalRejection) === rejection,
+    'expanded history discarded the loaded rejection reason')
+  const latestNote = `${card} .delivery-round[aria-current="true"][data-review-id="replay-review-2"] ${reviewNote}`
+  assert(await page.evaluate((selector) => document.querySelector(selector)?.innerText, latestNote) ===
+    'L2 独审通过，已核对批次标题。', 'latest review dropped a Chinese summary starting with L2')
+  if (width === 1440 && theme === 'light') {
+    await clickVisible(round(1))
+    await clickVisible(`${reviewHistory}[open] > summary`)
+    await page.focus(`${round(1)}[aria-pressed="true"]`)
+    await page.keyboard.press('Enter')
+    assert(await page.evaluate((selector) => !document.querySelector('.delivery-round-comparison') &&
+      document.activeElement?.matches(selector), `${reviewHistory}[open] [data-review-round="replay-review-1"]`),
+    'deselecting a historical round must reopen its history and restore focus to its control')
+  }
   await phase('merged')
   assert(await page.evaluate(() => document.querySelector('#personal-decisions').hidden &&
     document.querySelector('.focus-task-card').innerText.includes('#74 已合并') &&
