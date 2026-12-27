@@ -1,6 +1,6 @@
 import { mainActivity, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, RETRY_PAUSED_LABEL, CIRCUIT_LIMIT, MIN_UNLOCK_REASON, taskOutcome, unlockReason } from '../protocol.ts'
-import type { BoardPost, CanvasIntent, ExternalAlert, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
+import type { BoardPost, CanvasIntent, ExternalAlert, ProjectDecision, RosterMember, Slice, Snapshot, TaskDeliveryEvent } from '../protocol.ts'
 import {
   describeReviewState,
   formatTaskDeliveryEvent,
@@ -27,7 +27,7 @@ import {
   verifyBadgeLabel
 } from './format.ts'
 import type { SemanticTone, SliceReviewJudgment, VerificationCheckView } from './format.ts'
-import { currentAttempt, deliveryIndex } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking } from './delivery-state.ts'
 import { deliveryReviewHistory, describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
 import type { buildDeliveryDetail, DeliveryEntry, ExecutionStageNode, ProvenanceRow } from './task-detail.ts'
 
@@ -231,11 +231,11 @@ function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice,
   const local = inspectLocalEvidence(snapshot, slice, finished, detail)
   const { dirty, review, runningCheck, localVerifyReady, localReviewReady } = local
   const workingMembers = normalizedRoster(snapshot).filter((member) =>
-    !member.retired && member.slice === slice.key && member.state === 'working')
+    member.slice === slice.key && isMemberWorking(snapshot, member))
   const taskActive = entry.task !== null && /^(running|working|in_progress|started|open)$/i.test(entry.task.state.trim())
   const working = entry.task?.detail?.attempt ? deriveTaskExecution(snapshot, entry).status === 'working'
     : !finished && (workingMembers.some((member) => member.role === 'implementer' || member.role === 'member') ||
-    (taskActive && entry.guidance.decisionKind === null && entry.attention === 'normal'))
+    (!snapshot.deliveryCatalog && taskActive && entry.guidance.decisionKind === null && entry.attention === 'normal'))
   const rework = gate1 || finished ? null : findRework(snapshot, entry, slice, review, dirty, runningCheck, detail)
   const hasPr = slice.pr != null || !!slice.ci || !!entry.progress?.hasPr
   const boundCi = isCiBoundToHead(slice, snapshot)
@@ -296,7 +296,7 @@ function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolea
     hardVerifyFailure || checkGapNeedsAttention || invalidReview
   const lines = [
     dirty ? '有未提交改动' : hardVerifyFailure || (checks.length === 0 && slice.verify === 'stale')
-      ? verifyBadgeLabel(slice) : null,
+      ? verifyBadgeLabel(slice, snapshot) : null,
     ...checks.map((row) => `${row.name} · ${checkLine(row)}`),
     ...gaps,
     invalidReview ? review.detail : null
@@ -352,12 +352,13 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
   const ended = entryIsFinished(snapshot, entry) || outcome === 'passed' ||
     (outcome === 'failed' && (reported != null || task?.completedAt != null || !blocked))
   const status = ended ? 'ended' : member?.offline ? 'offline'
-    : blocked ? 'blocked' : !member || member.retired || member.state === 'done' ? 'unknown' : member.state
+    : blocked ? 'blocked' : !member || member.retired || member.state === 'done' ||
+      (member.state === 'working' && !isMemberWorking(snapshot, member)) ? 'unknown' : member.state
   const latest: TaskDeliveryEvent | null = events?.[0] ??
     (!attempt && member && task?.at != null ? { kind: 'dispatch', at: task.at } : null)
   const label = latest?.kind === 'dispatch' ? '已派工，尚无新提交' : latest ? formatTaskDeliveryEvent(latest) : null
   const now = snapshot.at ?? Date.now()
-  const previous = record ? record.attempts.filter(({ dispatchId }) => dispatchId !== attempt?.dispatchId)
+  const previous = record ? record.attempts.filter(({ dispatchId }) => dispatchId !== record.currentAttemptId)
     .map(({ taskId, dispatchId, outcome, completedAt }) => ({ taskId, dispatchId, outcome, completedAt })) : attempt?.previous ?? []
   const afterHandoff = previous.length > 0
   const currentPhaseEvent = attempt?.events.find((event) => event.head === slice?.head &&
@@ -366,8 +367,9 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
   const phase = slice && isSliceCircuitOpen(slice) ? 'paused'
     : reported?.outcome === 'failed' ? 'ended'
     : slice && isRunningVerification(slice) && (!afterHandoff || currentPhaseEvent?.kind === 'verify-start') ? 'checking'
-    : slice && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress' &&
-      (!afterHandoff || currentPhaseEvent?.kind === 'review-start') ? 'reviewing'
+    : (record ? isDeliveryReviewExecuting(snapshot, currentDeliveryReview(record))
+      : slice && resolveSliceReviewJudgment(slice, snapshot).kind === 'in-progress' &&
+        (!afterHandoff || currentPhaseEvent?.kind === 'review-start')) ? 'reviewing'
     : slice && (blocker && (!afterHandoff || currentPhaseEvent?.kind === blocker) ||
       isSliceVerifiedPass(slice) && (!attempt || currentPhaseEvent?.kind === 'review-pass')) ? 'result'
     : ended ? 'ended' : outcome === 'failed' ? 'result' : 'execution'
@@ -383,7 +385,7 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
       '工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。' : null
   return {
     taskId: task?.id ?? null, entryId: entry.id, title: entry.title,
-    status, statusLabel: EXECUTOR_STATUS[status], phase,
+    status, statusLabel: record && status === 'unknown' ? '执行者状态待核' : EXECUTOR_STATUS[status], phase,
     activityAt: status !== 'ended' && !member?.retired ? member?.since ?? null : null,
     observedAt: member?.observedAt ?? null,
     latest, recentLabel: latest && label ? `最近记录 · ${formatClock(latest.at, now)} ${label}` : null,
@@ -394,7 +396,9 @@ export function deriveTaskExecution(snapshot: Snapshot, entry: DeliveryEntry) {
 export function deriveOtherActiveTasks(snapshot: Snapshot, selected: DeliveryEntry | null, entries: readonly DeliveryEntry[]) {
   return entries.filter((entry) => entry.task && entry.task.id !== selected?.task?.id &&
     entry.id !== selected?.id && !entry.guidance.isWaitingOnHuman &&
-    !entry.ended && /^(dispatched|running|working|in_progress|started|open|waiting|blocked)$/i.test(entry.task.state.trim()))
+    !entry.ended && (snapshot.deliveryCatalog
+      ? hasTaskActivity(snapshot, entry.task) || (entry.slice && isRunningVerification(entry.slice))
+      : /^(dispatched|running|working|in_progress|started|open|waiting|blocked)$/i.test(entry.task.state.trim())))
     .map((entry) => deriveTaskExecution(snapshot, entry))
     .filter(({ status, phase }) => status !== 'ended' || phase === 'checking' || phase === 'reviewing')
 }
@@ -537,14 +541,17 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const { slice, result } = entry
   if (!slice) {
     const record = entry.delivery
-    const review = record?.reviews.find((round) => round.applicability === 'current')
+    const review = currentDeliveryReview(record)
     const attempt = currentAttempt(record)
     const blocked = hasCiIntervention(entry)
+    const working = !entry.ended && record?.kind !== 'unresolved' && deriveTaskExecution(snapshot, entry).status === 'working'
+    const activeReview = !entry.ended && isDeliveryReviewExecuting(snapshot, review)
     const states: Record<StageKey, StageState> = {
       dispatch: attempt ? 'pass' : 'pending',
-      implementation: attempt?.outcome === 'succeeded' ? 'pass' : 'pending',
+      implementation: attempt?.outcome === 'succeeded' ? 'pass' : working && !activeReview ? 'running' : 'pending',
       verification: 'pending',
-      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework' : 'pending',
+      review: review?.status === 'pass' ? 'pass' : review?.status === 'fail' ? 'rework'
+        : activeReview ? 'running' : review ? 'wait' : 'pending',
       ci: blocked ? 'danger' : 'pending',
       merge: result === 'merged' ? 'pass' : 'pending'
     }
@@ -552,10 +559,14 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
       const post = key === 'ci' && blocked ? entry.intervention?.post ?? null : null
       const item = stage(key, states[key], [post?.body], key === 'dispatch' ? null : record?.currentHead?.slice(0, 8), post)
       if (record && item.state === 'pending') item.digest.statusLabel = '待核实'
+      if (key === 'review' && item.state === 'wait' && review) {
+        item.digest.statusLabel = review.status === 'unconfirmed' || review.postId ? '待核对' : '等待审查'
+        if (review.postId) item.digest.lines.push('独审报告已收到，结论待核对。')
+      }
       if (item.state === 'rework' && entry.ended) item.digest.statusLabel = '已退回'
       return item
     })
-    return { stages, currentStageIndex: result === 'merged' ? 5 : blocked ? 4 : review ? 3 : 0 }
+    return { stages, currentStageIndex: result === 'merged' ? 5 : blocked ? 4 : review ? 3 : working ? 1 : 0 }
   }
   const facts = inspectDelivery(snapshot, entry, slice, detail)
   const { finished, dirty, review, verification, runningCheck, working, rework, hasCommit, developing, issue,
@@ -576,7 +587,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const reviewRunning = !dirty && !finished && review.kind === 'in-progress'
   const receiptStage = !localVerifyReady ? 2 : !localReviewReady ? 3 : 4
   const localStage = reached >= 4 || ciBlocked ? receiptStage
-    : currentRejectedHead || reviewRunning || issue.invalidReview ? 3
+    : currentRejectedHead || reviewRunning || review.kind === 'awaiting-review-evidence' || issue.invalidReview ? 3
     : verifyIssue ? 2 : reached
   const states: Record<StageKey, StageState> = {
     dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
@@ -623,6 +634,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   if (circuit) stages[3]!.digest.statusLabel = RETRY_PAUSED_LABEL
   if (verifyIssue) stages[2]!.digest.statusLabel = verifyBadgeLabel(slice, snapshot)
   if (!circuit && issue.invalidReview) stages[3]!.digest.statusLabel = review.label
+  if (states.review === 'wait' && review.kind === 'awaiting-review-evidence') stages[3]!.digest.statusLabel = review.badgeLabel
   const preferredIndex = circuit ? 3 : result === 'merged' ? 5 : decision === 'gate1' ? 0 : hasCiIntervention(entry) ? 4
     : dirty || states.implementation === 'stall' ? 1 : runningCheck || issue.hardVerifyFailure ? 2
     : gate2Ready ? 5 : localStage
@@ -682,6 +694,31 @@ function coverage(loaded: number, total: number | null | undefined): SourceCover
   return { loaded, total: known, label: known === null ? `${loaded} 项已载入` : `${loaded}/${known}` }
 }
 
+export function personalDecisions(snapshot: Snapshot): ProjectDecision[] {
+  if (snapshot.availability !== 'ready') return []
+  if (snapshot.projectDecisions) return [...new Map(snapshot.projectDecisions.map((item) => [item.id, item])).values()]
+  const decisions: ProjectDecision[] = []
+  const index = deliveryIndex(snapshot)
+  for (const task of index.taskList) {
+    const detail = task.detail
+    if (!detail?.gateQuestion || detail.history || taskOutcome(task) !== 'active') continue
+    const slice = detail.sliceKey ? index.slices.get(detail.sliceKey) : undefined
+    if (slice?.tier !== 'L3' || !snapshot.alerts.some((item) => item.kind === 'gate1' && item.slice === slice.key)) continue
+    const runId = detail.runId ?? snapshot.selectedRun
+    decisions.push({ id: `gate1:${task.id}`, kind: 'gate1', runId, taskId: task.id,
+      sliceKey: detail.sliceKey, label: task.title, question: detail.gateQuestion })
+  }
+  return decisions
+}
+
+export function decisionBelongsToEntry(decision: ProjectDecision, entry: Pick<DeliveryEntry, 'task' | 'slice' | 'delivery'>) {
+  const run = entry.delivery?.runId ?? entry.task?.detail?.runId
+  if (run && decision.runId !== null && decision.runId !== run) return false
+  if (decision.taskId !== null) return decision.taskId === entry.task?.id ||
+    decision.taskId === currentAttempt(entry.delivery)?.taskId
+  return decision.sliceKey !== null && decision.sliceKey === entry.slice?.key
+}
+
 export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
   const unavailable = snapshot.availability === 'unavailable'
   const model = {
@@ -693,7 +730,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
 
   const { members: mains, working: mainWorking, label: mainLabel } = mainActivity(snapshot)
   const scope = snapshot.runCoverage
-  const decisions = snapshot.projectDecisions ?? []
+  const decisions = personalDecisions(snapshot)
   const decisionCount = decisions.length
   const runTotal = typeof snapshot.runCount === 'number' && Number.isFinite(snapshot.runCount)
     ? snapshot.runCount
@@ -721,8 +758,7 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
     snapshot.workerDetailFailures ? `${snapshot.workerDetailFailures} 个成员详情读取失败` : null
   ].filter((line): line is string => line !== null)
   const hasPartialWarning = warnings.length > 0
-  const summary = [decisionCount ? `需要我处理 ${decisionCount} 项` : null,
-    mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
+  const summary = [mainLabel, `运行 ${runCoverage.label}`, `任务 ${taskCoverage.label}`,
     hasPartialWarning ? '数据不完整' : null].filter(Boolean).join(' · ')
   return {
     ...model,
@@ -739,7 +775,6 @@ export function deriveHeaderSourceModel(snapshot: Snapshot): HeaderSourceModel {
         ...(catalog ? [`原始记录已读取 ${catalog.scope.raw} 条 · 可查交付 ${catalog.records.length} 项${catalog.scope.known ? '' : ' · 来源待核全'}`] : []),
         `运行消息 · ${inboxScope.loadedRuns}${inboxScope.totalKnown === false ? ' 次运行已读取，范围待核对'
           : `/${inboxScope.totalRuns} 次运行`}`,
-        ...decisions.map((decision) => `${decision.kind === 'gate1' ? '待 Gate 1' : '待 Gate 2'} · ${decision.label}${decision.question ? ` · ${decision.question}` : ''}`),
         ...(hasPartialWarning ? ['数据不完整', ...warnings] : [])
       ]
     }
@@ -902,14 +937,14 @@ export function deriveIdleWorktreesFold(snapshot: Snapshot, entries: readonly De
   const busy = new Set(entries.filter((entry) => !entryIsFinished(snapshot, entry) && entry.slice).map((entry) => entry.slice!.key))
   const roster = normalizedRoster(snapshot)
   for (const member of roster) {
-    if (!member.retired && (member.state === 'working' || member.state === 'waiting' || member.state === 'blocked')) busy.add(member.slice)
+    if (!member.retired && (isMemberWorking(snapshot, member) || member.state === 'waiting' || member.state === 'blocked')) busy.add(member.slice)
   }
   for (const alert of [...snapshot.alerts, ...snapshot.externalAlerts]) busy.add(alert.slice)
   return {
     mainWorktrees: snapshot.slices.filter(isReadOnlyMainSlice),
     idleWorktrees: snapshot.slices.filter((slice) => !slice.main && !busy.has(slice.key) &&
       !isSliceCircuitOpen(slice) && slice.ci?.status !== 'waiting' && !isRunningVerification(slice) &&
-      resolveSliceReviewJudgment(slice).kind !== 'in-progress'),
+      resolveSliceReviewJudgment(slice, snapshot).kind !== 'in-progress'),
     retiredMemberCount: roster.filter((member) => member.retired).length,
     externalAlerts: snapshot.externalAlerts
   }

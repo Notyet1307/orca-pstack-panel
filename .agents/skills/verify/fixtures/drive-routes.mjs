@@ -419,7 +419,7 @@ for (const [mode, expected] of [
       hasHistoricalRole: text.includes('当时分工'),
       hasMergedRoles: mode !== 'merged' || (
         text.includes('baizhi-responses/gpt-6.3-astra') && text.includes('PR 监听')),
-      noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|打开工作区/.test(b.textContent ?? '')),
+      noLiveJump: ![...document.querySelectorAll('.focus-task-card button')].some((b) => /定位终端|定位工作区/.test(b.textContent ?? '')),
       noFalseMerged: mode === 'merged' || !text.includes('已合并'),
       noDuplicateTitle: mode === 'archived' || text.split('简化交接记录的时间显示').length <= 2,
       hasHeroOriginal: mode === 'archived' || hasHeroOriginal,

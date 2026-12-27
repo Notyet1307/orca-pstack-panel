@@ -160,6 +160,7 @@ function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpe
       head: spec.head, round: spec.round,
       at: timestamp((marker ?? started[0]).verified_at), status,
       applicability: 'unknown', postId: delivered?.post.id ?? null,
+      ...(delivered?.post.body && { reportSummary: redact(delivered.post.body, 240) }),
       reason: verified ? redact(marker?.reason, 240) || null : status === 'unconfirmed' ? '报告、结论或提交尚未互证' : null
     }
   }

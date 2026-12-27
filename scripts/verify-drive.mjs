@@ -81,7 +81,7 @@ const page = task.page('p1')
 const { gotoFixture } = await import(${JSON.stringify(new URL('fixture-page.mjs', fixtures).href)})
 const navigate = (url) => gotoFixture(page, url, ${JSON.stringify(origin)}, ${JSON.stringify(nonce)})
 `
-    for (const name of ['drive-swarm-ui.mjs', 'drive-evidence.mjs', 'drive-unlock.mjs', 'drive-routes.mjs']) {
+    for (const name of ['drive-delivery.mjs', 'drive-swarm-ui.mjs', 'drive-evidence.mjs', 'drive-unlock.mjs', 'drive-routes.mjs']) {
       signal.throwIfAborted()
       const script = await readFile(new URL(name, fixtures), 'utf8')
       console.log(`Running ${name}`)

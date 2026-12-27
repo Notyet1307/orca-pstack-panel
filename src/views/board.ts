@@ -1,4 +1,4 @@
-import { isExecuting } from '../graph-state.ts'
+import { deliveryIndex, isMemberWorking } from './delivery-state.ts'
 import { element } from '../frame.ts'
 import { replaceViewChildren } from './focus.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
@@ -56,7 +56,6 @@ import { attachSlidingGlassLens, enhanceGlassSearchField } from './glass.ts'
 import type { SearchFieldHandle, SlidingLensHandle } from './glass.ts'
 import { buildKeyHandoffPlan } from './key-handoffs.ts'
 import { locateDelivery } from './progress.ts'
-import { deliveryIndex } from './task-detail.ts'
 
 function deliveryLink(ctx: SwarmViewContext, post: BoardPost) {
   const id = post.deliveryId
@@ -239,11 +238,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
     ? dispatchGroups.flatMap((g) => g.priorAttempts).find((p) => p.task.id === filteredTask.id) ?? null
     : null
   const bannerBadge = matchedGroup
-    ? {
-        label: matchedGroup.executionBadge.label,
-        tone: matchedGroup.executionBadge.tone,
-        palette: matchedGroup.executionBadge.palette
-      }
+    ? matchedGroup.badge
     : matchedPrior
       ? {
           label: matchedPrior.badge.label,
@@ -1084,7 +1079,7 @@ export function updateBoardMount(ctx: SwarmViewContext, mount: BoardMount, mode:
     if (!allPosts.length) {
       const guide = element('div', undefined, 'surface-card board-empty-guide')
       const slices = visibleSlices(ctx.snapshot)
-      const activeMembers = roster.filter((m) => !m.retired && isExecuting(m)).length
+      const activeMembers = roster.filter((m) => isMemberWorking(ctx.snapshot, m)).length
       guide.append(
         element('h3', '当前运行暂无交接记录', 'empty-guide-title'),
         element('p', `当前包含 ${slices.length} 棵工作树、${activeMembers} 位执行中成员。可先查看成员与工作树状态，或在右侧检查栏核对本地证据。`, 'empty-guide-body')

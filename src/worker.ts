@@ -983,6 +983,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             if (jump && !nextJumps.has(aligned)) nextJumps.set(aligned, jump)
           }
         }
+        for (const member of [...next.members, ...view.roster]) {
+          const jump = nextJumps.get(member.key)
+          if (member.jump !== 'terminal' || !jump?.terminalId) continue
+          const key = opaque(JSON.stringify(['workspace-jump', member.key]))
+          member.workspaceJumpKey = key
+          nextJumps.set(key, { workspaceId: jump.workspaceId })
+        }
         next.projectDecisions = decisions
         next.timeline.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
         next.timeline = next.timeline.slice(0, 120)
