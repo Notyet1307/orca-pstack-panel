@@ -1,12 +1,13 @@
 import { basename, isAbsolute, join, normalize } from 'node:path'
 import { execFile } from 'node:child_process'
+import { reportedPr } from './delivery-pr.ts'
 import { corroboratedVersion, reportedVersion } from './delivery-versions.ts'
 import { archivedReviewVerdict } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { kitEnvironment, PROFILE, SANDBOX } from './kit.ts'
 import { gitHash, gitRef, json, readFile } from './local.ts'
 import type { DispatchIdentity } from './local.ts'
-import { detailFor, parsePrRef, taskRole, taskTitle } from './orchestration.ts'
+import { detailFor, taskRole, taskTitle } from './orchestration.ts'
 import type { MemberObservation, RunObservation, WorkerEvidence } from './orchestration.ts'
 import { asRecord, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, DeliveryAcceptance, DeliveryAttempt, DeliveryRecord, DeliveryReview, SwarmTask } from './protocol.ts'
@@ -30,6 +31,7 @@ export type DeliveryInput = {
   creatorDispatch?: string
   rescueHistory?: readonly DispatchIdentity[]
   identityDisputed?: boolean
+  linkedPr?: number | null
   workerEvidence?: WorkerEvidence
   reports: ReadonlyMap<string, { post: BoardPost; body: unknown }>
 }
@@ -62,6 +64,7 @@ type ReviewSpec = NonNullable<ReturnType<typeof reviewSpec>>
 export type DeliverySources = {
   reports: ReadonlyMap<string, 'pass' | 'fail'>
   prClaims?: Map<string, DeliveryPrClaim>
+  slicePrs?: Map<string, Pick<DeliveryRecord, 'pr' | 'prScoped'>>
 }
 
 const reportKey = (spec: ReviewSpec) => `${spec.head}:${spec.id}`
@@ -214,20 +217,62 @@ function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonl
     /^- Prior review report: /.test(line) && line.includes(reportBasename(newest.spec.id, newest.spec.head))))
 }
 
-function implementedPr(input: DeliveryInput, repository: string | null, attempt: DeliveryAttempt | undefined) {
-  if (!input.member || attempt?.report.state !== 'delivered' || attempt.report.outcome !== 'succeeded' ||
-      input.identityDisputed || input.explore || !repository) return null
-  const raw = input.reports.get(input.member.dispatch)?.body
-  if (typeof raw !== 'string') return null
-  const body = raw.slice(0, 16 * 1024)
-  const matches = [...body.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*/g)]
-    .map(([value]) => parsePrRef(value)).filter((value) => value !== null)
-  const numbers = new Set(matches.filter(({ repo }) => repo === repository).map(({ number }) => number))
-  return numbers.size === 1 && matches.every(({ repo }) => repo === repository)
-    ? { number: [...numbers][0]!, dispatchId: attempt.dispatchId, reportAt: attempt.report.at } : null
+type DeliveryPrClaim = { number: number; dispatchId: string; reportAt: number }
+type PrOwners = {
+  reports: { record: DeliveryRecord; claim: DeliveryPrClaim }[]
+  links: DeliveryRecord[]
+  disputed: boolean
 }
 
-type DeliveryPrClaim = NonNullable<ReturnType<typeof implementedPr>>
+function attributePrs(records: DeliveryRecord[], byTask: ReadonlyMap<string, DeliveryInput>, repository: string | null,
+  claims?: Map<string, DeliveryPrClaim>) {
+  claims?.clear()
+  if (!repository) return
+  const byNumber = new Map<number, PrOwners>()
+  const owners = (number: number) => {
+    const entry: PrOwners = byNumber.get(number) ?? { reports: [], links: [], disputed: false }
+    byNumber.set(number, entry)
+    return entry
+  }
+  for (const record of records) {
+    const input = byTask.get(record.taskId)!
+    const attempt = record.attempts.find(({ dispatchId }) => dispatchId === record.currentAttemptId)
+    if (record.kind !== 'implementation' || !input.member || !attempt) continue
+    if (attempt.report.state !== 'delivered') {
+      if (input.linkedPr != null && attempt.outcome !== 'failed') owners(input.linkedPr).links.push(record)
+      continue
+    }
+    const raw = input.reports.get(input.member.dispatch)?.body
+    if (attempt.report.outcome !== 'succeeded' || attempt.outcome === 'failed' ||
+        taskOutcome(input.task) !== 'passed' || typeof raw !== 'string') continue
+    const declaration = reportedPr(raw, repository, record.reportedHead != null)
+    if (declaration.kind === 'delivered') {
+      const claim = { number: declaration.number, dispatchId: attempt.dispatchId, reportAt: attempt.report.at }
+      owners(claim.number).reports.push({ record, claim })
+    } else if (declaration.kind === 'conflict') {
+      for (const number of declaration.disputed) owners(number).disputed = true
+      record.gaps.push('本次交付的 PR 归属存在冲突')
+    } else if (declaration.kind === 'unknown') {
+      record.gaps.push('本次交付的 PR 归属待核实')
+    }
+  }
+  for (const [number, { reports, links, disputed }] of byNumber) {
+    for (const { record, claim } of reports) {
+      if (disputed || reports.length !== 1) {
+        record.gaps.push('本次交付的 PR 归属存在冲突')
+        continue
+      }
+      record.pr = number
+      record.gaps.push('目标分支接收记录待核实')
+      claims?.set(record.taskId, claim)
+    }
+    for (const record of links) {
+      if (!disputed && !reports.length && links.length === 1) record.pr = number
+      else record.gaps.push('本次交付的 PR 归属待核实')
+    }
+  }
+}
+
 type GitReception = {
   head: string
   parents: string[]
@@ -323,11 +368,9 @@ export function applyDeliveryReceptions(records: DeliveryRecord[], claims: Reado
     merges.push(row)
     byPr.set(number, merges)
   }
-  const claimCounts = new Map<number, number>()
-  for (const { number } of claims.values()) claimCounts.set(number, (claimCounts.get(number) ?? 0) + 1)
   for (const record of records) {
     const claim = claims.get(record.taskId)
-    if (!claim || !record.reportedHead || claimCounts.get(claim.number) !== 1) continue
+    if (!claim || !record.reportedHead) continue
     const merges = byPr.get(claim.number)
     if (merges?.length !== 1) continue
     const [merge] = merges
@@ -391,8 +434,6 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
     const attempts = chain.flatMap((part) => part.members.map((member) => execution(part, member, rounds, key)))
     const attempt = attempts.find(({ dispatchId }) => dispatchId === currentAttemptId)
     const reportedHead = attempt?.version?.reported ?? null
-    const pr = implementedPr(input, repository, attempt)
-    if (pr) sources?.prClaims?.set(input.task.id, pr)
     const current = input.task.detail?.sliceKey ? input.currentHead : reportedHead
     const orphan = !input.explore && (input.identityDisputed || taskRole(taskTitle(input.row)) === 'reviewer' ||
       reviewHeader.test(specText(input.row)))
@@ -401,9 +442,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       ...(input.identityDisputed ? ['任务或派工记录互相冲突'] : orphan ? [input.task.parentId && !byTask.has(input.task.parentId)
         ? '父任务未读取或归属冲突' : '审查派工、父任务或送审版本待核实'] : []),
       ...(rounds.some((review) => review.status === 'unconfirmed') ? ['部分审查报告待核实'] : []),
-      ...(!input.member && input.members.length > 1 ? ['缺少可确认的当前实施派工'] : []),
-      ...(pr ? ['目标分支接收记录待核实'] : []),
-      ...(!pr && !input.currentHead && rounds.some(({ status }) => status === 'pass') ? ['本地验收或目标分支接收记录待核实'] : [])
+      ...(!input.member && input.members.length > 1 ? ['缺少可确认的当前实施派工'] : [])
     ]
     return atDeliveryHead({
       id: chain[0]!.task.id, taskId: input.task.id, runId: key(input.run.id),
@@ -411,8 +450,14 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       attempts,
       currentAttemptId,
       ...(orphanSpec && { unresolvedReview: { id: orphanSpec.id, head: orphanSpec.head, round: orphanSpec.round } }),
-      reviews: rounds, currentHead: current, reportedHead, pr: pr?.number ?? null, acceptance: null, gaps
+      reviews: rounds, currentHead: current, reportedHead, pr: null, prScoped: true, acceptance: null, gaps
     }, current)
   })
+  attributePrs(records, byTask, repository, sources?.prClaims)
+  for (const record of records) {
+    if (record.pr === null && !byTask.get(record.taskId)?.currentHead && record.reviews.some(({ status }) => status === 'pass')) {
+      record.gaps.push('本地验收或目标分支接收记录待核实')
+    }
+  }
   return records
 }

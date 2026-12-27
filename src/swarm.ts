@@ -1,7 +1,7 @@
 import { basename, isAbsolute, normalize } from 'node:path'
 import { DELIVERY_TASK_LIMIT, deriveDeliveryRecords } from './deliveries.ts'
 import type { DeliveryInput, DeliverySources } from './deliveries.ts'
-import { currentAttempt, reportedVersionApplies, sameVersion } from './views/delivery-state.ts'
+import { currentAttempt, isLinkedToDeliveryPr, prEvent, reportedVersionApplies, sameVersion } from './views/delivery-state.ts'
 import { reviewEvents } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { INBOX_LIMIT, json, listIsIncomplete } from './local.ts'
@@ -319,11 +319,12 @@ function bindCiHandoffs(
     const input = tasks.get(record.taskId)!
     const slice = input.task.detail?.sliceKey && input.member && trees.get(input.member.workspace)?.delivery?.slice
     if (slice) live.set(record.taskId, slice)
-    const number = slice && slice.pr != null ? slice.pr : record.pr
+    const number = record.pr
     if (number === null) continue
     const id = record.runId + ':' + number
     prOwner.set(id, prOwner.has(id) ? null : record)
   }
+  const deliverySlices = new Set([...live.values()].map(({ key }) => key))
   const latest = new Set<string>()
   for (const post of posts) {
     if (post.kind !== 'inbox' || !/^handoff$/i.test(post.type)) continue
@@ -332,23 +333,27 @@ function bindCiHandoffs(
     if (!markers.length) continue
     post.ciState = 'unconfirmed'
     const watch = post.watch
+    const hintedSlice = post.sliceKey
+    const deliverySlice = hintedSlice !== null && deliverySlices.has(hintedSlice)
+    const armed = !!watch && hintedSlice !== null && pullRequests?.blocked?.get(post.id) === hintedSlice
     const explicit = post.taskId && current.get(post.taskId)
     const watched = watch && post.source && prOwner.get(key(post.source.runId) + ':' + watch.number)
     const record = explicit || (!post.taskId && watched)
     if (post.conflicting) continue
-    const armed = watch && post.sliceKey && pullRequests?.blocked?.get(post.id) === post.sliceKey
-    if (!record && !post.taskId && armed && watched === undefined) post.ciState = 'blocked'
+    if (!record && !post.taskId && armed && watched === undefined && !deliverySlice) post.ciState = 'blocked'
+    if (watch && (record || watched !== undefined || deliverySlice)) post.sliceKey = null
     if (!record || (watch && record !== watched)) continue
     const attempt = currentAttempt(record)
     const slice = live.get(record.taskId)
+    const ci = slice && isLinkedToDeliveryPr(record, slice) ? slice.ci : undefined
     if (!attempt || (post.atLatest ?? post.at) < (attempt.startedAt ?? Infinity) ||
         (post.dispatchId ? post.dispatchId !== attempt.dispatchId : !watch && post.member !== attempt.member)) continue
-    const pr = slice?.pr ?? record.pr
+    const beforeFirstCommit = !record.currentHead && !attempt.ended && post.dispatchId === attempt.dispatchId
     if (!watch && markers.some((marker) => watchPrMarker(marker[0]) ||
-        (pr != null && [...marker[2]!.matchAll(/\bPR\s*#(\d+)/gi)].some((match) => Number(match[1]) !== pr)))) continue
-    if (watch && slice?.ci?.armedAt && post.at < Math.floor(slice.ci.armedAt / 1000) * 1000) continue
+        (!beforeFirstCommit && [...marker[2]!.matchAll(/\bPR\s*#(\d+)/gi)].some((match) => Number(match[1]) !== record.pr)))) continue
+    if (watch && ci?.armedAt && post.at < Math.floor(ci.armedAt / 1000) * 1000) continue
     const heads = handoffHeads({ subject: post.row?.subject, body: post.row?.body })
-    if (!heads.length && !armed && (!explicit || !reportedVersionApplies(record))) continue
+    if (!heads.length && !(armed && slice?.key === hintedSlice && ci) && (!explicit || !reportedVersionApplies(record))) continue
     if (!record.currentHead && (heads.length || attempt.ended || !post.dispatchId)) continue
     if (heads.some((head) => !sameVersion(head, record.currentHead))) {
       post.ciState = 'historical'
@@ -359,7 +364,7 @@ function bindCiHandoffs(
     post.sliceKey = slice?.key ?? null
     post.head = record.currentHead?.slice(0, 8) ?? null
     const status = markers.some((m) => m[1].toLowerCase() === 'ci-blocked') ? 'blocked' : 'ready'
-    const ready = slice?.ci?.status === 'ready' && slice.ci.at != null && slice.ci.at > (post.atLatest ?? post.at)
+    const ready = ci?.status === 'ready' && ci.at != null && ci.at > (post.atLatest ?? post.at)
     post.ciState = latest.has(record.id) || ready ? 'historical' : status
     latest.add(record.id)
   }
@@ -864,19 +869,22 @@ export function swarmView(
   const postsByTask = new Map<string, Post[]>()
   const rolesByRun = new Map<RunObservation, (value: string) => string>()
   const reportedByMember = new Map<MemberObservation, ModelEvidence>()
-  const projections = visible.map((run) => {
+  const visibleRuns = new Set(visible)
+  const projections = runs.filter((run) => visibleRuns.has(run) || inbox.get(run.id)).map((run) => {
     const owned = ownedTasks(run, trees)
-    const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, !!selectedRun, key, byDispatch, transferredFrom)
+    const tasks = taskCandidates(run, owned, trees, roster, dispatchCounts, completeInventory, selectedRun === run, key, byDispatch, transferredFrom)
     return { run, owned, tasks }
   })
-  const prior = priorAttempts(projections.flatMap(({ tasks }) => tasks), roster, pullRequests?.slices)
+  const prior = priorAttempts(projections.filter(({ run }) => visibleRuns.has(run)).flatMap(({ tasks }) => tasks),
+    roster, pullRequests?.slices)
   for (const { run, owned, tasks } of projections) {
     const byId = new Map(tasks.map((task) => [task.id, task]))
     const retired = completeInventory && !run.members.some((member) => trees.has(member.workspace)) && tasks.every((task) => task.archived)
     const source = inbox.get(run.id)
     const { posts: runPosts, models, reportedModels } = inboxPosts(run, Array.isArray(source) ? source : source?.rows ?? [], new Set(owned.keys()),
       trees, key, pullRequests, workerEvidence)
-    pendingQuestions(runPosts, byId, prior, roster, retired, key)
+    const shown = visibleRuns.has(run)
+    if (shown) pendingQuestions(runPosts, byId, prior, roster, retired, key)
     const actors = actorsFor(run)
     rolesByRun.set(run, (value) => {
       const actor = actors.get(value)
@@ -888,7 +896,7 @@ export function swarmView(
       related.push(post)
       postsByTask.set(post.taskId, related)
     }
-    posts.push(...runPosts)
+    if (shown) posts.push(...runPosts)
     const awaitingReply = new Set(runPosts.filter((post) => post.questionState === 'open').map((post) => post.taskId))
     for (const task of tasks) {
       const rank = taskPriority(task, prior, awaitingReply)
@@ -905,13 +913,13 @@ export function swarmView(
 
   const readFailures = visible.filter((run) => run.tasksKnown === false).length
   const taskTotalKnown = readFailures === 0 && (selectedRun || (orchestration.membersKnown !== false && runs.length === totalRuns))
-  view.taskScope = { limit: MAX_TASKS, total: taskTotalKnown ? candidates.length : null, readFailures }
-  const ordered = [...candidates].sort((a, b) => b.rank - a.rank)
+  const ordered = candidates.filter(({ run }) => visibleRuns.has(run)).sort((a, b) => b.rank - a.rank)
+  view.taskScope = { limit: MAX_TASKS, total: taskTotalKnown ? ordered.length : null, readFailures }
   const retained = new Set(ordered.slice(0, MAX_TASKS))
   const candidatesById = new Map(candidates.map((candidate) => [candidate.task.id, candidate]))
   const priorities = new Map(candidates.map(({ task, rank }) => [task.id, rank]))
   const observationsByTask = new Map<string, MemberObservation[]>()
-  for (const member of members) {
+  for (const { run } of projections) for (const member of run.members) {
     if (!member.task) continue
     const id = taskKey(key, member.run, member.task)
     const assigned = observationsByTask.get(id) ?? []
@@ -975,9 +983,13 @@ export function swarmView(
     const reportedBody = current ? reports.get(current.dispatch)?.body : null
     const readOnlyExercise = /只读.{0,8}演练\s*$/.test(title) && typeof reportedBody === 'string' &&
       /^\s*仅作(?:纸面推演|只读演练)/.test(reportedBody.slice(0, 256))
+    const freshWatch = delivery?.exclusiveAttempt && attempt?.dispatchedAt != null &&
+      (delivery.slice.ci?.armedAt ?? 0) >= attempt.dispatchedAt
     deliveryInputs.push({ run, row: input, task: projected, member: current, members: valid,
       root: current ? workspacePath(current.workspace) : null, currentHead: delivery?.head ?? delivery?.slice.head ?? null,
       creatorDispatch: launch?.creatorDispatch,
+      linkedPr: freshWatch || (!complete && delivery?.exclusiveAttempt !== false && !task.previous.length && !delivery?.history?.length)
+        ? delivery?.slice.pr : null,
       rescueHistory: delivery?.dispatch.rescue ? delivery.history : undefined,
       workerEvidence,
       identityDisputed: launch === null || (current === undefined && assigned.length > 0 && valid.length === 0),
@@ -1002,8 +1014,19 @@ export function swarmView(
       }, members: [], root: null, explore: false, identityDisputed: true, currentHead: null, reports: new Map() })
     }
   }
-  const records = deriveDeliveryRecords(deliveryInputs, deliverySources, metrics, pullRequests?.repository ?? null, key)
-  bindCiHandoffs(posts, records, deliveryInputs, trees, key, pullRequests)
+  const allRecords = deriveDeliveryRecords(deliveryInputs, deliverySources, metrics, pullRequests?.repository ?? null, key)
+  const inputsById = new Map(deliveryInputs.map((input) => [input.task.id, input]))
+  for (const record of allRecords) {
+    const bound = candidatesById.get(record.taskId)?.task.delivery?.slice
+    if (!bound) continue
+    deliverySources?.slicePrs?.set(bound.key, record)
+    const attempt = inputsById.get(record.taskId)?.task.detail?.attempt
+    if (attempt && !isLinkedToDeliveryPr(record, bound)) {
+      attempt.events = attempt.events.filter(({ kind }) => !prEvent(kind))
+    }
+  }
+  bindCiHandoffs(posts, allRecords, deliveryInputs, trees, key, pullRequests)
+  const records = allRecords.filter(({ taskId }) => visibleRuns.has(inputsById.get(taskId)!.run))
   const covered = new Set<string>()
   const links = new Map<string, { deliveryId: string; reviewId?: string }>()
   const historicalTasks = new Set<string>()

@@ -1,5 +1,5 @@
 import { element, reconcileSelectOptions } from '../frame.ts'
-import { deliveryIndex, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
+import { deliveryIndex, deliveryPr, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -1477,7 +1477,7 @@ function syncDeliveryQueueRow(
     }
   }
   if (entry.lane === 'pending') {
-    const pr = slice ? formatSlicePr(slice) : null
+    const pr = formatSlicePr({ pr: deliveryPr(record, slice) })
     if (pr) metaParts.push(pr)
     const hint = entry.task?.detail?.gateQuestion ||
       (entry.intervention ? clipPathLine(entry.intervention.detail, 64) : null) ||
@@ -1487,7 +1487,7 @@ function syncDeliveryQueueRow(
       (slice ? formatPendingAuditHint(slice) : null)
     if (hint) metaParts.push(hint)
   } else if (record) {
-    const pr = slice ? formatSlicePr(slice) : record.pr !== null ? `PR #${record.pr}` : null
+    const pr = formatSlicePr({ pr: deliveryPr(record, slice) })
     if (pr) metaParts.push(pr)
     if (record.currentHead) metaParts.push(record.currentHead.slice(0, 8))
     if (cause.kind === 'stall' && entry.waitingSince === null) metaParts.push(cause.summary)

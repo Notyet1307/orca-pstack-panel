@@ -211,6 +211,7 @@ export type DeliveryRecord = {
   currentHead: string | null
   reportedHead?: string | null
   pr: number | null
+  prScoped?: true
   acceptance: DeliveryAcceptance | null
   gaps: string[]
 }

@@ -50,7 +50,29 @@ export function reportedVersionApplies(record: DeliveryRecord) {
   return !reported || sameVersion(record.currentHead, reported)
 }
 
+export function prEvent(kind: string) {
+  return kind === 'pr' || kind === 'ci-ready' || kind === 'merged'
+}
+
+export function deliveryPr(record: DeliveryRecord | undefined, slice: Slice | null | undefined) {
+  return record?.prScoped ? record.pr : record?.pr ?? slice?.pr ?? null
+}
+
+type PrScope = Pick<DeliveryRecord, 'pr' | 'prScoped'>
+
+export function isLinkedToDeliveryPr(record: PrScope | undefined, slice: Slice) {
+  return !record?.prScoped || (record.pr !== null && record.pr === slice.pr)
+}
+
+export function scopeDeliveryPr(slice: Slice, record?: PrScope): Slice {
+  if (!record || isLinkedToDeliveryPr(record, slice)) return slice
+  const { pr } = record
+  const stage = slice.stage != null && slice.stage >= 4 ? pr === null ? 3 : 4 : slice.stage
+  return { ...slice, pr, ci: undefined, mergeRestriction: null, stage }
+}
+
 function scopedEvidence(slice: Slice, record: DeliveryRecord, blocked: boolean, reviewOwners: Map<string, string | null>): Slice {
+  slice = scopeDeliveryPr(slice, record)
   const moved = !reportedVersionApplies(record)
   const reviewId = slice.reportRef?.reviewId
   const start = currentAttempt(record)?.startedAt
@@ -73,7 +95,7 @@ function scopedEvidence(slice: Slice, record: DeliveryRecord, blocked: boolean, 
       report: null, reportRef: null, reviewMessageId: null, reviewReusedFrom: null, blockingFindings: [],
       implicitDecisions: [], notCovered: [], independentVerification: null }),
     ...(hideCi && { ci: undefined, mergeRestriction: null }),
-    ...(slice.stage && slice.stage >= 3 && { stage: verifyOutdated ? 2 : reviewOutdated ? 3 : 4 })
+    ...(slice.stage && slice.stage >= 3 && { stage: verifyOutdated ? 2 : reviewOutdated ? 3 : slice.pr == null ? slice.stage : 4 })
   }
 }
 
