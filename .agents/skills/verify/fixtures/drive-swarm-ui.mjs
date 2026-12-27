@@ -698,8 +698,8 @@ for (const theme of ['light', 'dark']) {
       const countText = document.querySelector('.inspector-tasks .inspector-count')?.textContent?.trim() ?? ''
       const mainRow = document.querySelector('.inspector-task-row[data-task-id="t-try-2"]')
       const subText = mainRow?.querySelector('.inspector-task-sub')?.textContent?.trim() ?? ''
-      const activeDot = mainRow?.querySelector('.live-pulse-dot')
-      const dotAnim = activeDot ? getComputedStyle(activeDot).animationName : 'none'
+      const activeBadge = mainRow?.querySelector('.sb-badge')
+      const activeIcon = activeBadge?.querySelector('svg')
       const details = document.querySelector('.inspector-prior-attempts')
       const summaryText = details?.querySelector('.inspector-prior-summary')?.textContent?.trim() ?? ''
       if (details) details.open = true
@@ -707,8 +707,10 @@ for (const theme of ['light', 'dark']) {
       const res = {
         countText,
         subText,
-        mainBadge: mainRow?.querySelector('.sb-badge')?.textContent?.trim() ?? '',
-        dotAnim,
+        mainBadge: activeBadge?.textContent?.trim() ?? '',
+        runningIcon: activeIcon?.dataset.icon,
+        activePalette: activeBadge?.dataset.palette,
+        badgeAnim: activeBadge ? getComputedStyle(activeBadge, '::before').animationName : 'none',
         summaryText,
         priorBadgeText: priorBadge?.textContent?.trim() ?? '',
         priorBadgePalette: priorBadge?.getAttribute('data-palette') ?? ''
@@ -722,7 +724,9 @@ for (const theme of ['light', 'dark']) {
       rescueAudit.countText === '0 / 1 完成 · 含 1 次接替' &&
         rescueAudit.subText.includes('第 2 次尝试 · 接替第 1 次（前序失败）') &&
         rescueAudit.mainBadge === '执行中' &&
-        rescueAudit.dotAnim === 'sw-live-dot' &&
+        rescueAudit.runningIcon === 'running' &&
+        rescueAudit.activePalette === 'active' &&
+        rescueAudit.badgeAnim === 'none' &&
         rescueAudit.summaryText === '▸ 1 次前序尝试' &&
         rescueAudit.priorBadgeText === '前序失败' &&
         rescueAudit.priorBadgePalette === 'neutral',
@@ -1639,6 +1643,7 @@ for (const theme of ['light', 'dark']) {
       .some((button) => button.textContent === '已截断 · 查看完整内容'),
     submittedOutcomes: [...document.querySelectorAll('.board-post .outcome-pill.is-submitted')].map((el) => ({
       text: el.textContent?.trim() ?? '',
+      icon: el.querySelector('svg')?.dataset.icon,
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color,
       borderStyle: getComputedStyle(el).borderTopStyle,
@@ -1654,7 +1659,7 @@ for (const theme of ['light', 'dark']) {
     `sidebar board handoffs check failed (${theme}): ${JSON.stringify(sidebarBoardCheck)}`
   )
   for (const c of sidebarBoardCheck.submittedOutcomes) {
-    assert(c.text === '◎ 执行者已回报', `expected ◎ 执行者已回报 on submitted outcome pill, got ${c.text}`)
+    assert(c.text === '执行者已回报' && c.icon === 'reported', `expected a reported SVG badge, got ${JSON.stringify(c)}`)
     assert(c.borderStyle === 'dashed', `expected dashed border on submitted outcome pill, got ${c.borderStyle}`)
     assert(c.anim === 'none', `expected static submitted outcome pill, got anim ${c.anim}`)
     await assertNotGreenRgb(c.bg, `sidebar submitted outcome bg (${theme})`)
@@ -2072,7 +2077,9 @@ for (const [surface, width] of [['sidebar', 240], ['canvas', 1440]]) {
     const label = `${surface}-run-history-${scenario}`
     assert(!result.hasLegacyCoverage && result.noticeHidden && !result.noticeText,
       `${label}: #run-coverage must be removed and #source-notice must stay hidden in ready state: ${JSON.stringify(result)}`)
-    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === '近 16 次' : /^近 \d+ 次$/.test(result.pillRatio)) && !result.pillWarn &&
+    assert(!result.pillHidden && (expectedRatio ? result.pillRatio === '近 16 次' : /^近 \d+ 次$/.test(result.pillRatio)) &&
+      result.pillWarn === ['fault', 'paged', 'missing-list', 'worker-page', 'sources'].includes(scenario) &&
+      result.pillText.includes('待办范围待核') === ['fault', 'paged', 'missing-list', 'worker-page'].includes(scenario) &&
       (!expectedRatio || result.pillAria.includes(expectedRatio)),
       `${label}: unexpected #source-pill state ${JSON.stringify(result)}`)
     assert(!result.pillText.includes('需要我处理') &&
@@ -2307,7 +2314,6 @@ async function auditLgFusionGeometry(label, width, height) {
     }
     const intersects = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1)
 
-    // 1. Sliding glass lens encloses active tab & active ruler segment label without overlap
     const tabsNav = document.querySelector('.swarm-tabs')
     const tabLens = rectObj(tabsNav?.querySelector('.glass-sliding-lens'))
     const activeTabLabel = rectObj(tabsNav?.querySelector('[role="tab"][aria-selected="true"]'))
@@ -2315,14 +2321,34 @@ async function auditLgFusionGeometry(label, width, height) {
       tabLens.left <= activeTabLabel.left + 2 && tabLens.right >= activeTabLabel.right - 2)
 
     const ruler = document.querySelector('.lg-stage-ruler')
-    const rulerLens = rectObj(ruler?.querySelector('.glass-sliding-lens'))
     const segs = [...(ruler?.querySelectorAll('.lg-stage-seg') ?? [])]
     const segRects = segs.map((s) => rectObj(s))
     const selectedSeg = ruler?.querySelector('.lg-stage-seg[aria-selected="true"]')
-    const selectedLabel = rectObj(selectedSeg?.querySelector('.lg-stage-label'))
-    const rulerLensFits = Boolean(rulerLens && selectedLabel &&
-      rulerLens.left <= selectedLabel.left + 1.5 && rulerLens.right >= selectedLabel.right - 1.5 &&
-      rulerLens.top <= selectedLabel.top + 2 && rulerLens.bottom >= selectedLabel.bottom - 2)
+    const selectedStyle = getComputedStyle(selectedSeg)
+    const bareRuler = !ruler.querySelector('.glass-sliding-lens') &&
+      selectedStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && selectedStyle.boxShadow === 'none' &&
+      selectedStyle.borderTopWidth === '0px'
+    const points = segs.map((seg) => rectObj(seg.querySelector('.stage-point')))
+    const connected = points.every((point, index) => {
+      const x = (point.left + point.right) / 2
+      const y = (point.top + point.bottom) / 2
+      const label = rectObj(segs[index].querySelector('.lg-stage-label'))
+      const centered = Math.abs(y - (points[0].top + points[0].bottom) / 2) <= 1 &&
+        Math.abs(x - (label.left + label.right) / 2) <= 1 && label.top > point.bottom - 5
+      if (index === points.length - 1) return centered
+      const rail = rectObj(segs[index].querySelector('.lg-stage-bar'))
+      const next = points[index + 1]
+      return centered && Math.abs(rail.left - x) <= 1 && Math.abs(rail.top - y) <= 1 &&
+        Math.abs(rail.right - (next.left + next.right) / 2) <= 1
+    })
+    const activePulse = [...ruler.querySelectorAll('.pulse-ring')].every((pulse) => {
+      const svg = pulse.closest('svg')
+      return svg.getAttribute('viewBox') === '0 0 36 36' && svg.getAttribute('width') === '34' &&
+        svg.closest('.lg-stage-seg.is-glow') &&
+        [...svg.querySelectorAll('circle')].length === 3 &&
+        [...svg.querySelectorAll('circle')].every((circle) =>
+          circle.getAttribute('cx') === '18' && circle.getAttribute('cy') === '18')
+    })
     let segOverlap = false
     for (let i = 1; i < segRects.length; i += 1) {
       if (segRects[i - 1] && segRects[i] && segRects[i - 1].right > segRects[i].left + 1.5) {
@@ -2375,7 +2401,9 @@ async function auditLgFusionGeometry(label, width, height) {
       vh: innerHeight,
       tabLensFits,
       rulerSegCount: segs.length,
-      rulerLensFits,
+      bareRuler,
+      connected,
+      activePulse,
       segOverlap,
       axisSpread,
       capsuleCount: capsules.length,
@@ -2387,8 +2415,8 @@ async function auditLgFusionGeometry(label, width, height) {
     }
   })
   assert(geo.tabLensFits, `${label}: tab sliding lens clipped active tab: ${JSON.stringify(geo)}`)
-  assert(geo.rulerSegCount === 6 && geo.rulerLensFits && !geo.segOverlap,
-    `${label}: 6-segment ruler lens fit or overlap failed: ${JSON.stringify(geo)}`)
+  assert(geo.rulerSegCount === 6 && geo.bareRuler && geo.connected && geo.activePulse && !geo.segOverlap,
+    `${label}: six-node ruler alignment or overlap failed: ${JSON.stringify(geo)}`)
   assert(geo.axisSpread <= 2.5, `${label}: focus card left reading axis drifted (${geo.axisSpread}px): ${JSON.stringify(geo.axisLefts)}`)
   assert(geo.capsuleTopSpread <= 1.5, `${label}: ownership capsules wrapped onto multiple rows (topSpread=${geo.capsuleTopSpread}px, count=${geo.capsuleCount})`)
   assert(geo.maxStageMarkDrift <= 6.5 && geo.maxTwigMarkDrift <= 6.5 && geo.twigOverlapCount === 0,
@@ -2454,7 +2482,7 @@ for (const [w, h, themes, useCanvas] of [
       const inspectCheck = await page.evaluate(() => ({
         selectedKey: document.querySelector('.lg-stage-seg[aria-selected="true"]')?.dataset.stageKey ?? '',
         currentKey: document.querySelector('.lg-stage-seg[data-current-stage="true"]')?.dataset.stageKey ?? '',
-        hasResetBtn: Boolean(document.querySelector('[data-action="reset-inspected-stage"]'))
+        hasResetBtn: Boolean(document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'))
       }))
       assert(inspectCheck.selectedKey === 'dispatch' && inspectCheck.currentKey !== 'dispatch' && inspectCheck.hasResetBtn,
         `wide stage ruler in-place inspection failed: ${JSON.stringify(inspectCheck)}`)
@@ -2469,7 +2497,7 @@ for (const [w, h, themes, useCanvas] of [
       assert(arrowCheck.focusedKey === 'review' && arrowCheck.selectedKey === 'review',
         `wide stage ruler repeated ArrowLeft failed: ${JSON.stringify(arrowCheck)}`)
       await page.click('[data-action="reset-inspected-stage"]')
-      await page.waitForFunction(() => !document.querySelector('.lg-stage-inspect-bar'))
+      await page.waitForFunction(() => !document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'))
     }
     if (theme === 'light' || theme === 'dark') {
       if (w === 240 || w === 280 || w === 340 || w === 1440) {

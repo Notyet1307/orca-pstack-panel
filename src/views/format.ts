@@ -103,11 +103,12 @@ export type StatusBadgeOptions = {
   tone?: SemanticTone
   memberState?: MemberStatusTone
   mono?: boolean
+  icon?: SwarmIcon
   target?: HTMLSpanElement
 }
 
 export function renderStatusBadge(options: StatusBadgeOptions): HTMLSpanElement {
-  const { kind = StatusBadgeKind.standard, label, palette, tone, memberState, mono, target } = options
+  const { kind = StatusBadgeKind.standard, label, palette, tone, memberState, mono, icon, target } = options
   const pill = target ?? element('span')
   const stateClass = kind === StatusBadgeKind.member && memberState ? `is-${memberState}` : null
   const paletteClass = `is-${palette}`
@@ -119,6 +120,12 @@ export function renderStatusBadge(options: StatusBadgeOptions): HTMLSpanElement 
   if (memberState !== undefined) pill.dataset.memberState = memberState
   else delete pill.dataset.memberState
 
+  if (icon) {
+    pill.dataset.icon = icon
+    pill.replaceChildren(swarmIcon(icon, 12), element('span', label, 'pill-label'))
+    return pill
+  }
+  delete pill.dataset.icon
   if (palette === 'active') {
     const dot = element('span', undefined, 'live-pulse-dot')
     dot.setAttribute('aria-hidden', 'true')
@@ -959,21 +966,112 @@ export const BOARD_KINDS = [
 export type BoardKindFilter = typeof BOARD_KINDS[number]['id']
 export type BoardMemberFilter = { key: string; label: string; isMain: boolean }
 
-export function iconSvg(pathD: string, size = 14, viewBox = '0 0 16 16'): SVGSVGElement {
+export function linearSvg(size: number, viewBox = '0 0 16 16'): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg')
   svg.setAttribute('viewBox', viewBox)
   svg.setAttribute('width', String(size))
   svg.setAttribute('height', String(size))
   svg.setAttribute('fill', 'none')
   svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.6')
+  svg.setAttribute('stroke-width', '1.5')
   svg.setAttribute('stroke-linecap', 'round')
   svg.setAttribute('stroke-linejoin', 'round')
   svg.setAttribute('aria-hidden', 'true')
+  return svg
+}
+
+export function svgCircle(cx: number, cy: number, r: number): SVGCircleElement {
+  const circle = document.createElementNS(SVG_NS, 'circle')
+  circle.setAttribute('cx', String(cx))
+  circle.setAttribute('cy', String(cy))
+  circle.setAttribute('r', String(r))
+  return circle
+}
+
+export function iconSvg(pathD: string, size = 14, viewBox = '0 0 16 16'): SVGSVGElement {
+  const svg = linearSvg(size, viewBox)
+  appendIconPath(svg, pathD)
+  return svg
+}
+
+function appendIconPath(svg: SVGSVGElement, pathD: string) {
   const path = document.createElementNS(SVG_NS, 'path')
   path.setAttribute('d', pathD)
   svg.appendChild(path)
+}
+
+const SWARM_ICON_PATHS = {
+  workspace: 'M9.5 6.5h2.25v2.25M11.5 6.75L7.5 10.75',
+  terminal: 'M5.25 6.5L7.25 8l-2 1.5M8.5 9.75h2.5',
+  review_passed: 'M5.6 8.1l1.6 1.7 3.3-3.5',
+  merged: 'M4.5 4.8v6.4M11.5 4.8c0 3.3-2.7 4.7-7 4.7',
+  running: '',
+  rework: 'M3 7a5 5 0 1 1 1.4 4.8M3 3.8V7h3.2',
+  reported: 'M8 10V2.7m-2.6 2.6L8 2.7l2.6 2.6M3 9.5v3h10v-3',
+  pending: '',
+  pr: 'M4.5 4.8v6.4M11.5 11.2V7.8a2.8 2.8 0 0 0-2.8-2.8M10 3.5L8.5 5 10 6.5',
+  gate: 'M8 2.3l4.8 2v3.3c0 2.6-1.8 4.7-4.8 6.1-3-1.4-4.8-3.5-4.8-6.1V4.3zM8 5.7v2.4M8 10v.1',
+  circuit: 'M7.2 3.5a.9.9 0 0 1 1.6 0l4.7 8.2a.9.9 0 0 1-.8 1.3H3.3a.9.9 0 0 1-.8-1.3zM8 6.5v2.4M8 11v.1',
+  evidence: 'M8.7 2.5H4A1 1 0 0 0 3 3.5v9a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6.8zM8.7 2.7v4H13M5.6 9.7l1.5 1.5 2.7-2.7',
+  check_solid: 'M4.5 8l2.4 2.5 4.6-5',
+  chevron: 'M6.2 3.6L10.5 8l-4.3 4.4'
+} as const
+
+export type SwarmIcon = keyof typeof SWARM_ICON_PATHS
+
+export function statusIconForPalette(palette: BadgePalette): SwarmIcon {
+  if (palette === 'pass') return 'review_passed'
+  if (palette === 'submitted') return 'reported'
+  if (palette === 'active') return 'running'
+  if (palette === 'warn') return 'gate'
+  if (palette === 'danger' || palette === 'circuit') return 'circuit'
+  return 'pending'
+}
+
+export function withStatusIcon(options: StatusBadgeOptions): StatusBadgeOptions & { icon: SwarmIcon } {
+  const label = options.label.replace(/^[✓◎]\s+/, '')
+  const icon = options.icon ?? (options.label.startsWith('✓ ') ? 'check_solid' : statusIconForPalette(options.palette))
+  return { ...options, label, icon }
+}
+
+export function swarmIcon(name: SwarmIcon, size = 14): SVGSVGElement {
+  const svg = linearSvg(size)
+  svg.setAttribute('data-icon', name)
+  if (name === 'workspace' || name === 'terminal') {
+    const rect = document.createElementNS(SVG_NS, 'rect')
+    rect.setAttribute('x', '2.25')
+    rect.setAttribute('y', name === 'workspace' ? '3.25' : '3')
+    rect.setAttribute('width', '11.5')
+    rect.setAttribute('height', name === 'workspace' ? '9.5' : '10')
+    rect.setAttribute('rx', '2')
+    svg.append(rect)
+  }
+  const path = SWARM_ICON_PATHS[name]
+  if (path) appendIconPath(svg, path)
+  if (name === 'review_passed' || name === 'running' || name === 'pending') {
+    const ring = svgCircle(8, 8, 5.25)
+    if (name === 'pending') ring.setAttribute('stroke-dasharray', '1.5 2')
+    svg.append(ring)
+    if (name === 'running') {
+      const core = svgCircle(8, 8, 2)
+      core.setAttribute('fill', 'currentColor')
+      core.setAttribute('stroke', 'none')
+      svg.append(core)
+    }
+  }
+  if (name === 'merged' || name === 'pr') {
+    svg.append(svgCircle(4.5, 3.4, 1.4), svgCircle(4.5, 12.6, 1.4),
+      svgCircle(11.5, name === 'merged' ? 3.4 : 12.6, 1.4))
+  }
   return svg
+}
+
+export function compactEvidenceText(text: string): string {
+  return text.replace(/\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b/gi, (head) => head.slice(0, 8))
+    .replace(/https?:\/\/github\.com\/[^\s)\]>，。]+/gi, (url) => {
+      const pr = url.match(/\/pull\/(\d+)/)
+      return pr ? `PR #${pr[1]}` : 'GitHub 链接'
+    })
 }
 
 export function filledIconSvg(pathD: string, size = 14): SVGSVGElement {

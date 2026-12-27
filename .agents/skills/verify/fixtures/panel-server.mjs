@@ -752,7 +752,7 @@ switch (scenario) {
         snapshot.tasks = [structuredClone(endTask)]
         snapshot.board = [structuredClone(endPost)]
       } else if (mode === 'incomplete-report') {
-        const report = '仅执行了只读核对。当前工作树与派工目标不符，任务留待正确的工作区继续。'
+        const report = '[done] 仅执行了只读核对。当前工作树与派工目标不符，任务留待正确的工作区继续。'
         snapshot.slices = [{ ...mainSlice }]
         snapshot.tasks = [{ ...endTask, title:'核对模型路由来源', state:'failed', summary:report,
           detail:{ ...endTask.detail, goal:'Kickoff Bar (Orca Delivery Contract)', sliceKey:null, report,

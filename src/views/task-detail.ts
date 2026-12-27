@@ -1,7 +1,7 @@
 import { element } from '../frame.ts'
 import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, deliveryPr, hasTaskActivity, isDeliveryReviewExecuting, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
-import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
+import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, MERGE_READY_LABEL, RETRY_PAUSED_LABEL, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
 import type { BoardPost, DeliveryRecord, DeliveryReview, ModelEvidence, ModelSettings, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -11,6 +11,7 @@ import {
   canConfirmMerge,
   circuitBadgeText,
   clipPathLine,
+  compactEvidenceText,
   currentTaskDispatch,
   currentTaskMemberKeys,
   describeReviewState,
@@ -23,6 +24,9 @@ import {
   hasSliceLiveRunEvidence,
   historicalPrMerge,
   iconSvg,
+  linearSvg,
+  svgCircle,
+  swarmIcon,
   isCiBoundToHead,
   isCurrentDeliveryMerged,
   isDirtyWorktreeInProgress,
@@ -45,14 +49,14 @@ import {
   sliceBlockingKind,
   sliceReviewHistory,
   StatusBadgeKind,
-  statusGlyphForPalette,
+  statusIconForPalette,
   verificationBaselineNote,
   verificationCheckViews,
   verifyBadgeLabel
 } from './format.ts'
-import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, SliceReviewEntry, TaskStateKind, VerificationCheckView } from './format.ts'
-import { attachSlidingGlassLens, wireGlassToolbarNavigation } from './glass.ts'
-import type { SlidingLensHandle, ToolbarNavigationHandle } from './glass.ts'
+import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone, SliceReviewEntry, TaskStateKind, SwarmIcon, VerificationCheckView } from './format.ts'
+import { wireGlassToolbarNavigation } from './glass.ts'
+import type { ToolbarNavigationHandle } from './glass.ts'
 import {
   deriveMotionBudget,
   decisionBelongsToEntry,
@@ -63,7 +67,7 @@ import {
   deriveTaskExecution,
   resolveInspectedStage
 } from './lg-fusion-model.ts'
-import type { InspectorHeadComparison, StageKey } from './lg-fusion-model.ts'
+import type { InspectorHeadComparison, StageKey, StageRulerModel } from './lg-fusion-model.ts'
 import type { LgPopoverAction, LgPopoverPayload } from './popover.ts'
 import type { ProgressItem, ProgressLedger, ProgressTier, UnmappedProgressItem } from './progress.ts'
 
@@ -910,7 +914,12 @@ function buildDeliveryConclusion(entry: DeliveryTarget): string | null {
     const branch = accepted?.target.replace(/^refs\/(?:remotes\/origin|heads)\//, '') ?? slice?.targetBranch ?? '目标分支'
     return pr + ' 已合并入' + branch
   }
-  if (result === 'reviewed') return '独审通过 · 本地检查、远端检查与合入待核实'
+  if (result === 'reviewed') {
+    if (!delivery) return '独审通过 · 本地检查、远端检查与合入待核实'
+    const conflicts = delivery.gaps.some((gap) => gap.includes('PR 归属存在冲突'))
+    const unchecked = ['本地检查', conflicts ? '有冲突的 PR 归属' : delivery.pr === null ? 'PR 归属' : '远端检查', '合入']
+    return `独审已通过，${unchecked.slice(0, -1).join('、')}与${unchecked.at(-1)}仍待核实。`
+  }
   if (result === 'verified' && slice) return verifiedDeliveryConclusion(slice)
   if (result === 'reported') {
     if (slice?.ci?.merged) return '任务回报 · 执行者已回报，当前提交的合并范围待确认'
@@ -1889,71 +1898,114 @@ export function addRoundReport(ctx: SwarmViewContext, el: HTMLElement, item: Pic
   el.append(button)
 }
 
+function deliveryHistoryFold(className: string, label: string): HTMLDetailsElement {
+  const fold = element('details', undefined, `delivery-history-fold ${className}`)
+  const summary = element('summary')
+  summary.append(swarmIcon('chevron', 12), document.createTextNode(label))
+  fold.append(summary)
+  return fold
+}
+
+function compactReportLine(text: string | null | undefined): string | undefined {
+  const lines = text?.split(/\n+/).map((line) => line.trim()).filter(Boolean) ?? []
+  const line = lines.find((part) => /\p{Script=Han}/u.test(part)) ?? lines[0]
+  return line ? clipPathLine(compactEvidenceText(line), 112) : undefined
+}
+
+function reviewRoundSummary(item: DeliveryRoundEntry, review: DeliveryReview): string {
+  const { desc } = item
+  if (desc.isVoid || desc.processViolation || desc.code === 'REJECTED/MISSING_REPORT') return desc.detail
+  const reason = review.status === 'fail' ? review.reason?.trim() : null
+  return reason || item.reportSummary || desc.detail
+}
+
 function syncDeliveryReviewSection(
   ctx: SwarmViewContext, mount: FocusCardMount, entry: DeliveryEntry, history: DeliveryRoundEntry[], rerender: () => void
 ) {
   const { reviewSection } = mount
   const record = entry.delivery!
-  const rounds = history.filter((item) => item.reviewId !== undefined).reverse()
+  const rounds = history.filter((item) => item.reviewId !== undefined)
   const selected = rounds.find((item) => item.reviewId === ctx.deliveryReviewId)
   const current = deliveryReviewLabel(ctx.snapshot, entry)
-  const signature = JSON.stringify([entry.id, selected?.reviewId, current, rounds,
+  const latest = rounds.find((item) => item.reviewId === currentDeliveryReview(record)?.id) ?? rounds[0]
+  const featured = selected ?? latest
+  const signature = JSON.stringify([entry.id, selected?.reviewId, featured?.reviewId, current, rounds,
     record.attempts.map(({ dispatchId }) => dispatchId)])
   if (signature === mount.reviewSig) return
   mount.reviewSig = signature
+  const wasOpen = reviewSection.dataset.entryId === entry.id && reviewSection.querySelector<HTMLDetailsElement>('.delivery-review-history')?.open
+  reviewSection.dataset.entryId = entry.id
+  const selectRound = (id: string | null, returnTo: string) => {
+    ctx.deliveryReviewId = id
+    rerender()
+    const button = findDeliveryRoundControl(reviewSection, returnTo)
+    const fold = reviewSection.querySelector<HTMLDetailsElement>('.delivery-review-history')
+    if (fold && button && fold.contains(button)) fold.open = true
+    button?.focus()
+  }
   const children: HTMLElement[] = [mount.reviewHeading]
-  mount.reviewHeading.textContent = `独审记录（${rounds.length} 轮）`
-  if (selected) {
+  mount.reviewHeading.textContent = latest ? `独审记录（${rounds.length} 轮）` : '暂无独审记录'
+  if (selected && selected !== latest) {
     const comparison = element('div', undefined, 'delivery-round-comparison')
     comparison.append(element('span',
       `查看第 ${selected.round ?? '—'} 轮 · ${selected.head ?? '提交待核'} · 当前 ${current?.text ?? '结论待核'}`))
     const reset = element('button', '返回最新', 'link-btn')
     reset.type = 'button'
     reset.dataset.action = 'return-latest-review'
-    reset.addEventListener('click', () => {
-      ctx.deliveryReviewId = null
-      rerender()
-      findDeliveryRoundControl(reviewSection, selected.reviewId!)?.focus()
-    })
+    reset.addEventListener('click', () => selectRound(null, selected.reviewId!))
     comparison.append(reset)
     children.push(comparison)
   }
-  const list = element('ol', undefined, 'delivery-round-list')
-  for (const item of rounds) {
+
+  const renderRound = (item: DeliveryRoundEntry, featuredRound: boolean) => {
     const review = record.reviews.find(({ id }) => id === item.reviewId)!
     const attempt = record.attempts.findIndex(({ dispatchId }) => dispatchId === review.attemptId)
     const row = element('li', undefined, 'delivery-round')
     row.dataset.reviewId = review.id
-    const expanded = item === selected
-    if (expanded) row.setAttribute('aria-current', 'true')
+    if (featuredRound) row.setAttribute('aria-current', 'true')
     const button = element('button', undefined, 'delivery-round-toggle')
     button.type = 'button'
     button.dataset.action = 'view-delivery-round'
     button.dataset.reviewRound = review.id
-    button.setAttribute('aria-expanded', String(expanded))
+    button.setAttribute('aria-expanded', String(featuredRound))
+    button.setAttribute('aria-pressed', String(item === selected))
     button.append(element('strong', item.round === null ? '独审' : `第 ${item.round} 轮独审`),
       element('span', item.head ?? '提交待核', 'mono'),
       element('span', attempt === 0 ? '首次实施' : attempt < 0 ? '派工待核'
         : record.attempts[attempt]?.followUpOf ? '续派实施' : `接手实施 ${attempt}`, 'muted'),
       element('span', item.desc.label, `delivery-review-status is-${review.status === 'pending' ? item.desc.tone : review.status}`))
-    button.addEventListener('click', () => {
-      ctx.deliveryReviewId = expanded ? null : review.id
-      rerender()
-      findDeliveryRoundControl(reviewSection, review.id)?.focus()
-    })
+    button.addEventListener('click', () => selectRound(item === selected ? null : review.id, review.id))
     row.append(button)
-    if (expanded || review.status === 'fail' || !selected) {
-      const summary = element('div', undefined, 'delivery-round-body')
-      if (expanded || review.reason) summary.append(element('p', item.desc.detail, 'muted'))
-      addRoundReport(ctx, summary, expanded ? item : {
-        report: item.report, reportSummary: item.reportSummary ? clipPathLine(item.reportSummary, 144) : undefined
-      })
-      if (expanded && review.postId && !item.report) summary.append(element('p', '该轮原文未在已读范围内。', 'muted'))
-      if (summary.childNodes.length) row.append(summary)
+    const summary = element('div', undefined, 'delivery-round-body')
+    const note = reviewRoundSummary(item, review)
+    const historyNote = review.status === 'fail' ? note : review.reason
+    const reportSummary = featuredRound ? compactReportLine(note)
+      : historyNote ? compactEvidenceText(historyNote) : undefined
+    addRoundReport(ctx, summary, { report: item.report, reportSummary }, '查看原文')
+    if (featuredRound && review.postId && !item.report) {
+      summary.append(element('p', '该轮原文未在已读范围内。', 'muted'))
     }
-    list.append(row)
+    if (summary.childNodes.length) row.append(summary)
+    return row
   }
-  children.push(list)
+
+  if (featured) {
+    const visible = element('ol', undefined, 'delivery-round-list')
+    visible.append(renderRound(featured, true))
+    children.push(visible)
+  }
+  if (rounds.length > 1) {
+    const fold = deliveryHistoryFold('delivery-review-history', `历史独审记录 · 其余 ${rounds.length - 1} 轮`)
+    fold.open = Boolean(wasOpen || (selected && selected !== latest))
+    const list = element('ol', undefined, 'delivery-round-list')
+    for (const item of rounds) {
+      if (item !== featured) list.append(renderRound(item, false))
+    }
+    fold.append(list)
+    children.push(fold)
+  } else if (rounds.length === 1) {
+    children.push(element('p', '暂无更早的独审记录', 'delivery-history-note muted'))
+  }
   replaceViewChildren(reviewSection, ...children)
 }
 
@@ -2013,8 +2065,7 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
   const record = entry.delivery
   if (!record) return null
   const root = element('section', undefined, 'inspector-subblock')
-  root.append(element('h3', inline ? `派工记录（${record.attempts.length} 次）` : entry.title,
-    inline ? 'focus-section-title' : 'inspector-subheading'))
+  if (!inline) root.append(element('h3', entry.title, 'inspector-subheading'))
   if (record.kind === 'explore') root.append(element('p', '只读演练', 'muted'))
   const attempts = element('ol', undefined, 'delivery-attempt-list')
   for (const [i, attempt] of record.attempts.entries()) {
@@ -2031,7 +2082,8 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
     if (report.state === 'delivered') {
       const post = ctx.snapshot.board.find((item) => item.id === report.postId && item.deliveryId === record.id &&
         item.dispatchId === attempt.dispatchId && item.kind === 'inbox' && item.type.toLowerCase() === 'worker_done')
-      addRoundReport(ctx, item, { report: post, reportSummary: report.summary }, '查看实施回报')
+      addRoundReport(ctx, item, { report: post, reportSummary: inline && report.summary
+        ? compactEvidenceText(report.summary) : report.summary }, '查看实施回报')
     }
     attempts.append(item)
   }
@@ -2083,7 +2135,13 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
   if (!entry.slice && record.kind === 'implementation') root.append(element('p', entry.intervention?.post.ciState === 'blocked'
     ? '本地检查结果待核实。远端 CI 受阻。' : '本地检查与远端检查结果待核实。', 'muted'))
   for (const gap of record.gaps) root.append(element('p', gap, 'muted'))
-  return root
+  if (!inline) return root
+  const report = currentAttempt(record)?.report.state
+  const outcome = report === 'delivered' ? '最新已回报' : report === 'unconfirmed' ? '回报待核对' : '最新待回报'
+  const fold = deliveryHistoryFold('delivery-attempt-history',
+    `派工记录 · 共 ${record.attempts.length} 次${record.attempts.length ? ` · ${outcome}` : ''}`)
+  fold.append(root)
+  return fold
 }
 
 function checkTwigLabel(row: VerificationCheckView): string {
@@ -2201,7 +2259,6 @@ export type FocusCardCallbacks = {
   openIntervention: (ctx: SwarmViewContext, post: BoardPost, task: SwarmTask | null, fallbackLabel: string) => void
   onCollapse?: () => void
   onRerender: () => void
-  onRegisterRulerLens?: (lens: SlidingLensHandle) => void
   onStageToggle?: (stageId: string, open: boolean, twigbox: HTMLElement) => void
 }
 
@@ -2252,6 +2309,14 @@ export function deliveryStage(snapshot: Snapshot, entry: DeliveryEntry): { label
   return { label: label === '实现 / 修复' ? '实现中' : label, palette }
 }
 
+export function deliveryStatusIcon(entry: DeliveryEntry, palette: BadgePalette, reworking: boolean): SwarmIcon {
+  if (palette === 'circuit' || (palette === 'danger' && entry.guidance.decisionKind === 'ci-blocked')) return 'circuit'
+  if (entry.result === 'merged' && palette === 'pass') return 'merged'
+  if (reworking) return 'rework'
+  if (entry.attention === 'human' && (palette === 'warn' || palette === 'danger')) return 'gate'
+  return statusIconForPalette(palette)
+}
+
 function nextStageHint(snapshot: Snapshot, slice: Slice | null, entry: DeliveryEntry, detail: ReturnType<typeof buildDeliveryDetail>): string | null {
   if (!slice || slice.explore || entry.ended || entry.attention === 'human' || isSliceCircuitOpen(slice)) return null
   if (isDirtyWorktreeInProgress(slice, snapshot)) return null
@@ -2280,12 +2345,12 @@ function buildNormalCallout(
     const passed = entry.result === 'merged' || entry.result === 'verified' || entry.result === 'reviewed'
     const subject = !entry.delivery && !passed && entry.result !== 'reported' ? reportPost?.subject?.trim() : null
     const headline = subject || detail.conclusion || guidance.action
-    const body = entry.delivery ? null : rawReport ?? reportPost?.body ?? null
+    const body = entry.delivery ? null : compactReportLine(rawReport ?? reportPost?.body)
     return {
       tone: passed ? 'pass' : 'neutral',
       headline,
       body: body && body !== headline && body !== entry.title ? body : null,
-      sub: subject ? detail.conclusion : deliveryReviewLabel(snapshot, entry)?.text ?? null,
+      sub: subject ? detail.conclusion : entry.delivery ? null : deliveryReviewLabel(snapshot, entry)?.text ?? null,
       reportPost
     }
   }
@@ -2355,7 +2420,7 @@ function buildNormalCallout(
       return {
         tone: 'neutral',
         headline: previous
-          ? `新版待检查，上轮 ${previous.rows.length} 项检查仅适用于 ${previous.head}`
+          ? `新版待检查，上轮 ${previous.rows.length} 项检查仅适用于 ${previous.head.slice(0, 8)}`
           : '新版待检查',
         body: !previous && detail.verification.some((row) => row.check?.head === slice.head && row.status)
           && slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale'
@@ -2368,7 +2433,7 @@ function buildNormalCallout(
       return {
         tone: isSliceVerifiedPass(slice) ? 'pass' : 'neutral',
         headline: detail.conclusion,
-        body: rawReport && rawReport !== rawGoal ? rawReport : null,
+        body: !entry.delivery && rawReport && rawReport !== rawGoal ? rawReport : null,
         sub: null,
         reportPost: null
       }
@@ -2441,10 +2506,50 @@ type StageSegDom = {
   bar: HTMLElement
   label: HTMLElement
   status: HTMLElement
-  currentDot: HTMLElement
+  node: HTMLElement
+  nodeKey: string
   getPayload: () => LgPopoverPayload
   onActivate: () => void
   onKeydown: (event: KeyboardEvent) => void
+}
+
+function renderStageNode(icon: SwarmIcon | null, dotted: boolean, active: boolean): SVGSVGElement {
+  const svg = linearSvg(active ? 34 : 24, '0 0 36 36')
+  svg.setAttribute('class', 'stage-point')
+  if (active) {
+    const pulse = svgCircle(18, 18, 8)
+    pulse.setAttribute('class', 'pulse-ring')
+    const halo = svgCircle(18, 18, 10.5)
+    halo.setAttribute('class', 'stage-halo')
+    const core = svgCircle(18, 18, 4.8)
+    core.setAttribute('class', 'stage-core')
+    svg.append(pulse, halo, core)
+    return svg
+  }
+  const rim = svgCircle(18, 18, 16)
+  rim.setAttribute('class', 'stage-point-rim')
+  if (dotted) rim.setAttribute('stroke-dasharray', '3 3')
+  svg.append(rim)
+  if (icon) {
+    const mark = swarmIcon(icon, 21)
+    mark.setAttribute('x', '7.5')
+    mark.setAttribute('y', '7.5')
+    svg.append(mark)
+  }
+  return svg
+}
+
+function stageNodeIcon(stage: StageRulerModel['stages'][number], boundPr: boolean): SwarmIcon | null {
+  const { key, state } = stage
+  if (state === 'pass') {
+    if (key === 'merge') return 'merged'
+    return 'check_solid'
+  }
+  if (state === 'danger') return 'circuit'
+  if (state === 'running') return 'running'
+  if (key === 'ci' && boundPr && state !== 'na') return 'pr'
+  if (state === 'rework' || state === 'stall' || state === 'wait') return 'rework'
+  return null
 }
 
 type TreeRailDom = {
@@ -2465,9 +2570,8 @@ type TreeRailDom = {
 }
 
 type FooterBtnDom = {
-  key: string
   btn: HTMLButtonElement
-  iconEl: SVGSVGElement | null
+  iconEl: SVGSVGElement
   labelEl: HTMLElement
   iconKey: string
   onClick: (event: MouseEvent, btn: HTMLButtonElement) => void
@@ -2481,7 +2585,6 @@ export type FocusCardMount = {
   hero: HTMLElement
   head: HTMLElement
   titleRow: HTMLElement
-  glyphEl: HTMLElement
   worktreeEl: HTMLElement
   tierEl: HTMLElement
   prEl: HTMLElement
@@ -2489,12 +2592,14 @@ export type FocusCardMount = {
   headRight: HTMLElement
   timeEl: HTMLElement
   collapseBtn: HTMLButtonElement
+  collapseText: HTMLElement
   onCollapse: (() => void) | null
   titleEl: HTMLElement
   metaRow: HTMLElement
   commitTag: HTMLElement
   commitText: Text
   diffTag: HTMLElement
+  factsPr: HTMLElement
   goalP: HTMLElement
   goalText: Text
   execStrip: HTMLElement
@@ -2506,7 +2611,6 @@ export type FocusCardMount = {
   capsules: Map<string, OwnershipCapsuleDom>
   rulerWrap: HTMLElement
   rulerEl: HTMLElement
-  rulerLens: SlidingLensHandle
   stageSegs: StageSegDom[]
   inspectBar: HTMLElement
   inspectNote: HTMLElement
@@ -2521,6 +2625,8 @@ export type FocusCardMount = {
   calloutEl: HTMLElement | null
   calloutSig: string
   treeSection: HTMLElement
+  treeHistory: HTMLDetailsElement
+  treeHistoryLabel: HTMLElement
   treeEl: HTMLElement
   treeRails: Map<string, TreeRailDom>
   treeHintP: HTMLElement
@@ -2535,16 +2641,13 @@ export type FocusCardMount = {
   eventsSig: string
   priorSection: HTMLElement
   priorSig: string
-  footer: HTMLElement
-  headTagEl: HTMLElement
+  situation: HTMLElement
   actionsGroup: HTMLElement
   actionsToolbar: ToolbarNavigationHandle
   footerButtons: Map<string, FooterBtnDom>
   footerSeps: HTMLElement[]
   chainWrap: HTMLElement
   chainSig: string
-  lastEntryId: string | null
-  cleanup: () => void
 }
 
 function createFocusCardMount(): FocusCardMount {
@@ -2559,17 +2662,18 @@ function createFocusCardMount(): FocusCardMount {
   const hero = element('div', undefined, 'focus-section focus-hero')
   const head = element('div', undefined, 'progress-card-head focus-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const glyphEl = element('span', '', 'status-glyph')
-  glyphEl.setAttribute('aria-hidden', 'true')
   const worktreeEl = element('span', '', 'focus-worktree mono')
   const tierEl = element('span', '', 'tier-pill')
   const prEl = element('span', '', 'pr-tag mono')
   const stageBadgeEl = renderStatusBadge({ label: '', palette: 'neutral' })
   const headRight = element('div', undefined, 'progress-head-right')
   const timeEl = element('span', '', 'progress-time muted')
-  const collapseBtn = element('button', '收起详情', 'link-btn progress-collapse-btn')
+  const collapseBtn = element('button', undefined, 'link-btn progress-collapse-btn')
   collapseBtn.type = 'button'
   collapseBtn.dataset.action = 'collapse-task-detail'
+  const collapseIcon = swarmIcon('chevron', 12)
+  const collapseText = element('span', '收起详情')
+  collapseBtn.append(collapseIcon, collapseText)
   head.append(titleRow, headRight)
 
   const titleEl = element('h2', '', 'focus-title')
@@ -2579,6 +2683,7 @@ function createFocusCardMount(): FocusCardMount {
   const commitText = document.createTextNode('')
   commitTag.append(treeIcon('commit', 12), commitText)
   const diffTag = element('span', '', 'focus-diff-inline')
+  const factsPr = element('span', '', 'focus-fact-pr')
 
   const goalP = element('p', undefined, 'focus-goal')
   const goalText = document.createTextNode('')
@@ -2611,9 +2716,9 @@ function createFocusCardMount(): FocusCardMount {
     bar.setAttribute('aria-hidden', 'true')
     const label = element('span', '', 'lg-stage-label')
     const status = element('span', '', 'lg-stage-status')
-    const currentDot = element('span', undefined, 'lg-stage-current-dot')
-    currentDot.setAttribute('aria-hidden', 'true')
-    btn.append(bar, label, currentDot)
+    const node = element('span', undefined, 'lg-stage-node')
+    node.setAttribute('aria-hidden', 'true')
+    btn.append(bar, node, label, status)
     rulerEl.append(btn)
     const seg: StageSegDom = {
       key,
@@ -2621,7 +2726,8 @@ function createFocusCardMount(): FocusCardMount {
       bar,
       label,
       status,
-      currentDot,
+      node,
+      nodeKey: '',
       getPayload: () => ({ id: '', title: '' }),
       onActivate: () => {},
       onKeydown: () => {}
@@ -2630,7 +2736,6 @@ function createFocusCardMount(): FocusCardMount {
     btn.addEventListener('keydown', (event) => seg.onKeydown(event as KeyboardEvent))
     return seg
   })
-  const rulerLens = attachSlidingGlassLens(rulerEl, '.lg-stage-seg')
   rulerWrap.append(rulerEl)
 
   const inspectBar = element('div', undefined, 'lg-stage-inspect-bar')
@@ -2645,6 +2750,8 @@ function createFocusCardMount(): FocusCardMount {
   const deliveryEvidenceSection = element('div', undefined, 'focus-section delivery-evidence-section')
 
   const treeSection = element('div', undefined, 'focus-section focus-tree-section')
+  const treeHistory = deliveryHistoryFold('delivery-check-history', '执行与检查')
+  const treeHistoryLabel = treeHistory.firstChild as HTMLElement
   const treeEl = element('div', undefined, 'delivery-tree')
   treeEl.setAttribute('role', 'list')
   treeEl.setAttribute('aria-label', '执行进展树')
@@ -2665,8 +2772,7 @@ function createFocusCardMount(): FocusCardMount {
   const eventsSection = element('div', undefined, 'focus-section focus-events')
   const priorSection = element('div', undefined, 'focus-section focus-prior-attempts')
 
-  const footer = element('div', undefined, 'focus-section focus-footer')
-  const headTagEl = element('span', '', 'focus-head-tag mono muted')
+  const situation = element('div', undefined, 'focus-situation')
   const actionsGroup = element('div', undefined, 'glass-btn-group progress-card-actions')
   actionsGroup.setAttribute('role', 'toolbar')
   actionsGroup.setAttribute('aria-label', '工作树操作')
@@ -2682,7 +2788,6 @@ function createFocusCardMount(): FocusCardMount {
     hero,
     head,
     titleRow,
-    glyphEl,
     worktreeEl,
     tierEl,
     prEl,
@@ -2690,12 +2795,14 @@ function createFocusCardMount(): FocusCardMount {
     headRight,
     timeEl,
     collapseBtn,
+    collapseText,
     onCollapse: null,
     titleEl,
     metaRow,
     commitTag,
     commitText,
     diffTag,
+    factsPr,
     goalP,
     goalText,
     execStrip,
@@ -2707,7 +2814,6 @@ function createFocusCardMount(): FocusCardMount {
     capsules: new Map(),
     rulerWrap,
     rulerEl,
-    rulerLens,
     stageSegs,
     inspectBar,
     inspectNote,
@@ -2722,6 +2828,8 @@ function createFocusCardMount(): FocusCardMount {
     calloutEl: null,
     calloutSig: '',
     treeSection,
+    treeHistory,
+    treeHistoryLabel,
     treeEl,
     treeRails: new Map(),
     treeHintP,
@@ -2736,18 +2844,13 @@ function createFocusCardMount(): FocusCardMount {
     eventsSig: '',
     priorSection,
     priorSig: '',
-    footer,
-    headTagEl,
+    situation,
     actionsGroup,
     actionsToolbar,
     footerButtons: new Map(),
     footerSeps: [],
     chainWrap,
-    chainSig: '',
-    lastEntryId: null,
-    cleanup() {
-      rulerLens.disconnect()
-    }
+    chainSig: ''
   }
 
   collapseBtn.addEventListener('click', () => mount.onCollapse?.())
@@ -2936,8 +3039,8 @@ function buildCalloutElement(
     callout.append(topStrip)
 
     if (isNewCommitReverify && delivery.previousChecks) {
-      const oldHead = rootCause.rejectedHead ?? delivery.previousChecks.head
-      const curHead = rootCause.currentHead ?? slice?.head ?? '未知'
+      const oldHead = (rootCause.rejectedHead ?? delivery.previousChecks.head).slice(0, 8)
+      const curHead = (rootCause.currentHead ?? slice?.head)?.slice(0, 8) ?? '未知'
       callout.append(
         element(
           'p',
@@ -2950,7 +3053,7 @@ function buildCalloutElement(
       callout.append(
         element(
           'p',
-          `退回提交 ${rootCause.rejectedHead ?? '未知'} → 当前 ${rootCause.currentHead ?? '未知'}${dirtySuffix}`,
+          `退回提交 ${rootCause.rejectedHead?.slice(0, 8) ?? '未知'} → 当前 ${rootCause.currentHead?.slice(0, 8) ?? '未知'}${dirtySuffix}`,
           'focus-rework-heads mono muted'
         )
       )
@@ -3030,7 +3133,8 @@ function buildCalloutElement(
     callout.append(stallHead, element('p', rootCause.disclaimer, 'focus-callout-body'))
     if (rootCause.canLocateTerminal && entry.jumpMember) {
       const jumpKey = entry.jumpMember.key
-      const locateBtn = element('button', '定位终端', 'toolbar-btn')
+      const locateBtn = element('button', undefined, 'toolbar-btn')
+      locateBtn.append(swarmIcon('terminal', 13), document.createTextNode('定位终端'))
       locateBtn.type = 'button'
       locateBtn.dataset.action = 'stall-locate-terminal'
       locateBtn.addEventListener('click', () => void focusWorkspace(ctx, jumpKey, locateBtn))
@@ -3078,7 +3182,7 @@ function buildCalloutElement(
       if (!entry.delivery) callout.append(element('p', '暂不需要你答复。', 'focus-callout-sub muted'))
     } else if (isCompactPrev && delivery.previousChecks) {
       callout.append(
-        element('strong', `新版待检查，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head}`, 'focus-callout-title'),
+        element('strong', `新版待检查，上轮 ${delivery.previousChecks.rows.length} 项检查仅适用于 ${delivery.previousChecks.head.slice(0, 8)}`, 'focus-callout-title'),
         element('p', guidance.action, 'focus-callout-body')
       )
     } else {
@@ -3153,7 +3257,8 @@ function buildCalloutElement(
 
   const summary = buildNormalCallout(ctx.snapshot, entry, delivery)
   if (!summary) return { el: null, sig: '' }
-  const upcoming = !entry.ended ? (nextStageHint(ctx.snapshot, slice, entry, delivery) ?? rootCause.nextStageHint) : null
+  const upcoming = !entry.ended && (!entry.delivery || !summary.body)
+    ? (nextStageHint(ctx.snapshot, slice, entry, delivery) ?? rootCause.nextStageHint) : null
   const sig = JSON.stringify([
     'normal',
     entry.id,
@@ -3166,9 +3271,12 @@ function buildCalloutElement(
   ])
   const callout = element('div', undefined, `focus-callout focus-root-cause is-${summary.tone}`)
   callout.dataset.causeKind = 'normal'
-  callout.append(element('strong', summary.headline, 'focus-callout-title'))
-  if (summary.body) callout.append(element('p', summary.body, 'focus-callout-body'))
-  if (summary.sub) callout.append(element('p', summary.sub, 'focus-callout-sub muted'))
+  const inlineNext = entry.delivery && summary.headline.startsWith('下一步 · ') && summary.body
+  callout.append(element('strong', compactEvidenceText(inlineNext ? `${summary.headline} · ${inlineNext}` : summary.headline), 'focus-callout-title'))
+  if (!inlineNext && summary.body) {
+    callout.append(element('p', compactEvidenceText(summary.body), 'focus-callout-body'))
+  }
+  if (summary.sub) callout.append(element('p', compactEvidenceText(summary.sub), 'focus-callout-sub muted'))
   if (upcoming && upcoming !== summary.body && upcoming !== summary.sub && upcoming !== summary.headline) {
     callout.append(element('p', `预计后续 · ${upcoming}`, 'focus-callout-sub muted'))
   }
@@ -3197,24 +3305,25 @@ function syncFooterButton(
   spec: {
     key: string
     label: string
-    iconPath: string
     iconSize?: number
     className: string
     disabled?: boolean
     ariaExpanded?: boolean
     onClick: (event: MouseEvent, btn: HTMLButtonElement) => void
-  }
+  } & ({ icon: SwarmIcon; iconPath?: never } | { icon?: never; iconPath: string })
 ): HTMLButtonElement {
   let dom = mount.footerButtons.get(spec.key)
-  const iconKey = `${spec.iconPath}:${spec.iconSize ?? 13}`
+  const iconSize = spec.iconSize ?? 13
+  const iconKey = `${spec.icon ?? spec.iconPath}:${iconSize}`
+  const renderIcon = () => spec.icon ? swarmIcon(spec.icon, iconSize) : iconSvg(spec.iconPath, iconSize)
   if (!dom) {
     const btn = element('button', undefined, `${spec.className} glass-group-item`)
     btn.type = 'button'
     btn.dataset.action = spec.key
-    const iconEl = iconSvg(spec.iconPath, spec.iconSize ?? 13)
+    const iconEl = renderIcon()
     const labelEl = element('span', spec.label, 'glass-item-label')
     btn.append(iconEl, labelEl)
-    dom = { key: spec.key, btn, iconEl, labelEl, iconKey, onClick: spec.onClick }
+    dom = { btn, iconEl, labelEl, iconKey, onClick: spec.onClick }
     const ref = dom
     btn.addEventListener('click', (event) => ref.onClick(event as MouseEvent, ref.btn))
     mount.footerButtons.set(spec.key, dom)
@@ -3223,8 +3332,8 @@ function syncFooterButton(
   const nextClass = `${spec.className} glass-group-item`
   if (dom.btn.className !== nextClass) dom.btn.className = nextClass
   if (dom.iconKey !== iconKey) {
-    const nextIcon = iconSvg(spec.iconPath, spec.iconSize ?? 13)
-    dom.iconEl?.remove()
+    const nextIcon = renderIcon()
+    dom.iconEl.remove()
     dom.btn.insertBefore(nextIcon, dom.labelEl)
     dom.iconEl = nextIcon
     dom.iconKey = iconKey
@@ -3245,9 +3354,6 @@ export function syncFocusDeliveryCard(
   cb: FocusCardCallbacks
 ): FocusCardMount {
   const mount = existing ?? createFocusCardMount()
-  const entryChanged = mount.lastEntryId !== entry.id
-  mount.lastEntryId = entry.id
-  cb.onRegisterRulerLens?.(mount.rulerLens)
 
   const { slice, progress, task, intervention } = entry
   const detail = task?.detail
@@ -3259,6 +3365,7 @@ export function syncFocusDeliveryCard(
   const motionBudget = deriveMotionBudget(ctx.snapshot, entry, treeNodes ?? [], rootCause)
   const ownershipCapsules = deriveOwnershipCapsules(ctx.snapshot, entry)
   const scope = progressScope(ctx.snapshot)
+  const reviewLabels = deliveryReviewLabel(ctx.snapshot, entry)?.text
   const runningStage = rulerModel.stages.find((stage) => stage.state === 'running' &&
     stage.key === motionBudget.glowStageKey) ??
     rulerModel.stages.find((stage) => stage.state === 'running')
@@ -3293,19 +3400,10 @@ export function syncFocusDeliveryCard(
   const { label: badgeLabel, palette: stagePalette } = deliveryStage(ctx.snapshot, entry)
   const effectiveStagePalette: BadgePalette = isStalled && stagePalette === 'active' ? 'warn' : stagePalette
   const stageTone = paletteToSemanticTone(effectiveStagePalette)
-  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
-    ? 'pass'
-    : progress?.reportedOnly
-      ? 'submitted'
-      : effectiveStagePalette
-
-  const nextGlyphText = statusGlyphForPalette(glyphPalette)
-  const nextGlyphClass = `status-glyph is-${glyphPalette}`
-  if (mount.glyphEl.textContent !== nextGlyphText) mount.glyphEl.textContent = nextGlyphText
-  if (mount.glyphEl.className !== nextGlyphClass) mount.glyphEl.className = nextGlyphClass
-
-  const titleChildren: HTMLElement[] = [mount.glyphEl]
-  if (entry.worktreeLabel) {
+  const reworkBadge = rootCause.kind === 'rework' && (effectiveStagePalette === 'danger' || badgeLabel === '正在修改')
+  const badgeIcon = deliveryStatusIcon(entry, effectiveStagePalette, reworkBadge)
+  const titleChildren: HTMLElement[] = [mount.titleEl]
+  if (!entry.delivery && entry.worktreeLabel && entry.worktreeLabel !== entry.title) {
     if (mount.worktreeEl.textContent !== entry.worktreeLabel) mount.worktreeEl.textContent = entry.worktreeLabel
     titleChildren.push(mount.worktreeEl)
   }
@@ -3315,62 +3413,66 @@ export function syncFocusDeliveryCard(
     if (mount.tierEl.className !== nextTierClass) mount.tierEl.className = nextTierClass
     titleChildren.push(mount.tierEl)
   }
-  const prLabel = slice ? formatSlicePr(slice) : null
-  if (prLabel) {
+  const prLabel = formatSlicePr({ pr: deliveryPr(entry.delivery, slice) })
+  if (prLabel && !entry.delivery) {
     if (mount.prEl.textContent !== prLabel) mount.prEl.textContent = prLabel
     titleChildren.push(mount.prEl)
   }
   if (
     mount.stageBadgeEl.textContent !== badgeLabel ||
     mount.stageBadgeEl.dataset.palette !== effectiveStagePalette ||
-    mount.stageBadgeEl.dataset.tone !== stageTone
+    mount.stageBadgeEl.dataset.tone !== stageTone ||
+    mount.stageBadgeEl.dataset.icon !== badgeIcon
   ) {
-    renderStatusBadge({ label: badgeLabel, palette: effectiveStagePalette, tone: stageTone, target: mount.stageBadgeEl })
+    renderStatusBadge({ label: badgeLabel, palette: effectiveStagePalette, tone: stageTone, icon: badgeIcon, target: mount.stageBadgeEl })
   }
   titleChildren.push(mount.stageBadgeEl)
   reconcileKeyedChildren(mount.titleRow, titleChildren)
 
   const headRightChildren: HTMLElement[] = []
-  const timeText = cb.formatTime(entry.latestAt, entry.waitingSince)
+  const timeText = entry.delivery && entry.latestAt !== null ? `更新 ${formatClock(entry.latestAt)}`
+    : cb.formatTime(entry.latestAt, entry.waitingSince)
   if (timeText) {
     if (mount.timeEl.textContent !== timeText) mount.timeEl.textContent = timeText
-    headRightChildren.push(mount.timeEl)
   }
   mount.onCollapse = cb.isMultiItem && cb.onCollapse ? cb.onCollapse : null
-  const collapseLabel = entry.delivery && ctx.isDrawerViewport() ? '↑ 返回列表' : '收起详情'
-  if (mount.collapseBtn.textContent !== collapseLabel) mount.collapseBtn.textContent = collapseLabel
+  const collapseLabel = entry.delivery && ctx.isDrawerViewport() ? '返回列表' : '收起详情'
+  if (mount.collapseText.textContent !== collapseLabel) mount.collapseText.textContent = collapseLabel
   if (mount.onCollapse) headRightChildren.push(mount.collapseBtn)
   reconcileKeyedChildren(mount.headRight, headRightChildren)
 
   if (mount.titleEl.textContent !== entry.title) mount.titleEl.textContent = entry.title
 
-  const heroChildren = entry.delivery ? [mount.titleEl, mount.head] : [mount.head, mount.titleEl]
-
-  if (slice?.head || slice?.diffScope) {
-    const metaChildren: HTMLElement[] = []
-    if (slice.head) {
-      if (mount.commitText.textContent !== slice.head) mount.commitText.textContent = slice.head
-      metaChildren.push(mount.commitTag)
-    }
-    if (slice.diffScope) {
-      const diffText = `改动 · ${slice.diffScope.files} 个文件 · 新增 ${slice.diffScope.added} 行`
-      if (mount.diffTag.textContent !== diffText) mount.diffTag.textContent = diffText
-      metaChildren.push(mount.diffTag)
-    }
-    reconcileKeyedChildren(mount.metaRow, metaChildren)
-    heroChildren.push(mount.metaRow)
+  const heroChildren: HTMLElement[] = [mount.head, mount.actionsGroup]
+  const metaChildren: HTMLElement[] = []
+  const shortHead = (entry.delivery?.currentHead ?? slice?.head)?.slice(0, 8)
+  if (entry.delivery) {
+    const text = prLabel ?? '无绑定 PR'
+    if (mount.factsPr.textContent !== text) mount.factsPr.textContent = text
+    metaChildren.push(mount.factsPr)
   }
+  if (shortHead) {
+    if (mount.commitText.textContent !== shortHead) mount.commitText.textContent = shortHead
+    metaChildren.push(mount.commitTag)
+  }
+  if (slice?.diffScope && !entry.delivery) {
+    const diffText = `改动 · ${slice.diffScope.files} 个文件 · 新增 ${slice.diffScope.added} 行`
+    if (mount.diffTag.textContent !== diffText) mount.diffTag.textContent = diffText
+    metaChildren.push(mount.diffTag)
+  }
+  if (timeText) metaChildren.push(mount.timeEl)
+  reconcileKeyedChildren(mount.metaRow, metaChildren)
 
   const rawGoal = taskHeading(detail?.goal)
-  if (rawGoal && rawGoal !== entry.title && rawGoal !== guidance.decisionHeadline && rawGoal !== guidance.action && !entry.ended) {
-    if (mount.goalText.textContent !== rawGoal) mount.goalText.textContent = rawGoal
+  if (!entry.delivery && rawGoal && rawGoal !== entry.title && rawGoal !== guidance.decisionHeadline &&
+      rawGoal !== guidance.action && !entry.ended) {
+    const goal = compactEvidenceText(rawGoal)
+    if (mount.goalText.textContent !== goal) mount.goalText.textContent = goal
     heroChildren.push(mount.goalP)
   }
 
-  const showExecStrip = Boolean(
-    detail?.attempt ||
-    execution.worktreeVisibility ||
-    (entry.task && !entry.ended && !entry.guidance.isWaitingOnHuman && execution.status !== 'ended')
+  const showExecStrip = !entry.ended && (!entry.delivery || execution.status !== 'ended') && Boolean(
+    detail?.attempt || (entry.task && !entry.guidance.isWaitingOnHuman && execution.status !== 'ended')
   )
   if (showExecStrip) {
     setDataAttr(mount.execStrip, 'execStatus', execution.status)
@@ -3382,11 +3484,11 @@ export function syncFocusDeliveryCard(
     if (mount.execStateText.textContent !== execution.statusLabel) mount.execStateText.textContent = execution.statusLabel
     const execChildren: HTMLElement[] = [mount.execState]
     if (execution.recentLabel) {
-      if (mount.execRecent.textContent !== execution.recentLabel) mount.execRecent.textContent = execution.recentLabel
+      const recent = compactEvidenceText(execution.recentLabel)
+      if (mount.execRecent.textContent !== recent) mount.execRecent.textContent = recent
       execChildren.push(mount.execRecent)
     }
     reconcileKeyedChildren(mount.execStrip, execChildren)
-    heroChildren.push(mount.execStrip)
   }
 
   if (ownershipCapsules.length > 0) {
@@ -3469,6 +3571,7 @@ export function syncFocusDeliveryCard(
         }
       }
       ctx.popover.wireTrigger(dom.btn, () => domRef.getPayload(), {
+        openOnHover: false,
         toggleOnClick: true,
         setAriaExpanded: true,
         popoverKey: `ownership:${entry.id}:${capsule.role}`
@@ -3479,17 +3582,15 @@ export function syncFocusDeliveryCard(
       if (!activeRoles.has(role)) mount.capsules.delete(role)
     }
     reconcileKeyedChildren(mount.capsuleBar, desiredCapsules)
-    heroChildren.push(mount.capsuleBar)
   }
 
+  const boundPr = deliveryPr(entry.delivery, slice) !== null
   rulerModel.stages.forEach((stage, idx) => {
     const segDom = mount.stageSegs[idx]!
     const isCurrent = idx === rulerModel.currentStageIndex
     const isSelected = idx === inspectedStage.inspectedStageIndex
-    const isGlow = entry.delivery
-      ? !entry.ended && !isStalled && !needsDecision && rootCause.kind !== 'circuit' &&
-        ctx.snapshot.availability === 'ready' && runningStage?.key === stage.key
-      : motionBudget.glowStageKey === stage.key
+    const isGlow = !entry.ended && !isStalled && !needsDecision && rootCause.kind !== 'circuit' &&
+      ctx.snapshot.availability === 'ready' && runningStage?.key === stage.key
     const nextSegClass = `lg-stage-seg is-${stage.state}${isGlow ? ' is-glow' : ''}`
     if (segDom.btn.className !== nextSegClass) segDom.btn.className = nextSegClass
     setDataAttr(segDom.btn, 'stageKey', stage.key)
@@ -3498,12 +3599,35 @@ export function syncFocusDeliveryCard(
     setAttr(segDom.btn, 'aria-selected', String(isSelected))
     const nextTab = isSelected ? 0 : -1
     if (segDom.btn.tabIndex !== nextTab) segDom.btn.tabIndex = nextTab
-    if (segDom.label.textContent !== stage.label) segDom.label.textContent = stage.label
-    if (entry.delivery) {
-      if (segDom.status.textContent !== stage.digest.statusLabel) segDom.status.textContent = stage.digest.statusLabel
-      reconcileKeyedChildren(segDom.btn, [segDom.label, segDom.status, segDom.bar, segDom.currentDot])
-    } else {
-      reconcileKeyedChildren(segDom.btn, [segDom.bar, segDom.label, segDom.currentDot])
+    const ciUnconfirmed = boundPr && stage.key === 'ci' && (stage.state === 'pending' || stage.state === 'wait')
+    const pendingEvidence = stage.state === 'pending' && (entry.ended || execution.worktreeVisibility !== null)
+    const gate = needsDecision && isCurrent && (stage.key === 'dispatch' || stage.key === 'merge')
+    const hint = ciUnconfirmed ? 'CI待核实'
+      : gate ? '待决关卡'
+      : stage.state === 'danger' ? (rootCause.kind === 'circuit' ? '熔断' : '受阻')
+      : stage.state === 'running' ? '进行中'
+      : stage.state === 'rework' ? (!entry.ended && rootCause.kind === 'rework' && rootCause.reworkAck ? '返工中' : '已退回')
+      : stage.state === 'stall' ? '停滞'
+      : stage.key === 'review' && stage.state === 'wait' && reviewLabels?.includes('待核对') ? '待核对'
+      : stage.key === 'review' && stage.state === 'wait' && reviewLabels?.includes('等待审查') ? '等待审查'
+      : stage.state === 'wait' && (isCurrent || stage.digest.statusLabel.includes('待核对'))
+        ? (entry.ended ? '待核对' : stage.digest.statusLabel.includes('待核') ? '待核对' : '等待中') : ''
+    const { label } = stage
+    if (segDom.label.textContent !== label) segDom.label.textContent = label
+    if (segDom.status.textContent !== hint) segDom.status.textContent = hint
+    segDom.status.hidden = !hint
+    const statusCaption = hint || stage.digest.statusLabel
+    setAttr(segDom.btn, 'aria-label', `${label} · ${statusCaption}`)
+    setDataAttr(segDom.btn, 'ciUnconfirmed', ciUnconfirmed ? 'true' : null)
+    const next = rulerModel.stages[idx + 1]
+    setDataAttr(segDom.bar, 'rail', !next ? null
+      : stage.state === 'pass' && (next.state === 'pass' || next.state === 'running') ? 'done' : 'pending')
+    const icon = gate ? 'gate' : stageNodeIcon(stage, boundPr)
+    const dotted = ciUnconfirmed || pendingEvidence || stage.state === 'wait'
+    const nodeKey = `${icon}:${dotted}:${isGlow}`
+    if (segDom.nodeKey !== nodeKey) {
+      segDom.nodeKey = nodeKey
+      segDom.node.replaceChildren(renderStageNode(icon, dotted, isGlow))
     }
 
     const buildStagePayload = (): LgPopoverPayload => {
@@ -3526,9 +3650,9 @@ export function syncFocusDeliveryCard(
       return {
         id: `stage:${entry.id}:${stage.key}`,
         title: stage.digest.title,
-        subtitle: [stage.digest.statusLabel, stage.digest.head].filter(Boolean).join(' · '),
+        subtitle: [statusCaption, stage.digest.head].filter(Boolean).join(' · '),
         tone: stage.digest.tone,
-        lines: stage.digest.lines.length ? stage.digest.lines : [stage.digest.statusLabel],
+        lines: stage.digest.lines.length ? stage.digest.lines : [statusCaption],
         actions
       }
     }
@@ -3574,25 +3698,20 @@ export function syncFocusDeliveryCard(
   })
 
   const rulerWrapChildren: HTMLElement[] = [mount.rulerEl]
-  if (inspectedStage.isInspectingOther && !ctx.isDrawerViewport()) {
-    const inspectedObj = rulerModel.stages[inspectedStage.inspectedStageIndex]
-    if (inspectedObj) {
-      const digestPreview = inspectedObj.digest.lines[0]
-      const noteText = [
-        `正在查看「${inspectedObj.label}」· ${inspectedObj.digest.statusLabel}`,
-        digestPreview && digestPreview !== inspectedObj.digest.statusLabel ? clipPathLine(digestPreview, 80) : null
-      ].filter(Boolean).join(' · ')
-      if (mount.inspectNote.textContent !== noteText) mount.inspectNote.textContent = noteText
-      mount.onInspectReset = () => {
-        ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, { type: 'reset' })
-        cb.onRerender()
-      }
-      rulerWrapChildren.push(mount.inspectBar)
-    }
-  } else {
-    mount.onInspectReset = null
-    handoffFocus(mount.inspectBar, mount.stageSegs[inspectedStage.inspectedStageIndex]?.btn)
-  }
+  const inspecting = inspectedStage.isInspectingOther && !ctx.isDrawerViewport()
+  const inspectedIndex = inspecting ? inspectedStage.inspectedStageIndex : rulerModel.currentStageIndex
+  const inspectedObj = rulerModel.stages[inspectedIndex]!
+  const caption = mount.stageSegs[inspectedIndex]?.status.textContent || inspectedObj.digest.statusLabel
+  const noteText = `${inspecting ? '正在查看' : '当前阶段'}「${inspectedObj.label}」· ${caption}`
+  if (mount.inspectNote.textContent !== noteText) mount.inspectNote.textContent = noteText
+  if (!inspecting) handoffFocus(mount.inspectResetBtn, mount.stageSegs[inspectedIndex]?.btn)
+  mount.inspectResetBtn.hidden = !inspecting
+  mount.onInspectReset = inspecting ? () => {
+    ctx.inspectedStage = resolveInspectedStage(scope, entry.id, rulerModel.currentStageIndex, ctx.inspectedStage, { type: 'reset' })
+    cb.onRerender()
+    mount.stageSegs[rulerModel.currentStageIndex]?.btn.focus()
+  } : null
+  rulerWrapChildren.push(mount.inspectBar)
   reconcileKeyedChildren(mount.rulerWrap, rulerWrapChildren)
   heroChildren.push(mount.rulerWrap)
 
@@ -3602,16 +3721,27 @@ export function syncFocusDeliveryCard(
       mount.calloutSig = builtCallout.sig
       mount.calloutEl = builtCallout.el
     }
-    heroChildren.push(mount.calloutEl)
   } else {
     mount.calloutSig = ''
     mount.calloutEl = null
   }
 
+  const situationChildren: HTMLElement[] = []
+  if (mount.calloutEl) situationChildren.push(mount.calloutEl)
+  if (execution.worktreeVisibility || (!entry.ended && (entry.jumpMember || (slice && execution.status === 'working')))) {
+    const label = execution.worktreeVisibility ? '工作树已回收' : '工作树活跃'
+    if (mount.visibilityLine.textContent !== label) mount.visibilityLine.textContent = label
+    situationChildren.push(mount.visibilityNote)
+  }
+  reconcileKeyedChildren(mount.situation, situationChildren)
+  if (situationChildren.length) heroChildren.push(mount.situation)
+  if (showExecStrip) heroChildren.push(mount.execStrip)
+  if (ownershipCapsules.length) heroChildren.push(mount.capsuleBar)
+  if (metaChildren.length) heroChildren.push(mount.metaRow)
   reconcileKeyedChildren(mount.hero, heroChildren)
 
   const pathwayChildren: HTMLElement[] = [mount.hero]
-  if (delivery.record?.reviews.length) {
+  if (delivery.record) {
     syncDeliveryReviewSection(ctx, mount, entry, delivery.rounds, cb.onRerender)
     pathwayChildren.push(mount.reviewSection)
   }
@@ -3620,10 +3750,13 @@ export function syncFocusDeliveryCard(
       ctx.snapshot.board.filter((post) => post.deliveryId === delivery.record?.id && post.type.toLowerCase() === 'worker_done')])
     if (mount.deliveryEvidenceSig !== signature) {
       mount.deliveryEvidenceSig = signature
+      const section = mount.deliveryEvidenceSection
+      const wasOpen = section.dataset.entryId === entry.id && section.querySelector<HTMLDetailsElement>('details')?.open
       const evidence = renderDeliveryEvidence(ctx, entry, false, true)
-      replaceViewChildren(mount.deliveryEvidenceSection, ...(evidence ? [evidence] : []))
+      if (evidence?.tagName.toLowerCase() === 'details') (evidence as HTMLDetailsElement).open = Boolean(wasOpen)
+      section.dataset.entryId = entry.id
+      replaceViewChildren(section, ...(evidence ? [evidence] : []))
     }
-    pathwayChildren.push(mount.deliveryEvidenceSection)
   }
 
   if (treeNodes && treeNodes.length > 0) {
@@ -3713,12 +3846,12 @@ export function syncFocusDeliveryCard(
         if (node.verifiedChip) {
           railDom.resultWrap.replaceChildren(renderStatusBadge({
             kind: StatusBadgeKind.proof,
-            label: node.verifiedChip,
+            label: compactEvidenceText(node.verifiedChip),
             palette: 'pass',
             tone: 'pass'
           }))
         } else {
-          railDom.resultWrap.replaceChildren(element('span', node.result, 'tree-rail-result'))
+          railDom.resultWrap.replaceChildren(element('span', compactEvidenceText(node.result), 'tree-rail-result'))
         }
       }
 
@@ -3748,9 +3881,9 @@ export function syncFocusDeliveryCard(
             row.dataset.checkTone = twig.tone
             row.append(
               renderTreeMark(twig.mark, 'twig', spinSet.has(twig.id)),
-              element('span', twig.label, 'tree-twig-label'),
+              element('span', compactEvidenceText(twig.label), 'tree-twig-label'),
               document.createTextNode(' '),
-              element('span', twig.status, 'tree-twig-status')
+              element('span', compactEvidenceText(twig.status), 'tree-twig-status')
             )
             twigList.append(row)
           }
@@ -3760,7 +3893,7 @@ export function syncFocusDeliveryCard(
         if (node.note || node.reportAction || node.postAction || (node.verifiedChip && node.result)) {
           const explain = element('div', undefined, 'tree-explain')
           const explainText = [node.verifiedChip ? node.result : null, node.note].filter(Boolean).join(' · ')
-          if (explainText) explain.append(element('p', explainText, 'tree-explain-text'))
+          if (explainText) explain.append(element('p', compactEvidenceText(explainText), 'tree-explain-text'))
           if (node.reportAction && slice) {
             const sliceKey = slice.key
             const rptBtn = element('button', '查看终审报告 ›', 'link-btn tree-explain-link')
@@ -3802,20 +3935,24 @@ export function syncFocusDeliveryCard(
       if (mount.treeHintText.textContent !== hint) mount.treeHintText.textContent = hint
       treeSectionChildren.push(mount.treeHintP)
     }
-    reconcileKeyedChildren(mount.treeSection, treeSectionChildren)
-    pathwayChildren.push(mount.treeSection)
+    if (delivery.record?.reviews.length) {
+      if (mount.treeHistory.dataset.entryId !== entry.id) {
+        mount.treeHistory.dataset.entryId = entry.id
+        mount.treeHistory.open = false
+      }
+      if (inspectedPhase && treeNodes.some((node) => node.phase === inspectedPhase)) mount.treeHistory.open = true
+      reconcileKeyedChildren(mount.treeHistory, [mount.treeHistoryLabel, ...treeSectionChildren])
+      pathwayChildren.push(mount.treeHistory)
+    } else {
+      reconcileKeyedChildren(mount.treeSection, treeSectionChildren)
+      pathwayChildren.push(mount.treeSection)
+    }
   } else if (!slice && !execution.worktreeVisibility) {
     if (mount.noTreeLine.textContent !== NO_WORKTREE_EVIDENCE) mount.noTreeLine.textContent = NO_WORKTREE_EVIDENCE
     pathwayChildren.push(mount.noTreeNote)
   }
 
-  if (execution.worktreeVisibility) {
-    if (mount.visibilityLine.textContent !== execution.worktreeVisibility) {
-      mount.visibilityLine.textContent = execution.worktreeVisibility
-    }
-    pathwayChildren.push(mount.visibilityNote)
-  }
-
+  if (delivery.record) pathwayChildren.push(mount.deliveryEvidenceSection)
   reconcileKeyedChildren(mount.pathway, pathwayChildren)
 
   const supportChildren: HTMLElement[] = []
@@ -3942,9 +4079,9 @@ export function syncFocusDeliveryCard(
         const dot = element('span', undefined, `focus-event-dot is-${ev.tone}`)
         dot.setAttribute('aria-hidden', 'true')
         const textWrap = element('div', undefined, 'focus-event-text')
-        textWrap.append(element('span', ev.label, 'focus-event-label'))
-        if (ev.detail && ev.detail !== ev.label) {
-          textWrap.append(element('p', ev.detail, 'focus-event-detail muted'))
+        textWrap.append(element('span', compactEvidenceText(ev.label), 'focus-event-label'))
+        if (!entry.delivery && ev.detail && ev.detail !== ev.label) {
+          textWrap.append(element('p', compactEvidenceText(ev.detail), 'focus-event-detail muted'))
         }
         if (ev.post && ev.post.kind === 'inbox') {
           textWrap.append(sourceLink(mount, ev.post.id, 'focus-event-open', '查看原文', 'focus-event-open'))
@@ -3997,13 +4134,6 @@ export function syncFocusDeliveryCard(
   reconcileKeyedChildren(mount.support, supportChildren)
   reconcileKeyedChildren(mount.cardBody, supportChildren.length > 0 ? [mount.pathway, mount.support] : [mount.pathway])
 
-  const footerChildren: HTMLElement[] = []
-  if (slice?.head) {
-    const nextHeadTag = `HEAD ${slice.head}`
-    if (mount.headTagEl.textContent !== nextHeadTag) mount.headTagEl.textContent = nextHeadTag
-    footerChildren.push(mount.headTagEl)
-  }
-
   const desiredActionBtns: HTMLButtonElement[] = []
   if (intervention) {
     desiredActionBtns.push(syncFooterButton(mount, {
@@ -4021,9 +4151,7 @@ export function syncFocusDeliveryCard(
     desiredActionBtns.push(syncFooterButton(mount, {
       key: 'progress-jump',
       label: jumpMember.jump === 'terminal' ? '定位终端' : '定位工作区',
-      iconPath: jumpMember.jump === 'terminal'
-        ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : WORKSPACE_TARGET_ICON,
+      icon: jumpMember.jump === 'terminal' ? 'terminal' : 'workspace',
       iconSize: 13,
       className: 'ghost-btn',
       onClick: (_event, btn) => void focusWorkspace(ctx, jumpMember.key, btn)
@@ -4031,7 +4159,7 @@ export function syncFocusDeliveryCard(
     if (jumpMember.workspaceJumpKey) {
       const key = jumpMember.workspaceJumpKey
       desiredActionBtns.push(syncFooterButton(mount, {
-        key: 'progress-jump-workspace', label: '定位工作区', iconPath: WORKSPACE_TARGET_ICON, iconSize: 13,
+        key: 'progress-jump-workspace', label: '定位工作区', icon: 'workspace', iconSize: 13,
         className: 'ghost-btn', onClick: (_event, btn) => void focusWorkspace(ctx, key, btn)
       }))
     }
@@ -4056,12 +4184,12 @@ export function syncFocusDeliveryCard(
     }))
   }
 
-  if (slice || entry.delivery) {
+  {
     const sliceKey = slice?.key ?? null
     desiredActionBtns.push(syncFooterButton(mount, {
       key: 'progress-inspect-evidence',
       label: '核对证据',
-      iconPath: 'M8 2.5 L12.5 4.5 V8 C12.5 10.8 10.6 12.8 8 13.5 C5.4 12.8 3.5 10.8 3.5 8 V4.5 Z M6 8 L7.4 9.4 L10.2 6.6',
+      icon: 'evidence',
       iconSize: 13,
       className: 'toolbar-btn',
       onClick: (_event, btn) => ctx.inspectSliceEvidence(sliceKey, btn)
@@ -4097,13 +4225,9 @@ export function syncFocusDeliveryCard(
     })
     reconcileKeyedChildren(mount.actionsGroup, groupNodes)
     mount.actionsToolbar.sync()
-    footerChildren.push(mount.actionsGroup)
   }
 
-  reconcileKeyedChildren(mount.footer, footerChildren)
-
   const cardChildren: HTMLElement[] = [mount.cardBody]
-  if (footerChildren.length > 0) cardChildren.push(mount.footer)
 
   if (progress && ctx.expandedProgressChains.has(progress.slice.key) && progress.chain.length > 0) {
     const nextChainSig = JSON.stringify([
@@ -4120,7 +4244,6 @@ export function syncFocusDeliveryCard(
   }
 
   reconcileKeyedChildren(mount.card, cardChildren)
-  mount.rulerLens.sync(entryChanged)
 
   return mount
 }
