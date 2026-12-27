@@ -75,13 +75,19 @@ function scopedEvidence(slice: Slice, record: DeliveryRecord, blocked: boolean, 
   slice = scopeDeliveryPr(slice, record)
   const moved = !reportedVersionApplies(record)
   const reviewId = slice.reportRef?.reviewId
-  const start = currentAttempt(record)?.startedAt
+  const attempt = currentAttempt(record)
+  const start = attempt?.startedAt
   const beforeDispatch = (at?: number | null) => start != null && at != null && at < start
   const otherReview = beforeDispatch(slice.lastRound?.at) ||
     (reviewId && reviewOwners.has(reviewId) && reviewOwners.get(reviewId) !== record.currentAttemptId)
-  const verifyOutdated = beforeDispatch(slice.verifiedAt) || (moved && slice.verify === 'pass' &&
+  const verifyOutdated = beforeDispatch(slice.verifiedAt) ||
+    (attempt?.followUpOf && slice.verify === 'pass' && (slice.verifiedAt == null || !sameVersion(slice.verifyHead, record.currentHead))) ||
+    (moved && slice.verify === 'pass' &&
     !slice.verifyReusedFrom && !sameVersion(slice.verifyHead, slice.head))
-  const reviewOutdated = otherReview || (moved && slice.crossReview === 'pass' &&
+  const reviewOutdated = otherReview ||
+    (attempt?.followUpOf && slice.crossReview === 'pass' &&
+      (!sameVersion(slice.receiptHead, record.currentHead) || currentDeliveryReview(record)?.status !== 'pass')) ||
+    (moved && slice.crossReview === 'pass' &&
     !slice.reviewReusedFrom && !sameVersion(slice.receiptHead, slice.head))
   const priorPr = record.acceptance && (slice.pr == null || slice.pr === record.acceptance.pr)
   const oldCi = beforeDispatch(slice.ci?.at ?? slice.ci?.armedAt) ||

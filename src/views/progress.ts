@@ -1,5 +1,5 @@
 import { element, reconcileSelectOptions } from '../frame.ts'
-import { deliveryIndex, deliveryPr, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
+import { currentAttempt, deliveryIndex, deliveryPr, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
 import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
@@ -1473,7 +1473,8 @@ function syncDeliveryQueueRow(
   } else if (relation?.kind === 'succession') {
     const alreadyInStage = !entry.task?.detail && entry.lane === 'active'
     if (!alreadyInStage) {
-      metaParts.push(`第 ${relation.attemptNumber} 次尝试${relation.priorReason ? ` · 接替${relation.priorReason}` : ''}`)
+      const action = currentAttempt(record)?.followUpOf ? '续派实施' : relation.priorReason ? `接替${relation.priorReason}` : null
+      metaParts.push([`第 ${relation.attemptNumber} 次尝试`, action].filter(Boolean).join(' · '))
     }
   }
   if (entry.lane === 'pending') {

@@ -1933,7 +1933,8 @@ function syncDeliveryReviewSection(
     button.setAttribute('aria-expanded', String(expanded))
     button.append(element('strong', item.round === null ? '独审' : `第 ${item.round} 轮独审`),
       element('span', item.head ?? '提交待核', 'mono'),
-      element('span', attempt === 0 ? '首次实施' : attempt > 0 ? `接手实施 ${attempt}` : '派工待核', 'muted'),
+      element('span', attempt === 0 ? '首次实施' : attempt < 0 ? '派工待核'
+        : record.attempts[attempt]?.followUpOf ? '续派实施' : `接手实施 ${attempt}`, 'muted'),
       element('span', item.desc.label, `delivery-review-status is-${review.status === 'pending' ? item.desc.tone : review.status}`))
     button.addEventListener('click', () => {
       ctx.deliveryReviewId = expanded ? null : review.id
@@ -2021,7 +2022,7 @@ export function renderDeliveryEvidence(ctx: SwarmViewContext, entry: DeliveryEnt
     const text = report.state === 'delivered' ? '报告已送达' : report.state === 'unconfirmed' ? '报告待核' : '待回报'
     const outcome = attempt.outcome === 'failed' ? '执行未完成' : attempt.ended ? '执行已结束' : '执行未结束或待核'
     const role = record.kind === 'explore' ? '演练' : record.kind === 'unresolved' ? '派工'
-      : i === 0 ? '首次实施' : '接手实施'
+      : i === 0 ? '首次实施' : attempt.followUpOf ? '续派实施' : '接手实施'
     const head = attempt.version?.reported?.slice(0, 8) ??
       (record.kind === 'implementation' && report.state === 'delivered' ? '版本待核' : null)
     const item = element('li')

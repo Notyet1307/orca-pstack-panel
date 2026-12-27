@@ -65,6 +65,7 @@ export type DeliverySources = {
   reports: ReadonlyMap<string, 'pass' | 'fail'>
   prClaims?: Map<string, DeliveryPrClaim>
   slicePrs?: Map<string, Pick<DeliveryRecord, 'pr' | 'prScoped'>>
+  project?: { records: DeliveryRecord[]; tasks: SwarmTask[]; blockers: BoardPost[]; uncertainSlices: Set<string> }
 }
 
 const reportKey = (spec: ReviewSpec) => `${spec.head}:${spec.id}`
@@ -183,7 +184,7 @@ function execution(input: DeliveryInput, member: MemberObservation, reviews: rea
   const reported = corroboratedVersion(reportedVersion(delivery?.body), [...commits, ...reviewHeads])
   return {
     taskId: task.id, title: task.title, dispatchId, member: key(`roster:${run.id}:${member.dispatch}`),
-    startedAt: member.dispatchedAt ?? (selected ? task.detail?.attempt?.dispatchedAt ?? task.at : null),
+    startedAt: (selected ? task.detail?.attempt?.dispatchedAt : undefined) ?? member.dispatchedAt ?? (selected ? task.at : null),
     completedAt: selected ? task.completedAt : null,
     ended: member.settled || (selected && task.completedAt !== null),
     version: { reported, commits },
@@ -224,6 +225,13 @@ type PrOwners = {
   disputed: boolean
 }
 
+function deliveryDeclaration(input: DeliveryInput, attempt: DeliveryAttempt | undefined, repository: string) {
+  if (attempt?.report.state !== 'delivered' || attempt.report.outcome !== 'succeeded' ||
+      attempt.outcome === 'failed' || taskOutcome(input.task) !== 'passed' || !input.member) return null
+  const raw = input.reports.get(input.member.dispatch)?.body
+  return typeof raw === 'string' ? reportedPr(raw, repository, attempt.version?.reported != null) : null
+}
+
 function attributePrs(records: DeliveryRecord[], byTask: ReadonlyMap<string, DeliveryInput>, repository: string | null,
   claims?: Map<string, DeliveryPrClaim>) {
   claims?.clear()
@@ -242,10 +250,8 @@ function attributePrs(records: DeliveryRecord[], byTask: ReadonlyMap<string, Del
       if (input.linkedPr != null && attempt.outcome !== 'failed') owners(input.linkedPr).links.push(record)
       continue
     }
-    const raw = input.reports.get(input.member.dispatch)?.body
-    if (attempt.report.outcome !== 'succeeded' || attempt.outcome === 'failed' ||
-        taskOutcome(input.task) !== 'passed' || typeof raw !== 'string') continue
-    const declaration = reportedPr(raw, repository, record.reportedHead != null)
+    const declaration = deliveryDeclaration(input, attempt, repository)
+    if (!declaration) continue
     if (declaration.kind === 'delivered') {
       const claim = { number: declaration.number, dispatchId: attempt.dispatchId, reportAt: attempt.report.at }
       owners(claim.number).reports.push({ record, claim })
@@ -271,6 +277,52 @@ function attributePrs(records: DeliveryRecord[], byTask: ReadonlyMap<string, Del
       else record.gaps.push('本次交付的 PR 归属待核实')
     }
   }
+}
+
+function followUpPredecessors(roots: readonly DeliveryInput[], attempts: ReadonlyMap<DeliveryInput, DeliveryAttempt[]>,
+  reviews: readonly OwnedReview[], repository: string | null) {
+  const byDispatch = new Map(roots.flatMap((input) => input.member ? [[input.member.dispatch, input] as const] : []))
+  const pointers = new Map<DeliveryInput, DeliveryInput>()
+  const references = new Map<DeliveryInput, number>()
+  const gaps = new Set<DeliveryInput>()
+  for (const input of roots) {
+    const dispatch = input.member ? detailFor(input.member, input.workerEvidence)?.followUpOf : undefined
+    if (dispatch === undefined) continue
+    gaps.add(input)
+    const prior = dispatch && byDispatch.get(dispatch)
+    if (!prior || input.run !== prior.run) continue
+    pointers.set(input, prior)
+    references.set(prior, (references.get(prior) ?? 0) + 1)
+  }
+  const proof = (input: DeliveryInput) => {
+    if (!repository || !input.member || input.explore || input.identityDisputed || !input.root) return null
+    const attempt = attempts.get(input)?.find(({ member }) => member === input.task.detail?.attemptMember)
+    const version = attempt?.version?.reported
+    if (!version || !attempt || !reviews.some(({ parent, review }) => parent === input &&
+        review.attemptId === attempt.dispatchId && review.head === version)) return null
+    const pr = deliveryDeclaration(input, attempt, repository)
+    return pr?.kind === 'delivered' ? pr.number : null
+  }
+  const previous = new Map<DeliveryInput, DeliveryInput>()
+  for (const [input, prior] of pointers) {
+    const visited = new Set([input])
+    let ancestor: DeliveryInput | undefined = prior
+    while (ancestor && !visited.has(ancestor) && references.get(ancestor) === 1) {
+      visited.add(ancestor)
+      ancestor = pointers.get(ancestor)
+    }
+    if (ancestor || !input.member || !prior.member || input.task.dependsOn.includes(prior.task.id) ||
+        input.root !== prior.root || input.member.workspace !== prior.member.workspace ||
+        input.member.transferred || input.member.history?.prior.length ||
+        input.task.at === null || prior.task.completedAt === null || input.task.at < prior.task.completedAt ||
+        input.task.at <= (prior.task.at ?? -1)) continue
+    const number = proof(input)
+    if (number !== null && number === proof(prior)) {
+      previous.set(input, prior)
+      gaps.delete(input)
+    }
+  }
+  return { previous, gaps }
 }
 
 type GitReception = {
@@ -409,14 +461,25 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
   })
   const ownedReviews = new Set(reviews.map(({ input }) => input))
   const roots = inputs.filter((input) => !ownedReviews.has(input))
+  const reviewsByParent = new Map<DeliveryInput, DeliveryReview[]>()
+  for (const { parent, review } of reviews) {
+    const rounds = reviewsByParent.get(parent) ?? []
+    rounds.push(review)
+    reviewsByParent.set(parent, rounds)
+  }
+  const attemptsByInput = new Map(roots.map((input) => [input,
+    input.members.map((member) => execution(input, member, reviewsByParent.get(input) ?? [], key))]))
+  const followUps = followUpPredecessors(roots, attemptsByInput, reviews, repository)
   const transfers = new Map(roots.flatMap((input) => input.member?.history?.next ? [[input.member.history.next, input] as const] : []))
   const failedParents = [...new Set(reviews.filter(({ review }) => review.status === 'fail').map(({ parent }) => parent))]
   const priorByTask = new Map<DeliveryInput, DeliveryInput>()
   for (const input of roots) {
     if (input.explore || (!input.member || !input.members.length)) continue
     const transferred = transfers.get(input.member)
-    const candidates = [...new Set([...failedParents, ...(transferred ? [transferred] : [])])]
+    const followed = followUps.previous.get(input)
+    const resumed = [...new Set([...failedParents, ...(transferred ? [transferred] : [])])]
       .filter((prior) => prior !== input && resumption(input, prior, reviews))
+    const candidates = [...new Set([...resumed, ...(followed ? [followed] : [])])]
     if (candidates.length === 1) priorByTask.set(input, candidates[0]!)
   }
   const successorCounts = new Map<DeliveryInput, number>()
@@ -429,9 +492,14 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       chain.unshift(prior)
     }
     const currentAttemptId = input.member ? key(`dispatch:${input.run.id}:${input.member.dispatch}`) : null
-    const rounds = reviews.filter(({ parent }) => chain.includes(parent)).map(({ review }) => review)
-      .sort((a, b) => (b.round ?? -1) - (a.round ?? -1) || (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id))
-    const attempts = chain.flatMap((part) => part.members.map((member) => execution(part, member, rounds, key)))
+    const rounds = [...chain].reverse().flatMap((part) => (reviewsByParent.get(part) ?? [])
+      .sort((a, b) => (b.round ?? -1) - (a.round ?? -1) || (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id)))
+    const attempts = chain.flatMap((part) => {
+      const prior = previous.get(part)
+      const followUpOf = prior && prior === followUps.previous.get(part) ? prior.task.detail?.attempt?.dispatchId : null
+      return (attemptsByInput.get(part) ?? []).map((attempt) => followUpOf && attempt.member === part.task.detail?.attemptMember
+        ? { ...attempt, followUpOf } : attempt)
+    })
     const attempt = attempts.find(({ dispatchId }) => dispatchId === currentAttemptId)
     const reportedHead = attempt?.version?.reported ?? null
     const current = input.task.detail?.sliceKey ? input.currentHead : reportedHead
@@ -442,6 +510,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       ...(input.identityDisputed ? ['任务或派工记录互相冲突'] : orphan ? [input.task.parentId && !byTask.has(input.task.parentId)
         ? '父任务未读取或归属冲突' : '审查派工、父任务或送审版本待核实'] : []),
       ...(rounds.some((review) => review.status === 'unconfirmed') ? ['部分审查报告待核实'] : []),
+      ...(chain.some((part) => followUps.gaps.has(part)) ? ['续派与前次交付的归属待核实'] : []),
       ...(!input.member && input.members.length > 1 ? ['缺少可确认的当前实施派工'] : [])
     ]
     return atDeliveryHead({

@@ -55,6 +55,7 @@ const PIN = 'pinnedProject'
 const ORCHESTRATION_INTERVAL = 20_000
 const DEBOUNCE = 200
 const MAX_TREES = 100
+const PROJECT_INBOX_RUNS = 4
 const EVIDENCE_BUDGET = 64 * 1024
 
 function inventory(raw: Record<string, unknown>, project: ProjectRow) {
@@ -546,7 +547,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           orchestration.runs.find((run) => run.members.some((member) => !member.offline && member.state === 'working')) ??
           orchestration.runs.find((run) => run.waitingGate1.length || run.members.some((member) =>
             !member.offline && (member.state === 'waiting' || member.state === 'blocked'))) ?? orchestration.runs[0]
-        const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, 4)
+        const inboxRuns = visibleRun ? [visibleRun] : orchestration.runs.slice(0, PROJECT_INBOX_RUNS)
         const loadedRuns = new Set(inboxRuns)
         const watches = checkouts.map(({ tree, main, head, evidence }) => {
           const pr = prNumber(tree.linkedPR)
@@ -564,7 +565,13 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           for (const run of candidates) loadedRuns.add(run)
           return { inputs, candidates }
         })
-        const pendingDetails = workerDetailTargets(visibleRun ? [visibleRun] : orchestration.runs)
+        const watchedRunIds = new Set(checkouts.flatMap(({ main, evidence }, i) =>
+          !main && watches[i] && evidence?.dispatch?.run ? [evidence.dispatch.run] : []))
+        const projectRuns = orchestration.runs.filter(({ id }) => watchedRunIds.has(id)).slice(0, PROJECT_INBOX_RUNS)
+        for (const run of projectRuns) loadedRuns.add(run)
+        const deliveryRuns = [...new Set([...projectRuns, ...(visibleRun ? loadedRuns : inboxRuns)])]
+        const detailRuns = visibleRun ? deliveryRuns : [...new Set([...deliveryRuns, ...orchestration.runs])]
+        const pendingDetails = workerDetailTargets(detailRuns, new Set(deliveryRuns))
           .filter((member) => !memberCache?.details.has(member))
         const loadingDetails = readWorkerEvidence(cli, pendingDetails, signal)
         const loadingInbox = Promise.all([...loadedRuns].map(async ({ id }) => {
@@ -580,7 +587,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         const detailFailures = pendingDetails.length - details.size
         if (detailFailures) next.workerDetailFailures = detailFailures
         const readRows = new Map(inboxRows)
-        const inbox = new Map([...(visibleRun ? loadedRuns : inboxRuns)].map(({ id }) => [id, readRows.get(id) ?? null]))
+        const inbox = new Map(deliveryRuns.map(({ id }) => [id, readRows.get(id) ?? null]))
         const watchInboxes = new Map([...loadedRuns].map((run) => {
           const inbox = readRows.get(run.id)
           if (!inbox || inbox.incomplete) return [run, undefined] as const
@@ -854,7 +861,8 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
         }
         const trees = new Map(rows.map((row) => [row.id, row.treeView]))
         const slicePrs: NonNullable<DeliverySources['slicePrs']> = new Map()
-        const deliverySources: DeliverySources = { ...await readDeliverySources(homeDir, visibleRun ? [visibleRun] : orchestration.runs, metrics),
+        const deliverySources: DeliverySources = { ...await readDeliverySources(homeDir,
+          [...new Set([...deliveryRuns, ...(visibleRun ? [] : orchestration.runs)])], metrics),
           prClaims: new Map(), slicePrs }
         if (!current()) return
         const view = swarmView(orchestration, visibleRun?.id ?? null, trees, metrics, inbox, opaque, !list.partial, nextPostSources,
@@ -871,22 +879,36 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             if (deliveryHistory?.key !== key || force || Date.now() - deliveryHistory.at >= ORCHESTRATION_INTERVAL) {
               deliveryHistory = { key, at: Date.now(), history: await readDeliveryHistory(homeDir, mainRoot, branch, signal) }
             }
-            applyDeliveryReceptions(view.deliveryCatalog.records, deliverySources.prClaims, deliveryHistory.history)
+            applyDeliveryReceptions(deliverySources.project?.records ?? view.deliveryCatalog.records, deliverySources.prClaims, deliveryHistory.history)
           }
         }
         if (!current()) return
         Object.assign(next, view)
+        const evidence = deliverySources.project
+        const uncertain = evidence?.uncertainSlices ?? new Set<string>()
         for (const row of rows) {
+          const runId = row.dispatch?.run
+          if (runId && row.slice.ci?.status === 'ready' &&
+              (!inbox.get(runId) || !orchestration.runs.find(({ id }) => id === runId)?.tasksKnown)) {
+            row.timeline = row.timeline.filter(({ kind }) => kind !== 'ci-ready')
+            row.slice = { ...row.slice, ci: { status: 'unconfirmed', at: null, armedAt: null } }
+            uncertain.add(row.slice.key)
+          }
           const ownership = slicePrs.get(row.slice.key)
           if (isLinkedToDeliveryPr(ownership, row.slice)) continue
           row.timeline = row.timeline.filter(({ kind }) => !prEvent(kind))
           row.slice = scopeDeliveryPr(row.slice, ownership)
         }
         next.slices = rows.map((row) => row.slice)
-        const gateSnapshot = { ...next, timeline: rows.flatMap((row) => row.timeline) }
+        const gateSnapshot: Snapshot = { ...next, timeline: rows.flatMap((row) => row.timeline) }
+        if (evidence && next.deliveryCatalog) {
+          gateSnapshot.deliveryCatalog = { ...next.deliveryCatalog, records: evidence.records, extraTasks: evidence.tasks }
+          gateSnapshot.board = [...next.board, ...evidence.blockers]
+        }
         const index = deliveryIndex(gateSnapshot)
         for (const row of rows) {
           const scoped = index.slices.get(row.slice.key)!
+          if (uncertain.has(row.slice.key)) row.facts.gate2 = false
           if (scoped.ci?.status !== 'ready' || isCurrentDeliveryMerged(scoped, gateSnapshot)) {
             row.alerts = row.alerts.filter((alert) => alert.kind !== 'gate2')
           }
@@ -905,7 +927,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           }
         }
         if (next.runCoverage) {
-          next.runCoverage.gatesComplete = allGatesKnown
+          next.runCoverage.gatesComplete = allGatesKnown && uncertain.size === 0
           next.runCoverage.gatesChecked = knownGates.size
         }
         const liveRoster = new Map(view.roster.map((row) => [row.key, row]))
@@ -925,14 +947,15 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
           const scope = row.slice.runScope
           if (row.alerts.some((alert) => alert.kind === 'gate2') &&
               canConfirmMerge(row.slice, gateSnapshot)) {
+            const delivery = index.bySlice.get(row.slice.key)
             const assignment = row.dispatch
             const owner = assignment?.run && orchestration.runs.find((run) => run.id === assignment.run &&
               run.members.some((member) => member.workspace === row.id && member.task === assignment.task &&
                 (!assignment.dispatch || member.dispatch === assignment.dispatch)))
             const sourceRun = owner || (row.watch?.candidates?.length === 1 ? row.watch.candidates[0] : null)
             decisions.push({ id: opaque(JSON.stringify(['gate2', row.id, row.slice.pr, row.head])),
-              kind: 'gate2', runId: sourceRun ? opaque(sourceRun.id) : null,
-              taskId: owner && assignment?.task ? taskKey(opaque, owner.id, assignment.task) : null,
+              kind: 'gate2', runId: delivery?.runId ?? (sourceRun ? opaque(sourceRun.id) : null),
+              taskId: delivery?.taskId ?? (owner && assignment?.task ? taskKey(opaque, owner.id, assignment.task) : null),
               sliceKey: row.treeView.jump && row.treeView.path ? row.slice.key : null, label: row.slice.label })
           }
           for (const alert of row.alerts) {
