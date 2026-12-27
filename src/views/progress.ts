@@ -1,6 +1,6 @@
 import { element, reconcileSelectOptions } from '../frame.ts'
 import { currentAttempt, deliveryIndex, deliveryPr, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
-import { WORKSPACE_TARGET_ICON, focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
+import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, mainActivity, normalizedRoster } from '../graph-state.ts'
 import type { BoardPost, RosterMember, Slice, Snapshot, SwarmTask } from '../protocol.ts'
 import type { ProgressFilter, SwarmViewContext } from './context.ts'
@@ -11,6 +11,7 @@ import {
   buildPendingCandidates,
   circuitBadgeText,
   clipPathLine,
+  compactEvidenceText,
   currentTaskMemberKeys,
   describeBoardReviewPost,
   describeReviewState,
@@ -27,6 +28,7 @@ import {
   formatTaskDeliveryEvent,
   hasBlockingDeliveryGap,
   iconSvg,
+  swarmIcon,
   isCiBoundToHead,
   isCurrentDeliveryMerged,
   isDirtyWorktreeInProgress,
@@ -47,13 +49,11 @@ import {
   resolveSliceReviewJudgment,
   resolveSliceStagePalette,
   sliceName,
-  statusGlyphForPalette,
   statusGlyphForTone,
   verificationCheckViews,
   visibleSlices
 } from './format.ts'
 import type { BadgePalette, DispatchGroup, OpenIntervention, SemanticTone } from './format.ts'
-import type { SlidingLensHandle } from './glass.ts'
 import {
   deriveIdleWorktreesFold,
   deriveOtherActiveTasks,
@@ -68,6 +68,7 @@ import {
   DELIVERY_RESULT_LABELS,
   deliveryReviewLabel,
   deliveryStage,
+  deliveryStatusIcon,
   filterDeliveryEntries,
   isRetiredDeliveryRun,
   matchesDeliveryFilter,
@@ -180,14 +181,13 @@ type QueueRowDom = {
   mainBtn: HTMLButtonElement
   head: HTMLElement
   lead: HTMLElement
-  glyph: HTMLElement
   titleEl: HTMLElement
   badgeEl: HTMLSpanElement | null
   microbar: HTMLElement
   stageSegs: HTMLElement[]
   metaLine: HTMLElement
-  footer: HTMLElement
-  context: HTMLElement
+  facts: HTMLElement
+  counts: HTMLElement
   right: HTMLElement
   jumpBtn: HTMLButtonElement
   reviewBtn: HTMLButtonElement
@@ -232,7 +232,6 @@ export type ProgressMount = {
   worktreesMainDot: HTMLElement
   worktreesMainEl: HTMLElement
   worktreesMetaEl: HTMLElement
-  rulerLens: SlidingLensHandle | null
   entries: readonly DeliveryEntry[]
   active: DeliveryEntry | undefined
   motion: ProgressMotionState
@@ -1433,21 +1432,15 @@ function syncDeliveryQueueRow(
       ? 'progress-row-active'
       : 'progress-row-passed'
   const { palette: stagePalette, label: stageLabel } = deliveryStage(ctx.snapshot, entry)
-  const glyphPalette: BadgePalette = progress?.verifiedPass && entry.lane === 'passed'
-    ? 'pass'
-    : progress?.reportedOnly
-      ? 'submitted'
-      : stagePalette
   const ruler = deriveStageRulerModel(ctx.snapshot, entry)
   const cause = deriveRootCauseModel(ctx.snapshot, entry, undefined, ctx.snapshot.at ?? NaN)
   const rowStalled = cause.kind === 'stall'
   const effectiveStagePalette: BadgePalette = rowStalled && stagePalette === 'active' ? 'warn' : stagePalette
-  const effectiveGlyphPalette: BadgePalette = rowStalled && glyphPalette === 'active' ? 'warn' : glyphPalette
   const toneClass = entry.lane === 'passed' || entry.lane === 'archived'
     ? (progress?.verifiedPass ? 'pass' : 'neutral')
     : effectiveStagePalette
 
-  const badgeSpec: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = record || entry.ended
+  const baseBadge: { label: string; palette: BadgePalette; tone?: SemanticTone } | null = record || entry.ended
     ? { label: stageLabel, palette: effectiveStagePalette }
     : entry.lane === 'pending'
       ? {
@@ -1465,6 +1458,9 @@ function syncDeliveryQueueRow(
               : null
         : null
 
+  const status = baseBadge ?? { label: stageLabel, palette: effectiveStagePalette }
+  const reworkBadge = cause.kind === 'rework' && (status.palette === 'danger' || status.label === '正在修改')
+  const badgeSpec = { ...status, icon: deliveryStatusIcon(entry, status.palette, reworkBadge) }
   const metaParts: string[] = []
   const tree = entry.worktreeLabel !== entry.title ? entry.worktreeLabel : null
   if (!record && tree) metaParts.push(tree)
@@ -1477,7 +1473,15 @@ function syncDeliveryQueueRow(
       metaParts.push([`第 ${relation.attemptNumber} 次尝试`, action].filter(Boolean).join(' · '))
     }
   }
-  if (entry.lane === 'pending') {
+  if (record) {
+    const pr = formatSlicePr({ pr: deliveryPr(record, slice) })
+    metaParts.push(pr ?? '无绑定 PR')
+    if (entry.result === 'merged') metaParts.push(pr ? '已合入' : '本地已验收')
+    else if (record.kind === 'unresolved') metaParts.push('归属未确认')
+    else if (entry.ended && record.kind === 'implementation') {
+      metaParts.push(entry.result === 'verified' ? '合入待核实' : '检查与合入待核实')
+    } else if (cause.kind === 'stall') metaParts.push(cause.summary)
+  } else if (entry.lane === 'pending') {
     const pr = formatSlicePr({ pr: deliveryPr(record, slice) })
     if (pr) metaParts.push(pr)
     const hint = entry.task?.detail?.gateQuestion ||
@@ -1487,11 +1491,6 @@ function syncDeliveryQueueRow(
       (cause.kind === 'circuit' || cause.kind === 'verify-issue' ? clipPathLine(cause.summary, 64) : null) ||
       (slice ? formatPendingAuditHint(slice) : null)
     if (hint) metaParts.push(hint)
-  } else if (record) {
-    const pr = formatSlicePr({ pr: deliveryPr(record, slice) })
-    if (pr) metaParts.push(pr)
-    if (record.currentHead) metaParts.push(record.currentHead.slice(0, 8))
-    if (cause.kind === 'stall' && entry.waitingSince === null) metaParts.push(cause.summary)
   } else if (entry.lane === 'active' && progress && slice) {
     const role = entry.guidance.owner === '终审成员' ? entry.participants.reviewer
       : entry.guidance.owner === 'PR 监听' ? entry.participants.watchPr : entry.participants.implementer
@@ -1511,7 +1510,6 @@ function syncDeliveryQueueRow(
   } else if (slice && progress) {
     if (entry.lane === 'passed') {
       if (slice.head) metaParts.push(slice.head)
-      else if (!badgeSpec) metaParts.push(formatSliceStageSummary(slice, ctx.snapshot))
     } else {
       const statusText = slice.explore
         ? formatSliceStageSummary(slice, ctx.snapshot)
@@ -1520,23 +1518,12 @@ function syncDeliveryQueueRow(
     }
     const prLabel = formatSlicePr(slice)
     if (prLabel) metaParts.push(prLabel)
-  } else if (entry.task && !badgeSpec) {
-    metaParts.push(resolveEffectiveTaskState(entry.task, deliveryIndex(ctx.snapshot).taskList, roster, ctx.snapshot.slices).label)
   }
   const review = deliveryReviewLabel(ctx.snapshot, entry)
   const timeText = formatProgressTime(entry.latestAt, entry.waitingSince)
-  const contextParts: string[] = []
-  if (record) {
-    const owner = entry.participants.implementer ?? entry.participants.member
-    const name = owner && displayHandle(owner)
-    if (name && name !== tree && name !== entry.title) contextParts.push(name)
-    if (tree) contextParts.push(tree)
-    if (entry.task?.detail?.attempt?.worktreeRecycled) contextParts.push('工作树已回收')
-    if (record.attempts.length) metaParts.push(`派工 ${record.attempts.length} · 独审 ${record.reviews.length}`)
-  }
   if (timeText && (!record || !entry.ended)) metaParts.push(timeText)
-  const contextText = contextParts.join(' · ')
-  const metaText = metaParts.join(' · ')
+  const metaText = compactEvidenceText(metaParts.join(' · '))
+  const countText = record ? `${record.attempts.length} 派 · ${record.reviews.length} 审` : ''
   const titleClass = ctx.snapshot.deliveryCatalog || tree ? 'delivery-queue-title' : 'progress-row-label'
   const jumpKind = entry.jumpMember?.jump ?? null
   const jumpLabel = jumpKind === 'terminal'
@@ -1557,14 +1544,13 @@ function syncDeliveryQueueRow(
     entry.attention,
     rowStalled,
     relation?.kind ?? null,
-    effectiveGlyphPalette,
     entry.title,
     titleClass,
     badgeSpec,
     ruler.currentStageIndex,
     ruler.stages.map((s) => [s.key, s.state]),
     metaText,
-    contextText,
+    countText,
     jumpKind,
     entry.jumpMember?.key ?? null,
     jumpLabel,
@@ -1579,10 +1565,8 @@ function syncDeliveryQueueRow(
     mainBtn.dataset.action = 'select-progress-slice'
     const head = element('span', undefined, 'delivery-queue-head')
     const lead = element('span', undefined, 'delivery-queue-lead')
-    const glyph = element('span', '', 'status-glyph')
-    glyph.setAttribute('aria-hidden', 'true')
     const titleEl = element('strong', '', 'delivery-queue-title')
-    lead.append(glyph, titleEl)
+    lead.append(titleEl)
     head.append(lead)
     const microbar = element('span', undefined, 'queue-stage-microbar')
     microbar.setAttribute('aria-hidden', 'true')
@@ -1592,7 +1576,9 @@ function syncDeliveryQueueRow(
       stageSegs.push(seg)
       microbar.append(seg)
     }
+    const facts = element('span', undefined, 'delivery-queue-facts')
     const metaLine = element('span', '', 'delivery-queue-meta muted')
+    const counts = element('span', '', 'delivery-queue-counts mono muted')
     mainBtn.append(head, microbar)
     const right = element('div', undefined, 'progress-row-right')
     const jumpBtn = element('button', undefined, 'progress-row-jump-btn')
@@ -1608,14 +1594,13 @@ function syncDeliveryQueueRow(
       mainBtn,
       head,
       lead,
-      glyph,
       titleEl,
       badgeEl: null,
       microbar,
       stageSegs,
       metaLine,
-      footer: element('span', undefined, 'delivery-queue-footer'),
-      context: element('span', '', 'muted'),
+      facts,
+      counts,
       right,
       jumpBtn,
       reviewBtn,
@@ -1664,25 +1649,11 @@ function syncDeliveryQueueRow(
   setProgressData(dom.row, 'relationKind', relation?.kind ?? null)
   setProgressAttr(dom.mainBtn, 'aria-pressed', String(isSelected))
 
-  const nextGlyphText = statusGlyphForPalette(effectiveGlyphPalette)
-  const nextGlyphClass = `status-glyph is-${effectiveGlyphPalette}`
-  if (dom.glyph.textContent !== nextGlyphText) dom.glyph.textContent = nextGlyphText
-  if (dom.glyph.className !== nextGlyphClass) dom.glyph.className = nextGlyphClass
   if (dom.titleEl.textContent !== entry.title) dom.titleEl.textContent = entry.title
   if (dom.titleEl.className !== titleClass) dom.titleEl.className = titleClass
 
-  if (badgeSpec) {
-    if (!dom.badgeEl) {
-      dom.badgeEl = renderStatusBadge(badgeSpec)
-    } else if (
-      dom.badgeEl.textContent !== badgeSpec.label ||
-      dom.badgeEl.dataset.palette !== badgeSpec.palette ||
-      dom.badgeEl.dataset.tone !== badgeSpec.tone
-    ) {
-      renderStatusBadge({ ...badgeSpec, target: dom.badgeEl })
-    }
-  }
-  reconcileKeyedChildren(dom.head, !record && badgeSpec && dom.badgeEl ? [dom.lead, dom.badgeEl] : [dom.lead])
+  dom.badgeEl = renderStatusBadge({ ...badgeSpec, target: dom.badgeEl ?? undefined })
+  reconcileKeyedChildren(dom.head, [dom.lead, dom.badgeEl])
 
   ruler.stages.forEach((stage, idx) => {
     const seg = dom.stageSegs[idx]!
@@ -1693,14 +1664,11 @@ function syncDeliveryQueueRow(
   })
 
   const lines = [dom.head, dom.microbar]
-  if (metaText) {
+  if (metaText || countText) {
     if (dom.metaLine.textContent !== metaText) dom.metaLine.textContent = metaText
-    lines.push(dom.metaLine)
-  }
-  if (record && dom.badgeEl) {
-    if (dom.context.textContent !== contextText) dom.context.textContent = contextText
-    reconcileKeyedChildren(dom.footer, contextText ? [dom.context, dom.badgeEl] : [dom.badgeEl])
-    lines.push(dom.footer)
+    if (dom.counts.textContent !== countText) dom.counts.textContent = countText
+    reconcileKeyedChildren(dom.facts, countText ? [dom.metaLine, dom.counts] : [dom.metaLine])
+    lines.push(dom.facts)
   }
   reconcileKeyedChildren(dom.mainBtn, lines)
 
@@ -1717,8 +1685,7 @@ function syncDeliveryQueueRow(
     if (dom.jumpBtn.title !== nextTitle) dom.jumpBtn.title = nextTitle
     if (dom.jumpIconKind !== jumpKind) {
       dom.jumpIconKind = jumpKind
-      if (jumpKind === 'terminal') dom.jumpBtn.replaceChildren(element('span', '>_', 'mono'))
-      else dom.jumpBtn.replaceChildren(iconSvg(WORKSPACE_TARGET_ICON, 13))
+      dom.jumpBtn.replaceChildren(swarmIcon(jumpKind, 13))
     }
     actions.push(dom.jumpBtn)
   }
@@ -1736,9 +1703,8 @@ function renderReadOnlyMainCard(ctx: SwarmViewContext, mainSlice: Slice): HTMLEl
 
   const head = element('div', undefined, 'progress-card-head')
   const titleRow = element('div', undefined, 'progress-title-row')
-  const roBadge = renderStatusBadge({ label: '只读协调', palette: 'neutral' })
+  const roBadge = renderStatusBadge({ label: '只读协调', palette: 'neutral', icon: 'pending' })
   titleRow.append(
-    element('span', '○', 'status-glyph is-neutral'),
     element('strong', mainSlice.label, 'progress-title'),
     roBadge
   )
@@ -2089,11 +2055,12 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     ctx.popover.close(false)
     selectDirectDelivery(ctx, allDelivery, entry)
     rerender()
+    mount.detailCol.scrollTop = 0
     if (focusRow && query && ctx.isDrawerViewport()) {
       const title = mount.focusCard?.titleEl
       if (title) title.tabIndex = -1
       title?.focus({ preventScroll: true })
-      title?.scrollIntoView?.({ block: 'center' })
+      title?.scrollIntoView?.({ block: 'start' })
     } else if (focusRow) focusQueueItem(host, entry.id)
   }
 
@@ -2309,9 +2276,6 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
           }
         : undefined,
       onRerender: rerender,
-      onRegisterRulerLens: (lens) => {
-        mount.rulerLens = lens
-      },
       onStageToggle: (stageId, open, twigbox) => {
         animateTwigboxToggle(twigbox, open)
         const tracked = mount.motion.stages.get(stageId)
@@ -2539,14 +2503,16 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
   compactInfo.append(compactTitle)
 
   const compactControls = element('div', undefined, 'delivery-queue-compact-controls')
-  const prevBtn = element('button', '‹', 'queue-nav-btn')
+  const prevBtn = element('button', undefined, 'queue-nav-btn prev')
+  prevBtn.append(swarmIcon('chevron', 12))
   prevBtn.type = 'button'
   prevBtn.dataset.action = 'queue-prev'
   prevBtn.setAttribute('aria-label', '上一项任务')
   prevBtn.title = '上一项任务'
   prevBtn.addEventListener('click', () => mountRef.onPrev?.())
 
-  const nextBtn = element('button', '›', 'queue-nav-btn')
+  const nextBtn = element('button', undefined, 'queue-nav-btn next')
+  nextBtn.append(swarmIcon('chevron', 12))
   nextBtn.type = 'button'
   nextBtn.dataset.action = 'queue-next'
   nextBtn.setAttribute('aria-label', '下一项任务')
@@ -2609,7 +2575,6 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
     worktreesMainDot,
     worktreesMainEl,
     worktreesMetaEl,
-    rulerLens: null,
     entries: [],
     active: undefined,
     motion: { entryId: null, calloutSig: '', stages: new Map() },
@@ -2682,9 +2647,7 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
     onExpandCollapsed: null,
     onRerender: () => ctx.renderActiveTab(),
     cleanup() {
-      this.focusCard?.cleanup()
       this.focusCard = null
-      this.rulerLens = null
     }
   }
   return mountRef

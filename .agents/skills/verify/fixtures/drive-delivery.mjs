@@ -7,7 +7,16 @@ const round = (number) => `${card} [data-review-round="replay-review-${number}"]
 
 async function clickVisible(selector) {
   await page.evaluate((target) => document.querySelector(target).scrollIntoView({ block: 'center' }), selector)
-  await page.click(selector)
+  try {
+    await page.click(selector)
+  } catch (error) {
+    const hit = await page.evaluate((target) => {
+      const box = document.querySelector(target).getBoundingClientRect()
+      const el = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      return { target: box.toJSON(), hit: el?.className, popover: document.querySelector('#lg-popover:not([hidden])')?.innerText }
+    }, selector)
+    throw new Error(`${selector}: ${JSON.stringify(hit)}`, { cause: error })
+  }
 }
 
 async function viewport(width, height) {
@@ -54,10 +63,72 @@ async function phase(name) {
       reviewStage: selected?.querySelector('.lg-stage-seg[data-stage-key="review"]')?.dataset.stageState,
       hero: selected?.querySelector('.focus-callout-title')?.textContent,
       motion: [...(selected?.querySelectorAll('.lg-stage-seg.is-glow') ?? [])].map((node) => node.dataset.stageKey),
+      pulses: selected?.querySelectorAll('.pulse-ring').length,
       current: selected?.querySelector('.delivery-round-comparison')?.textContent,
       decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? ''
     }
   })
+}
+
+const attemptHistory = `${card} .delivery-attempt-history`
+const reviewHistory = `${card} .delivery-review-history`
+
+async function openHistory(selector) {
+  await page.waitForSelector(`${selector} > summary`)
+  if (!await page.evaluate((sel) => document.querySelector(sel).open, selector)) {
+    await clickVisible(`${selector} > summary`)
+  }
+  await page.waitForSelector(`${selector}[open]`)
+}
+
+for (const [width, height] of [[960, 720], [1440, 900]]) {
+  await navigate(URL + 'canvas?scenario=delivery-catalog&theme=light-warm')
+  await viewport(width, height)
+  await page.waitForSelector(card)
+  const layout = await page.evaluate(() => {
+    const queue = document.querySelector('.progress-queue-column')
+    const detail = document.querySelector('.progress-detail-column')
+    const search = queue.querySelector('.delivery-search-controls')
+    const header = document.querySelector('.canvas-header')
+    const before = search.getBoundingClientRect().top
+    queue.scrollTop = 120
+    const frame = [...document.querySelectorAll('.swarm-shell, .canvas-inner, .canvas-workbench, #content, .progress-view, .progress-ledger')]
+      .map((el) => [el.className, el.clientWidth, el.clientHeight, getComputedStyle(el).gridTemplateRows])
+    const snapshot = {
+      viewport: [innerWidth, innerHeight],
+      frame,
+      queueBottom: queue.getBoundingClientRect().bottom,
+      detailBottom: detail.getBoundingClientRect().bottom,
+      queueScroll: queue.scrollTop,
+      detailScroll: detail.scrollTop,
+      headerBackground: getComputedStyle(header).backgroundColor,
+      headerBlur: getComputedStyle(header).backdropFilter,
+      searchShift: Math.abs(before - search.getBoundingClientRect().top),
+      dataSource: document.querySelector('#source-pill')?.innerText,
+      collapse: getComputedStyle(document.querySelector('.progress-collapse-btn')).backgroundColor,
+      queueMaterial: getComputedStyle(queue.querySelector('.delivery-queue-row')).backgroundColor,
+      detailMaterial: getComputedStyle(detail.querySelector('.progress-card')).backgroundColor
+    }
+    queue.scrollTop = 0
+    return snapshot
+  })
+  assert(layout.viewport[0] === width && Math.abs(layout.queueBottom - layout.viewport[1]) <= 16 &&
+    Math.abs(layout.detailBottom - layout.viewport[1]) <= 16 &&
+    layout.queueScroll > 0 && layout.detailScroll === 0 && layout.searchShift <= 3,
+    'The panes must fill the available height and scroll independently: ' + JSON.stringify({ width, layout }))
+  assert(layout.headerBackground === 'rgba(255, 255, 255, 0.74)' && layout.headerBlur.includes('blur(20px)') &&
+    layout.collapse !== 'rgb(67, 56, 202)' &&
+    layout.queueMaterial === 'rgb(242, 229, 188)' && layout.detailMaterial === layout.queueMaterial && layout.dataSource,
+    'The header or task cards departed from the host theme: ' + JSON.stringify({ width, layout }))
+  await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
+  if (await page.evaluate(() => matchMedia('(prefers-reduced-transparency: reduce)').matches)) {
+    await page.waitForFunction(() => {
+      const style = getComputedStyle(document.querySelector('.canvas-header'))
+      return style.backdropFilter === 'none' && style.backgroundColor === 'rgb(242, 229, 188)'
+    })
+  }
+  await page.cdp('Emulation.setEmulatedMedia', { features: [] })
+  await noOverflow()
 }
 
 const versions = {}
@@ -67,7 +138,36 @@ for (const mode of ['live', 'archived']) {
   const search = `${controls} input`
   await page.waitForSelector(search)
   await page.fill(search, '#102')
+  await page.waitForSelector(reviewHistory + ' > summary')
+  const folded = await page.evaluate(({ card, attemptHistory, reviewHistory }) => {
+    const detail = document.querySelector(card)
+    const latest = detail.querySelector('.delivery-round[aria-current="true"]')
+    const ci = detail.querySelector('.lg-stage-seg[data-stage-key="ci"]')
+    return {
+      attemptsClosed: !document.querySelector(attemptHistory).open,
+      historyClosed: !document.querySelector(reviewHistory).open,
+      visibleHistory: /第 [12] 轮独审/.test(detail.innerText),
+      expanded: latest?.querySelector('[aria-expanded]')?.getAttribute('aria-expanded'),
+      latest: latest?.innerText,
+      source: Boolean(latest?.querySelector('[data-action="open-delivery-round-post"]')),
+      ciWaiting: ci?.innerText.includes('CI待核实') && ci.querySelector('.stage-point-rim')?.hasAttribute('stroke-dasharray') &&
+        Boolean(ci.querySelector('svg[data-icon="pr"]')) && !ci.querySelector('svg[data-icon="check_solid"]'),
+      visibleText: detail.innerText
+    }
+  }, { card, attemptHistory, reviewHistory })
+  assert(folded.attemptsClosed && folded.historyClosed && !folded.visibleHistory && folded.expanded === 'true' &&
+    folded.latest.includes('第 3 轮') && folded.source, JSON.stringify(folded))
+  assert(!/\b[0-9a-f]{40}\b|https?:\/\/github\.com/i.test(folded.visibleText), 'default detail exposes raw evidence')
+  assert(folded.ciWaiting, 'a linked PR with unknown CI must keep its dashed node and pending hint')
+  await capture('light-glass-initial-' + mode, 1440, 900, scale)
+  await openHistory(attemptHistory)
   await page.waitForSelector('.delivery-attempt-list li:nth-child(2)')
+  await openHistory(reviewHistory)
+  const rejected = await page.evaluate((sel) => [...document.querySelectorAll(sel + ' .delivery-round')]
+    .map((row) => row.innerText), reviewHistory)
+  assert(rejected.length === 2 && rejected.every((text) => /退回|未通过/.test(text)) &&
+    rejected.some((text) => text.includes('第 1 轮')) && rejected.some((text) => text.includes('第 2 轮')),
+    'expanded review history lost the rejected rounds')
   const read = () => page.evaluate(() => ({
     rows: [...document.querySelectorAll('.delivery-queue-main')].map((node) => node.innerText),
     selected: document.querySelector('.focus-title')?.textContent ?? null,
@@ -75,6 +175,10 @@ for (const mode of ['live', 'archived']) {
     failedReport: document.querySelector('.delivery-attempt-list li:first-child')?.innerText ?? '',
   }))
   const delivery = await read()
+  await clickVisible(`${attemptHistory} li:first-child [data-action="open-delivery-round-post"]`)
+  await page.waitForFunction(() => document.querySelector('.inspector-source-body')?.innerText.includes('独审退回，保留原文'))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => document.activeElement?.textContent === '查看实施回报')
   await capture('delivery-versions-' + mode, 1440, 900, scale)
   await page.click(`${card} [data-action="progress-inspect-evidence"]`)
   const evidence = '#inspector:not([hidden]) [data-review-id]'
@@ -113,12 +217,13 @@ const ownershipFilter = `${controls} select`
 const readOwnership = () => page.evaluate(() => ({
   rows: [...document.querySelectorAll('.delivery-queue-main')].map((node) => node.innerText),
   selected: document.querySelector('.focus-title')?.textContent ?? null,
-  detail: document.querySelector('.focus-task-card')?.textContent ?? '',
+  detail: document.querySelector('.focus-task-card')?.innerText ?? '',
   decision: document.querySelector('#personal-decisions:not([hidden])')?.textContent ?? '',
   empty: Boolean(document.querySelector('.progress-filter-empty'))
 }))
 await navigate(`${URL}canvas?scenario=delivery-pr-comment&theme=light`)
 await page.waitForSelector(ownershipFilter)
+await openHistory(attemptHistory)
 const commentOnly = await readOwnership()
 assert(commentOnly.rows.length === 1 && !commentOnly.rows[0].includes('PR #101') && !commentOnly.decision &&
   commentOnly.detail.includes('已提交 PR #101 的评论') && !commentOnly.detail.includes('#101 已合并'),
@@ -143,6 +248,8 @@ await page.fill(ownershipSearch, '#102')
 const unmergedPr = await readOwnership()
 assert(unmergedPr.empty && unmergedPr.selected === null, 'unmerged PR kept a selected delivery in the merged filter')
 await page.selectOption(ownershipFilter, 'all')
+await openHistory(attemptHistory)
+await openHistory(reviewHistory)
 const maintenancePr = await readOwnership()
 assert(maintenancePr.rows.length === 1 && maintenancePr.selected === '第二项交付' &&
   !maintenancePr.decision && maintenancePr.detail.includes('的审查意见') &&
@@ -181,6 +288,7 @@ for (const scope of [run, '', run]) {
   await page.waitForFunction((id) => document.querySelector('#run').value === id, scope)
   for (const query of ['#102', '5555555', '6666666', 'b5b5b5b5b5b5']) {
     await page.fill(ownershipSearch, query)
+    await openHistory(attemptHistory)
     await page.waitForSelector('.delivery-attempt-list li:nth-child(3)')
     const selected = await page.evaluate(() => ({
       id: document.querySelector('.focus-task-card')?.dataset.focusEntryId,
@@ -197,6 +305,7 @@ for (const scope of [run, '', run]) {
 }
 assert(new Set(Object.values(followed)).size === 1, 'the continuation had multiple searchable owners')
 await clickVisible(row(followed['#102']) + ' [data-action="open-delivery-reviews"]')
+await openHistory(reviewHistory)
 const oldPass = card + ' .delivery-round[data-review-id="b5b5b5b5b5b5"]'
 await clickVisible(oldPass + ' [data-action="view-delivery-round"]')
 await page.waitForFunction(() => {
@@ -326,7 +435,7 @@ await page.waitForFunction((selector) => document.activeElement?.matches(selecto
 await page.click('#tab-progress')
 await page.waitForSelector(card)
 assert(await page.evaluate(() => document.querySelector('.focus-task-card').dataset.focusEntryId === 'replay-lead' &&
-  document.querySelector('.delivery-round-comparison')?.innerText.includes('第 1 轮 · 待核对')),
+  document.querySelector('.delivery-round[aria-current="true"][data-review-id="replay-review-1"]')?.innerText.includes('待核对')),
   'The audit round trip lost the selected delivery or its reviewed round')
 
 const titleChecks = []
@@ -349,16 +458,19 @@ for (const width of [320, 340, 960, 1440, 240]) {
     window.replaySnapshot(snapshot)
     return [...document.querySelectorAll('.delivery-queue-row')].map((item) => {
       const title = item.querySelector('strong')
-      const badge = item.querySelector('.delivery-review-shortcut')
+      const badge = item.querySelector('.sb-badge')
+      const shortcut = item.querySelector('.delivery-review-shortcut')
       const fits = (el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1
       const a = title.getBoundingClientRect()
       const b = badge?.getBoundingClientRect()
-      return { title: title.innerText, fits: [item, title, item.querySelector('.delivery-queue-meta')].every(fits) &&
+      return { title: title.innerText, badges: item.querySelectorAll('.sb-badge').length,
+        neutralShortcut: !shortcut || getComputedStyle(shortcut).backgroundColor === 'rgba(0, 0, 0, 0)',
+        fits: [item, title, item.querySelector('.delivery-queue-meta')].every(fits) &&
         (!b || a.right <= b.left || a.bottom <= b.top || b.bottom <= a.top),
-        singleLine: !badge || fits(badge) && badge.clientHeight < 2 * parseFloat(getComputedStyle(badge).lineHeight) }
+        singleLine: Boolean(badge && fits(badge) && badge.clientHeight < 2 * parseFloat(getComputedStyle(badge).lineHeight)) }
     })
   })
-  assert(sizes.length === 2 && sizes.every((size) => size.fits && size.singleLine) &&
+  assert(sizes.length === 2 && sizes.every((size) => size.fits && size.singleLine && size.badges === 1 && size.neutralShortcut) &&
     sizes.some(({ title }) => title.includes('离线索引')) && sizes.some(({ title }) => title.includes('草稿恢复')),
     JSON.stringify({ width, sizes }))
   titleChecks.push({ width, sizes })
@@ -378,18 +490,23 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   await noOverflow()
 
   const developing = await phase('developing')
-  assert(developing.selected === 'replay-lead' && developing.motion.join() === 'implementation', JSON.stringify(developing))
+  if (width === 1440 && theme === 'light') await capture('light-glass-developing', width, height, scale)
+  assert(developing.selected === 'replay-lead' && developing.motion.join() === 'implementation' && developing.pulses === 1, JSON.stringify(developing))
   if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
   await select('replay-sibling')
   const review = await phase('review-1')
   assert(review.selected === 'replay-sibling' && review.lead.includes('审查中'), JSON.stringify(review))
   if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
   await clickVisible(`${row('replay-lead')} [data-action="open-delivery-reviews"]`)
-  await page.waitForSelector(`${round(1)}[aria-expanded="false"]`)
+  await page.waitForSelector(`${round(1)}[aria-expanded="true"]`)
   assert(await page.evaluate(() => document.activeElement?.closest('.delivery-review-section')), 'shortcut did not focus review')
   const reviewing = await phase('review-1')
-  assert(reviewing.stage === 'review' && reviewing.motion.length === 1, JSON.stringify(reviewing))
-  if (width === 340 || width === 1440) await capture('d11-review-' + key, width, height, scale)
+  assert(reviewing.stage === 'review' && reviewing.motion.length === 1 && reviewing.pulses === 1, JSON.stringify(reviewing))
+  if (width === 340 || width === 1440) {
+    if (width === 340) await page.evaluate(() =>
+      document.querySelector('.focus-task-card').scrollIntoView({ block: 'start' }))
+    await capture('d11-review-' + key, width, height, scale)
+  }
   await page.evaluate(async () => {
     const snapshot = await window.orca.plugin.request('swarm.get')
     snapshot.roster.find(({ key }) => key === 'm-lc-rev-1').activityUnverified = true
@@ -403,7 +520,7 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   assert(reported.lead.includes('待核对') && reported.motion.length === 0 &&
     reported.reviewStage !== 'running' && reported.hero?.includes('已收到'), JSON.stringify(reported))
   const returned = await phase('returned')
-  assert(returned.lead.includes('退回') && returned.motion.length === 0, JSON.stringify(returned))
+  assert(returned.lead.includes('退回') && returned.motion.length === 0 && returned.pulses === 0, JSON.stringify(returned))
   await clickVisible(round(1))
   await page.waitForSelector(`${round(1)}[aria-expanded="true"]`)
   await clickVisible(`${card} .delivery-round[data-review-id="replay-review-1"] [data-action="open-delivery-round-post"]`)
@@ -432,7 +549,8 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   assert(await page.evaluate(() => document.activeElement?.dataset.reviewRound === 'replay-review-1'), 'return lost the round control')
   await phase('merged')
   assert(await page.evaluate(() => document.querySelector('#personal-decisions').hidden &&
-    document.querySelector('.focus-task-card').textContent.includes('#74 已合并')), 'merge left a decision or lost its evidence')
+    document.querySelector('.focus-task-card').innerText.includes('#74 已合并') &&
+    !document.querySelector('.focus-task-card .pulse-ring')), 'merge left a decision, a pulse, or lost its evidence')
   await noOverflow()
   await page.evaluate(() => document.querySelector('.canvas-inner').scrollTo(0, 0))
   const search = `${controls} input`
@@ -462,13 +580,13 @@ const collapse = `${card} [data-action="collapse-task-detail"]`
 await page.waitForSelector(collapse)
 await phase('review-1')
 await clickVisible(`${card} .lg-stage-seg[data-stage-key="dispatch"]`)
-await page.waitForSelector('.lg-stage-inspect-bar')
+await page.waitForSelector('[data-action="reset-inspected-stage"]:not([hidden])')
 await viewport(340, 820)
 await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes('返回列表') &&
-  !document.querySelector('.lg-stage-inspect-bar'), collapse)
+  !document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'), collapse)
 await viewport(1440, 820)
 await page.waitForFunction((selector) => document.querySelector(selector)?.textContent === '收起详情' &&
-  document.querySelector('.lg-stage-inspect-bar'), collapse)
+  document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'), collapse)
 
 await page.evaluate(async () => {
   const snapshot = await window.orca.plugin.request('swarm.get')
@@ -479,22 +597,24 @@ const marks = await page.evaluate(() => {
   const stages = [...document.querySelectorAll('.focus-task-card .lg-stage-seg')]
   return {
     count: stages.length,
-    stray: stages.some((node) => {
-      const dot = node.querySelector('.lg-stage-current-dot')
-      return dot && getComputedStyle(dot).display !== 'none'
-    }),
-    na: stages.filter((node) => node.dataset.stageState === 'na').map((node) => {
-      const bar = getComputedStyle(node.querySelector('.lg-stage-bar'))
-      return [bar.borderTopStyle, bar.height]
-    })
+    stray: Boolean(document.querySelector('.lg-stage-ruler .glass-sliding-lens, .lg-stage-current-dot')),
+    na: stages.filter((node) => node.dataset.stageState === 'na').map((node) =>
+      node.querySelector('.stage-point svg')?.getAttribute('data-icon') ?? null)
   }
 })
 assert(marks.count === 6 && !marks.stray && marks.na.length > 0 &&
-  marks.na.every(([border, height]) => border === 'none' && height === '1px'), JSON.stringify(marks))
+  marks.na.every((icon) => icon === null), JSON.stringify(marks))
 
 await viewport(960, 720)
 await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
 await page.waitForSelector(`${card} [data-action="progress-jump-workspace"]`)
+const jumpIcons = await page.evaluate((card) => ['progress-jump-workspace', 'progress-jump'].map((action) => {
+  const svg = document.querySelector(`${card} [data-action="${action}"] svg`)
+  return [svg?.getAttribute('data-icon'), svg?.getAttribute('stroke-width'),
+    svg?.querySelector('rect')?.getAttribute('rx'), svg?.querySelector('path')?.getAttribute('d')]
+}), card)
+assert(jumpIcons[0].join('|') === 'workspace|1.5|2|M9.5 6.5h2.25v2.25M11.5 6.75L7.5 10.75' &&
+  jumpIcons[1].join('|') === 'terminal|1.5|2|M5.25 6.5L7.25 8l-2 1.5M8.5 9.75h2.5', JSON.stringify(jumpIcons))
 await page.click(`${card} [data-action="progress-jump-workspace"]`)
 await page.click(`${card} [data-action="progress-jump"]`)
 await page.evaluate(() => { window.focusTargetMissing = true })
@@ -547,8 +667,11 @@ for (const width of [340, 960, 1440]) {
   await page.keyboard.press('Escape')
   await page.waitForFunction(() => document.querySelector('#inspector').hidden)
   await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
-  assert(await page.evaluate(() => [...document.querySelectorAll('.lg-stage-seg.is-glow')].every((node) =>
-    getComputedStyle(node.querySelector('.lg-stage-bar'), '::after').animationName === 'none')), 'reduced motion still pulses')
+  await phase('review-1')
+  assert(await page.evaluate(() => {
+    const rings = [...document.querySelectorAll('.focus-task-card .pulse-ring')]
+    return rings.length === 1 && getComputedStyle(rings[0]).animationName === 'none'
+  }), 'reduced motion did not stop the active review pulse')
   await page.cdp('Emulation.setEmulatedMedia', { features: [] })
   menus.push({ width, pushes: 20, ...audit })
 }

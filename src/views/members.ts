@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { WORKSPACE_TARGET_ICON, focusWorkspace, replaceViewChildren } from './focus.ts'
+import { focusWorkspace, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, normalizedRoster } from '../graph-state.ts'
 import { ACCEPTANCE_INCOMPLETE_LABEL, CIRCUIT_LIMIT, RETRY_PAUSED_LABEL } from '../protocol.ts'
 import type { BoardPost, RosterMember, Slice, TimelineEvent } from '../protocol.ts'
@@ -17,6 +17,7 @@ import {
   formatRoleEngineChip,
   formatSliceStageSummary,
   iconSvg,
+  swarmIcon,
   isCurrentCiReady,
   isReadOnlyMainSlice,
   isSliceCircuitOpen,
@@ -37,9 +38,8 @@ import {
   ROLE_LABELS,
   selectPrimaryProofSlot,
   sliceName,
-  statusGlyphForPalette,
+  statusIconForPalette,
   StatusBadgeKind,
-  statusGlyphForTone,
   verifyBadgeLabel,
   verifyBadgeTone,
   visibleSlices
@@ -117,7 +117,9 @@ function makeJumpButton(ctx: SwarmViewContext, member: RosterMember, extraClass?
   const cls = extraClass ? `ghost-btn ${extraClass}` : 'ghost-btn'
   const key = workspace ? member.workspaceJumpKey : member.key
   if (!key) return null
-  const focusBtn = element('button', !workspace && member.jump === 'terminal' ? '定位终端' : '定位工作区', cls)
+  const kind = !workspace && member.jump === 'terminal' ? 'terminal' : 'workspace'
+  const focusBtn = element('button', undefined, cls)
+  focusBtn.append(swarmIcon(kind, 12), element('span', kind === 'terminal' ? '定位终端' : '定位工作区', 'glass-item-label'))
   focusBtn.type = 'button'
   focusBtn.addEventListener('click', (event) => {
     event?.stopPropagation()
@@ -138,8 +140,8 @@ function makeMemberRow(
   const { task, target } = memberDelivery(ctx.snapshot, member.key)
   const status = liveMemberBadge(ctx.snapshot, member)
   const statusPalette = resolveMemberStatePalette(status.tone)
-  const glyphEl = element('span', statusGlyphForPalette(statusPalette), `member-status-glyph status-glyph is-${statusPalette}`)
-  glyphEl.setAttribute('aria-hidden', 'true')
+  const glyphEl = element('span', undefined, `member-status-glyph status-glyph is-${statusPalette}`)
+  glyphEl.append(swarmIcon(statusIconForPalette(statusPalette)))
   row.append(glyphEl)
 
   const info = element('div', undefined, 'member-info')
@@ -221,17 +223,9 @@ function makeMemberRow(
   }
 
   const focusBtn = makeJumpButton(ctx, member)
-  if (focusBtn) {
-    actionItems.push({
-      button: focusBtn,
-      iconPath: member.jump === 'terminal'
-        ? 'M3.5 5.5 L6.5 8 L3.5 10.5 M8 10.5 H12.5'
-        : WORKSPACE_TARGET_ICON,
-      iconSize: 12
-    })
-  }
+  if (focusBtn) actionItems.push({ button: focusBtn })
   const workspaceBtn = makeJumpButton(ctx, member, undefined, true)
-  if (workspaceBtn) actionItems.push({ button: workspaceBtn, iconPath: WORKSPACE_TARGET_ICON, iconSize: 12 })
+  if (workspaceBtn) actionItems.push({ button: workspaceBtn })
 
   const actions = createGlassButtonGroup({
     ariaLabel: '成员操作',
@@ -325,10 +319,10 @@ function renderMainRootCard(
   const headInfo = element('div', undefined, 'tree-root-info')
   const titleRow = element('div', undefined, 'worktree-title-row')
   const rootStageBadge = renderStatusBadge({
-    label: mainSlice ? formatSliceStageSummary(mainSlice, ctx.snapshot) : '只读协调', palette: stagePalette
+    label: mainSlice ? formatSliceStageSummary(mainSlice, ctx.snapshot) : '只读协调', palette: stagePalette,
+    icon: statusIconForPalette(headTone)
   })
   titleRow.append(
-    element('span', statusGlyphForTone(headTone), `status-glyph is-${headTone}`),
     element('strong', mainSlice ? `${mainSlice.label} 主控` : 'main 主控', 'worktree-title'),
     rootStageBadge
   )
@@ -449,13 +443,13 @@ function renderWorktreeCard(
 
   const titleRow = element('div', undefined, 'worktree-title-row')
   titleRow.append(
-    element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`),
     element('strong', slice.label, 'worktree-title')
   )
   if (slice.tier) {
     titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
   }
-  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette })
+  const stageBadge = renderStatusBadge({ label: formatSliceStageSummary(slice, ctx.snapshot), palette: stagePalette,
+    icon: statusIconForPalette(stagePalette) })
   titleRow.append(stageBadge)
 
   const metaRow = element('div', undefined, 'worktree-meta-row')

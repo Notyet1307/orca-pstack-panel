@@ -35,6 +35,7 @@ export type LgPopoverOpenOptions = {
 }
 
 export type LgPopoverTriggerOptions = {
+  openOnHover?: boolean
   toggleOnClick?: boolean
   setAriaExpanded?: boolean
   popoverKey?: string
@@ -130,19 +131,16 @@ export function createPopoverController(deps: {
   let closeTimer: ReturnType<typeof setTimeout> | undefined
   let keyboardModality = false
   let restoringFocusTo: HTMLElement | null = null
-  const triggerRegistry = new WeakMap<HTMLElement, {
+  type TriggerRegistration = {
     getPayload: () => LgPopoverPayload | null
+    openOnHover: boolean
     setAriaExpanded: boolean
     toggleOnClick: boolean
     popoverKey: string | null
-  }>()
+  }
+  const triggerRegistry = new WeakMap<HTMLElement, TriggerRegistration>()
   const wiredTriggers = new WeakSet<HTMLElement>()
-  const keyedTriggers = new Map<string, {
-    trigger: HTMLElement
-    getPayload: () => LgPopoverPayload | null
-    setAriaExpanded: boolean
-    toggleOnClick: boolean
-  }>()
+  const keyedTriggers = new Map<string, { trigger: HTMLElement; record: TriggerRegistration }>()
 
   const payloadSignature = (payload: LgPopoverPayload): string => JSON.stringify([
     payload.id,
@@ -438,12 +436,7 @@ export function createPopoverController(deps: {
       const keyed = keyedTriggers.get(activeKey)
       if (keyed && keyed.trigger.isConnected) {
         trigger = keyed.trigger
-        record = {
-          getPayload: keyed.getPayload,
-          setAriaExpanded: keyed.setAriaExpanded,
-          toggleOnClick: keyed.toggleOnClick,
-          popoverKey: activeKey
-        }
+        record = keyed.record
       }
     }
     if (!trigger || !record) {
@@ -472,6 +465,7 @@ export function createPopoverController(deps: {
     const popoverKey = opts.popoverKey ?? null
     const record = {
       getPayload,
+      openOnHover: opts.openOnHover !== false,
       setAriaExpanded: Boolean(opts.setAriaExpanded),
       toggleOnClick: Boolean(opts.toggleOnClick),
       popoverKey
@@ -479,18 +473,13 @@ export function createPopoverController(deps: {
     triggerRegistry.set(trigger, record)
     if (popoverKey) {
       if (trigger.dataset.popoverKey !== popoverKey) trigger.dataset.popoverKey = popoverKey
-      keyedTriggers.set(popoverKey, {
-        trigger,
-        getPayload,
-        setAriaExpanded: Boolean(opts.setAriaExpanded),
-        toggleOnClick: Boolean(opts.toggleOnClick)
-      })
+      keyedTriggers.set(popoverKey, { trigger, record })
     }
     if (wiredTriggers.has(trigger)) return
     wiredTriggers.add(trigger)
     trigger.addEventListener('pointerenter', () => {
       const current = triggerRegistry.get(trigger)
-      if (!current) return
+      if (!current?.openOnHover) return
       keyboardModality = false
       if (locked && activeTrigger !== trigger) return
       const payload = current.getPayload()
@@ -550,6 +539,13 @@ export function createPopoverController(deps: {
     if (event.key === 'Tab' || event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') {
       keyboardModality = true
     }
+    if (event.key === 'Tab' && !event.shiftKey && locked && document.activeElement === activeTrigger) {
+      const action = contentEl?.querySelector<HTMLButtonElement>('button:not(:disabled)')
+      if (action) {
+        event.preventDefault()
+        action.focus({ preventScroll: true })
+      }
+    }
     if (event.key === 'Escape' && !shell.hidden) {
       event.preventDefault()
       event.stopPropagation()
@@ -566,7 +562,7 @@ export function createPopoverController(deps: {
   const onScroll = (event: Event) => {
     if (shell.hidden) return
     if (event.target instanceof Node && shell.contains(event.target)) return
-    if (scrollHost && event.currentTarget === scrollHost &&
+    if (scrollHost && event.target === scrollHost &&
         scrollHost.scrollTop === scrollTopAtOpen && scrollHost.scrollLeft === scrollLeftAtOpen) return
     close(false)
   }
@@ -579,9 +575,8 @@ export function createPopoverController(deps: {
   shell.addEventListener('focusout', onShellFocusOut)
   document.addEventListener('keydown', onDocKeyDown, true)
   document.addEventListener('pointerdown', onDocPointerDown, true)
-  scrollHost?.addEventListener('scroll', onScroll, { passive: true })
+  document.addEventListener('scroll', onScroll, { capture: true, passive: true })
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('scroll', onScroll, { passive: true })
     window.addEventListener('resize', onResize)
   }
 
@@ -592,9 +587,8 @@ export function createPopoverController(deps: {
     shell.removeEventListener('focusout', onShellFocusOut)
     document.removeEventListener('keydown', onDocKeyDown, true)
     document.removeEventListener('pointerdown', onDocPointerDown, true)
-    scrollHost?.removeEventListener('scroll', onScroll)
+    document.removeEventListener('scroll', onScroll, true)
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-      window.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', onResize)
     }
   }

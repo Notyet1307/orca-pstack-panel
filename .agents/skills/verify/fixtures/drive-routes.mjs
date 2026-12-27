@@ -312,19 +312,19 @@ for (const theme of ['light', 'dark']) {
       await has(focusCard, visible)
       const state = await page.evaluate(() => {
         const card = document.querySelector('.focus-task-card')
-        const glyph = card?.querySelector('.focus-hero .status-glyph')?.textContent?.trim() ?? ''
+        const icon = card?.querySelector('.focus-hero .sb-badge > svg')?.dataset.icon ?? ''
         return {
           taskId: card?.dataset.taskId, attention: card?.dataset.attention,
           summaryAttention: document.querySelector('.progress-summary-bar')?.dataset.attention,
-          glyph,
+          icon,
           hero: card?.querySelector('.focus-hero')?.innerText ?? '',
           recent: card?.querySelector('.focus-events')?.innerText ?? '',
           text: card?.textContent ?? ''
         }
       })
-      const noFalseBang = attention !== 'normal' || state.glyph !== '!'
+      const validIcon = state.icon && (attention !== 'normal' || !['circuit', 'rework', 'gate'].includes(state.icon))
       ensure(state.taskId === 't-lc' && state.attention === attention && state.summaryAttention === attention &&
-        noFalseBang &&
+        validIcon &&
         includes.every((text) => state.text.includes(text)) && excludes.every((text) => !state.text.includes(text)),
         `continuous delivery ${scene}: ${JSON.stringify(state)}`)
       if (scene === 'rework') {
@@ -1271,9 +1271,8 @@ await viewport(900, 1800)
 const reviewSegment = '.lg-stage-seg[data-stage-key="review"]'
 await page.click(reviewSegment)
 const reportAction = '#lg-popover [data-action="popover-open-report"]'
-for (let step = 0; step < 20 && !await page.evaluate((selector) => document.activeElement.matches(selector), reportAction); step += 1) {
-  await page.keyboard.press('Tab')
-}
+await page.waitForSelector(reportAction)
+await page.keyboard.press('Tab')
 ensure(await page.evaluate((selector) => document.activeElement.matches(selector), reportAction),
   'dismiss-keyboard: Tab must reach the report action')
 await page.keyboard.press('Escape')

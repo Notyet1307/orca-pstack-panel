@@ -37,8 +37,10 @@ import {
   resolveTaskBadgePalette,
   ROLE_CHIP_LABELS,
   StatusBadgeKind,
-  statusGlyphForPalette,
-  visibleSlices
+  statusIconForPalette,
+  swarmIcon,
+  visibleSlices,
+  withStatusIcon
 } from './format.ts'
 import type {
   BadgePalette,
@@ -247,7 +249,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
         }
       : filteredTaskBadge
         ? {
-            label: resolveTaskBadgePalette(filteredTaskBadge) === 'submitted' ? `◎ ${filteredTaskBadge.label}` : filteredTaskBadge.label,
+            label: filteredTaskBadge.label,
             tone: filteredTaskBadge.tone,
             palette: resolveTaskBadgePalette(filteredTaskBadge)
           }
@@ -297,7 +299,7 @@ function updateSituationCard(ctx: SwarmViewContext, mount: BoardMount) {
 
     const main = element('div', undefined, 'canvas-situation-main')
     const headRow = element('div', undefined, 'canvas-situation-head')
-    const badgeEl = renderStatusBadge(bannerBadge)
+    const badgeEl = renderStatusBadge(withStatusIcon(bannerBadge))
     headRow.append(
       element('h2', `筛选派工 · ${filteredTask.title}`, 'canvas-situation-title'),
       badgeEl
@@ -477,8 +479,8 @@ function renderPostContent(
   const { reviewDesc, pill } = resolvePostPresentation(ctx.snapshot, post, postCtx, supersededTaskIds)
   const pillPalette: BadgePalette = pill?.palette ?? 'neutral'
 
-  const glyphEl = element('span', statusGlyphForPalette(pillPalette), `post-status-glyph status-glyph is-${pillPalette}`)
-  glyphEl.setAttribute('aria-hidden', 'true')
+  const glyphEl = element('span', undefined, `post-status-glyph status-glyph is-${pillPalette}`)
+  glyphEl.append(swarmIcon(statusIconForPalette(pillPalette), 12))
   article.append(glyphEl)
 
   const right = element('div', undefined, 'post-content')
@@ -493,7 +495,7 @@ function renderPostContent(
   }
 
   if (pill) {
-    route.append(renderStatusBadge({ ...pill, kind: StatusBadgeKind.outcome }))
+    route.append(renderStatusBadge(withStatusIcon({ ...pill, kind: StatusBadgeKind.outcome })))
   }
 
   const timeWrap = element('span', undefined, 'post-time muted')
@@ -555,9 +557,11 @@ function renderPostContent(
 
       const attHead = element('div', undefined, 'post-attached-head')
       if (attPres.pill) {
-        const tagClass = attPres.pill.palette === 'submitted' ? 'post-attached-tag is-submitted' : 'post-attached-tag'
-        const tag = element('span', attPres.pill.label, tagClass)
-        tag.dataset.palette = attPres.pill.palette
+        const { icon, label, palette } = withStatusIcon(attPres.pill)
+        const tagClass = palette === 'submitted' ? 'post-attached-tag is-submitted' : 'post-attached-tag'
+        const tag = element('span', undefined, tagClass)
+        tag.dataset.palette = palette
+        tag.append(swarmIcon(icon, 12), document.createTextNode(label))
         attHead.append(tag)
       }
       attHead.append(
@@ -663,12 +667,15 @@ function renderSyntheticTrunk(snapshot: Snapshot, thread: BoardThread): HTMLElem
   const label = thread.slice?.label ?? thread.sliceLabel ?? thread.taskTitle ?? '交接线程'
   const stagePalette = thread.slice ? resolveSliceStagePalette(thread.slice, snapshot) : 'neutral'
   const head = element('div', undefined, 'board-trunk-head')
-  const glyph = element('span', statusGlyphForPalette(stagePalette), `status-glyph is-${stagePalette}`)
-  glyph.setAttribute('aria-hidden', 'true')
-  head.append(glyph, element('strong', label, 'board-trunk-title'))
+  if (!thread.slice) {
+    const glyph = element('span', undefined, 'status-glyph is-neutral')
+    glyph.append(swarmIcon('pending', 12))
+    head.append(glyph)
+  }
+  head.append(element('strong', label, 'board-trunk-title'))
   if (thread.slice) {
     const stageLabel = formatSliceStageSummary(thread.slice, snapshot)
-    const badge = renderStatusBadge({ label: stageLabel, palette: stagePalette })
+    const badge = renderStatusBadge(withStatusIcon({ label: stageLabel, palette: stagePalette }))
     head.append(badge)
   }
   trunk.append(head)

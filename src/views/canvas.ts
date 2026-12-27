@@ -9,6 +9,7 @@ import { deriveInspectorVisibility, deriveTaskExecution } from './lg-fusion-mode
 import type { InspectorHeadComparison } from './lg-fusion-model.ts'
 import type { SwarmViewContext } from './context.ts'
 import {
+  compactEvidenceText,
   ALERT_LABELS,
   EXTERNAL_ALERT_REASONS,
   buildDispatchGroups,
@@ -35,6 +36,7 @@ import {
   reconcileKeyedChildren,
   renderReviewExcerpts,
   renderStatusBadge,
+  withStatusIcon,
   renderVerifySummary,
   resolveEffectiveTaskState,
   resolveFocusedSlice,
@@ -494,29 +496,21 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
       if (!unmapped) bodyEl.append(element('p', focus.empty ?? '当前运行暂无可核对工作树。', focus.empty ? 'inspector-empty inspector-unbound' : 'inspector-empty'))
     } else if (judgment) {
       const card = element('div', undefined, 'inspector-card')
-      const dotTone = stagePalette === 'circuit' || stagePalette === 'danger'
-        ? 'blocked'
-        : stagePalette === 'neutral' || stagePalette === 'submitted'
-          ? 'idle'
-          : stagePalette
       const titleRow = element('div', undefined, 'inspector-slice-title-row')
-      titleRow.append(
-        element('span', undefined, `thread-dot is-${dotTone}`),
-        element('strong', slice.label, 'inspector-slice-title')
-      )
+      titleRow.append(element('strong', slice.label, 'inspector-slice-title'))
       if (slice.tier) {
         titleRow.append(element('span', slice.tier, `tier-pill tier-${slice.tier.toLowerCase()}`))
       }
       if (prLabel) {
         titleRow.append(element('span', prLabel, 'pr-tag mono'))
       }
-      const stagePill = renderStatusBadge({ label: focus.stageSummary, palette: stagePalette })
+      const stagePill = renderStatusBadge(withStatusIcon({ label: focus.stageSummary, palette: stagePalette }))
       titleRow.append(stagePill)
       card.append(titleRow)
 
       const dl = element('dl', undefined, 'inspector-dl')
       renderDetailRow(dl, '当前提交', (dd) => {
-        dd.append(element('span', slice.head ?? '未知', 'mono'))
+        dd.append(element('span', slice.head?.slice(0, 8) ?? '未知', 'mono'))
       })
 
       if (!readOnly && vTone && vLabel && rTone && rPalette) {
@@ -524,7 +518,7 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
           const pill = renderStatusBadge({ label: vLabel, palette: vTone, tone: vTone })
           dd.append(pill)
           if (slice.verify === 'stale' && slice.verifyHead && slice.verifyHead !== slice.head) {
-            dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead, 'mono'))
+            dd.append(document.createTextNode(' · 旧 HEAD '), element('span', slice.verifyHead.slice(0, 8), 'mono'))
           }
         })
 
@@ -534,18 +528,18 @@ function renderFocusSliceSection(ctx: SwarmViewContext, host: HTMLElement, state
           if (judgment.kind === 'stale' && slice.receiptHead) {
             dd.append(
               document.createTextNode(' · 回执 '),
-              element('span', slice.receiptHead, 'mono')
+              element('span', slice.receiptHead.slice(0, 8), 'mono')
             )
           }
           if (judgment.note) {
-            dd.append(element('p', judgment.note, 'inspector-note'))
+            dd.append(element('p', compactEvidenceText(judgment.note), 'inspector-note'))
           }
         })
       }
 
-      if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = mergeHistory })
+      if (mergeHistory) renderDetailRow(dl, 'PR 记录', (dd) => { dd.textContent = compactEvidenceText(mergeHistory) })
       renderDetailRow(dl, '下一步', (dd) => {
-        dd.textContent = focus.nextStep
+        dd.textContent = compactEvidenceText(focus.nextStep)
       })
 
       card.append(dl)
@@ -634,6 +628,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
       const latestEffective = resolveEffectiveTaskState(latest, tasks, roster, ctx.snapshot.slices)
       const selected = sameFilterIds(ctx.boardTaskFilter?.ids, group.taskIds)
       const subText = dispatchSubline(ctx, group, rosterByKey)
+      const badge = withStatusIcon(group.badge)
       let entry = state.taskGroups.get(group.key)
       if (!entry) {
         const wrapEl = element('div', undefined, 'inspector-task-group')
@@ -646,7 +641,7 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
         const titleEl = element('span', latest.title, 'inspector-task-title')
         const subEl = element('span', subText, 'inspector-task-sub')
         main.append(titleEl, subEl)
-        const badgeEl = renderStatusBadge(group.badge)
+        const badgeEl = renderStatusBadge(badge)
         rowEl.append(main, badgeEl)
         wrapEl.append(rowEl)
         entry = {
@@ -674,16 +669,16 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
       entry.rowEl.dataset.taskId = latest.id
       if (entry.titleEl.textContent !== latest.title) entry.titleEl.textContent = latest.title
       if (entry.subEl.textContent !== subText) entry.subEl.textContent = subText
-      const badge = group.badge
       if (
         entry.badgeEl.textContent !== badge.label ||
         entry.badgeEl.dataset.palette !== badge.palette ||
-        entry.badgeEl.dataset.tone !== badge.tone
+        entry.badgeEl.dataset.tone !== badge.tone ||
+        entry.badgeEl.dataset.icon !== badge.icon
       ) {
         renderStatusBadge({ ...badge, target: entry.badgeEl })
       }
       entry.rowEl.dataset.taskState = latestEffective.kind
-      entry.rowEl.dataset.badgeSource = badge.source
+      entry.rowEl.dataset.badgeSource = group.badge.source
       const nextRowClass = `inspector-task-row${selected ? ' is-selected' : ''}`
       if (entry.rowEl.className !== nextRowClass) entry.rowEl.className = nextRowClass
       entry.rowEl.setAttribute('aria-pressed', String(selected))
@@ -735,9 +730,9 @@ function updateDefaultInspector(ctx: SwarmViewContext, inspectorEl: HTMLElement,
               element('span', taskMetaText(ctx, prior.task, rosterByKey), 'inspector-task-sub')
             )
             btn.dataset.taskState = prior.badge.kind
-            btn.append(main, renderStatusBadge({
+            btn.append(main, renderStatusBadge(withStatusIcon({
               label: prior.badge.label, palette: prior.palette, tone: prior.badge.tone
-            }))
+            })))
             const { id, title } = prior.task
             btn.addEventListener('click', () => {
               toggleTaskFilter(ctx, [id], title)

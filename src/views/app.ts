@@ -12,6 +12,7 @@ import { unlockConfirmation } from '../unlock-ui.ts'
 import { renderBoard } from './board.ts'
 import { renderCanvasInspector, renderSituationStrip } from './canvas.ts'
 import type { DrawerFocusTarget, SwarmViewContext } from './context.ts'
+import { currentReception } from './delivery-state.ts'
 import {
   buildDispatchGroups,
   formatClock,
@@ -338,6 +339,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       const compact = deriveHeaderSourceModel(ctx.snapshot).compactPill
       if (!compact) return null
       const extra = sourceDetailLines(ctx.snapshot)
+      if (ctx.snapshot.at !== null) extra.push(`快照 ${formatClock(ctx.snapshot.at)}`)
       const lines = [...new Set([...extra, ...compact.popoverLines])]
       return {
         id: 'header-source-pill',
@@ -538,8 +540,11 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         if (popover.isOpen('header-source-pill')) popover.close(false)
       } else {
         if (sourcePillEl.hidden) sourcePillEl.hidden = false
-        const legacyWarning = pill.hasPartialWarning && !ctx.snapshot.runCoverage
-        const highlighted = legacyWarning
+        const scope = ctx.snapshot.runCoverage
+        const warning = scope && !scope.gatesComplete ? '待办范围待核'
+          : scope && !scope.identifiedComplete ? '识别范围待核'
+          : pill.hasPartialWarning ? '不完整' : ''
+        const highlighted = Boolean(warning)
         const nextClass = `source-coverage-pill${highlighted ? ' has-warning' : ''}`
         if (sourcePillEl.className !== nextClass) sourcePillEl.className = nextClass
         const details = ctx.snapshot.runCoverage ? pill.popoverLines : sourceDetailLines(ctx.snapshot)
@@ -562,8 +567,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
         if (sourcePillNodes.main.textContent !== sourceLabel) sourcePillNodes.main.textContent = sourceLabel
         const ratioText = ctx.snapshot.runCoverage ? `近 ${pill.runCoverage.loaded} 次` : formatCompactCoverage(pill.runCoverage, pill.taskCoverage)
         if (sourcePillNodes.ratio.textContent !== ratioText) sourcePillNodes.ratio.textContent = ratioText
-        const warning = ctx.snapshot.runCoverage && !ctx.snapshot.runCoverage.gatesComplete ? '待办范围待核'
-          : legacyWarning ? '不完整' : ''
         if (sourcePillNodes.warn.textContent !== warning) sourcePillNodes.warn.textContent = warning
         const warnHidden = !warning
         if (sourcePillNodes.warn.hidden !== warnHidden) sourcePillNodes.warn.hidden = warnHidden
@@ -585,7 +588,6 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     renderSituationStrip(ctx, stripEl)
     renderCanvasInspector(ctx, inspectorEl, workbenchEl, backdropEl, routes)
     syncRoutesButton()
-    ctx.progressMount?.rulerLens?.sync(true)
     tabLens?.sync(true)
   }
 
@@ -836,7 +838,20 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     } else if (statusPill.dataset.stalled !== undefined) {
       delete statusPill.dataset.stalled
     }
-    if (statusLabelEl!.textContent !== pill.text) statusLabelEl!.textContent = pill.text
+    const outcomes = new Map<string, number>()
+    if (ctx.snapshot.deliveryCatalog && pill.text === '已结束') {
+      for (const entry of allEntries) {
+        if (!entry.delivery || entry.delivery.kind === 'explore' || !entry.ended) continue
+        const label = entry.result === 'merged' ? (currentReception(entry.delivery)?.pr === null ? '本地已验收' : '已合并')
+          : entry.result === 'reviewed' ? '独审通过'
+          : entry.result === 'verified' ? '验审通过'
+          : entry.result === 'reported' ? '执行者已回报'
+          : entry.result === 'unfinished' ? '未完成' : '待核对'
+        outcomes.set(label, (outcomes.get(label) ?? 0) + 1)
+      }
+    }
+    const pillText = [pill.text, ...Array.from(outcomes, ([label, count]) => `${count} ${label}`)].join(' · ')
+    if (statusLabelEl!.textContent !== pillText) statusLabelEl!.textContent = pillText
 
     if (snapshotTimeEl) {
       if (ctx.snapshot.at !== null && ctx.snapshot.availability === 'ready') {

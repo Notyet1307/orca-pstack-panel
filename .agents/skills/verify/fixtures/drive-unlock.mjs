@@ -32,7 +32,11 @@ for (const theme of ['light', 'dark']) {
   await page.waitForFunction(() => !document.querySelector('dialog').open && window.proof.cancelled === 1)
   assert((await page.evaluate(() => window.proof.submitted)) === 0, 'escape from focus-card unlock consumed no unlock')
 
-  await page.click('.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]', { label: 'open evidence drawer' })
+  const evidenceAction = '.progress-card[data-slice-key="slice"] [data-action="progress-inspect-evidence"]'
+  assert(await page.evaluate(() => document.activeElement?.matches('.focus-root-cause .unlock-offer')),
+    'cancelling confirmation must restore focus to the unlock control')
+  await page.evaluate((target) => document.querySelector(target).scrollIntoView({ block: 'center' }), evidenceAction)
+  await page.click(evidenceAction, { label: 'open evidence drawer' })
   await page.waitForSelector('.inspector-evidence-actions .unlock-offer')
   assert(await page.evaluate(() => document.querySelector('.inspector-evidence-card')?.textContent?.includes('存在共享前提冲突，已提前熔断') ?? false),
     'evidence drawer must display early premise-conflict breaker reason')

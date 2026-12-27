@@ -410,7 +410,12 @@ test('CSS theme tokens bind to Orca host variables across light/dark modes using
     }
   }
 
-  assert.equal(light.get('--sw-surface'), 'var(--orca-card, var(--sw-bg))')
+  assert.equal(light.get('--sw-surface'), 'var(--orca-card, #ffffff)')
+  assert.equal(light.get('--sw-bg'), 'var(--orca-background, #eaf0f7)')
+  assert.equal(classDark.get('--sw-bg'), 'var(--orca-background, #0e1622)')
+  assert.match(light.get('--sw-card-shadow') ?? '', /0 5px 18px rgb\(0 0 0 \/ 0\.045\)/)
+  assert.doesNotMatch(css, /#070918|#4338ca|min\(70vh, 740px\)/i)
+  assert.match(css, /@media \(prefers-reduced-transparency: reduce\)\s*\{\s*\.canvas-header,\s*\.canvas-header\.is-scrolled\s*\{[^}]*background: var\(--sw-surface\);[^}]*backdrop-filter: none;/)
   assert.match(light.get('--sw-subtle') ?? '', /^color-mix\(in oklab,/)
   assert.match(light.get('--sw-subtle-hover') ?? '', /^color-mix\(in oklab,/)
   assert.ok(!light.get('--sw-subtle')?.includes('--orca-muted'), '--sw-subtle must not map directly to --orca-muted')
@@ -1853,7 +1858,8 @@ test('resolveEffectiveTaskState supersedes rescued failures, downgrades archived
     const ctx = makeStubCtx(rescuedSnapshot, { ui: initialUiState('board') })
     renderCanvasInspector(ctx, inspector as unknown as HTMLElement, null, null)
     assert.match(inspector.textContent, /前序失败/)
-    assert.match(inspector.textContent, /✓ 已收尾/)
+    const settledBadge = redlineNodes(inspector).find((node) => node.textContent === '已收尾' && redlineHasClass(node, 'sb-badge'))
+    assert.equal(settledBadge?.dataset.icon, 'check_solid')
     assert.doesNotMatch(inspector.textContent, /受阻/)
 
     const evInspector = new StubDomNode('aside')
@@ -2098,7 +2104,12 @@ test('Progress Ledger groups pending/passed/archived work, requires verified pro
     assert.match(text, /待处理/)
     assert.match(text, /已通过 \/ 执行者已回报/)
     assert.match(text, /已归档 \/ 历史/)
-    assert.match(text, /✓issue-12-pass.*已验审.*bbbb2222/)
+    assert.match(text, /issue-12-pass.*已验审.*bbbb2222/)
+    const row = redlineNodes(ctx.contentEl).find((node) => node.dataset.sliceKey === 's-pass' &&
+      redlineHasClass(node, 'delivery-queue-row'))!
+    const badges = redlineNodes(row).filter((node) => redlineHasClass(node, 'sb-badge'))
+    assert.equal(badges.length, 1)
+    assert.equal(badges[0]?.dataset.icon, 'review_passed')
     assert.match(text, /Reported task执行者已回报（待确认交付）issue-12-reported|issue-12-reported.*执行者已回报（待确认交付）/)
     assert.match(text, /BLOCKING · 缺少工作树归属边界校验/)
     assert.match(text, /3 次提交（已折叠）/)
@@ -3443,8 +3454,8 @@ test('buildDispatchGroups groups 2-attempt rescue chains, separates authoritativ
     assert.match(inspector.textContent, /▸ 1 次前序尝试/)
     const mainRow = nodes.find((n) => n.className.includes('inspector-task-row') && n.dataset.taskId === 't-2')!
     assert.ok(mainRow, 'main group row must expose latest task id')
-    const pulseDot = walk(mainRow).find((n) => n.className === 'live-pulse-dot')
-    assert.ok(pulseDot && pulseDot.textContent === '', 'active badge must carry empty live-pulse-dot')
+    const runningIcon = walk(mainRow).find((n) => n.attributes['data-icon'] === 'running')
+    assert.ok(runningIcon && runningIcon.attributes['aria-hidden'] === 'true', 'active badge must carry the running SVG')
     assert.equal(walk(mainRow).find((n) => n.className.includes('sb-badge'))?.textContent, '执行中')
     mainRow.click()
     assert.deepEqual(ctx.boardTaskFilter, { ids: ['t-1', 't-2'], label: '救援尝试' })
@@ -4293,7 +4304,9 @@ test('round-3 review regressions: lossless companion compaction preserves answer
     assert.match(text8, /先无损合并再裁剪/)
     assert.match(text8, /R4/)
     assert.match(text8, /独立审查通过/)
-    assert.match(text8, /◎ 执行者已回报/)
+    assert.match(text8, /执行者已回报/)
+    assert.ok(nodes8.some((node) => node.attributes['data-icon'] === 'reported' &&
+      node.parentNode?.textContent === '执行者已回报'))
     assert.match(text8, /交卷摘要：单测与验单全部通过/)
     assert.match(text8, /\[ready\] CI 全绿可合并/)
     assert.match(text8, /CI 就绪/)
@@ -6040,10 +6053,15 @@ test('issue #38 single-screen control: Master-Detail evidence sync, clickable fi
     assert.equal(formatSliceStageSummary(activeImplRescue, snapshot), '实现 / 修复')
 
     const jumpBtn = redlineNodes(activeRow).find((n) => n.dataset.action === 'progress-row-jump')!
-    assert.equal(jumpBtn.textContent, '>_')
+    assert.equal(jumpBtn.textContent, '')
+    const terminal = redlineNodes(jumpBtn).find((node) => node.attributes['data-icon'] === 'terminal')!
+    assert.equal(terminal.attributes['stroke-width'], '1.5')
+    assert.equal(terminal.childNodes.find((node) => node.tagName === 'rect')?.attributes.rx, '2')
+    assert.equal(terminal.childNodes.find((node) => node.tagName === 'path')?.attributes.d,
+      'M5.25 6.5L7.25 8l-2 1.5M8.5 9.75h2.5')
     jumpBtn.click()
     assert.deepEqual(focusCalls, [{ revision: snapshot.revision, key: 'm-try2' }])
-    assert.equal(ctx.expandedActiveSlices.has('s-active'), false, 'clicking >_ terminal shortcut must not expand row')
+    assert.equal(ctx.expandedActiveSlices.has('s-active'), false, 'clicking terminal shortcut must not expand row')
 
     const activeMain = redlineNodes(activeRow).find((n) => n.dataset.action === 'select-progress-slice')!
     activeMain.click()
@@ -7406,7 +7424,16 @@ test('LG-FUSION Slice 2: worktrees fold, 6-segment ruler, single-spin twigs, roo
   // 6-segment stage ruler & ownership capsules present
   const segs = nodes.filter((n) => redlineHasClass(n, 'lg-stage-seg'))
   assert.equal(segs.length, 6, 'focus card renders 6 stage ruler segments')
-  assert.deepEqual(segs.map((s) => s.textContent.trim()), ['派工', '开发', '检查', '独审', 'PR/CI', '合入'])
+  assert.deepEqual(segs.map((s) => redlineNodes(s).find((n) => redlineHasClass(n, 'lg-stage-label'))?.textContent),
+    ['派工', '开发', '检查', '独审', 'PR/CI', '合入'])
+  const ruler = nodes.find((node) => redlineHasClass(node, 'lg-stage-ruler'))!
+  assert.ok(!redlineNodes(ruler).some((node) => redlineHasClass(node, 'glass-sliding-lens')))
+  const active = segs.filter((node) => redlineHasClass(node, 'is-glow'))
+  assert.equal(active.length, 1)
+  assert.equal(active[0]?.dataset.stageKey, 'verification')
+  const circles = redlineNodes(active[0]!).filter((node) => node.tagName === 'circle')
+  assert.deepEqual(circles.map((node) => [node.attributes.cx, node.attributes.cy, node.attributes.r]),
+    [['18', '18', '8'], ['18', '18', '10.5'], ['18', '18', '4.8']])
   assert.ok(nodes.some((n) => redlineHasClass(n, 'ownership-capsule-bar')), 'focus card renders single-row ownership capsules')
 
   // Parent stage mark never spins; only running twig carries data-spin="true"
@@ -8406,7 +8433,8 @@ test('Slice 2 presentation separates viewing vs other active task, execution sta
     }]
   }
   renderProgress(ctx)
-  assert.match(rootNode.textContent, /工作树已回收。当前仅可查看仍保留的记录，交付结果待确认。/)
+  assert.match(rootNode.textContent, /工作树已回收/)
+  assert.match(rootNode.textContent, /核对本次任务回报及交付证据/)
 }))
 
 test('R2 review regressions: cross-run filtering, unavailable & stale action fencing, unknown status, inspector & members focus', () => withStubDocument(() => {
@@ -8719,7 +8747,9 @@ test('catalog review exposes the corroborated round report when metrics have no 
     const ctx = makeStubCtx(snapshot)
     renderProgress(ctx)
     const rows = redlineNodes(ctx.contentEl)
-    assert.ok(rows.some((node) => node.dataset.action === 'view-delivery-round'))
+    assert.equal(rows.find((node) => node.dataset.action === 'view-delivery-round')?.attributes['aria-expanded'], 'true')
+    assert.equal(rows.find((node) => redlineHasClass(node, 'delivery-review-history')), undefined)
+    assert.equal(rows.find((node) => redlineHasClass(node, 'delivery-attempt-history'))?.open, false)
     assert.match(ctx.contentEl.textContent ?? '', /独审报告已送达/)
     assert.ok(rows.some((node) => node.dataset.action === 'open-delivery-round-post'))
   })
