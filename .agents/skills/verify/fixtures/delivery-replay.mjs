@@ -30,7 +30,8 @@ export function projectDeliveryReplay(snapshot, scene, postDefaults) {
     id: 'replay-lead', taskId: task.id, runId, kind: 'implementation',
     attempts: [{
       taskId: task.id, title: task.title, dispatchId: dispatch, member: task.detail.attemptMember,
-      startedAt: task.at, completedAt: task.completedAt, ended: complete, heads: work.head ? [work.head] : [],
+      startedAt: task.at, completedAt: task.completedAt, ended: complete,
+      version: { reported: complete ? work.head : null, commits: work.head ? [work.head] : [] },
       outcome: complete ? 'succeeded' : 'unknown', report: { state: 'pending' }
     }],
     currentAttemptId: dispatch, reviews: [], currentHead: work.head, pr: work.pr,
@@ -76,7 +77,7 @@ export function projectDeliveryReplay(snapshot, scene, postDefaults) {
     id: 'replay-sibling', taskId: 't-replay-sibling', runId, kind: 'implementation',
     attempts: [{ taskId: 't-replay-sibling', title: '校正独立任务的缓存索引', dispatchId: parallelDispatch,
       member: 'm-replay-sibling', startedAt: task.at, completedAt: siblingEnded ? now : null, ended: siblingEnded,
-      heads: [siblingHead], outcome: siblingEnded ? 'succeeded' : 'unknown', report: { state: 'pending' } }],
+      version: { reported: null, commits: [siblingHead] }, outcome: siblingEnded ? 'succeeded' : 'unknown', report: { state: 'pending' } }],
     currentAttemptId: parallelDispatch, currentHead: siblingHead, reviews: [],
     pr: siblingEnded ? 75 : null, acceptance: siblingEnded ? {
       method: 'merge', pr: 75, target: 'main', sourceHead: siblingHead, acceptedHead: siblingHead,

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { taskCoverage } from '../../../../src/fixtures/task-coverage.ts'
-import { deliveryCatalogFixture } from '../../../../src/fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryRevisionFixture } from '../../../../src/fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory } from '../../../../src/deliveries.ts'
 import { redactText } from '../../../../src/redaction.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
@@ -140,9 +140,14 @@ async function archivedDeliveryFixture() {
   const blocked = deliveryCatalogFixture(55)
   blocked.handoff('ci-blocked', blocked.head, null)
   const boundary = deliveryCatalogFixture(47)
+  const revisions = deliveryRevisionFixture()
+  const archived = await revisions.projectView(true, false, revisions.proofs)
+  const live = await revisions.projectView(true, true, revisions.proofs, revisions.rescue, revisions.final.head)
   return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
     'delivery-49': (await boundary.projectView(true)).view,
-    'delivery-ci': (await blocked.projectView(true)).view }
+    'delivery-ci': (await blocked.projectView(true)).view,
+    'delivery-versions-archived': { ...archived.view, slices: archived.slices },
+    'delivery-versions-live': { ...live.view, slices: live.slices } }
 }
 
 async function modelFixtures() {
@@ -813,6 +818,11 @@ switch (scenario) {
     Object.assign(snapshot, structuredClone(scenario === 'task-overflow' ? taskViews.overflow : taskViews.recent), {
       slices: [], members: [], alerts: [], externalAlerts: [], timeline: [], decisions: []
     })
+    break
+  }
+  case 'delivery-versions-archived':
+  case 'delivery-versions-live': {
+    Object.assign(snapshot, structuredClone(archivedDelivery[scenario]))
     break
   }
   case 'delivery-ci':

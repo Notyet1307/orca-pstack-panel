@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
+import { reportedVersion } from './delivery-versions.ts'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
@@ -875,6 +876,7 @@ test('two tasks claiming one PR and commit leave the watcher message unassigned'
   const { entries, snapshot } = deliveryList(await f.projectView(true))
   const post = snapshot.board.find((item) => item.sequence === blocked.sequence)
   assert.equal(entries.all.length, 2)
+  assert.equal(queryDeliveryEntries(entries, { query: f.head.slice(0, 8), filter: 'all', page: 0 }).total, 2)
   assert.ok(entries.all.every((entry) => !entry.intervention))
   assert.equal(post?.ciState, 'unconfirmed')
   assert.equal(post?.taskId, null)
@@ -883,16 +885,147 @@ test('two tasks claiming one PR and commit leave the watcher message unassigned'
 
 test('inline candidate labels disambiguate a base but conflicting declarations stay unknown', async () => {
   const f = deliveryCatalogFixture(0)
+  const prefix = f.head.slice(0, 7)
   for (const [body, known] of [
     ['已回报，候选 ' + f.head + '，冻结基线 ' + f.base, true],
+    ['已在冻结基线' + f.base + '上提交候选`' + prefix + '`。', true],
+    ['修复完成，从候选' + prefix + '向目标基线' + f.base + '提交。', true],
+    ['Candidate HEAD: `' + prefix.toUpperCase() + '`\nDelivered commit: ' + f.head, true],
+    ['以旧候选 ' + f.base + ' 为基线，交付提交 ' + prefix, true],
+    ['完成交付并推送提交 ' + prefix + '。', true],
+    ['已推送 ' + prefix + '，提交 PR。', true],
     ['候选 ' + f.base + '，候选提交 ' + f.head, false],
-    ['比较 ' + f.base + ' 与 ' + f.head, false]
+    ['候选：`' + f.head + '`、`' + f.base + '`', false],
+    ['Candidate HEAD: ' + f.head + ' or ' + f.base, false],
+    ['比较 ' + f.base + ' 与 ' + f.head, false],
+    ['冻结基线是 ' + f.head, false],
+    ['基于候选 ' + f.head + '开展排查，未实施。', false],
+    ['以候选' + f.head + '作为冻结基线。', false],
+    ['Prior Candidate HEAD: ' + f.head, false],
+    ['回报记录号 ' + f.head, false],
+    ['报告已送达', false]
   ] as const) {
     f.input.mail[0]!.body = body
     const record = (await f.projectView(true)).view.deliveryCatalog!.records[0]!
-    assert.equal(record.currentHead, known ? f.head : null)
-    assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown')
+    assert.equal(record.currentHead, known ? f.head : null, body)
+    assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown', body)
   }
+})
+
+test('report wording changes review applicability and reception only when the delivered version is clear', async (t) => {
+  const f = deliveryRevisionFixture()
+  const candidate = f.final.head.slice(0, 7)
+  const base = f.firstPass.head.slice(0, 7)
+  const rejected = f.rejected
+  const history = parseTargetHistory('refs/remotes/origin/main', [
+    'bb'.repeat(20), `${f.firstPass.head} ${f.final.head}`, f.at / 1000 + 100, 'Merge pull request #102 from demo/topic'
+  ].join('\t'))
+  assert.equal(reportedVersion(`候选 ${candidate}，已推送 ${f.final.head}。`), f.final.head)
+  for (const [body, known] of [
+    [`候选 ${candidate}，已推送 ${rejected}。`, false],
+    [`候选 ${rejected} 退回，现已推送提交 ${candidate}。`, false],
+    [`以候选 ${candidate} 作为目标基线。`, false],
+    [`以候选 ${base} 作为目标基线，交付提交 ${candidate}。`, true],
+    [`候选 ${candidate} 仅作基线，未实施。`, false],
+    [`非候选 ${candidate}，待确认。`, false],
+    [`并非当前候选 ${candidate}。`, false],
+    [`Candidate HEAD: ${candidate} / ${rejected}.`, false],
+    [`候选：${candidate}/${rejected}。`, false],
+    [`候选：${candidate}；${rejected}。`, false],
+    [`Slice 1 候选提交为 ${candidate}，冻结基线为 ${base}。`, true],
+    [`**Candidate HEAD:** \`${candidate}\` (base ${base})`, true],
+    [`Candidate HEAD = ${candidate}, base = ${base}.`, true],
+    [`候选提交为：${candidate}。`, true],
+    [`以“候选 ${candidate}”作为目标分支的基线。`, false],
+    [`候选是（\`${candidate}\`）。此前已推送 ${rejected}。`, true],
+    [`候选 ${candidate}，20261226 已验证。`, true],
+    [`候选 ${candidate}，${base} 为参考基线。`, true],
+    [`候选 ${candidate}，已推送 ${f.final.head}。`, true],
+    [`附件列出此前所有候选\n${candidate} 为测试记录编号。`, false],
+    [`Candidate\nHEAD: ${candidate}`, false],
+    [`候选 ${candidate}，\n${rejected}。`, true]
+  ] as const) {
+    await t.test(body, async () => {
+      f.reportBody(f.rescue, `${body} ${f.pr(102)}`)
+      const projection = await f.projectView(true, false, f.proofs)
+      const records = projection.view.deliveryCatalog!.records
+      const record = records.find(({ pr }) => pr === 102)!
+      assert.equal(record.reportedHead, known ? f.final.head : null)
+      assert.equal(record.reviews[0]?.applicability, known ? 'current' : 'unknown')
+      applyDeliveryReceptions(records, projection.sources.prClaims!, history)
+      assert.equal(record.acceptance?.sourceHead ?? null, known ? f.final.head : null)
+      const delivery = deliveryList(projection).entries.all.find((item) => item.delivery?.pr === 102)!
+      assert.equal(delivery.result, known ? 'merged' : 'reported')
+      assert.equal(delivery.guidance.isWaitingOnHuman, false)
+    })
+  }
+})
+
+test('report table padding is ignored up to the report length limit', () => {
+  const padding = ' '.repeat(16_000)
+  assert.equal(reportedVersion(`| 候选${padding}| 见说明 |\n其他记录`), null)
+  assert.equal(reportedVersion(`Candidate HEAD:${padding}`), null)
+})
+
+test('an abbreviated report cannot cover two commits even when one of the reviews passed', async () => {
+  const f = deliveryRevisionFixture()
+  const prefix = f.final.head.slice(0, 7)
+  const other = prefix + 'f'.repeat(33)
+  f.addReview(f.rescue, 4, 6, 'fail', undefined, other)
+  const read = async () => (await f.projectView(true, false, f.proofs)).view.deliveryCatalog!.records.find(({ pr }) => pr === 102)!
+  const ambiguous = await read()
+  assert.equal(ambiguous.reportedHead, null)
+  assert.equal(ambiguous.currentHead, null)
+  assert.deepEqual(ambiguous.reviews.map(({ applicability }) => applicability), ['unknown', 'unknown', 'historical', 'historical'])
+  f.reportBody(f.rescue, `Candidate HEAD: ${prefix}. Delivered commit: ${f.final.head}. ${f.pr(102)}`)
+  const exact = await read()
+  assert.equal(exact.reportedHead, f.final.head)
+  assert.deepEqual(exact.reviews.map(({ applicability }) => applicability), ['historical', 'current', 'historical', 'historical'])
+  const live = (await f.projectView(true, true, f.proofs, f.rescue, other)).view.deliveryCatalog!.records.find(({ pr }) => pr === 102)!
+  assert.equal(live.reportedHead, f.final.head)
+  assert.equal(live.currentHead, other)
+  assert.deepEqual(live.reviews.map(({ applicability }) => applicability), ['current', 'historical', 'historical', 'historical'])
+})
+
+test('a recycled delivery keeps its own reported version, searchable history and reception scope', async () => {
+  const f = deliveryRevisionFixture()
+  const target = 'refs/remotes/origin/main'
+  const received = 'bb'.repeat(20)
+  const history = parseTargetHistory(target, [
+    received, `${f.firstPass.head} ${f.final.head}`, f.at / 1000 + 100, 'Merge pull request #102 from demo/topic'
+  ].join('\t'))
+  for (const mode of ['archived', 'live', 'reversed']) {
+    const live = mode !== 'archived'
+    if (mode === 'reversed') f.input.timeline?.reverse()
+    const projection = await f.projectView(true, live, f.proofs, f.rescue, f.final.head)
+    const { records } = projection.view.deliveryCatalog!
+    const second = records.find(({ pr }) => pr === 102)!
+    assert.equal(second.currentHead, f.final.head)
+    assert.deepEqual(second.reviews.map(({ status, applicability }) => [status, applicability]),
+      [['pass', 'current'], ['fail', 'historical'], ['fail', 'historical']])
+    assert.equal(second.acceptance?.method ?? null, null)
+    const { entries } = deliveryList(projection)
+    const search = (query: string) => queryDeliveryEntries(entries, { query, filter: 'all', page: 0 })
+      .matches.map((entry) => entry.delivery?.pr)
+    assert.deepEqual(search(f.base.slice(0, 7)), [])
+    assert.deepEqual(search(f.firstPass.head.slice(0, 7)), [101])
+    assert.deepEqual(search(f.rejected), [102])
+    assert.deepEqual(search(f.final.head.slice(0, 7)), [102])
+    assert.deepEqual(search(f.intermediate.slice(0, 7)), live ? [102] : [])
+    assert.deepEqual(search(f.final.id), [102])
+    assert.deepEqual(search('#102'), [102])
+    applyDeliveryReceptions(records, projection.sources.prClaims!, history)
+    assert.equal(second.acceptance?.sourceHead, f.final.head)
+    assert.equal(records.find(({ pr }) => pr === 101)?.acceptance, null)
+  }
+  f.reportBody(f.rescue, `以冻结基线 ${f.final.head} 作为参照。${f.pr(102)}`)
+  const projection = await f.projectView(true, false, f.proofs)
+  const second = projection.view.deliveryCatalog!.records.find(({ pr }) => pr === 102)!
+  applyDeliveryReceptions(projection.view.deliveryCatalog!.records, projection.sources.prClaims!, history)
+  assert.equal(second.acceptance, null)
+  assert.equal(second.currentHead, null)
+  assert.equal(second.reviews[0]?.applicability, 'unknown')
+  assert.equal(deliveryList(projection).entries.all.find((item) => item.delivery?.pr === 102)?.guidance.isWaitingOnHuman, false)
 })
 
 test('a bound rescue can name the failed attempt before requesting a new review', async () => {

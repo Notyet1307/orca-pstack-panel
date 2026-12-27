@@ -1,5 +1,6 @@
 import { basename, isAbsolute, join, normalize } from 'node:path'
 import { execFile } from 'node:child_process'
+import { corroboratedVersion, reportedVersion } from './delivery-versions.ts'
 import { archivedReviewVerdict } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { kitEnvironment, PROFILE, SANDBOX } from './kit.ts'
@@ -166,38 +167,28 @@ function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpe
   }
 }
 
-function execution(input: DeliveryInput, member: MemberObservation, key: Key): DeliveryAttempt {
+function execution(input: DeliveryInput, member: MemberObservation, reviews: readonly DeliveryReview[], key: Key): DeliveryAttempt {
   const { run, task, reports } = input
   const delivery = reports.get(member.dispatch)
   const post = delivery?.post
   const selected = member === input.member
-  const heads = commitMentions(delivery?.body)
-  if (selected) {
-    for (const event of task.detail?.attempt?.events ?? []) if (event.head) heads.add(event.head)
-  }
+  const dispatchId = key(`dispatch:${run.id}:${member.dispatch}`)
+  const attempt = task.detail?.attempt
+  const commits = selected && attempt?.dispatchId === dispatchId ? [...new Set(attempt.events.flatMap(({ kind, head }) =>
+    kind === 'commit' && head && /^[a-f0-9]{7,64}$/i.test(head) ? [head.toLowerCase()] : []))] : []
+  const reviewHeads = reviews.filter(({ attemptId }) => attemptId === dispatchId).map(({ head }) => head)
+  const reported = corroboratedVersion(reportedVersion(delivery?.body), [...commits, ...reviewHeads])
   return {
-    taskId: task.id, title: task.title, dispatchId: key(`dispatch:${run.id}:${member.dispatch}`), member: key(`roster:${run.id}:${member.dispatch}`),
+    taskId: task.id, title: task.title, dispatchId, member: key(`roster:${run.id}:${member.dispatch}`),
     startedAt: member.dispatchedAt ?? (selected ? task.detail?.attempt?.dispatchedAt ?? task.at : null),
     completedAt: selected ? task.completedAt : null,
     ended: member.settled || (selected && task.completedAt !== null),
-    heads: [...heads].slice(0, 24),
+    version: { reported, commits },
     outcome: member.outcome ?? (selected && taskOutcome(task) === 'failed' ? 'failed' : 'unknown'),
     report: post && (post.outcome === 'succeeded' || post.outcome === 'failed') ?
       { state: 'delivered', postId: post.id, at: post.at, summary: post.body, outcome: post.outcome } :
       { state: member.settled || (selected && task.completedAt !== null) ? 'unconfirmed' : 'pending' }
   }
-}
-
-function commitMentions(body: unknown) {
-  return new Set(typeof body === 'string' ? body.slice(0, 16 * 1024).match(/\b[a-f0-9]{7,64}\b/g) : null)
-}
-
-function reportedVersions(body: unknown) {
-  if (typeof body !== 'string') return new Set<string>()
-  const declared = [...body.slice(0, 16 * 1024).matchAll(
-    /(?:^|[，。；、,.;\s])(?:子树提交|交付提交|候选(?:提交)?|(?:Candidate|Delivered) (?:HEAD|commit))\s*[:：]?\s*`?([a-f0-9]{7,64})\b/gim)]
-    .map((match) => match[1]!.toLowerCase())
-  return declared.length ? new Set(declared) : commitMentions(body)
 }
 
 function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonly OwnedReview[]): boolean {
@@ -223,17 +214,17 @@ function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonl
     /^- Prior review report: /.test(line) && line.includes(reportBasename(newest.spec.id, newest.spec.head))))
 }
 
-function implementedPr(input: DeliveryInput, repository: string | null, dispatchId: string | null) {
-  if (!input.member || !dispatchId || input.identityDisputed || input.explore || !repository) return null
-  const delivered = input.reports.get(input.member.dispatch)
-  if (delivered?.post.outcome !== 'succeeded' || typeof delivered.body !== 'string') return null
-  const body = delivered.body.slice(0, 16 * 1024)
+function implementedPr(input: DeliveryInput, repository: string | null, attempt: DeliveryAttempt | undefined) {
+  if (!input.member || attempt?.report.state !== 'delivered' || attempt.report.outcome !== 'succeeded' ||
+      input.identityDisputed || input.explore || !repository) return null
+  const raw = input.reports.get(input.member.dispatch)?.body
+  if (typeof raw !== 'string') return null
+  const body = raw.slice(0, 16 * 1024)
   const matches = [...body.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*/g)]
     .map(([value]) => parsePrRef(value)).filter((value) => value !== null)
   const numbers = new Set(matches.filter(({ repo }) => repo === repository).map(({ number }) => number))
   return numbers.size === 1 && matches.every(({ repo }) => repo === repository)
-    ? { number: [...numbers][0]!, heads: [...reportedVersions(body)], dispatchId,
-      reportAt: delivered.post.at } : null
+    ? { number: [...numbers][0]!, dispatchId: attempt.dispatchId, reportAt: attempt.report.at } : null
 }
 
 type DeliveryPrClaim = NonNullable<ReturnType<typeof implementedPr>>
@@ -301,7 +292,7 @@ export function resolveDeliveryReception(record: DeliveryRecord, proof: Receptio
   const attempt = record.attempts.find((item) => item.taskId === record.taskId && item.dispatchId === dispatchId)
   if (record.kind !== 'implementation' || taskId !== record.taskId || target !== history.target ||
       record.pr !== pr || record.currentAttemptId !== dispatchId || !attempt ||
-      (record.reportedHead && !sameVersion(record.reportedHead, sourceHead)) ||
+      !sameVersion(record.reportedHead, sourceHead) ||
       attempt.report.state !== 'delivered' || attempt.report.outcome !== 'succeeded' || timestamp(at) === null ||
       at + 1000 < attempt.report.at || ![before, after, sourceHead, sourceBase].every(gitHash)) return null
   const reception = history.rows.find(({ head }) => head === after)
@@ -336,12 +327,12 @@ export function applyDeliveryReceptions(records: DeliveryRecord[], claims: Reado
   for (const { number } of claims.values()) claimCounts.set(number, (claimCounts.get(number) ?? 0) + 1)
   for (const record of records) {
     const claim = claims.get(record.taskId)
-    if (!claim || claim.heads.length !== 1 || claimCounts.get(claim.number) !== 1) continue
+    if (!claim || !record.reportedHead || claimCounts.get(claim.number) !== 1) continue
     const merges = byPr.get(claim.number)
     if (merges?.length !== 1) continue
     const [merge] = merges
     const [base, sourceHead] = merge.parents
-    if (!sourceHead || !sourceHead.startsWith(claim.heads[0]!) || sourceHead === base || merge.at < claim.reportAt - 1000) continue
+    if (!sourceHead || sourceHead === base || merge.at < claim.reportAt - 1000) continue
     if (!base) continue
     record.acceptance = resolveDeliveryReception(record, {
       method: 'merge', taskId: record.taskId, dispatchId: claim.dispatchId, pr: claim.number,
@@ -395,17 +386,14 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       chain.unshift(prior)
     }
     const currentAttemptId = input.member ? key(`dispatch:${input.run.id}:${input.member.dispatch}`) : null
-    const pr = implementedPr(input, repository, currentAttemptId)
-    if (pr) sources?.prClaims?.set(input.task.id, pr)
-    const body = input.member && input.reports.get(input.member.dispatch)?.body
-    const versions = reportedVersions(body)
-    const reportedHead = versions.size === 1 ? [...versions][0]! : null
-    const matchingHeads = new Set(reviews.flatMap(({ parent, review }) =>
-      parent === input && review.attemptId === currentAttemptId && sameVersion(review.head, reportedHead) ? [review.head] : []))
-    const current = input.task.detail?.sliceKey ? input.currentHead
-      : matchingHeads.size === 1 ? [...matchingHeads][0]! : matchingHeads.size ? null : reportedHead
     const rounds = reviews.filter(({ parent }) => chain.includes(parent)).map(({ review }) => review)
       .sort((a, b) => (b.round ?? -1) - (a.round ?? -1) || (b.at ?? -1) - (a.at ?? -1) || a.id.localeCompare(b.id))
+    const attempts = chain.flatMap((part) => part.members.map((member) => execution(part, member, rounds, key)))
+    const attempt = attempts.find(({ dispatchId }) => dispatchId === currentAttemptId)
+    const reportedHead = attempt?.version?.reported ?? null
+    const pr = implementedPr(input, repository, attempt)
+    if (pr) sources?.prClaims?.set(input.task.id, pr)
+    const current = input.task.detail?.sliceKey ? input.currentHead : reportedHead
     const orphan = !input.explore && (input.identityDisputed || taskRole(taskTitle(input.row)) === 'reviewer' ||
       reviewHeader.test(specText(input.row)))
     const orphanSpec = orphan ? specs.get(input) : undefined
@@ -420,7 +408,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
     return atDeliveryHead({
       id: chain[0]!.task.id, taskId: input.task.id, runId: key(input.run.id),
       kind: input.explore ? 'explore' : orphan ? 'unresolved' : 'implementation',
-      attempts: chain.flatMap((part) => part.members.map((member) => execution(part, member, key))),
+      attempts,
       currentAttemptId,
       ...(orphanSpec && { unresolvedReview: { id: orphanSpec.id, head: orphanSpec.head, round: orphanSpec.round } }),
       reviews: rounds, currentHead: current, reportedHead, pr: pr?.number ?? null, acceptance: null, gaps

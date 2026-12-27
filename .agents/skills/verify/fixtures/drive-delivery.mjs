@@ -60,6 +60,53 @@ async function phase(name) {
   })
 }
 
+const versions = {}
+for (const mode of ['live', 'archived']) {
+  const scale = await viewport(1440, 900)
+  await navigate(`${URL}canvas?scenario=delivery-versions-${mode}&theme=light`)
+  const search = `${controls} input`
+  await page.waitForSelector(search)
+  await page.fill(search, '#102')
+  await page.waitForSelector('.delivery-attempt-list li:nth-child(2)')
+  const read = () => page.evaluate(() => ({
+    rows: [...document.querySelectorAll('.delivery-queue-main')].map((node) => node.innerText),
+    selected: document.querySelector('.focus-title')?.textContent ?? null,
+    attempts: [...document.querySelectorAll('.delivery-attempt-list li > span')].map((node) => node.innerText),
+    failedReport: document.querySelector('.delivery-attempt-list li:first-child')?.innerText ?? '',
+  }))
+  const delivery = await read()
+  await capture('delivery-versions-' + mode, 1440, 900, scale)
+  await page.click(`${card} [data-action="progress-inspect-evidence"]`)
+  const evidence = '#inspector:not([hidden]) [data-review-id]'
+  await page.waitForSelector(evidence)
+  delivery.rounds = await page.evaluate((selector) =>
+    [...document.querySelectorAll(selector)].map((node) => node.innerText), evidence)
+  await capture('delivery-versions-review-' + mode, 1440, 900, scale)
+  await page.keyboard.press('Escape')
+  const queries = {}
+  for (const query of ['2222222', 'dadadad', 'd7ab3c0', '4444444', '5555555']) {
+    await page.fill(search, query)
+    queries[query] = await read()
+  }
+  versions[mode] = { delivery, queries }
+}
+await writeFile(OUTPUT + '/delivery-versions.json', JSON.stringify(versions, null, 2) + '\n')
+for (const [mode, { delivery, queries }] of Object.entries(versions)) {
+  assert(delivery.attempts[0]?.includes('44444444') && delivery.attempts[1]?.includes('55555555'),
+    mode + ' attempt rows lost their reported versions: ' + JSON.stringify(delivery.attempts))
+  assert(delivery.failedReport.includes('独审退回，保留原文') && delivery.failedReport.includes('查看实施回报'),
+    mode + ' failed attempt lost its original report entry')
+  assert(delivery.rounds.some((round) => round.includes('R3') && round.includes('通过') && round.includes('覆盖当前版本')) &&
+    [1, 2].every((n) => delivery.rounds.some((round) => round.includes(`R${n}`) && round.includes('退回') && round.includes('历史'))),
+    mode + ' wrong review applicability: ' + JSON.stringify(delivery.rounds))
+  assert(queries['2222222'].rows.length === 1 && queries['2222222'].selected === '边界交付候选',
+    mode + ' searching a baseline also found its successor')
+  assert(queries.dadadad.rows.length === 0 && queries.dadadad.selected === null, mode + ' base-only query kept a delivery')
+  assert(queries.d7ab3c0.rows.length === (mode === 'live' ? 1 : 0), mode + ' intermediate commit has wrong scope')
+  assert(['4444444', '5555555'].every((query) => queries[query].rows.length === 1 &&
+    queries[query].selected === delivery.selected), mode + ' could not find both attempts')
+}
+
 const reviewFrames = []
 await viewport(1440, 900)
 await navigate(URL + 'canvas?scenario=d11-replay&theme=light')

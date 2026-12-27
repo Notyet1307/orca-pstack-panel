@@ -167,7 +167,7 @@ export type DeliveryAttempt = {
   startedAt: number | null
   completedAt: number | null
   ended: boolean
-  heads: string[]
+  version?: { reported: string | null; commits: string[] }
   outcome: 'succeeded' | 'failed' | 'unknown'
   report: { state: 'pending' | 'unconfirmed' } |
     { state: 'delivered'; postId: string; at: number; summary: string; outcome: 'succeeded' | 'failed' }
