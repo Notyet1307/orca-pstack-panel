@@ -1,6 +1,6 @@
 import { element, moveOrInsertBefore } from '../frame.ts'
 import { handoffFocus } from './focus.ts'
-import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking, sameVersion } from './delivery-state.ts'
+import { currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking, matchesHistoricalStop, sameVersion } from './delivery-state.ts'
 import type { SwarmViewContext } from './context.ts'
 import { displayHandle, normalizedRoster } from '../graph-state.ts'
 import { CIRCUIT_LIMIT, CIRCUIT_UNLOCK_LIMIT, CI_UNCONFIRMED_LABEL, CI_WAITING_LABEL, RETRY_PAUSED_LABEL, ACCEPTANCE_INCOMPLETE_LABEL, MERGE_READY_LABEL, STAGES, localAcceptanceGaps, sameEmbeddedModel, taskOutcome } from '../protocol.ts'
@@ -1859,6 +1859,10 @@ export function buildPendingCandidates(snapshot: Snapshot): PendingCandidate[] {
   for (const slice of slices) {
     if (slice.explore) continue
     const gate1 = gate1Alerts.has(slice.key) || (slice.tier === 'L3' && slice.stage === 0)
+    if (matchesHistoricalStop(slice, deliveryIndex(snapshot).historicalTrees.get(slice.key))) {
+      if (gate1) out.push({ priority: 5, kind: 'gate1', slice })
+      continue
+    }
     const merged = isCurrentDeliveryMerged(slice, snapshot)
     const blocker = sliceBlockingKind(slice, snapshot)
     if (merged) {
@@ -2031,7 +2035,9 @@ export function pickPrimarySituation(snapshot: Snapshot, now = Date.now()): Prim
   const waitingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'waiting')
   const runningTasks = activeTasks.filter((t) => taskIsRunning(snapshot, t, rosterByKey))
   const pendingTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'pending')
-  const blockedTasks = snapshot.tasks.filter((t) => effectiveTaskKinds.get(t.id) === 'blocked')
+  const catalog = deliveryIndex(snapshot)
+  const blockedTasks = snapshot.tasks.filter((task) => effectiveTaskKinds.get(task.id) === 'blocked' &&
+    !catalog.byTask.get(task.id)?.attempts.some((attempt) => attempt.taskId === task.id && attempt.circuitStop?.resumedBy))
   const pending = buildSituationQueue(snapshot, posts, roster, blockedTasks, now)
   const openChildSlices = currentSlices.filter((s) => !s.main && s.stage !== null)
   const reviews = currentSlices.filter((s) => !s.main).map((slice) => ({

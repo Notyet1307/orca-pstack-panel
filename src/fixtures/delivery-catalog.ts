@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { parseMetrics } from '../evidence.ts'
+import { circuitState, parseMetrics, reviewEvents } from '../evidence.ts'
 import { readOrchestration, readWorkerEvidence, workerDetailTargets } from '../orchestration.ts'
 import { readInbox, swarmView } from '../swarm.ts'
 import { emptyEvidence } from '../protocol.ts'
@@ -9,10 +9,9 @@ import type { CliQuery } from '../local.ts'
 import type { WorktreeView } from '../swarm.ts'
 
 export function deliveryCatalogFixture(historyCount = 47, {
-  repository = 'demo/change', project = 'demo', root = '/fixture/delivery-catalog'
+  repository = 'demo/change', project = 'demo', root = '/fixture/delivery-catalog', at = Date.UTC(2025, 0, 1)
 } = {}) {
   const key = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
-  const at = Date.UTC(2025, 0, 1)
   const run = 'run_archive'
   const workspace = `${project}::${root}`
   const head = 'a157bc2345'.repeat(4)
@@ -42,8 +41,11 @@ export function deliveryCatalogFixture(historyCount = 47, {
   const input = {
     rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
+    dispatchTasks: false, activity: 'working', emptyRun: false,
     incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false,
     timeline: undefined as TimelineEvent[] | undefined,
+    circuitOwner: null as typeof parent | null,
+    launches: new Map<string, Record<string, unknown>>(),
     followUps: new Map<string, string>(),
     reusedTerminals: new Map<string, string>(),
     livePr: null as number | null,
@@ -54,6 +56,7 @@ export function deliveryCatalogFixture(historyCount = 47, {
   const transferResource = { worktreeId: workspace, terminalHandle: terminal, endpointIncarnation: endpoint,
     ownerDispatchId: 'ctx_successor', priorOwnerDispatchIds: ['ctx_candidate'], originDispatchId: 'ctx_candidate' }
   const worker = (row: typeof parent) => {
+    const workspace = row.worktreeId
     const kind = row.id.slice(5)
     const prior = input.successor && row === parent
     const successor = input.successor === row
@@ -64,7 +67,7 @@ export function deliveryCatalogFixture(historyCount = 47, {
       resource: successor ? transferResource : { worktreeId: workspace, ...(terminalHandle && { terminalHandle }),
         ...(input.reusedTerminals.has(row.id) && { ownerDispatchId: `ctx_${kind}`, endpointIncarnation: endpoint }) },
       projection: { runId: run, taskId: row.id, dispatchId: `ctx_${kind}`,
-        host: { id: 'local' }, workspace: { id: workspace }, stage: { activity: row.status === 'running' ? 'working' : 'done' },
+        host: { id: 'local' }, workspace: { id: workspace }, stage: { activity: ['running', 'dispatched'].includes(row.status) ? input.activity : 'done' },
         ...(prior && { resource: { state: 'transferred' } })
       }
     }
@@ -103,9 +106,14 @@ export function deliveryCatalogFixture(historyCount = 47, {
   }
   async function cli(query: CliQuery): Promise<Record<string, unknown>> {
     if (query.kind === 'workers') return { scope: { source: 'all' }, workers: input.rows.map(worker) }
-    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }] }
+    const empty = { id: 'run_other_empty', created_at: at - 5000 }
+    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }, ...input.emptyRun ? [empty] : []] }
+    if ('id' in query && query.id === empty.id) return { run: empty, runId: empty.id, tasks: [], gates: [] }
     if (query.kind === 'run') return { run: { id: run, created_at: at, objective: '归档项目' } }
-    if (query.kind === 'tasks') return { runId: run, tasks: input.rows }
+    if (query.kind === 'tasks') return { runId: run, tasks: input.dispatchTasks ? input.rows.map((row) => {
+      const { worktreeId: _, ...task } = row
+      return { dispatch_id: worker(row).dispatchId, ...task }
+    }) : input.rows }
     if (query.kind === 'gates') return { runId: run, gates: [] }
     if (query.kind === 'inbox') return { runId: run, messages: input.mail }
     if (query.kind === 'worker') {
@@ -118,7 +126,8 @@ export function deliveryCatalogFixture(historyCount = 47, {
       const reused = input.reusedTerminals.has(row.id)
       return {
         projection: found.projection,
-        worker: { dispatchId: found.dispatchId, worktreeId: workspace, stage: 'settled',
+        worker: { dispatchId: found.dispatchId, worktreeId: row.worktreeId, stage: ['running', 'dispatched'].includes(row.status) ? 'running' : 'settled',
+          startOptions: input.launches.get(row.id),
           agentTerminalHandle: found.agentTerminalHandle ?? terminal },
         ...(transfer && { terminalResource: transferResource }),
         ...(reused && { terminalResource: found.resource }),
@@ -143,12 +152,22 @@ export function deliveryCatalogFixture(historyCount = 47, {
     }
     const trees = new Map<string, WorktreeView>()
     if (active) {
-      const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: '交付树', main: false, head: liveHead,
+      const workspace = owner.worktreeId
+      const slice: Slice = { ...emptyEvidence(), key: key(workspace), label: workspace.endsWith('/recovery') ? '救援树' : '交付树', main: false, head: liveHead,
         pr: input.livePr, ci: input.liveCi,
         tier: 'L2', stage: 3, verify: 'unknown', crossReview: 'unknown', implementation: 1, review: null,
         failures: null, failuresLowerBound: null, lastRound: null, receiptHead: null, verifyHead: null, unlocksUsed: 0,
         unlockLimit: 2, runScope: 'current', decisions: 0, report: null, unlockable: false }
-      trees.set(workspace, { path: root, label: slice.label, jump: 'workspace', runScope: 'current',
+      if (input.circuitOwner) {
+        const old = input.circuitOwner
+        const scoped = circuitState({ ...metrics, rows: metrics.rows.filter((row) => row.repo === root) })
+        const previous = { ...slice, ...scoped, key: key(old.worktreeId), label: '原实施树', head: '44444444',
+          lastRound: reviewEvents(metrics, root).at(-1)?.details ?? null,
+          pr: null, ci: undefined, unlocksUsed: 0, unlockable: Boolean(scoped?.circuitOpen) }
+        trees.set(old.worktreeId, { path: root, label: previous.label, jump: 'workspace', runScope: 'current',
+          delivery: { dispatch: { run, task: old.id, dispatch: worker(old).dispatchId }, history: [], slice: previous, reviewUnstarted: false } })
+      }
+      trees.set(workspace, { path: workspace.slice(project.length + 2), label: slice.label, jump: 'workspace', runScope: 'current',
         delivery: { dispatch: { run, task: owner.id, dispatch: worker(owner).dispatchId, rescue: input.rescue },
           history: input.priorOwner ? [{ run, task: input.priorOwner.id, dispatch: worker(input.priorOwner).dispatchId }] : [],
           slice, reviewUnstarted: false, timeline: input.timeline, exclusiveAttempt: !!input.timeline } })
@@ -253,4 +272,47 @@ export function deliveryResumptionFixture(options?: Parameters<typeof deliveryCa
   const secondPr = ['https:', '', 'github.com', options?.repository ?? 'demo/change', 'pull', '102'].join('/')
   f.report(rescue, `已推送 ${final.head}，${secondPr}`)
   return { ...f, firstPass, rescue, final, addReview, proofs: { ...proofs, reports } }
+}
+
+export function deliveryCircuitFixture(sameTree = false, succeeded = false, options?: Parameters<typeof deliveryCatalogFixture>[1]) {
+  const f = deliveryResumptionFixture(options)
+  const { input, rescue, metrics } = f
+  const prior = input.rows.find(({ id }) => id === 'task_second_initial')!
+  const root = sameTree ? f.root : `${f.root}-new/recovery`
+  prior.completed_at += 5000
+  input.mail.find(({ id }) => id === prior.result.messageId)!.created_at = prior.completed_at - 100
+  rescue.worktreeId = `${f.project}::${root}`
+  input.dispatchTasks = true
+  rescue.spec = [
+    'Read worker.md before anything else.', '', '## Kickoff Bar (Orca Delivery Contract)',
+    '- Read the worker playbook.', '- Assignment: `kind=rescue`, `tier=L2`.',
+    '- Verification (orca-kit verify): run each matching check.', '',
+    `接手 ${prior.id} (ctx_second_initial)`, `承接 ${rescue.spec.slice('kind=rescue 承接 '.length)}`,
+    '', '修复选择状态并重新验证。'
+  ].join('\n')
+  input.circuitOwner = sameTree ? null : prior
+  input.rescue = true
+  input.priorOwner = sameTree ? prior : null
+  input.launches.set(prior.id, { runtime: { source: 'admitted', agent: 'claude', model: 'opus', effort: 'high' } })
+  input.launches.set(rescue.id, { launch: { requested: { agent: 'codex', model: 'astra', effort: 'max' } },
+    runtime: { source: 'admitted', agent: 'codex', model: 'astra', effort: 'high' } })
+  Object.assign(metrics.rows[5]!, { reason: '刷新后选中项丢失' })
+  Object.assign(metrics.rows[7]!, { reason: '历史审查覆盖了当前状态', premise_suspect: '把工作树当作任务身份' })
+  if (!succeeded) {
+    input.rows = input.rows.filter(({ id }) => id !== 'task_review_5')
+    input.mail = input.mail.filter(({ from_handle }) => !['tty_review_5', 'tty_second_rescue'].includes(String(from_handle)))
+    Object.assign(rescue, { status: 'dispatched', completed_at: null, result: {} })
+    metrics.rows.splice(8)
+    f.proofs.reports.delete(`${f.final.head}:${f.final.id}`)
+  } else {
+    const review = input.rows.find(({ id }) => id === 'task_review_5')!
+    review.worktreeId = rescue.worktreeId
+    review.spec = review.spec.replace(f.root, root)
+    review.result.reportPath = `${root}/.audit/${f.final.path}`
+    for (const row of metrics.rows.slice(8)) row.repo = root
+    rescue.completed_at += 5000
+    input.mail.find(({ id }) => id === rescue.result.messageId)!.created_at = rescue.completed_at - 100
+  }
+  const projectCircuit = () => f.projectView(true, true, f.proofs, rescue, f.final.head)
+  return { ...f, prior, rescueRoot: root, projectCircuit, circuit: circuitState({ ...metrics, rows: metrics.rows.slice(0, 8) }) }
 }

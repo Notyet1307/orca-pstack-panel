@@ -22,6 +22,37 @@ export function currentAttempt(record?: DeliveryRecord) {
   return record?.attempts.find((item) => item.dispatchId === record.currentAttemptId)
 }
 
+export function latestCircuitHandoff(record?: DeliveryRecord) {
+  const prior = record?.attempts.filter((attempt) => attempt.circuitStop?.resumedBy).at(-1)
+  if (!prior?.circuitStop) return
+  const next = record?.attempts.find((attempt) => attempt.dispatchId === prior.circuitStop?.resumedBy)
+  if (next) return { prior, next, stop: prior.circuitStop }
+}
+
+export function circuitHandoff(record?: DeliveryRecord) {
+  const handoff = latestCircuitHandoff(record)
+  return handoff?.next.dispatchId === record?.currentAttemptId ? handoff : undefined
+}
+
+export function matchesHistoricalStop(slice: Slice, stop?: DeliveryReview) {
+  const round = slice.lastRound
+  return !!stop && !!round && round.status === 'REJECTED' && round.verdict === 'FAIL' &&
+    round.at === stop.at && sameVersion(round.head, stop.head) && slice.failures !== null
+}
+
+export function isRescueImplementation(snapshot: Snapshot, record: DeliveryRecord | undefined, slice: Slice) {
+  const handoff = circuitHandoff(record)
+  const start = handoff?.next.startedAt
+  const previousReceipt = slice.verify === 'stale' && start != null && slice.verifiedAt != null && slice.verifiedAt < start
+  return !!handoff && deliveryIndex(snapshot).working.has(handoff.next.member) &&
+    !record?.reviews.some((review) => review.attemptId === handoff.next.dispatchId) &&
+    !handoff.next.version?.commits.length && !slice.circuitOpen && (slice.verify === 'unknown' || previousReceipt) &&
+    slice.baselineStatus !== 'base_behind' && slice.baselineStatus !== 'baseline_stale' &&
+    slice.verifyChecks.every((check) => check.status === 'PASS' && (check.startedAt == null || start != null && check.startedAt < start)) &&
+    slice.crossReview === 'unknown' && !slice.lastRound && !slice.ci && !slice.pr && !slice.mergeRestriction &&
+    slice.deliveryGaps.every((gap) => gap.startsWith('缺失检查 · ')) && slice.stage !== 0 && (slice.stage ?? 1) <= 3
+}
+
 export function currentDeliveryReview(record?: DeliveryRecord) {
   const attempt = record?.currentAttemptId
   return attempt ? record?.reviews.find((round) => round.attemptId === attempt &&
@@ -143,6 +174,14 @@ function indexDeliveries(snapshot: Snapshot) {
       link(review.member, { deliveryId: record.id, reviewId: review.id })
     }
   }
+  const historicalTrees = new Map<string, DeliveryReview>()
+  for (const record of byId.values()) {
+    const handoff = latestCircuitHandoff(record)
+    if (!handoff) continue
+    const key = tasks.get(handoff.prior.taskId)?.detail?.sliceKey
+    const stop = record.reviews.find((round) => round.id === handoff.stop.reviewId)
+    if (key && stop && !bySlice.has(key)) historicalTrees.set(key, stop)
+  }
   const blocked = new Set(snapshot.board.flatMap((post) =>
     post.ciState === 'blocked' && post.deliveryId && (!post.head || sameVersion(post.head, byId.get(post.deliveryId)?.currentHead))
       ? [post.deliveryId] : []))
@@ -172,7 +211,7 @@ function indexDeliveries(snapshot: Snapshot) {
     workingTasks.add(record.taskId)
     workingTasks.add(review.taskId)
   }
-  return { tasks, taskList, byTask, byId, byMember, bySlice, slices, working, workingTasks, runningReviews }
+  return { tasks, taskList, byTask, byId, byMember, bySlice, historicalTrees, slices, working, workingTasks, runningReviews }
 }
 
 export function deliveryIndex(snapshot: Snapshot) {

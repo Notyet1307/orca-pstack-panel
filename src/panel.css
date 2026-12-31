@@ -8387,6 +8387,7 @@ body.is-source-frozen *::after {
   list-style: none;
 }
 
+.delivery-history-fold > summary svg { flex-shrink: 0; }
 .delivery-history-fold > summary::-webkit-details-marker { display: none; }
 .delivery-history-fold[open] > summary svg { rotate: 90deg; }
 

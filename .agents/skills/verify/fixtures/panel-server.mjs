@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { parseMetrics, readEvidence } from '../../../../src/evidence.ts'
 import { runHistory } from '../../../../src/fixtures/run-history.ts'
 import { taskCoverage } from '../../../../src/fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryFollowUpFixture, deliveryRevisionFixture } from '../../../../src/fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryCircuitFixture, deliveryFollowUpFixture, deliveryRevisionFixture } from '../../../../src/fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory } from '../../../../src/deliveries.ts'
 import { redactText } from '../../../../src/redaction.ts'
 import { transferHistory } from '../../../../src/fixtures/terminal-transfer.ts'
@@ -164,7 +164,15 @@ async function archivedDeliveryFixture() {
     parseTargetHistory('refs/remotes/origin/main', [
       'be'.repeat(20), `${revisions.base} ${shared}`, revisions.at / 1000 + 100, 'Merge pull request #101 from demo/topic'
     ].join('\t')))
-  return { 'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
+  const at = Date.now() - 70_000
+  const circuit = async (same, done = false) => {
+    const { view, slices } = await deliveryCircuitFixture(same, done, { at }).projectCircuit()
+    const alerts = slices.filter((slice) => slice.circuitOpen).map(({ key }) => ({ kind: 'circuit', slice: key }))
+    return { ...view, slices, members: [], alerts, externalAlerts: [], timeline: [], decisions: [] }
+  }
+  return { 'delivery-circuit': await circuit(false), 'delivery-circuit-same': await circuit(true),
+    'delivery-circuit-done': await circuit(false, true),
+    'delivery-catalog': view, 'delivery-navigation': (await navigation.projectView(true)).view,
     'delivery-49': (await boundary.projectView(true)).view,
     'delivery-ci': (await blocked.projectView(true)).view,
     'delivery-versions-archived': { ...archived.view, slices: archived.slices },
@@ -844,6 +852,8 @@ switch (scenario) {
     })
     break
   }
+  case 'delivery-circuit':
+  case 'delivery-circuit-same':
   case 'delivery-versions-archived':
   case 'delivery-followup':
   case 'delivery-versions-live': {
@@ -1490,6 +1500,10 @@ window.orca = { plugin: {
   async request(name, data) {
     if (name === 'swarm.get') return structuredClone(snapshot)
     if (name === 'swarm.refresh') {
+      if (scenario === 'delivery-circuit') {
+        Object.assign(snapshot, structuredClone(archivedDelivery['delivery-circuit-done']))
+        snapshot.revision += 1
+      }
       if (scenario === 'pending-order') {
         snapshot.revision += 1
         const question = snapshot.board.find((post) => post.id === 'pending-ask')

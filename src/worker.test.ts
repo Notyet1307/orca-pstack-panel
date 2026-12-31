@@ -19,10 +19,10 @@ import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
-import { buildDeliveryEntries, deliveryIndex, queryDeliveryEntries } from './views/task-detail.ts'
+import { buildDeliveryEntries, circuitHistory, deliveryIndex, deliveryStage, queryDeliveryEntries } from './views/task-detail.ts'
 import { personalDecisions } from './views/lg-fusion-model.ts'
 import { runHistory } from './fixtures/run-history.ts'
-import { deliveryCatalogFixture, deliveryFollowUpFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryCircuitFixture, deliveryFollowUpFixture } from './fixtures/delivery-catalog.ts'
 import { transferHistory } from './fixtures/terminal-transfer.ts'
 import { routeResponse } from './fixtures/routes.ts'
 import { parseRoutes } from './route-query.ts'
@@ -2982,6 +2982,65 @@ test('live and archived read-only reviews and PR watches never count as implemen
   assert.equal(snapshot.board.filter(({ from }) => from === '@reviewer').length, 2)
   assert.equal(snapshot.board.filter(({ from }) => from === '@watch-pr').length, 1)
 }))
+
+test('cross-tree circuit rescue reads both dispatch contexts, reports and a still-open original circuit', () =>
+  fixture(async (home, alpha) => {
+    const repo = project('github:demo/change', alpha, '交付项目')
+    const main = workspace('identity:main', repo)
+    const f = deliveryCircuitFixture(false, false, { project: repo.id, root: join(home, 'topic'), at: Date.now() - 70_000 })
+    const workspaces = [main]
+    const cache = join(home, '.cache/orca-pstack-kit/reports')
+    await mkdir(cache, { recursive: true })
+    await writeFile(join(cache, '../review-metrics.jsonl'), f.metrics.rows.map((row) => JSON.stringify(row)).join('\n'))
+    for (const [version, verdict] of f.proofs.reports) {
+      await writeFile(join(cache, version.replace(/^(.{12}).*:/, '$1-') + '.md'), `CROSS_REVIEW_VERDICT: ${verdict.toUpperCase()}\n`)
+    }
+    for (const [root, row, version] of [[f.root, f.prior, '4'.repeat(40)], [f.rescueRoot, f.rescue, f.final.head]] as const) {
+      const checkout = join(alpha, '.git/worktrees', row.id)
+      await mkdir(checkout, { recursive: true })
+      await mkdir(join(root, '.audit'), { recursive: true })
+      await Promise.all([
+        writeFile(join(root, '.git'), 'gitdir: ' + checkout + '\n'),
+        writeFile(join(checkout, 'gitdir'), join(root, '.git')),
+        writeFile(join(checkout, 'commondir'), '../..'),
+        writeFile(join(checkout, 'HEAD'), version),
+        writeFile(join(root, '.audit/dispatch-context.json'), JSON.stringify({ tier: 'L2', task_kind: row === f.prior ? 'feature' : 'rescue',
+          required_checks: ['doctor', 'drive'], run_id: f.run, task_id: row.id, dispatch_id: row.id.replace(/^task_/, 'ctx_'), dispatch_history: [] }))
+      ])
+      workspaces.push(workspace('identity:' + row.id, { ...repo, path: root }))
+    }
+    const host = mockHost({ capabilities, results: {
+      'project.list': { projects: [repo], truncated: false }, 'workspace.list': { workspaces, truncated: false },
+      'workspace.readContext': context(main.id), 'agents.list': { agents: [] }, 'statusBar.update': { ok: true }
+    } })
+    const cli = async (query: CliQuery) => query.kind === 'trees' ? reply(workspaces.map((ws) => ({
+      ...cliWorktree(ws), isMainWorktree: ws === main, isArchived: false, isBare: false
+    }))) : f.cli(query)
+    let stop: (() => void) | undefined
+    const worker = await mountWorker({
+      default: (api) => { stop = activateWorker(api, { home, cli, watch: async () => {} }) }, deactivate: () => stop?.()
+    }, { host })
+    try {
+      const snapshot: Snapshot = await worker.request('swarm.refresh', undefined, caller)
+      const old = snapshot.slices.find((slice) => slice.circuitOpen)!
+      assert.ok(old && snapshot.alerts.some((alert) => alert.slice === old.key && alert.kind === 'circuit'))
+      const entries = buildDeliveryEntries(snapshot, buildProgressLedger(snapshot), 'all').all
+      const matches = entries.filter((entry) => entry.title === f.prior.task_title)
+      assert.equal(matches.length, 1)
+      const [entry] = matches
+      assert.equal(entry!.delivery?.attempts.length, 2)
+      assert.ok(entry!.slice && entry!.slice.key !== old.key && !entry!.slice.unlockable)
+      assert.ok(!entries.some((other) => other.slice === old || other.title === f.rescue.task_title))
+      assert.match(circuitHistory(snapshot, entry!)!.title, /熔断.*接手，执行中/)
+      assert.deepEqual(entry!.slice.deliveryGaps, ['缺失检查 · doctor、drive'])
+      assert.equal(deliveryStage(snapshot, entry!).label, '实现中')
+      assert.equal(headerStatus(snapshot).tone, 'active')
+      assert.equal(entry!.guidance.isWaitingOnHuman, false)
+      assert.deepEqual(personalDecisions(snapshot), [])
+    } finally {
+      await worker.deactivate()
+    }
+  }))
 
 test('project decisions and delivery views use the same follow-up receipts before and after changing runs', () =>
   fixture(async (home, alpha) => {

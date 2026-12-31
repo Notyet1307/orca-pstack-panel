@@ -84,7 +84,7 @@ export function attachedMainMembers(snapshot: Snapshot): RosterMember[] {
   return out
 }
 
-export function isExecuting(member: Member) {
+export function isExecuting(member: Pick<Member, 'state' | 'offline' | 'activityUnverified'>) {
   return member.state === 'working' && !member.offline && !member.activityUnverified
 }
 

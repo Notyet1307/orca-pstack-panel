@@ -27,7 +27,8 @@ export type WorktreeView = {
   reviewDispatches?: ReadonlyMap<string, { agent?: unknown; model?: unknown; effort?: unknown }>
   reviewDispatchByReviewId?: ReadonlyMap<string, string>
   delivery?: {
-    dispatch: DispatchIdentity; head?: string | null; history?: readonly DispatchIdentity[]; slice: Slice; reviewUnstarted: boolean
+    dispatch: DispatchIdentity; head?: string | null; history?: readonly DispatchIdentity[]; circuitMetrics?: Metrics
+    slice: Slice; reviewUnstarted: boolean
     timeline?: readonly TimelineEvent[]; exclusiveAttempt?: boolean
   }
 }
@@ -1016,7 +1017,11 @@ export function swarmView(
       creatorDispatch: launch?.creatorDispatch,
       linkedPr: freshWatch || (!complete && delivery?.exclusiveAttempt !== false && !task.previous.length && !delivery?.history?.length)
         ? delivery?.slice.pr : null,
+      circuitMetrics: disk?.delivery?.circuitMetrics,
       rescueHistory: delivery?.dispatch.rescue ? delivery.history : undefined,
+      ambiguousAssignment: !completeInventory || !run.tasksKnown || assigned.length !== 1 || !current ||
+        (input.dispatch_id != null && input.dispatch_id !== current.dispatch) ||
+        run.tasks.some((row) => row !== input && (row.id === input.id || row.dispatch_id === current.dispatch)),
       workerEvidence,
       identityDisputed: launch === null || (current === undefined && assigned.length > 0 && valid.length === 0),
       explore: readOnlyExercise || delivery?.slice.explore === true || (disk?.delivery?.dispatch.task === input.id && disk?.delivery?.slice.explore === true) ||
