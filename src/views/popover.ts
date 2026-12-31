@@ -101,6 +101,15 @@ export function createNoopPopoverController(): PopoverController {
   }
 }
 
+export function nativeOverlayOpen() {
+  if (document.querySelector('dialog[open]')) return true
+  try {
+    return Boolean(document.querySelector('select:open'))
+  } catch {
+    return false
+  }
+}
+
 export function createPopoverController(deps: {
   shell: HTMLElement | null
   scrollHost: HTMLElement | null
@@ -547,6 +556,7 @@ export function createPopoverController(deps: {
       }
     }
     if (event.key === 'Escape' && !shell.hidden) {
+      if (nativeOverlayOpen()) return
       event.preventDefault()
       event.stopPropagation()
       close(true)

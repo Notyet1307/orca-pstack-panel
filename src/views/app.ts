@@ -31,7 +31,7 @@ import {
   reduceOnDemandInspector
 } from './lg-fusion-model.ts'
 import type { InspectorHeadComparison, InspectorScope, OnDemandInspectorAction, OnDemandInspectorState } from './lg-fusion-model.ts'
-import { createPopoverController } from './popover.ts'
+import { createPopoverController, nativeOverlayOpen } from './popover.ts'
 import { buildProgressLedger, locateDelivery, renderProgress, targetWorktree } from './progress.ts'
 import { createRoutesController } from './routes.ts'
 import { buildDeliveryEntries, deliveryIndex, isRetiredDeliveryRun, progressScope, resolveDeliverySelection } from './task-detail.ts'
@@ -166,6 +166,7 @@ export function refreshWhileVisible(page: Pick<Document, 'visibilityState' | 'ad
 }
 
 export function createPostDetailOpener(deps: {
+  beforeOpen?: () => void
   getRevision: () => number
   requestDetail: (revision: number, postId: string) => Promise<PostDetail>
 }) {
@@ -197,6 +198,7 @@ export function createPostDetailOpener(deps: {
       detailDialog.append(element('p', result?.available ? '消息超过 8 KB，已截断' : '仅载入已缓存片段', 'evidence-note'))
     }
     detailDialog.append(body, actions)
+    deps.beforeOpen?.()
     if (!detailDialog.open) detailDialog.showModal()
   }
 
@@ -281,7 +283,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
   innerEl?.addEventListener('scroll', syncHeaderScrolled, { passive: true })
   syncHeaderScrolled()
+  function closeSwitcher() {
+    if (!ctx.deliverySwitcherOpen) return
+    ctx.deliverySwitcherOpen = false
+    if (ctx.progressMount) renderProgress(ctx)
+  }
   const postDetail = createPostDetailOpener({
+    beforeOpen: closeSwitcher,
     getRevision: () => ctx.snapshot.revision,
     requestDetail: (revision, postId) => orca.plugin.request('swarm.post.detail', { revision, postId })
   })
@@ -291,9 +299,12 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     isFrozen: () => deriveHeaderSourceModel(ctx.snapshot).freezeWriteAndMotion,
     canOpen: (locked) => {
       if (ctx.ui.unlockDialog !== 'closed' || document.querySelector('dialog[open]')) return false
-      return !ctx.inspectorDrawerOpen && (locked || !inspectorState.open)
+      return !ctx.inspectorDrawerOpen && (locked || !inspectorState.open && !ctx.deliverySwitcherOpen)
     },
-    onBeforeLockedOpen: () => closeInspector(false)
+    onBeforeLockedOpen: () => {
+      closeSwitcher()
+      closeInspector(false)
+    }
   })
   const routes = createRoutesController({
     getSnapshot: () => ctx.snapshot,
@@ -442,6 +453,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   function updateInspector(action: OnDemandInspectorAction) {
     const previous = inspectorState
     inspectorState = reduceOnDemandInspector(previous, action)
+    if (action.type.startsWith('open-') || ctx.inspectorDrawerOpen) closeSwitcher()
     if (previous.kind === 'routes' && inspectorState.kind !== 'routes') {
       routes.close()
       routesReturnFocus = null
@@ -464,6 +476,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     if (next === ctx.ui) return
     ctx.ui = next
     if (action.type === 'switchTab') {
+      ctx.deliverySwitcherOpen = false
       popover.close(false)
       syncInspectorContext()
     }
@@ -660,6 +673,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   }
 
   function inspectSliceEvidence(sliceKey: string | null, triggerEl?: HTMLElement | null) {
+    closeSwitcher()
     popover.close(false)
     const active = activeControl()
     const wasSelectFocused = Boolean(active?.closest('.inspector-slice-select'))
@@ -786,6 +800,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
             : null
 
     if (unavailableBody) {
+      ctx.deliverySwitcherOpen = false
       resetMounts()
       workbenchEl?.classList.add('is-empty')
       replaceViewChildren(contentEl, element('p', unavailableBody, 'empty-state'))
@@ -911,6 +926,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
       postDetail.invalidate()
       updateInspector({ type: 'close' })
       popover.close(false)
+      ctx.deliverySwitcherOpen = false
       ctx.deliveryPage = 0
       ctx.deliveryQuery = ''
       ctx.deliveryLocate = undefined
@@ -1077,6 +1093,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     },
     (dialogState) => {
       if (dialogState === 'open') {
+        closeSwitcher()
         popover.close(false)
         dispatch({ type: 'unlockOpen' }, true)
       } else if (dialogState === 'submitting') dispatch({ type: 'unlockSubmit' }, true)
@@ -1099,6 +1116,7 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
     worktreesFoldOpen: null,
     queueCollapsed: null,
     progressFilter: 'all',
+    deliverySwitcherOpen: false,
     taskSelection: { scope: '', choice: 'auto' },
     inspectedStage: null,
     stageToggleOverrides: new Map<string, boolean>(),
@@ -1156,16 +1174,30 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   backdropEl?.addEventListener('click', dismissInspector)
 
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' && event.key !== 'Tab') return
-    if (ctx.ui.unlockDialog !== 'closed' || document.querySelector('dialog[open]')) return
+    if (event.defaultPrevented || event.isComposing || ctx.ui.unlockDialog !== 'closed') return
+    const switcher = ctx.progressMount?.switcher
+    const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k'
+    const slash = event.key === '/' && !event.metaKey && !event.ctrlKey &&
+      !document.activeElement?.closest('input, select, textarea, [contenteditable]')
+    if (!shortcut && !slash && event.key !== 'Escape' && event.key !== 'Tab') return
+    if (nativeOverlayOpen()) return
+    if ((shortcut || slash) && !event.altKey && !ctx.inspectorDrawerOpen && ctx.ui.tab === 'progress' &&
+      ctx.snapshot.deliveryCatalog && switcher?.trigger.isConnected) {
+      event.preventDefault()
+      if (!event.repeat) switcher.toggle(slash || !ctx.deliverySwitcherOpen)
+      return
+    }
     if (event.key === 'Tab') {
       if (ctx.inspectorDrawerOpen && inspectorEl) wrapDrawerTab(event, inspectorEl)
       return
     }
-    try {
-      if (document.querySelector('select:open')) return
-    } catch {}
-    if (popover.isOpen() || !inspectorState.open) return
+    if (event.key !== 'Escape' || popover.isOpen()) return
+    if (ctx.deliverySwitcherOpen && switcher) {
+      event.preventDefault()
+      switcher.toggle(false)
+      return
+    }
+    if (!inspectorState.open) return
     event.preventDefault()
     dismissInspector()
   })
@@ -1230,11 +1262,13 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
 
   refreshBtn.addEventListener('click', () => void request(() => orca.plugin.request('swarm.refresh')))
   runSelect.addEventListener('change', () => {
+    closeSwitcher()
     const runId = runSelect.value || null
     void request(() => orca.plugin.request('swarm.selectRun', { runId }))
   })
   if (projectSelect) {
     projectSelect.addEventListener('change', () => {
+      closeSwitcher()
       const key = projectSelect.value || null
       void request(() => orca.plugin.request('swarm.select', { key }))
     })

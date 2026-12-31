@@ -1114,6 +1114,7 @@ function makeStubCtx(snapshot: Snapshot, overrides: Partial<StubViewContext> = {
     worktreesFoldOpen: null,
     queueCollapsed: false,
     progressFilter: 'all',
+    deliverySwitcherOpen: false,
     taskSelection: { scope: '', choice: 'auto' },
     inspectedStage: null,
     stageToggleOverrides: new Map(),
@@ -8570,6 +8571,39 @@ test('live delivery history preserves unlock reasons and void review events in C
     assert.match(inspector.textContent, /终审与解锁轮次/)
     assert.match(inspector.textContent, /人工解锁依据/)
     assert.match(inspector.textContent, /不计入熔断/)
+  })
+})
+
+test('catalog switcher preserves keyed controls and matches without a permanent queue or collapsed detail', async () => {
+  const { view } = await deliveryCatalogFixture(2).projectView(true)
+  withStubDocument(() => {
+    const ctx = makeStubCtx(redlineSnapshot(view))
+    renderProgress(ctx)
+    const nodes = () => redlineNodes(ctx.contentEl)
+    const find = (name: string) => nodes().find((node) => redlineHasClass(node, name))!
+    const trigger = find('delivery-switcher-trigger')
+    const panel = find('delivery-switcher-popover')
+    const chip = nodes().find((node) => node.dataset.progressFilter === 'all')!
+    const row = find('delivery-queue-row')
+    assert.equal(panel.hidden, true)
+    assert.ok(trigger.textContent.includes('全部交付 · 3 项'))
+    assert.ok(chip.textContent.includes('3'))
+    assert.equal(nodes().some((node) => node.tagName === 'select' || redlineHasClass(node, 'progress-queue-column') ||
+      node.dataset.action === 'collapse-task-detail'), false)
+    trigger.click()
+    for (let i = 0; i < 20; i++) renderProgress(ctx)
+    assert.equal(ctx.deliverySwitcherOpen, true)
+    assert.equal(panel.hidden, false)
+    for (const node of [trigger, panel, chip, row]) assert.ok(nodes().includes(node))
+    const rows = nodes().filter((node) => redlineHasClass(node, 'delivery-queue-main'))
+    rows[1]!.click()
+    assert.equal(panel.hidden, true)
+    assert.equal(find('focus-task-card').dataset.focusEntryId, ctx.progressMount?.active?.id)
+    const latest = nodes().find((node) => node.dataset.action === 'return-latest-delivery')!
+    assert.equal(latest.hidden, false)
+    latest.click()
+    assert.equal(ctx.progressMount?.active?.id, ctx.progressMount?.entries[0]?.id)
+    assert.equal(latest.hidden, true)
   })
 })
 

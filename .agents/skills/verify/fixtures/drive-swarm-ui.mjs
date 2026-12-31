@@ -2169,12 +2169,14 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-catalog`)
   const scale = await setViewport(width, 850)
   const search = 'input[aria-label="搜索交付"]'
+  await page.click('#delivery-switcher-btn')
   await page.waitForSelector(search)
   const original = await page.evaluate(() => document.querySelector('.focus-title')?.textContent)
   await page.click('button:text-is("下一页")', { label: 'advance the delivery page' })
-  await page.waitForFunction(() => document.querySelector('.progress-filter-group [role="status"]')?.textContent.includes('第 2 / 6 页'))
+  await page.waitForFunction(() => document.querySelector('.delivery-switcher-footer [role="status"]')?.textContent.includes('第 2 / 7 页'))
   assert(original === await page.evaluate(() => document.querySelector('.focus-title')?.textContent), 'paging changed the selected delivery')
   await page.fill(search, 'fa71db451004')
+  await page.keyboard.press('Escape')
   await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
   const conclusion = await page.evaluate(() => document.querySelector('.focus-task-card').textContent)
   assert(conclusion.includes('#101 已合并') && !conclusion.includes('未见交付完成记录'), 'archived card lost the confirmed merge')
@@ -2186,7 +2188,9 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   await assertCleanLayout(`${surface}-delivery-catalog`)
   await capture(`${surface}-delivery-catalog`, width, 850, scale)
   await page.keyboard.press('Escape')
+  await page.click('#delivery-switcher-btn')
   await page.fill(search, '普通归档记录')
+  await page.keyboard.press('Escape')
   if (!await page.evaluate(() => document.querySelector('#overview-worktrees-fold')?.open)) {
     await page.click('#worktrees-toggle', { label: 'open worktrees and members' })
   }
@@ -2203,9 +2207,9 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
   await page.waitForFunction(() => document.activeElement?.closest('#inspector [data-review-id="fa71db451004"]'))
   await page.keyboard.press('Escape')
   await page.waitForFunction(() => {
-    const row = document.activeElement?.closest('.delivery-queue-row')
-    const box = row?.getBoundingClientRect()
-    return row?.querySelector('[aria-pressed="true"]') && box?.top >= 0 && box.bottom <= innerHeight
+    const box = document.activeElement?.getBoundingClientRect()
+    return document.activeElement?.id === 'delivery-switcher-btn' && box?.top >= 0 && box.bottom <= innerHeight &&
+      document.querySelector('.delivery-queue-row.is-selected [aria-pressed="true"]')
   })
   await navigate(`${URL}${surface === 'canvas' ? 'canvas' : ''}?scenario=delivery-ci`)
   await page.waitForFunction(() => document.querySelector('.focus-task-card')?.textContent.includes('build failed'))
@@ -2220,11 +2224,13 @@ for (const [surface, width] of [['sidebar', 320], ['canvas', 1440]]) {
 await navigate(`${URL}canvas?scenario=delivery-navigation`)
 await setViewport(1440, 850)
 const deliverySearch = 'input[aria-label="搜索交付"]'
+await page.click('#delivery-switcher-btn')
 await page.fill(deliverySearch, '查无此项')
 await page.click('[data-action="reset-progress-filter"]', { label: 'clear empty delivery search' })
 await page.waitForFunction(() => document.querySelector('input[aria-label="搜索交付"]')?.value === '' &&
   !document.querySelector('.progress-filter-empty') && Boolean(document.querySelector('.focus-task-card')))
 await page.fill(deliverySearch, '边界交付候选')
+await page.keyboard.press('Escape')
 await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('边界交付候选'))
 await page.click('.other-active-pill', { label: 'switch to concurrent delivery' })
 await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent.includes('同时执行的交付'))

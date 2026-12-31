@@ -69,7 +69,8 @@ export async function explicitBaseFixtures(output) {
     const prePath = report_path.replace('report-', 'pre-').replace(/\.md$/, '.json')
     const pre = {
       repo: root, head, review_id, report_path, created_at: manifest.verified_at,
-      author_agent: 'codex', reviewer_agent: 'antigravity', tier: 'L2',
+      author_agent: 'codex', author_model: 'gpt-6.3-astra', tier: 'L2',
+      reviewer_agent: 'antigravity', reviewer_model: 'gemini-4-neon-xhigh',
       git_tree: manifest.product_tree, tree_sha256: 'a'.repeat(64),
       verify_receipt_sha256: createHash('sha256').update(verification).digest('hex'),
       explicit_base_ref: manifest.explicit_base_ref, target_branch: manifest.target_branch,

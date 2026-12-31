@@ -1001,6 +1001,9 @@ function appendIconPath(svg: SVGSVGElement, pathD: string) {
 }
 
 const SWARM_ICON_PATHS = {
+  layers: 'M1.5 5L8 1.8 14.5 5 8 8.2zM1.5 8.2L8 11.4l6.5-3.2M1.5 11.3L8 14.5l6.5-3.2',
+  search: 'M11.5 6.8a4.7 4.7 0 1 1-9.4 0 4.7 4.7 0 0 1 9.4 0zM10.2 10.2l3.9 3.9',
+  clear: 'M4 4l8 8M12 4l-8 8',
   workspace: 'M9.5 6.5h2.25v2.25M11.5 6.75L7.5 10.75',
   terminal: 'M5.25 6.5L7.25 8l-2 1.5M8.5 9.75h2.5',
   review_passed: 'M5.6 8.1l1.6 1.7 3.3-3.5',

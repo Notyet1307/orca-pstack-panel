@@ -1,4 +1,5 @@
-import { element, reconcileSelectOptions } from '../frame.ts'
+import { element } from '../frame.ts'
+import { createDeliverySwitcher } from './delivery-switcher.ts'
 import { currentAttempt, deliveryIndex, deliveryPr, isMemberWorking, reportedVersionApplies } from './delivery-state.ts'
 import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { attachedMainMembers, displayHandle, mainActivity, normalizedRoster } from '../graph-state.ts'
@@ -257,13 +258,7 @@ export type ProgressMount = {
   filterEmptyBox: HTMLElement
   filterEmptyText: HTMLElement
   filterResetBtn: HTMLButtonElement
-  deliveryControls: HTMLElement
-  deliverySearch: HTMLInputElement
-  deliveryFilter: HTMLSelectElement
-  deliveryPageText: HTMLElement
-  previousDeliveryPage: HTMLButtonElement
-  nextDeliveryPage: HTMLButtonElement
-  clearDeliveryFilter: HTMLButtonElement
+  switcher: ReturnType<typeof createDeliverySwitcher>
   otherActiveStrip: HTMLElement
   otherActiveViewing: HTMLElement
   otherActiveHeading: HTMLElement
@@ -1742,10 +1737,16 @@ export function targetWorktree(ctx: SwarmViewContext, key: string) {
   }
   const entries = buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all')
   const selected = entries.all.find((item) => item.id === ctx.taskSelection.target && item.slice?.key === key)
-  if (selected && ctx.taskSelection.choice === 'manual') return
+  if (!ctx.snapshot.deliveryCatalog && selected && ctx.taskSelection.choice === 'manual') return
   const entry = selected ?? entries.all.find((item) => item.slice?.key === key)
   if (!entry) return
   selectDirectDelivery(ctx, entries, entry)
+}
+
+function catalogQuery(ctx: SwarmViewContext, entries: ReturnType<typeof buildDeliveryEntries>, locateId?: string) {
+  return queryDeliveryEntries(entries, {
+    query: ctx.deliveryQuery ?? '', filter: ctx.progressFilter, page: ctx.deliveryPage ?? 0, pageSize: 8, locateId
+  })
 }
 
 function selectDirectDelivery(ctx: SwarmViewContext, entries: ReturnType<typeof buildDeliveryEntries>, entry: DeliveryEntry) {
@@ -1753,9 +1754,8 @@ function selectDirectDelivery(ctx: SwarmViewContext, entries: ReturnType<typeof 
   if (entry.lane === 'archived') ctx.archivedProgressExpanded = true
   if (ctx.taskSelection.target !== entry.id) ctx.deliveryReviewId = null
   if (ctx.snapshot.deliveryCatalog) {
-    const find = () => queryDeliveryEntries(entries, {
-      query: ctx.deliveryQuery ?? '', filter: ctx.progressFilter, page: ctx.deliveryPage ?? 0, locateId: entry.id
-    })
+    ctx.deliverySwitcherOpen = false
+    const find = () => catalogQuery(ctx, entries, entry.id)
     let target = find()
     if (target.locate === 'filtered' && ctx.deliveryQuery) {
       ctx.deliveryQuery = ''
@@ -1769,16 +1769,18 @@ function selectDirectDelivery(ctx: SwarmViewContext, entries: ReturnType<typeof 
 
 export function locateDelivery(ctx: SwarmViewContext, id: string, reviewId: string | null = null) {
   const all = buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all')
-  const result = queryDeliveryEntries(all, {
-    query: ctx.deliveryQuery ?? '', filter: ctx.progressFilter, page: ctx.deliveryPage ?? 0, locateId: id
-  })
+  const result = catalogQuery(ctx, all, id)
   if (result.locate === 'filtered') {
     ctx.deliveryLocate = { id, reviewId }
+    ctx.popover.close(false)
+    ctx.deliverySwitcherOpen = true
     ctx.renderActiveTab()
+    ctx.progressMount?.switcher.focusSearch()
     return false
   }
   if (result.locate !== 'found') return false
   ctx.deliveryLocate = undefined
+  ctx.deliverySwitcherOpen = false
   ctx.deliveryPage = result.page
   ctx.deliveryReviewId = reviewId
   ctx.archivedProgressExpanded = true
@@ -1786,9 +1788,7 @@ export function locateDelivery(ctx: SwarmViewContext, id: string, reviewId: stri
   ctx.taskSelection = { scope: progressScope(ctx.snapshot), choice: 'manual', target: id }
   ctx.renderActiveTab()
   if (reviewId) {
-    const row = ctx.progressMount?.listHost
-    const trigger = row && Array.from(row.querySelectorAll<HTMLElement>('.delivery-queue-row'))
-      .find((item) => item.dataset.focusEntryId === id)?.querySelector<HTMLButtonElement>('.delivery-queue-main')
+    const trigger = ctx.progressMount?.switcher.trigger
     ctx.inspectSliceEvidence(ctx.progressMount?.active?.slice?.key ?? null, trigger)
     const inspector = document.querySelector<HTMLElement>('#inspector')
     if (inspector) {
@@ -1801,7 +1801,8 @@ export function locateDelivery(ctx: SwarmViewContext, id: string, reviewId: stri
         round.scrollIntoView?.({ block: 'nearest' })
       }
     }
-  } else if (ctx.progressMount) focusQueueItem(ctx.progressMount.listHost, id, true)
+  } else if (ctx.snapshot.deliveryCatalog) ctx.progressMount?.switcher.trigger.focus()
+  else if (ctx.progressMount) focusQueueItem(ctx.progressMount.listHost, id, true)
   return true
 }
 
@@ -1935,46 +1936,27 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const host = mount.listHost
   const ledger = buildProgressLedger(ctx.snapshot)
   const allDelivery = buildDeliveryEntries(ctx.snapshot, ledger, 'all')
-  const legacyFiltered = filterDeliveryEntries(allDelivery, ctx.progressFilter)
-  const query = ctx.snapshot.deliveryCatalog ? queryDeliveryEntries(allDelivery, {
-    query: ctx.deliveryQuery ?? '', filter: ctx.progressFilter, page: ctx.deliveryPage ?? 0
-  }) : null
+  const query = ctx.snapshot.deliveryCatalog ? catalogQuery(ctx, allDelivery) : null
+  const filteredDelivery = query ? { primary: query.rows, archived: [] } : filterDeliveryEntries(allDelivery, ctx.progressFilter)
   host.classList.toggle('is-delivery-catalog', Boolean(query))
   mount.root.classList.toggle('is-delivery-catalog', Boolean(query))
   reconcileKeyedChildren(mount.root, query ? [mount.worktreesFold, host] : [host, mount.worktreesFold])
   if (query) ctx.deliveryPage = query.page
-  const filteredDelivery = query ? { ...legacyFiltered, primary: query.rows, archived: [] } : legacyFiltered
   const rerender = () => ctx.renderActiveTab()
   mount.onRerender = rerender
   const scope = progressScope(ctx.snapshot)
   const selectable = query ? query.matches :
-    ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : legacyFiltered.primary
-  const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(ctx.taskSelection, scope, selectable)
+    ctx.archivedProgressExpanded && ctx.progressFilter === 'all' ? allDelivery.all : filteredDelivery.primary
+  const choice = query && ctx.taskSelection.choice === 'closed'
+    ? { ...ctx.taskSelection, choice: 'manual' as const } : ctx.taskSelection
+  const { selection, selected: focusEntry, collapsedTarget } = resolveDeliverySelection(choice, scope, selectable)
   ctx.taskSelection = selection
   mount.entries = allDelivery.all
   mount.active = focusEntry ?? collapsedTarget
   renderWorktreesFold(ctx, mount, allDelivery.all)
 
-  if (query) {
-    if (mount.deliverySearch.value !== (ctx.deliveryQuery ?? '')) mount.deliverySearch.value = ctx.deliveryQuery ?? ''
-    reconcileSelectOptions(mount.deliveryFilter, Object.entries(DELIVERY_FILTER_LABELS)
-      .filter(([key]) => key !== 'active' || !allDelivery.retired)
-      .map(([value, label]) => ({ value, label })), ctx.progressFilter)
-    const { attempts, rounds } = query.matches.reduce((total, { delivery }) => ({
-      attempts: total.attempts + (delivery?.attempts.length ?? 0), rounds: total.rounds + (delivery?.reviews.length ?? 0)
-    }), { attempts: 0, rounds: 0 })
-    const count = [
-      `${query.total} 项交付`,
-      attempts ? `${attempts} 次派工` : null,
-      rounds ? `${rounds} 轮独审` : null,
-      query.pages > 1 ? `第 ${query.page + 1} / ${query.pages} 页` : null
-    ].filter(Boolean).join(' · ')
-    if (mount.deliveryPageText.textContent !== count) mount.deliveryPageText.textContent = count
-    mount.previousDeliveryPage.hidden = mount.nextDeliveryPage.hidden = query.pages === 1
-    mount.previousDeliveryPage.disabled = query.page === 0
-    mount.nextDeliveryPage.disabled = query.page + 1 >= query.pages
-    mount.clearDeliveryFilter.hidden = !ctx.deliveryLocate
-  }
+  if (query) mount.switcher.sync(allDelivery.all, mount.active, allDelivery.retired, query)
+  else ctx.deliverySwitcherOpen = false
 
   if (allDelivery.all.length === 0) {
     host.classList.remove('has-multi-layout')
@@ -2002,12 +1984,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
         replaceViewChildren(mount.emptyHost, empty)
       }
     }
-    if (query) {
-      reconcileKeyedChildren(mount.queueCol, [mount.deliveryControls, mount.emptyHost])
-      desiredTop.push(mount.queueCol)
-    } else {
-      desiredTop.push(mount.emptyHost)
-    }
+    desiredTop.push(mount.emptyHost)
     reconcileKeyedChildren(host, desiredTop)
     return
   }
@@ -2024,19 +2001,19 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   }
   if (syncExternalAlertsPanel(ctx, mount)) topChildren.push(mount.extPanel)
 
+  if (query) topChildren.push(mount.switcher.shell)
   if (query ? query.total === 0 : filteredDelivery.primary.length === 0 && filteredDelivery.archived.length === 0) {
     host.classList.remove('has-multi-layout')
-    const emptyLabels: Partial<Record<ProgressFilter, string>> = allDelivery.retired || ctx.snapshot.deliveryCatalog
-      ? { ...CURRENT_FILTER_LABELS, ...RETIRED_FILTER_LABELS } : CURRENT_FILTER_LABELS
+    const emptyLabels: Partial<Record<ProgressFilter, string>> = allDelivery.retired || query
+      ? { ...CURRENT_FILTER_LABELS, ...DELIVERY_FILTER_LABELS } : CURRENT_FILTER_LABELS
     const incomplete = ctx.snapshot.deliveryCatalog?.scope
     const nextText = incomplete && (!incomplete.known || incomplete.limited)
       ? '已读取范围内无匹配交付，来源覆盖不全。'
       : `当前筛选下暂无${emptyLabels[ctx.progressFilter] ?? ''}项。`
     if (mount.filterEmptyText.textContent !== nextText) mount.filterEmptyText.textContent = nextText
-    if (query) {
-      reconcileKeyedChildren(mount.queueCol, [mount.deliveryControls, mount.filterEmptyBox])
-      topChildren.push(mount.queueCol)
-    } else {
+    if (query && ctx.deliverySwitcherOpen) reconcileKeyedChildren(mount.switcher.list, [mount.filterEmptyBox])
+    else {
+      if (query) reconcileKeyedChildren(mount.switcher.list, [])
       topChildren.push(mount.filterEmptyBox)
     }
     reconcileKeyedChildren(host, topChildren)
@@ -2049,19 +2026,15 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
   const isMultiItem = Boolean(query) ||
     filteredDelivery.primary.length > 1 || (ctx.archivedProgressExpanded && filteredDelivery.archived.length > 0)
   const hasArchivedBlock = ctx.progressFilter === 'all' && filteredDelivery.archived.length > 0
-  host.classList.toggle('has-multi-layout', isMultiItem)
+  host.classList.toggle('has-multi-layout', isMultiItem && !query)
 
   const selectEntry = (entry: DeliveryEntry, focusRow = true) => {
     ctx.popover.close(false)
     selectDirectDelivery(ctx, allDelivery, entry)
     rerender()
-    mount.detailCol.scrollTop = 0
-    if (focusRow && query && ctx.isDrawerViewport()) {
-      const title = mount.focusCard?.titleEl
-      if (title) title.tabIndex = -1
-      title?.focus({ preventScroll: true })
-      title?.scrollIntoView?.({ block: 'start' })
-    } else if (focusRow) focusQueueItem(host, entry.id)
+    if (!query) mount.detailCol.scrollTop = 0
+    if (focusRow && query) mount.switcher.trigger.focus()
+    else if (focusRow) focusQueueItem(host, entry.id)
   }
 
   const usedRowIds = new Set<string>()
@@ -2092,11 +2065,10 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
     return mount.archivedSection
   }
 
-  const humanPending = query ? [] : allDelivery.all.filter((e) => e.attention === 'human')
-  const exceptionPending = allDelivery.all.filter((e) => e.attention === 'exception')
-
-  if (isMultiItem) {
-    const queueColChildren: HTMLElement[] = query ? [mount.deliveryControls] : []
+  function legacyQueueControls() {
+    const humanPending = allDelivery.all.filter((e) => e.attention === 'human')
+    const exceptionPending = allDelivery.all.filter((e) => e.attention === 'exception')
+    const queueColChildren: HTMLElement[] = []
     if (ctx.progressFilter !== 'all' && ctx.progressFilter !== 'pending' && humanPending.length > 0) {
       const nextJumpText = `有 ${humanPending.length} 项等你决定 ›`
       if (mount.jumpPendingBtn.textContent !== nextJumpText) mount.jumpPendingBtn.textContent = nextJumpText
@@ -2109,7 +2081,7 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
       mount.onJumpPending = null
     }
 
-    ctx.queueCollapsed ??= !query && ctx.surface === 'panel' && ctx.isDrawerViewport() && allDelivery.primary.length > 6
+    ctx.queueCollapsed ??= ctx.surface === 'panel' && ctx.isDrawerViewport() && allDelivery.primary.length > 6
     if (ctx.queueCollapsed) handoffFocus(mount.queueBody, mount.collapseQueueBtn)
     const nextQueueWrapClass = `delivery-queue${ctx.queueCollapsed ? ' is-collapsed' : ''}`
     if (mount.queueWrap.className !== nextQueueWrapClass) mount.queueWrap.className = nextQueueWrapClass
@@ -2160,11 +2132,10 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
     if (mount.queueBody.hidden !== ctx.queueCollapsed) mount.queueBody.hidden = ctx.queueCollapsed
 
-    const pendingItems = filteredDelivery.primary.filter((e) => e.lane === 'pending')
-    const activeItems = filteredDelivery.primary.filter((e) => e.lane === 'active')
-    const passedItems = filteredDelivery.primary.filter((e) => e.lane === 'passed')
-    const archivedPrimaryItems = filteredDelivery.primary.filter((e) => e.lane === 'archived')
+    return queueColChildren
+  }
 
+  if (isMultiItem) {
     const forkById = new Map<string, DeliveryParallelGroup>(relationships.parallelGroups.map((g) => [g.id, g]))
 
     const renderTierItems = (stack: HTMLElement, items: readonly DeliveryEntry[]) => {
@@ -2230,24 +2201,23 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
 
     if (query) {
       renderTierItems(mount.archivedStack, query.rows)
-      queueBodyChildren.push(mount.archivedStack)
+      reconcileKeyedChildren(mount.switcher.list, [mount.archivedStack])
     } else {
-      syncTier('pending', '待处理', pendingItems)
-      syncTier('active', '进行中', activeItems)
-      syncTier('passed', '已通过 / 执行者已回报', passedItems)
-      syncTier('archived', '已归档 / 历史', archivedPrimaryItems)
+      const controls = legacyQueueControls()
+      syncTier('pending', '待处理', filteredDelivery.primary.filter((e) => e.lane === 'pending'))
+      syncTier('active', '进行中', filteredDelivery.primary.filter((e) => e.lane === 'active'))
+      syncTier('passed', '已通过 / 执行者已回报', filteredDelivery.primary.filter((e) => e.lane === 'passed'))
+      syncTier('archived', '已归档 / 历史', filteredDelivery.primary.filter((e) => e.lane === 'archived'))
       if (hasArchivedBlock) queueBodyChildren.push(syncArchivedSection())
+      reconcileKeyedChildren(mount.queueBody, queueBodyChildren)
+      reconcileKeyedChildren(mount.queueCol, [...controls, mount.queueWrap])
+      topChildren.push(mount.queueCol)
     }
-    reconcileKeyedChildren(mount.queueBody, queueBodyChildren)
-
-    queueColChildren.push(mount.queueWrap)
-    reconcileKeyedChildren(mount.queueCol, queueColChildren)
-    topChildren.push(mount.queueCol)
   }
 
   const detailChildren: HTMLElement[] = []
   const hasOtherActive = syncOtherActiveStrip(ctx, mount, mount.active, allDelivery.all, (target) => selectEntry(target, false))
-  const deferOtherActive = Boolean(hasOtherActive && focusEntry && isMultiItem && ctx.isDrawerViewport() && ctx.queueCollapsed)
+  const deferOtherActive = Boolean(!query && hasOtherActive && focusEntry && isMultiItem && ctx.isDrawerViewport() && ctx.queueCollapsed)
   if (hasOtherActive && !deferOtherActive) detailChildren.push(mount.otherActiveStrip)
 
   if (focusEntry) {
@@ -2261,15 +2231,8 @@ function renderProgressList(ctx: SwarmViewContext, mount: ProgressMount) {
       renderCausalChain,
       interventionActionLabel,
       openIntervention: openInterventionInBoard,
-      onCollapse: isMultiItem
+      onCollapse: isMultiItem && !query
         ? () => {
-            if (query && ctx.isDrawerViewport()) {
-              selectDirectDelivery(ctx, allDelivery, focusEntry)
-              ctx.queueCollapsed = false
-              rerender()
-              focusQueueItem(host, focusEntry.id, true)
-              return
-            }
             ctx.taskSelection = { scope, choice: 'closed', target: focusEntry.id }
             rerender()
             focusQueueItem(host, focusEntry.id)
@@ -2408,51 +2371,11 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
   extPanel.append(extPanelHead, extPanelList)
 
   const emptyHost = element('div', undefined, 'progress-empty-host')
-  const deliveryControls = element('div', undefined, 'progress-filter-group delivery-search-controls')
-  const deliverySearch = element('input') as HTMLInputElement
-  deliverySearch.type = 'search'
-  deliverySearch.setAttribute('aria-label', '搜索交付')
-  deliverySearch.placeholder = '搜任务、提交、独审'
-  deliverySearch.maxLength = 144
-  deliverySearch.addEventListener('input', () => {
-    ctx.deliveryQuery = deliverySearch.value
-    ctx.deliveryPage = 0
-    ctx.deliveryLocate = undefined
+  const switcher = createDeliverySwitcher(ctx, DELIVERY_FILTER_LABELS, (entry) => {
+    selectDirectDelivery(ctx, buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all'), entry)
     triggerRerender()
-  })
-  const deliveryFilter = element('select')
-  deliveryFilter.setAttribute('aria-label', '筛选交付')
-  deliveryFilter.addEventListener('change', () => {
-    ctx.progressFilter = deliveryFilter.value as ProgressFilter
-    ctx.deliveryPage = 0
-    ctx.deliveryLocate = undefined
-    triggerRerender()
-  })
-  const deliveryPageText = element('span', '', 'muted')
-  deliveryPageText.setAttribute('role', 'status')
-  const previousDeliveryPage = element('button', '上一页', 'link-btn')
-  const nextDeliveryPage = element('button', '下一页', 'link-btn')
-  for (const [button, delta] of [[previousDeliveryPage, -1], [nextDeliveryPage, 1]] as const) {
-    button.type = 'button'
-    button.addEventListener('click', () => {
-      const model = queryDeliveryEntries(buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all'),
-        { query: ctx.deliveryQuery ?? '', filter: ctx.progressFilter, page: ctx.deliveryPage ?? 0 })
-      ctx.deliveryPage = model.page + delta
-      ctx.archivedProgressExpanded = true
-      ctx.queueCollapsed = false
-      triggerRerender()
-    })
-  }
-  const clearDeliveryFilter = element('button', '清除冲突筛选并定位', 'link-btn')
-  clearDeliveryFilter.type = 'button'
-  clearDeliveryFilter.addEventListener('click', () => {
-    const target = ctx.deliveryLocate
-    if (!target) return
-    ctx.progressFilter = 'all'
-    ctx.deliveryQuery = ''
-    locateDelivery(ctx, target.id, target.reviewId)
-  })
-  deliveryControls.append(deliverySearch, deliveryFilter, deliveryPageText, previousDeliveryPage, nextDeliveryPage, clearDeliveryFilter)
+    switcher.trigger.focus()
+  }, (id, reviewId) => locateDelivery(ctx, id, reviewId))
 
   const filterEmptyBox = element('div', undefined, 'progress-filter-empty muted')
   const filterEmptyText = element('span', '')
@@ -2465,6 +2388,7 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
     ctx.deliveryPage = 0
     ctx.deliveryLocate = undefined
     triggerRerender()
+    if (ctx.snapshot.deliveryCatalog) (ctx.deliverySwitcherOpen ? switcher.search : switcher.trigger).focus()
   })
   filterEmptyBox.append(filterEmptyText, filterResetBtn)
 
@@ -2600,13 +2524,7 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
     filterEmptyBox,
     filterEmptyText,
     filterResetBtn,
-    deliveryControls,
-    deliverySearch,
-    deliveryFilter,
-    deliveryPageText,
-    previousDeliveryPage,
-    nextDeliveryPage,
-    clearDeliveryFilter,
+    switcher,
     otherActiveStrip,
     otherActiveViewing,
     otherActiveHeading,
