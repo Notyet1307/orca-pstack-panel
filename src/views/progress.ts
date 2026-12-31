@@ -2372,6 +2372,7 @@ function createProgressMount(ctx: SwarmViewContext): ProgressMount {
 
   const emptyHost = element('div', undefined, 'progress-empty-host')
   const switcher = createDeliverySwitcher(ctx, DELIVERY_FILTER_LABELS, (entry) => {
+    ctx.popover.close(false)
     selectDirectDelivery(ctx, buildDeliveryEntries(ctx.snapshot, buildProgressLedger(ctx.snapshot), 'all'), entry)
     triggerRerender()
     switcher.trigger.focus()

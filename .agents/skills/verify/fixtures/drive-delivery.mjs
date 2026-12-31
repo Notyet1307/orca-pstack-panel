@@ -719,7 +719,7 @@ const requests = await page.evaluate(() => window.focusRequests.map(({ key }) =>
 assert(requests.join() === 'replay-lead-workspace,m-lc-impl,m-lc-impl', JSON.stringify(requests))
 
 const menus = []
-for (const width of [340, 960, 1440]) {
+for (const width of [340, 960, 1175, 1180, 1440]) {
   console.log(`Delivery menu replay ${width}`)
   const scale = await viewport(width, 820)
   await navigate(`${URL}${width < 500 ? '' : 'canvas'}?scenario=d11-replay&theme=light`)
@@ -731,6 +731,13 @@ for (const width of [340, 960, 1440]) {
   await page.waitForSelector(menu)
   if (width >= 960) {
     await noOverflow()
+    const bounds = await page.evaluate(() => {
+      const inspector = document.querySelector('#inspector').getBoundingClientRect()
+      const workbench = document.querySelector('.canvas-workbench').getBoundingClientRect()
+      return { width: inspector.width, rightGap: workbench.right - inspector.right }
+    })
+    assert(bounds.width >= 320 && bounds.width <= 360 && Math.abs(bounds.rightGap) < 1,
+      `Inspector must fill the workbench column at ${width}: ${JSON.stringify(bounds)}`)
     await capture(`focus-inspector-${width}`, width, 820, scale)
     await page.keyboard.press('Meta+k')
     await page.waitForSelector(panel + ':not([hidden])')
