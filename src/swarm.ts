@@ -1019,7 +1019,7 @@ export function swarmView(
         ? delivery?.slice.pr : null,
       circuitMetrics: disk?.delivery?.circuitMetrics,
       rescueHistory: delivery?.dispatch.rescue ? delivery.history : undefined,
-      ambiguousAssignment: !completeInventory || !orchestration.membersKnown || assigned.length !== 1 || !current ||
+      ambiguousAssignment: !completeInventory || !run.tasksKnown || assigned.length !== 1 || !current ||
         (input.dispatch_id != null && input.dispatch_id !== current.dispatch) ||
         run.tasks.some((row) => row !== input && (row.id === input.id || row.dispatch_id === current.dispatch)),
       workerEvidence,

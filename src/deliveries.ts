@@ -216,23 +216,25 @@ function stoppingReview(input: DeliveryInput, attempt: DeliveryAttempt, reviews:
   if (stop) attempt.circuitStop = { ...stop, reviewId: latest.review.id }
 }
 
-function rescueTarget(spec: string, report: string) {
-  // Read the first instruction after the Kit preamble, not examples or plans in the body.
+function rescueInstructions(spec: string, report: string) {
   const lines = spec.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
   if (/^Read .+ before anything else\.$/.test(lines[0] ?? '')) lines.shift()
   if (lines[0] === '## Kickoff Bar (Orca Delivery Contract)') {
     lines.shift()
     if (lines[0]?.startsWith('- Read ')) lines.shift()
   }
-  if (/^- Assignment: `kind=rescue`, `tier=L[123]`\.$/.test(lines[0] ?? '')) {
+  if (/^- Assignment: `kind=rescue`, `tier=L[123]`(?:, issue=`#\d+`)?\.$/.test(lines[0] ?? '')) {
     lines.shift()
     while (/^- (Verification|Cross-family review)/.test(lines[0] ?? '')) lines.shift()
     if (lines[1] !== `承接 ${report}`) return null
   } else if (lines[0] === `kind=rescue 承接 ${report}`) lines.shift()
   else return null
-  const claim = /^接手 (task_[\w-]+) \((ctx_[\w-]+)\)[。.]?$/.exec(lines[0] ?? '')
-  if (!claim || spec.match(/\bkind\s*=/g)?.length !== 1 || spec.match(/cross-review-report-/g)?.length !== 1 ||
-      spec.match(/(?:task|ctx)_[\w-]+/g)?.length !== 2) return null
+  return lines[0]
+}
+
+function rescueTarget(spec: string, report: string) {
+  const claim = /^接手 (task_[\w-]+) \((ctx_[\w-]+)\)[。.]?$/.exec(rescueInstructions(spec, report) ?? '')
+  if (!claim || spec.match(/\bkind\s*=/g)?.length !== 1 || spec.match(/cross-review-report-/g)?.length !== 1) return null
   return { task: claim[1], dispatch: claim[2] }
 }
 
@@ -253,20 +255,28 @@ function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonl
   const report = reportBasename(newest.spec.id, newest.spec.head)
   if (!spec.includes(report) || spec !== input.row.spec) return false
   const { run, task, dispatch, workspace } = prior.member
-  const references = spec.match(/(?:task|ctx)_[\w-]+/g) ?? []
-  if (references.some((id) => id !== task && id !== dispatch)) return false
+  const references = spec.matchAll(/(?:接手\s+|承接\s+|(?=task_[\w-]+\s*\(ctx_))(task_[\w-]+)(?:\s*\((ctx_[\w-]+)\))?/g)
+  for (const [, namedTask, namedDispatch] of references) {
+    if (namedTask !== task || (namedDispatch && namedDispatch !== dispatch)) return false
+  }
   const target = rescueTarget(spec, report)
   if (stop && input.task.parentId && input.task.parentId !== prior.task.id) return false
-  const reviewed = reviews.some((item) => item.parent === input && item.review.attemptId === after?.dispatchId &&
-    (!stop || item.marker) && item.spec.prior === report)
-  if (reviewed && !stop) return true
+  const linkedReviews = reviews.filter((item) => item.parent === input && item.review.attemptId === after?.dispatchId &&
+    item.spec.prior === report)
+  if (!stop && linkedReviews.length) return true
+  const reviewed = linkedReviews.some((item) => item.marker)
   if (!target && !reviewed) return false
   if (input.ambiguousAssignment || prior.ambiguousAssignment || !input.root || !prior.root ||
       !input.run.tasksKnown || !after || !before || before.report.state !== 'delivered' || before.report.outcome !== 'failed' ||
       !prior.member.settled || taskOutcome(prior.task) !== 'failed' || newest.review.attemptId !== before.dispatchId ||
       after.startedAt == null || after.startedAt < prior.task.completedAt || before.report.at > after.startedAt ||
       detailFor(input.member, input.workerEvidence)?.followUpOf !== undefined || (stop && stop.reviewId !== newest.review.id)) return false
-  const running = !input.member.settled && isExecuting(input.member) && !after.ended && after.report.state === 'pending' &&
+  const startedAt = after.startedAt
+  const pending = linkedReviews.filter(({ input: child, review }) => !child.ambiguousAssignment &&
+    review.status === 'pending' && !review.postId && sameVersion(review.head, input.currentHead) &&
+    review.at !== null && review.at >= startedAt && taskOutcome(child.task) === 'active' && child.task.completedAt === null)
+  const waiting = stop && input.member.state === 'waiting' && !input.member.offline && pending.length === 1
+  const running = !input.member.settled && (isExecuting(input.member) || waiting) && !after.ended && after.report.state === 'pending' &&
     /^(dispatched|running|working|in_progress|started)$/i.test(input.task.state)
   const reported = after.ended && input.member.settled && after.report.state === 'delivered' &&
     after.report.outcome === after.outcome && taskOutcome(input.task) === (after.outcome === 'failed' ? 'failed' : 'passed')

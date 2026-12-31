@@ -228,7 +228,8 @@ function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice,
   const finished = entryIsFinished(snapshot, entry)
   const gate1 = !slice.explore && (slice.stage === 0 && slice.tier === 'L3' ||
     snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'gate1'))
-  const local = inspectLocalEvidence(snapshot, slice, finished, detail)
+  const implementing = isRescueImplementation(snapshot, entry.delivery, slice)
+  const local = inspectLocalEvidence(snapshot, slice, finished, detail, implementing)
   const { dirty, review, runningCheck, localVerifyReady, localReviewReady } = local
   const workingMembers = normalizedRoster(snapshot).filter((member) =>
     member.slice === slice.key && isMemberWorking(snapshot, member))
@@ -244,14 +245,14 @@ function inspectDelivery(snapshot: Snapshot, entry: DeliveryEntry, slice: Slice,
   const localVerified = localVerifyReady && localReviewReady
   const gate2Ready = !gate1 && !ciBlocked && localVerified && canConfirmMerge(slice, snapshot)
   return {
-    ...local, finished, workingMembers, working, rework, gate1,
+    ...local, finished, workingMembers, working, rework, gate1, implementing,
     hasPr, boundCi, ciPassed, ciBlocked, localVerified, gate2Ready
   }
 }
 
 type DeliveryFacts = ReturnType<typeof inspectDelivery>
 
-function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolean, detail?: LgFusionDeliveryDetail) {
+function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolean, detail?: LgFusionDeliveryDetail, implementing = false) {
   const dirty = worktreeIsDirty(snapshot, slice)
   const review = detail?.review ?? resolveSliceReviewJudgment(slice, snapshot)
   const verification = detail?.verification ?? verificationCheckViews(slice, snapshot)
@@ -264,11 +265,11 @@ function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolea
     row.check?.head === slice.head && slice.head !== null && ['current', 'invalid'].includes(row.applicability))
   const invalidBaseline = slice.baselineStatus === 'base_behind' || slice.baselineStatus === 'baseline_stale'
   const awaitingRequiredChecks = !dirty && !currentFailure && !invalidBaseline &&
-    ((!hasCommit && developing) || (slice.stage === 0 && slice.verify === 'unknown') || (runningCheck && slice.verify === 'pending'))
+    (implementing || (!hasCommit && developing) || (slice.stage === 0 && slice.verify === 'unknown') || (runningCheck && slice.verify === 'pending'))
   const checkGap = (row: VerificationCheckView) => (!awaitingRequiredChecks && row.applicability === 'missing') ||
     ['stale', 'base-behind', 'baseline-stale'].includes(row.applicability)
-  const checks = verification.filter((row) => row.status === 'FAIL' || checkGap(row) ||
-    row.applicability === 'invalid' || row.applicability === 'previous')
+  const checks = verification.filter((row) => row.status === 'FAIL' || row.applicability === 'invalid' ||
+    (!implementing && (checkGap(row) || row.applicability === 'previous')))
   const gaps = slice.deliveryGaps.filter((gap) => {
     if (gap === '探索轮次无法交付' || gap.includes(DIRTY_GAP)) return false
     const named = /^(缺失检查|过期检查)\s*·\s*(.+)$/.exec(gap.trim())
@@ -290,7 +291,7 @@ function inspectLocalEvidence(snapshot: Snapshot, slice: Slice, finished: boolea
   const invalidVerify = !dirty && slice.verify === 'invalid'
   const aggregateFailure = !dirty && slice.verify === 'fail' && checks.length === 0 && gaps.length === 0
   const hardVerifyFailure = currentFailure || invalidVerify || aggregateFailure
-  const checkGapNeedsAttention = invalidBaseline || slice.verify === 'stale' || checks.some(checkGap) ||
+  const checkGapNeedsAttention = invalidBaseline || (!implementing && slice.verify === 'stale') || checks.some(checkGap) ||
     gaps.some((gap) => /^(?:缺失检查|过期检查)\s*·/.test(gap.trim()))
   const needsAttention = checks.some((row) => !dirty || row.status === 'FAIL') || gaps.length > 0 ||
     hardVerifyFailure || checkGapNeedsAttention || invalidReview
@@ -575,8 +576,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const cause = rootCause(snapshot, entry, detail, snapshot.at ?? NaN, facts)
   const circuit = cause.kind === 'circuit'
   const decision = cause.kind === 'human-decision' ? cause.decision : null
-  const implementing = working && !finished && !decision && !runningCheck && !issue.hardVerifyFailure &&
-    isRescueImplementation(snapshot, entry.delivery, slice)
+  const implementing = facts.implementing && working && !finished && !decision && !runningCheck && !issue.hardVerifyFailure
   const reached = implementing ? 1 : slice.stage ?? 0
   const localDelivery = !hasPr && (reached === 5 || result === 'verified' || result === 'merged' || localVerified)
   const reportHead = slice.reportRef?.head
@@ -587,12 +587,13 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const currentRejectedHead = rework !== null && rework.rejectedHead === slice.head
   const verifyIssue = dirty || issue.hardVerifyFailure || issue.checkGapNeedsAttention
   const reviewRunning = !dirty && !finished && review.kind === 'in-progress'
-  const confirmedReview = !dirty && slice.crossReview === 'unknown' && currentAttempt(entry.delivery)?.followUpOf &&
+  const confirmedReview = !dirty && slice.crossReview === 'unknown' &&
+    (currentAttempt(entry.delivery)?.followUpOf || circuitHandoff(entry.delivery)) &&
     currentDeliveryReview(entry.delivery)?.status === 'pass'
   const receiptStage = !localVerifyReady ? 2 : !localReviewReady ? 3 : 4
   const localStage = reached >= 4 || ciBlocked ? receiptStage
     : currentRejectedHead || reviewRunning || review.kind === 'awaiting-review-evidence' || issue.invalidReview ? 3
-    : verifyIssue ? 2 : reached
+    : verifyIssue || (confirmedReview && !localVerifyReady) ? 2 : reached
   const states: Record<StageKey, StageState> = {
     dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
     implementation: implementing ? 'running' : dirty ? (working ? 'running' : 'wait') : rework ? 'rework'

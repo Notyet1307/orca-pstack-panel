@@ -1,5 +1,5 @@
 import { element } from '../frame.ts'
-import { circuitHandoff, currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, deliveryPr, hasTaskActivity, isDeliveryReviewExecuting, isRescueImplementation, reportedVersionApplies, sameVersion } from './delivery-state.ts'
+import { circuitHandoff, currentAttempt, currentDeliveryReview, currentReception, deliveryIndex, deliveryPr, hasTaskActivity, isDeliveryReviewExecuting, isRescueImplementation, latestCircuitHandoff, matchesHistoricalStop, reportedVersionApplies } from './delivery-state.ts'
 export { deliveryIndex } from './delivery-state.ts'
 import { focusWorkspace, handoffFocus, replaceViewChildren } from './focus.ts'
 import { normalizedRoster } from '../graph-state.ts'
@@ -406,10 +406,11 @@ export function buildDeliveryEntries(snapshot: Snapshot, ledger: ProgressLedger,
       return
     }
     const { slice, intervention } = row
-    const otherCircuit = slice.circuitOpen && slice.lastRound &&
-      (slice.lastRound.at !== stop.at || !sameVersion(slice.lastRound.head, stop.head))
-    if (otherCircuit || (!slice.circuitOpen && snapshot.alerts.some((alert) => alert.slice === slice.key))) {
-      targets.push({ ...makeFromProgress(row), id: `slice:${slice.key}`, title: slice.label,
+    const historical = matchesHistoricalStop(slice, stop)
+    const gate1 = slice.tier === 'L3' && slice.stage === 0
+    if (gate1 || (slice.circuitOpen && !historical) || snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind !== 'circuit')) {
+      const independent = historical ? { ...slice, circuitOpen: false, unlockable: false } : slice
+      targets.push({ ...makeFromProgress(row), id: `slice:${slice.key}`, title: slice.label, slice: independent,
         task: null, delivery: undefined, linkedInterventions: undefined, intervention })
     } else if (intervention && !interventionRecord(intervention.post, intervention.task)) {
       targets.push(makeFromUnmapped({ ...intervention, slice: null, title: slice.label,
@@ -759,12 +760,13 @@ function resolveDeliveryNextStep(snapshot: Snapshot, entry: DeliveryTarget): Del
         decisionKind: 'blocker'
       }
     }
-    const gate1 = slice.stage === 0 && slice.tier === 'L3'
+    const gate1Alert = snapshot.alerts.some((alert) => alert.slice === slice.key && alert.kind === 'gate1')
+    const gate1 = slice.stage === 0 && slice.tier === 'L3' || gate1Alert
     const gate2 = canConfirmMerge(slice, snapshot)
     if (gate1 || gate2) {
       return {
         owner: '负责人',
-        action: nextStepSuggestion(slice, snapshot),
+        action: gate1Alert && slice.stage !== 0 ? '在原会话中确认规划与范围边界。' : nextStepSuggestion(slice, snapshot),
         isWaitingOnHuman: true,
         decisionHeadline: gate1 ? '等待 Gate 1 规划与范围边界确认。'
           : slice.pr ? `是否合并 PR #${slice.pr}？` : MERGE_READY_LABEL,
@@ -1935,8 +1937,9 @@ function deliveryHistoryFold(className: string, label: string): HTMLDetailsEleme
 
 export function circuitHistory(snapshot: Snapshot, entry: DeliveryEntry) {
   const record = entry.delivery
-  const handoff = circuitHandoff(record)
-  const prior = handoff?.prior ?? currentAttempt(record)
+  const current = currentAttempt(record)
+  const handoff = current?.circuitStop ? undefined : latestCircuitHandoff(record)
+  const prior = handoff?.prior ?? current
   const stop = prior?.circuitStop
   if (!prior || !stop || !record) return
   const roster = normalizedRoster(snapshot)
@@ -1951,14 +1954,17 @@ export function circuitHistory(snapshot: Snapshot, entry: DeliveryEntry) {
   const why = `${stop.failures} 轮独审退回${stop.premise ? '，前提存疑' : ''}`
   const stopped = `${why}，${name(prior.member, '原执行者')} 熔断停工。`
   const rows: string[] = []
-  for (const attempt of handoff ? [prior, handoff.next] : [prior]) {
+  const attempts = handoff ? [prior, handoff.next] : [prior]
+  if (handoff && current && current !== handoff.next) attempts.push(current)
+  for (const attempt of attempts) {
     const member = actor(attempt.member)
     const tree = index.tasks.get(attempt.taskId)?.detail?.attempt?.worktreeKey
     const label = (tree && index.slices.get(tree)?.label) || member?.label || '工作树待核实'
     const when = attempt === prior ? attempt.completedAt : attempt.startedAt
     const position = record.attempts.indexOf(attempt) + 1
     const settings = formatModelEvidence(member?.modelEvidence ?? {})
-    rows.push([when && formatClock(when), `派工 ${position}`, attempt === prior ? '原执行结束' : '接手派工', label].filter(Boolean).join(' · '),
+    const event = attempt === prior ? '原执行结束' : attempt === handoff?.next ? '接手派工' : '后续派工'
+    rows.push([when && formatClock(when), `派工 ${position}`, event, label].filter(Boolean).join(' · '),
       ...settings.length ? settings : ['执行配置待核实'])
     if (attempt === prior) {
       for (const review of record.reviews.filter((item) => item.attemptId === prior.dispatchId && item.status === 'fail').reverse()) {
@@ -1969,14 +1975,19 @@ export function circuitHistory(snapshot: Snapshot, entry: DeliveryEntry) {
   }
   if (!handoff) return { title: stopped + '接手待核实。', rows }
   const { next } = handoff
-  const state = next.report.state === 'delivered' ? next.report.outcome === 'failed' ? '已回报失败' : '已回报完成'
-    : !entry.ended && index.working.has(next.member) ? '执行中' : '进度待核实'
+  const active = current ?? next
+  const pending = currentDeliveryReview(record)
+  const state = active.report.state === 'delivered' ? active.report.outcome === 'failed' ? '已回报失败' : '已回报完成'
+    : isDeliveryReviewExecuting(snapshot, pending) ? '独审中'
+    : pending?.status === 'pending' && !pending.postId ? '等待独审'
+    : !entry.ended && index.working.has(active.member) ? '执行中' : '进度待核实'
   const wait = entry.guidance.isWaitingOnHuman || entry.attention === 'human' ? '需要你处理'
     : entry.guidance.decisionKind || entry.attention === 'exception' ? '仍有阻塞' : '无需你操作'
   const review = deliveryReviewLabel(snapshot, entry)?.text
-  rows.push(`当前 · ${state} · ${!record.reviews.some((round) => round.attemptId === next.dispatchId)
+  rows.push(`当前 · ${state} · ${!record.reviews.some((round) => round.attemptId === active.dispatchId)
     ? '尚无本次独审记录' : review ?? '独审待核实'}`)
-  return { title: `${stopped}${name(next.member, '新执行者')} 已接手，${state}。${wait}。`, rows }
+  const followUp = active === next ? '' : `${name(active.member, '后续执行者')} `
+  return { title: `${stopped}${name(next.member, '新执行者')} 已接手，${followUp}${state}。${wait}。`, rows }
 }
 
 function compactReportLine(text: string | null | undefined): string | undefined {

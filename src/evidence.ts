@@ -140,7 +140,6 @@ function failureStreak(rows: Metrics['rows'], resetOnUnlock: boolean, counted?: 
   return { failures, circuitOpen: failures >= CIRCUIT_LIMIT || (failures >= 2 && premise) }
 }
 
-// Replay only through the stopping review. A later unlock or pass changes the live gate, not this event.
 export function historicalCircuit(metrics: Metrics, stop: Metrics['rows'][number], owned: ReadonlySet<Metrics['rows'][number]>) {
   const end = metrics.rows.indexOf(stop)
   if (metrics.state !== 'available' || end < 0) return

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { circuitState, parseMetrics } from '../evidence.ts'
+import { circuitState, parseMetrics, reviewEvents } from '../evidence.ts'
 import { readOrchestration, readWorkerEvidence, workerDetailTargets } from '../orchestration.ts'
 import { readInbox, swarmView } from '../swarm.ts'
 import { emptyEvidence } from '../protocol.ts'
@@ -41,7 +41,7 @@ export function deliveryCatalogFixture(historyCount = 47, {
   const input = {
     rows: [...unrelated, parent, review], mail: [] as Record<string, unknown>[], wrongCreator: false,
     successor: null as ReturnType<typeof task> | null, omitWorkerDetails: false, disputedTransfer: false,
-    dispatchTasks: false, activity: 'working',
+    dispatchTasks: false, activity: 'working', emptyRun: false,
     incompleteInventory: false, priorOwner: null as ReturnType<typeof task> | null, rescue: false,
     timeline: undefined as TimelineEvent[] | undefined,
     circuitOwner: null as typeof parent | null,
@@ -106,7 +106,9 @@ export function deliveryCatalogFixture(historyCount = 47, {
   }
   async function cli(query: CliQuery): Promise<Record<string, unknown>> {
     if (query.kind === 'workers') return { scope: { source: 'all' }, workers: input.rows.map(worker) }
-    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }] }
+    const empty = { id: 'run_other_empty', created_at: at - 5000 }
+    if (query.kind === 'runs') return { runs: [{ id: run, created_at: at }, ...input.emptyRun ? [empty] : []] }
+    if ('id' in query && query.id === empty.id) return { run: empty, runId: empty.id, tasks: [], gates: [] }
     if (query.kind === 'run') return { run: { id: run, created_at: at, objective: '归档项目' } }
     if (query.kind === 'tasks') return { runId: run, tasks: input.dispatchTasks ? input.rows.map((row) => {
       const { worktreeId: _, ...task } = row
@@ -160,6 +162,7 @@ export function deliveryCatalogFixture(historyCount = 47, {
         const old = input.circuitOwner
         const scoped = circuitState({ ...metrics, rows: metrics.rows.filter((row) => row.repo === root) })
         const previous = { ...slice, ...scoped, key: key(old.worktreeId), label: '原实施树', head: '44444444',
+          lastRound: reviewEvents(metrics, root).at(-1)?.details ?? null,
           pr: null, ci: undefined, unlocksUsed: 0, unlockable: Boolean(scoped?.circuitOpen) }
         trees.set(old.worktreeId, { path: root, label: previous.label, jump: 'workspace', runScope: 'current',
           delivery: { dispatch: { run, task: old.id, dispatch: worker(old).dispatchId }, history: [], slice: previous, reviewUnstarted: false } })

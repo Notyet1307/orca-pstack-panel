@@ -109,11 +109,14 @@ for (const [width, entry] of [[280, ''], [1440, 'canvas']]) {
     })
     return { selected: focus.dataset.focusEntryId, title: focus.querySelector('.focus-title').textContent,
       stage: focus.querySelector('[data-current-stage="true"]')?.dataset.stageKey,
+      header: document.querySelector('#live-pill').innerText,
+      chevron: fold.querySelector('summary svg').getBoundingClientRect().width,
       open: fold.open, text: fold.innerText, card: focus.innerText, clipped,
       decision: document.querySelector('#personal-decisions:not([hidden])')?.innerText ?? '' }
   }, history)
   const before = await readHandoff()
   assert(before.title.includes('第二项交付') && !before.open && !before.clipped && before.stage === 'implementation' &&
+    before.chevron >= 10 && before.header.includes('进行中') &&
     /2 轮独审退回.*前提存疑.*claude 熔断停工.*codex 已接手，执行中。无需你操作/.test(before.text) &&
     !/申请解锁|返工已提交|归属未确认|当前阶段「独审」/.test(before.card) && !before.decision, JSON.stringify(before))
   await noOverflow()
@@ -134,6 +137,7 @@ for (const [width, entry] of [[280, ''], [1440, 'canvas']]) {
   await page.waitForSelector(card + ' [data-review-id="b5b5b5b5b5b5"]')
   const after = await readHandoff()
   assert(after.selected === before.selected && after.open && !after.clipped && after.text.includes('已回报完成') &&
+    after.stage === 'verification' && !/自动重试已暂停|受阻/.test(after.header) &&
     after.text.includes('第 3 轮 · 通过') && after.text.includes('熔断停工') && !after.card.includes('申请解锁'), JSON.stringify(after))
   await noOverflow()
   await writeFile(OUTPUT + '/circuit-' + width + '.json', JSON.stringify({ before, expanded, after }, null, 2))

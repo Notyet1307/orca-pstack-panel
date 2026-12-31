@@ -19,7 +19,7 @@ import type { CliQuery, WatchTarget } from './local.ts'
 import type { Snapshot } from './protocol.ts'
 import { buildDispatchGroups, formatSliceStageSummary, headerStatus, openInterventions, pickPrimarySituation, visibleSlices } from './views/format.ts'
 import { buildProgressLedger, formatProgressTime } from './views/progress.ts'
-import { buildDeliveryEntries, circuitHistory, deliveryIndex, queryDeliveryEntries } from './views/task-detail.ts'
+import { buildDeliveryEntries, circuitHistory, deliveryIndex, deliveryStage, queryDeliveryEntries } from './views/task-detail.ts'
 import { personalDecisions } from './views/lg-fusion-model.ts'
 import { runHistory } from './fixtures/run-history.ts'
 import { deliveryCatalogFixture, deliveryCircuitFixture, deliveryFollowUpFixture } from './fixtures/delivery-catalog.ts'
@@ -3005,7 +3005,7 @@ test('cross-tree circuit rescue reads both dispatch contexts, reports and a stil
         writeFile(join(checkout, 'commondir'), '../..'),
         writeFile(join(checkout, 'HEAD'), version),
         writeFile(join(root, '.audit/dispatch-context.json'), JSON.stringify({ tier: 'L2', task_kind: row === f.prior ? 'feature' : 'rescue',
-          run_id: f.run, task_id: row.id, dispatch_id: row.id.replace(/^task_/, 'ctx_'), dispatch_history: [] }))
+          required_checks: ['doctor', 'drive'], run_id: f.run, task_id: row.id, dispatch_id: row.id.replace(/^task_/, 'ctx_'), dispatch_history: [] }))
       ])
       workspaces.push(workspace('identity:' + row.id, { ...repo, path: root }))
     }
@@ -3032,6 +3032,9 @@ test('cross-tree circuit rescue reads both dispatch contexts, reports and a stil
       assert.ok(entry!.slice && entry!.slice.key !== old.key && !entry!.slice.unlockable)
       assert.ok(!entries.some((other) => other.slice === old || other.title === f.rescue.task_title))
       assert.match(circuitHistory(snapshot, entry!)!.title, /熔断.*接手，执行中/)
+      assert.deepEqual(entry!.slice.deliveryGaps, ['缺失检查 · doctor、drive'])
+      assert.equal(deliveryStage(snapshot, entry!).label, '实现中')
+      assert.equal(headerStatus(snapshot).tone, 'active')
       assert.equal(entry!.guidance.isWaitingOnHuman, false)
       assert.deepEqual(personalDecisions(snapshot), [])
     } finally {
