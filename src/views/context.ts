@@ -37,6 +37,7 @@ export type SwarmViewContext = {
   worktreesFoldOpen: boolean | null
   queueCollapsed: boolean | null
   progressFilter: ProgressFilter
+  deliverySwitcherOpen: boolean
   deliveryQuery?: string
   deliveryPage?: number
   deliveryReviewId?: string | null

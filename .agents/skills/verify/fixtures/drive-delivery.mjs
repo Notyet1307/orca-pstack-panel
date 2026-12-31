@@ -5,7 +5,19 @@ const controls = '.delivery-search-controls'
 const row = (id) => `.delivery-queue-row[data-focus-entry-id="${id}"]`
 const round = (number) => `${card} [data-review-round="replay-review-${number}"]`
 
+const trigger = '#delivery-switcher-btn'
+const panel = '#delivery-switcher-popover'
+const chip = (key) => `${controls} [data-progress-filter="${key}"]`
+async function openSwitcher() {
+  await page.waitForSelector(trigger)
+  if (await page.evaluate((sel) => document.querySelector(sel).hidden, panel)) {
+    await page.keyboard.press('Control+k')
+  }
+  await page.waitForSelector(panel + ':not([hidden])')
+}
+
 async function clickVisible(selector) {
+  if (selector.startsWith('.delivery-queue-row')) await openSwitcher()
   await page.evaluate((target) => document.querySelector(target).scrollIntoView({ block: 'center' }), selector)
   try {
     await page.click(selector)
@@ -44,7 +56,7 @@ async function noOverflow() {
     return {
       root: [root.scrollWidth, root.clientWidth],
       area: [area.scrollWidth, area.clientWidth],
-      overflow: root.scrollWidth > root.clientWidth + 1 || area.scrollWidth > area.clientWidth + 1,
+      overflow: root.scrollWidth > root.clientWidth || area.scrollWidth > area.clientWidth,
       title: document.querySelector('.focus-title')?.getBoundingClientRect().width
     }
   })
@@ -83,52 +95,88 @@ async function openHistory(selector) {
 
 for (const [width, height] of [[960, 720], [1440, 900]]) {
   await navigate(URL + 'canvas?scenario=delivery-catalog&theme=light-warm')
-  await viewport(width, height)
+  const scale = await viewport(width, height)
   await page.waitForSelector(card)
+  await capture('focus-default-' + width, width, height, scale)
+  assert(await page.evaluate(() => {
+    const box = document.querySelector('.focus-task-card').getBoundingClientRect()
+    return !document.querySelector('.progress-queue-column, .progress-collapse-btn, .delivery-search-controls select') &&
+      document.querySelector('#delivery-switcher-popover').hidden && box.width >= 880 && Math.abs(box.left + box.right - innerWidth) < 20
+  }), 'catalog must default to a single centered detail')
+  await openSwitcher()
+  await capture('focus-switcher-' + width, width, height, scale)
   const layout = await page.evaluate(() => {
-    const queue = document.querySelector('.progress-queue-column')
+    const queue = document.querySelector('.delivery-switcher-list')
     const detail = document.querySelector('.progress-detail-column')
-    const search = queue.querySelector('.delivery-search-controls')
+    const search = document.querySelector('.delivery-search-controls')
     const header = document.querySelector('.canvas-header')
     const before = search.getBoundingClientRect().top
     queue.scrollTop = 120
     const frame = [...document.querySelectorAll('.swarm-shell, .canvas-inner, .canvas-workbench, #content, .progress-view, .progress-ledger')]
       .map((el) => [el.className, el.clientWidth, el.clientHeight, getComputedStyle(el).gridTemplateRows])
     const snapshot = {
+      internalId: /\b[0-9a-f]{24}\b/i.test(queue.innerText + ' ' + detail.innerText),
       viewport: [innerWidth, innerHeight],
       frame,
       queueBottom: queue.getBoundingClientRect().bottom,
-      detailBottom: detail.getBoundingClientRect().bottom,
+      panelBottom: document.querySelector('#delivery-switcher-popover').getBoundingClientRect().bottom,
       queueScroll: queue.scrollTop,
       detailScroll: detail.scrollTop,
       headerBackground: getComputedStyle(header).backgroundColor,
       headerBlur: getComputedStyle(header).backdropFilter,
       searchShift: Math.abs(before - search.getBoundingClientRect().top),
       dataSource: document.querySelector('#source-pill')?.innerText,
-      collapse: getComputedStyle(document.querySelector('.progress-collapse-btn')).backgroundColor,
+      chips: search.querySelectorAll('.delivery-filter-chip .mono').length,
       queueMaterial: getComputedStyle(queue.querySelector('.delivery-queue-row')).backgroundColor,
       detailMaterial: getComputedStyle(detail.querySelector('.progress-card')).backgroundColor
     }
     queue.scrollTop = 0
     return snapshot
   })
-  assert(layout.viewport[0] === width && Math.abs(layout.queueBottom - layout.viewport[1]) <= 16 &&
-    Math.abs(layout.detailBottom - layout.viewport[1]) <= 16 &&
+  assert(layout.viewport[0] === width && layout.queueBottom <= layout.viewport[1] && layout.panelBottom <= layout.viewport[1] &&
     layout.queueScroll > 0 && layout.detailScroll === 0 && layout.searchShift <= 3,
-    'The panes must fill the available height and scroll independently: ' + JSON.stringify({ width, layout }))
+    'The results must scroll independently below fixed search controls: ' + JSON.stringify({ width, layout }))
   assert(layout.headerBackground === 'rgba(255, 255, 255, 0.74)' && layout.headerBlur.includes('blur(20px)') &&
-    layout.collapse !== 'rgb(67, 56, 202)' &&
+    layout.chips >= 8 && !layout.internalId &&
     layout.queueMaterial === 'rgb(242, 229, 188)' && layout.detailMaterial === layout.queueMaterial && layout.dataSource,
     'The header or task cards departed from the host theme: ' + JSON.stringify({ width, layout }))
   await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] })
   if (await page.evaluate(() => matchMedia('(prefers-reduced-transparency: reduce)').matches)) {
     await page.waitForFunction(() => {
       const style = getComputedStyle(document.querySelector('.canvas-header'))
-      return style.backdropFilter === 'none' && style.backgroundColor === 'rgb(242, 229, 188)'
+      return style.backdropFilter === 'none' && style.backgroundColor === 'rgb(242, 229, 188)' &&
+        ['.delivery-switcher-bar', '.delivery-switcher-popover'].every((selector) => {
+          const surface = getComputedStyle(document.querySelector(selector))
+          return surface.backdropFilter === 'none' && surface.backgroundColor === style.backgroundColor
+        })
     })
   }
   await page.cdp('Emulation.setEmulatedMedia', { features: [] })
   await noOverflow()
+  const first = await page.evaluate(() => document.querySelector('.delivery-queue-row').dataset.focusEntryId)
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowUp')
+  const history = await page.evaluate(() => document.activeElement.closest('.delivery-queue-row')?.dataset.focusEntryId)
+  await page.keyboard.press('Enter')
+  assert(await page.evaluate(({ first, history }) => history && history !== first &&
+    document.querySelector('.focus-task-card').dataset.focusEntryId === history &&
+    document.querySelector('#delivery-switcher-popover').hidden && document.activeElement.id === 'delivery-switcher-btn',
+  { first, history }), 'keyboard selection did not switch and restore focus')
+  await page.click('[data-action="return-latest-delivery"]')
+  assert(await page.evaluate((id) => document.querySelector('.focus-task-card').dataset.focusEntryId === id, first), 'latest target')
+  await page.keyboard.press('/')
+  await page.waitForSelector(panel + ':not([hidden])')
+  const outside = await page.evaluate(() => {
+    const box = document.querySelector('.delivery-switcher-backdrop').getBoundingClientRect()
+    return { x: box.left + 3, y: box.bottom - 10 }
+  })
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await page.cdp('Input.dispatchMouseEvent', { type, ...outside, button: 'left', clickCount: 1 })
+  }
+  assert(await page.evaluate(() => document.querySelector('#delivery-switcher-popover').hidden &&
+    document.activeElement.id === 'delivery-switcher-btn'), 'backdrop must close and restore focus')
 }
 
 const versions = {}
@@ -136,8 +184,9 @@ for (const mode of ['live', 'archived']) {
   const scale = await viewport(1440, 900)
   await navigate(`${URL}canvas?scenario=delivery-versions-${mode}&theme=light`)
   const search = `${controls} input`
-  await page.waitForSelector(search)
+  await openSwitcher()
   await page.fill(search, '#102')
+  await page.keyboard.press('Escape')
   await page.waitForSelector(reviewHistory + ' > summary')
   const folded = await page.evaluate(({ card, attemptHistory, reviewHistory }) => {
     const detail = document.querySelector(card)
@@ -187,6 +236,7 @@ for (const mode of ['live', 'archived']) {
     [...document.querySelectorAll(selector)].map((node) => node.innerText), evidence)
   await capture('delivery-versions-review-' + mode, 1440, 900, scale)
   await page.keyboard.press('Escape')
+  await openSwitcher()
   const queries = {}
   for (const query of ['2222222', 'dadadad', 'd7ab3c0', '4444444', '5555555']) {
     await page.fill(search, query)
@@ -213,7 +263,7 @@ for (const [mode, { delivery, queries }] of Object.entries(versions)) {
 
 const ownershipScale = await viewport(1440, 900)
 const ownershipSearch = `${controls} input`
-const ownershipFilter = `${controls} select`
+const mergedChip = chip('merged')
 const readOwnership = () => page.evaluate(() => ({
   rows: [...document.querySelectorAll('.delivery-queue-main')].map((node) => node.innerText),
   selected: document.querySelector('.focus-title')?.textContent ?? null,
@@ -222,24 +272,29 @@ const readOwnership = () => page.evaluate(() => ({
   empty: Boolean(document.querySelector('.progress-filter-empty'))
 }))
 await navigate(`${URL}canvas?scenario=delivery-pr-comment&theme=light`)
-await page.waitForSelector(ownershipFilter)
+await page.waitForSelector(card)
+assert(await page.evaluate(() => document.querySelector('#delivery-switcher-btn').textContent.includes('当前 1 项') &&
+  !document.querySelector('.focus-task-card [data-action^="progress-jump"], .delivery-queue-row [data-action="progress-jump"]')),
+'one recycled delivery must not show jump actions')
+await capture('focus-sparse', 1440, 900, ownershipScale)
 await openHistory(attemptHistory)
 const commentOnly = await readOwnership()
 assert(commentOnly.rows.length === 1 && !commentOnly.rows[0].includes('PR #101') && !commentOnly.decision &&
   commentOnly.detail.includes('已提交 PR #101 的评论') && !commentOnly.detail.includes('#101 已合并'),
   'comment was attributed to the PR it discusses: ' + JSON.stringify(commentOnly))
 await capture('delivery-pr-comment', 1440, 900, ownershipScale)
+await openSwitcher()
 await page.fill(ownershipSearch, '#101')
 const commentSearch = await readOwnership()
 assert(commentSearch.empty && !commentSearch.selected, 'comment appeared in PR search')
 await page.fill(ownershipSearch, '')
-await page.selectOption(ownershipFilter, 'merged')
+await page.click(mergedChip)
 const commentMerged = await readOwnership()
 assert(commentMerged.empty && !commentMerged.selected, 'comment appeared as merged')
 
 await navigate(`${URL}canvas?scenario=delivery-pr-ownership&theme=light`)
-await page.waitForSelector(ownershipFilter)
-await page.selectOption(ownershipFilter, 'merged')
+await openSwitcher()
+await page.click(mergedChip)
 const mergedPr = await readOwnership()
 assert(mergedPr.rows.length === 1 && mergedPr.selected === '边界交付候选' && mergedPr.detail.includes('#101 已合并'),
   'merged filter attributed acceptance to the wrong delivery: ' + JSON.stringify(mergedPr))
@@ -247,7 +302,8 @@ await capture('delivery-pr-merged', 1440, 900, ownershipScale)
 await page.fill(ownershipSearch, '#102')
 const unmergedPr = await readOwnership()
 assert(unmergedPr.empty && unmergedPr.selected === null, 'unmerged PR kept a selected delivery in the merged filter')
-await page.selectOption(ownershipFilter, 'all')
+await page.click(chip('all'))
+await page.keyboard.press('Escape')
 await openHistory(attemptHistory)
 await openHistory(reviewHistory)
 const maintenancePr = await readOwnership()
@@ -264,6 +320,7 @@ assert(rejectionHistory.some((round) => round.includes('R2') && round.includes('
   'maintenance PR lost its rejection history: ' + JSON.stringify(rejectionHistory))
 await capture('delivery-pr-rejection', 1440, 900, ownershipScale)
 await page.keyboard.press('Escape')
+await openSwitcher()
 const ownershipResults = {}
 for (const query of ['#101', '2222222', '#999']) {
   await page.fill(ownershipSearch, query)
@@ -280,14 +337,16 @@ await writeFile(OUTPUT + '/delivery-pr-ownership.json', JSON.stringify({
 }, null, 2) + '\n')
 
 await navigate(URL + 'canvas?scenario=delivery-followup&theme=light')
-await page.waitForSelector(ownershipSearch)
+await page.waitForSelector(trigger)
 const followed = {}
 const run = await page.evaluate(() => document.querySelector('#run').value)
 for (const scope of [run, '', run]) {
   await page.selectOption('#run', scope)
   await page.waitForFunction((id) => document.querySelector('#run').value === id, scope)
   for (const query of ['#102', '5555555', '6666666', 'b5b5b5b5b5b5']) {
+    await openSwitcher()
     await page.fill(ownershipSearch, query)
+    await page.keyboard.press('Escape')
     await openHistory(attemptHistory)
     await page.waitForSelector('.delivery-attempt-list li:nth-child(3)')
     const selected = await page.evaluate(() => ({
@@ -321,7 +380,7 @@ await writeFile(OUTPUT + '/delivery-followup.json', JSON.stringify({ searches: f
 const reviewFrames = []
 await viewport(1440, 900)
 await navigate(URL + 'canvas?scenario=d11-replay&theme=light')
-await page.waitForSelector(row('replay-lead'))
+await openSwitcher()
 await clickVisible(row('replay-lead') + ' .delivery-queue-main')
 for (const [step, scope, expected] of [
   ['review-1', 'solo', '审查中'], ['unverified', 'solo', '等待审查'], ['offline', 'solo', '等待审查'],
@@ -418,7 +477,7 @@ await writeFile(OUTPUT + '/review-frames.json', JSON.stringify(reviewFrames, nul
 
 await viewport(340, 820)
 await navigate(URL + '?scenario=d11-replay&theme=dark')
-await page.waitForSelector(row('replay-lead'))
+await openSwitcher()
 await phase('review-1')
 await clickVisible(row('replay-lead') + ' .delivery-review-shortcut')
 await clickVisible(round(1))
@@ -442,7 +501,11 @@ const titleChecks = []
 for (const width of [320, 340, 960, 1440, 240]) {
   await viewport(width, 820)
   await navigate(URL + (width < 500 ? '' : 'canvas') + '?scenario=d11-replay&theme=dark')
-  await page.waitForSelector(row('replay-lead'))
+  await page.waitForSelector(card)
+  await noOverflow()
+  assert(await page.evaluate(() => document.querySelector('.focus-title').getBoundingClientRect().bottom < innerHeight &&
+    !document.querySelector('.progress-queue-column, .progress-collapse-btn')), 'focus must be visible before opening the list')
+  await openSwitcher()
   await phase('merged')
   const sizes = await page.evaluate(async () => {
     const snapshot = await window.orca.plugin.request('swarm.get')
@@ -482,7 +545,12 @@ const results = []
 for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [340, 780, 'light'], [960, 720, 'dark'], [1440, 900, 'light'], [1440, 900, 'dark']]) {
   const scale = await viewport(width, height)
   await navigate(`${URL}${width < 500 ? '' : 'canvas'}?scenario=d11-replay&theme=${theme}`)
-  await page.waitForSelector(row('replay-lead'))
+  await page.waitForSelector(card)
+  if (width === 340 || width === 1440) {
+    await capture(`focus-${width}-${theme}`, width, height, scale)
+    await openSwitcher()
+    await capture(`switcher-${width}-${theme}`, width, height, scale)
+  }
   const key = `${theme}-${width}`
   console.log(`Delivery replay ${key}`)
   const select = (id) => clickVisible(`${row(id)} [data-action="select-progress-slice"]`)
@@ -492,11 +560,9 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   const developing = await phase('developing')
   if (width === 1440 && theme === 'light') await capture('light-glass-developing', width, height, scale)
   assert(developing.selected === 'replay-lead' && developing.motion.join() === 'implementation' && developing.pulses === 1, JSON.stringify(developing))
-  if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
   await select('replay-sibling')
   const review = await phase('review-1')
   assert(review.selected === 'replay-sibling' && review.lead.includes('审查中'), JSON.stringify(review))
-  if (width < 500) await page.click(`${card} [data-action="collapse-task-detail"]`)
   await clickVisible(`${row('replay-lead')} [data-action="open-delivery-reviews"]`)
   await page.waitForSelector(`${round(1)}[aria-expanded="true"]`)
   assert(await page.evaluate(() => document.activeElement?.closest('.delivery-review-section')), 'shortcut did not focus review')
@@ -577,6 +643,7 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   await noOverflow()
   await page.evaluate(() => document.querySelector('.canvas-inner').scrollTo(0, 0))
   const search = `${controls} input`
+  await openSwitcher()
   await page.focus(search)
   for (const key of ['x', 'y', 'z']) await page.keyboard.press(key)
   assert(await page.evaluate(() => !document.querySelector('.focus-task-card') &&
@@ -586,30 +653,35 @@ for (const [width, height, theme] of [[240, 780, 'dark'], [320, 780, 'dark'], [3
   assert(await page.evaluate(() => document.querySelector('.focus-task-card') &&
     document.activeElement?.matches('.delivery-search-controls input') && document.activeElement.value === ''),
     'clearing the empty search lost focus or failed to restore results')
-  const filter = `${controls} select`
-  await page.focus(filter)
-  await page.selectOption(filter, 'unfinished')
-  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-controls select') &&
+  await page.fill(search, 'xyz')
+  await page.click('[data-action="clear-delivery-search"]')
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-field input') &&
+    !document.activeElement.value && document.querySelector('[data-icon="search"]')), 'clear search lost input focus')
+  await page.click(chip('unfinished'))
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-filter-chip[aria-pressed="true"]') &&
     document.querySelector('.progress-filter-empty')), 'empty filter lost focus')
-  await page.selectOption(filter, 'all')
-  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-controls select') &&
+  await page.keyboard.press('Escape')
+  assert(await page.evaluate(() => !document.querySelector('.focus-task-card') &&
+    document.querySelector('.progress-filter-empty').getBoundingClientRect().height > 0), 'closed empty state lost reset')
+  await openSwitcher()
+  await page.click(chip('all'))
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-filter-chip[aria-pressed="true"]') &&
     document.querySelector('.focus-task-card')), 'restoring results lost filter focus')
   results.push({ width, height, theme, developing, review, reviewing, reported, returned, repair, rereview, ci, gate })
 }
 
 await viewport(1440, 820)
 await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
-const collapse = `${card} [data-action="collapse-task-detail"]`
-await page.waitForSelector(collapse)
+await page.waitForSelector(trigger)
 await phase('review-1')
 await clickVisible(`${card} .lg-stage-seg[data-stage-key="dispatch"]`)
 await page.waitForSelector('[data-action="reset-inspected-stage"]:not([hidden])')
 await viewport(340, 820)
-await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes('返回列表') &&
-  !document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'), collapse)
+await page.waitForFunction(() => !document.querySelector('.progress-collapse-btn') &&
+  !document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'))
 await viewport(1440, 820)
-await page.waitForFunction((selector) => document.querySelector(selector)?.textContent === '收起详情' &&
-  document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'), collapse)
+await page.waitForFunction(() => !document.querySelector('.progress-collapse-btn') &&
+  document.querySelector('[data-action="reset-inspected-stage"]:not([hidden])'))
 
 await page.evaluate(async () => {
   const snapshot = await window.orca.plugin.request('swarm.get')
@@ -647,9 +719,9 @@ const requests = await page.evaluate(() => window.focusRequests.map(({ key }) =>
 assert(requests.join() === 'replay-lead-workspace,m-lc-impl,m-lc-impl', JSON.stringify(requests))
 
 const menus = []
-for (const width of [340, 960, 1440]) {
+for (const width of [340, 960, 1175, 1180, 1440]) {
   console.log(`Delivery menu replay ${width}`)
-  await viewport(width, 820)
+  const scale = await viewport(width, 820)
   await navigate(`${URL}${width < 500 ? '' : 'canvas'}?scenario=d11-replay&theme=light`)
   await page.waitForSelector(`${card} [data-action="progress-inspect-evidence"]`)
   await phase('review-1')
@@ -657,6 +729,40 @@ for (const width of [340, 960, 1440]) {
   await clickVisible(`${card} [data-action="progress-inspect-evidence"]`)
   const menu = '.inspector-slice-select'
   await page.waitForSelector(menu)
+  if (width >= 960) {
+    await noOverflow()
+    const bounds = await page.evaluate(() => {
+      const inspector = document.querySelector('#inspector').getBoundingClientRect()
+      const workbench = document.querySelector('.canvas-workbench').getBoundingClientRect()
+      return { width: inspector.width, rightGap: workbench.right - inspector.right }
+    })
+    assert(bounds.width >= 320 && bounds.width <= 360 && Math.abs(bounds.rightGap) < 1,
+      `Inspector must fill the workbench column at ${width}: ${JSON.stringify(bounds)}`)
+    await capture(`focus-inspector-${width}`, width, 820, scale)
+    await page.keyboard.press('Meta+k')
+    await page.waitForSelector(panel + ':not([hidden])')
+    const stable = await page.evaluate(async () => {
+      const selectors = ['#delivery-switcher-btn', '#delivery-switcher-popover', '.delivery-search-field input',
+        '.delivery-filter-chip', '.delivery-queue-row', '.focus-task-card .lg-stage-seg', '#tab-progress']
+      const nodes = selectors.map((selector) => document.querySelector(selector))
+      const snapshot = await window.orca.plugin.request('swarm.get')
+      for (const target of [nodes[2], nodes[3]]) {
+        if (target === nodes[3]) target.focus()
+        for (let i = 0; i < 20; i++) {
+          window.replaySnapshot(snapshot)
+          await new Promise((resolve) => requestAnimationFrame(resolve))
+          if (nodes[1].hidden || document.activeElement !== target ||
+            nodes.some((node, index) => !node || node !== document.querySelector(selectors[index]))) return false
+        }
+      }
+      return true
+    })
+    assert(stable, `switcher focus or identity changed during pushes at ${width}`)
+    await page.keyboard.press('Escape')
+    assert(await page.evaluate(() => !document.querySelector('#inspector').hidden &&
+      document.querySelector('#delivery-switcher-popover').hidden && document.activeElement.id === 'delivery-switcher-btn'),
+    'Escape closed the inspector or missed the trigger')
+  }
   await page.focus(menu)
   await page.keyboard.press('Space')
   await page.waitForFunction((selector) => document.querySelector(selector)?.matches(':open'), menu)
@@ -665,7 +771,7 @@ for (const width of [340, 960, 1440]) {
     const options = [...select.options]
     const stage = document.querySelector('.focus-task-card [data-stage-key="review"]')
     const row = document.querySelector('.delivery-queue-row.is-selected')
-    const filter = document.querySelector('.delivery-search-controls select')
+    const filter = document.querySelector('.delivery-filter-chip')
     const tab = document.querySelector('#tab-progress')
     const snapshot = await window.orca.plugin.request('swarm.get')
     const activeSlice = snapshot.slices.find(({ key }) => key === select.value)
@@ -679,7 +785,7 @@ for (const width of [340, 960, 1440]) {
         options.every((option, idx) => option === select.options[idx]),
       unchanged: stage === document.querySelector('.focus-task-card [data-stage-key="review"]') &&
         row === document.querySelector('.delivery-queue-row.is-selected') &&
-        filter === document.querySelector('.delivery-search-controls select') && tab === document.querySelector('#tab-progress'),
+        filter && filter === document.querySelector('.delivery-filter-chip') && tab === document.querySelector('#tab-progress'),
       updated: document.querySelector('#inspector').textContent.includes('决策记录（20 条）')
     }
   }, menu)
@@ -701,7 +807,7 @@ for (const width of [340, 960, 1440]) {
 
 await viewport(960, 720)
 await navigate(`${URL}canvas?scenario=d11-replay&theme=light`)
-await page.waitForSelector(row('replay-lead'))
+await openSwitcher()
 await page.evaluate(async () => {
   const request = window.orca.plugin.request
   const old = await request('swarm.get')
@@ -730,10 +836,12 @@ await page.waitForFunction(() => !document.querySelector('#overview-worktrees-fo
 
 await viewport(320, 780)
 await navigate(`${URL}?scenario=delivery-49&theme=dark`)
-await page.waitForFunction(() => document.querySelector('.delivery-search-controls')?.textContent.includes('48 项交付'))
+await openSwitcher()
+await page.waitForFunction(() => document.querySelector('.delivery-switcher-footer')?.textContent.includes('48 项交付'))
 await page.fill(`${controls} input`, 'fa71db451004')
 await page.waitForFunction(() => document.querySelector('.focus-title')?.textContent === '边界交付候选' &&
   document.querySelectorAll('.delivery-queue-row').length === 1)
+await page.keyboard.press('Escape')
 await page.click('#source-pill')
 await page.waitForFunction(() => document.querySelector('#lg-popover:not([hidden])')?.textContent.includes('原始记录已读取 49 条'))
 await page.keyboard.press('Escape')
