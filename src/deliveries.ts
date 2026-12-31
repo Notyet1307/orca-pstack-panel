@@ -2,7 +2,7 @@ import { basename, isAbsolute, join, normalize } from 'node:path'
 import { execFile } from 'node:child_process'
 import { reportedPr } from './delivery-pr.ts'
 import { corroboratedVersion, reportedVersion } from './delivery-versions.ts'
-import { archivedReviewVerdict } from './evidence.ts'
+import { archivedReviewVerdict, historicalCircuit } from './evidence.ts'
 import type { Metrics } from './evidence.ts'
 import { kitEnvironment, PROFILE, SANDBOX } from './kit.ts'
 import { gitHash, gitRef, json, readFile } from './local.ts'
@@ -12,6 +12,7 @@ import type { MemberObservation, RunObservation, WorkerEvidence } from './orches
 import { asRecord, taskOutcome, timestamp } from './protocol.ts'
 import type { BoardPost, DeliveryAcceptance, DeliveryAttempt, DeliveryRecord, DeliveryReview, SwarmTask } from './protocol.ts'
 import { redact } from './redaction.ts'
+import { isExecuting } from './graph-state.ts'
 import { atDeliveryHead, sameVersion } from './views/delivery-state.ts'
 
 type Row = Record<string, unknown>
@@ -29,7 +30,9 @@ export type DeliveryInput = {
   explore: boolean
   currentHead: string | null
   creatorDispatch?: string
+  circuitMetrics?: Metrics
   rescueHistory?: readonly DispatchIdentity[]
+  ambiguousAssignment?: boolean
   identityDisputed?: boolean
   linkedPr?: number | null
   workerEvidence?: WorkerEvidence
@@ -56,8 +59,10 @@ function reviewSpec(row: Row) {
   const agents = match(/^- Author agent: `([\w-]+)` \| Reviewer agent: `([\w-]+)`\s*$/gm)
   const round = Number(match(/^- Review round: `#(\d{1,3})`(?: .*)?$/gm)?.[1]) || null
   const digest = match(/^- Authorized scope: use the frozen Spec above \(SHA-256 `([a-f0-9]{64})`\)\.?\s*$/gm)?.[1]
+  const prior = match(/^- Prior review report: `([^`\r\n]+)`\s*$/gm)?.[1]
   return id && head && root && base && agents && agents[1] !== agents[2] && digest
-    ? { id, head, root, base: base[2], author: agents[1], reviewer: agents[2], digest, round } : null
+    ? { id, head, root, base: base[2], author: agents[1], reviewer: agents[2], digest, round,
+      prior: prior && basename(prior) } : null
 }
 
 type ReviewSpec = NonNullable<ReturnType<typeof reviewSpec>>
@@ -112,7 +117,7 @@ export async function readDeliverySources(home: string, runs: readonly RunObserv
   return { reports }
 }
 
-type OwnedReview = { input: DeliveryInput; parent: DeliveryInput; spec: ReviewSpec; review: DeliveryReview }
+type OwnedReview = { input: DeliveryInput; parent: DeliveryInput; spec: ReviewSpec; review: DeliveryReview; marker?: Row }
 
 function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpec, sources: DeliverySources | undefined,
   metricIndex: ReadonlyMap<string, Row[]>, key: Key): OwnedReview | null {
@@ -158,7 +163,7 @@ function bindReview(input: DeliveryInput, parent: DeliveryInput, spec: ReviewSpe
     typeof path === 'string' && basename(path) === reportBasename(spec.id, spec.head)
   const status = verified ? outcome : member.settled || terminal.length ? 'unconfirmed' : 'pending'
   return {
-    input, parent, spec,
+    input, parent, spec, marker: verified && !input.ambiguousAssignment && terminal.length === 1 ? marker : undefined,
     review: {
       id: spec.id, taskId: task.id, dispatchId: key(`dispatch:${run.id}:${member.dispatch}`),
       member: key(`roster:${run.id}:${member.dispatch}`), attemptId: key(`dispatch:${run.id}:${author.dispatch}`),
@@ -195,27 +200,84 @@ function execution(input: DeliveryInput, member: MemberObservation, reviews: rea
   }
 }
 
-function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonly OwnedReview[]): boolean {
+function stoppingReview(input: DeliveryInput, attempt: DeliveryAttempt, reviews: readonly OwnedReview[], metrics: Metrics) {
+  if (!input.member?.settled || input.member.outcome === 'succeeded' || input.ambiguousAssignment || input.identityDisputed ||
+      taskOutcome(input.task) !== 'failed' || attempt.report.state !== 'delivered' ||
+      attempt.report.outcome !== 'failed' || attempt.completedAt === null) return
+  const rounds = reviews.filter(({ parent, review }) => parent === input && review.attemptId === attempt.dispatchId)
+    .sort((a, b) => (b.review.at ?? -1) - (a.review.at ?? -1))
+  const latest = rounds[0]
+  if (!latest?.marker || latest.review.status !== 'fail' || latest.review.at === null ||
+      latest.review.at > attempt.report.at + 999 || latest.review.at === rounds[1]?.review.at ||
+      latest.review.at > attempt.completedAt + 999 || rounds.some(({ review }) => review.at === null ||
+        (attempt.startedAt !== null && review.at + 999 < attempt.startedAt))) return
+  const owned = new Set(rounds.flatMap(({ marker, review }) => marker && review.status === 'fail' ? [marker] : []))
+  const stop = historicalCircuit(input.circuitMetrics ?? metrics, latest.marker, owned)
+  if (stop) attempt.circuitStop = { ...stop, reviewId: latest.review.id }
+}
+
+function rescueTarget(spec: string, report: string) {
+  // Read the first instruction after the Kit preamble, not examples or plans in the body.
+  const lines = spec.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (/^Read .+ before anything else\.$/.test(lines[0] ?? '')) lines.shift()
+  if (lines[0] === '## Kickoff Bar (Orca Delivery Contract)') {
+    lines.shift()
+    if (lines[0]?.startsWith('- Read ')) lines.shift()
+  }
+  if (/^- Assignment: `kind=rescue`, `tier=L[123]`\.$/.test(lines[0] ?? '')) {
+    lines.shift()
+    while (/^- (Verification|Cross-family review)/.test(lines[0] ?? '')) lines.shift()
+    if (lines[1] !== `承接 ${report}`) return null
+  } else if (lines[0] === `kind=rescue 承接 ${report}`) lines.shift()
+  else return null
+  const claim = /^接手 (task_[\w-]+) \((ctx_[\w-]+)\)[。.]?$/.exec(lines[0] ?? '')
+  if (!claim || spec.match(/\bkind\s*=/g)?.length !== 1 || spec.match(/cross-review-report-/g)?.length !== 1 ||
+      spec.match(/(?:task|ctx)_[\w-]+/g)?.length !== 2) return null
+  return { task: claim[1], dispatch: claim[2] }
+}
+
+function resumption(input: DeliveryInput, prior: DeliveryInput, reviews: readonly OwnedReview[],
+  before: DeliveryAttempt | undefined, after: DeliveryAttempt | undefined): boolean {
   if (!input.member || !prior.member || input.run !== prior.run ||
       input.task.dependsOn.includes(prior.task.id) || taskOutcome(prior.task) === 'active' ||
       input.task.at === null || prior.task.completedAt === null || input.task.at < prior.task.completedAt ||
       input.task.at <= (prior.task.at ?? -1)) return false
-  if (prior.member.history?.next === input.member) return true
+  if (input.identityDisputed || prior.identityDisputed) return false
+  const stop = before?.circuitStop
+  if (!stop && prior.member.history?.next === input.member) return true
   const spec = specText(input.row)
   if (!/(?:^|[\s`])kind\s*=\s*rescue(?=[\s`,]|$)/im.test(spec)) return false
   const newest = reviews.filter((item) => item.parent === prior && item.review.status === 'fail')
     .sort((a, b) => (b.review.round ?? -1) - (a.review.round ?? -1) || (b.review.at ?? -1) - (a.review.at ?? -1))[0]
-  if (!newest || !spec.includes(reportBasename(newest.spec.id, newest.spec.head))) return false
+  if (!newest) return false
+  const report = reportBasename(newest.spec.id, newest.spec.head)
+  if (!spec.includes(report) || spec !== input.row.spec) return false
   const { run, task, dispatch, workspace } = prior.member
-  if (task && workspace === input.member.workspace && taskOutcome(prior.task) === 'failed' &&
-      newest.review.attemptId === prior.task.detail?.attempt?.dispatchId &&
-      input.rescueHistory?.some((row) => row.run === run && row.task === task && row.dispatch === dispatch)) {
-    const references = new Set(spec.split(/[^\w-]+/))
-    if (references.has(task) && references.has(dispatch)) return true
-  }
-  const next = reviews.filter((item) => item.parent === input)
-  return next.some(({ input: child }) => specText(child.row).split(/\r?\n/).some((line) =>
-    /^- Prior review report: /.test(line) && line.includes(reportBasename(newest.spec.id, newest.spec.head))))
+  const references = spec.match(/(?:task|ctx)_[\w-]+/g) ?? []
+  if (references.some((id) => id !== task && id !== dispatch)) return false
+  const target = rescueTarget(spec, report)
+  if (stop && input.task.parentId && input.task.parentId !== prior.task.id) return false
+  const reviewed = reviews.some((item) => item.parent === input && item.review.attemptId === after?.dispatchId &&
+    (!stop || item.marker) && item.spec.prior === report)
+  if (reviewed && !stop) return true
+  if (!target && !reviewed) return false
+  if (input.ambiguousAssignment || prior.ambiguousAssignment || !input.root || !prior.root ||
+      !input.run.tasksKnown || !after || !before || before.report.state !== 'delivered' || before.report.outcome !== 'failed' ||
+      !prior.member.settled || taskOutcome(prior.task) !== 'failed' || newest.review.attemptId !== before.dispatchId ||
+      after.startedAt == null || after.startedAt < prior.task.completedAt || before.report.at > after.startedAt ||
+      detailFor(input.member, input.workerEvidence)?.followUpOf !== undefined || (stop && stop.reviewId !== newest.review.id)) return false
+  const running = !input.member.settled && isExecuting(input.member) && !after.ended && after.report.state === 'pending' &&
+    /^(dispatched|running|working|in_progress|started)$/i.test(input.task.state)
+  const reported = after.ended && input.member.settled && after.report.state === 'delivered' &&
+    after.report.outcome === after.outcome && taskOutcome(input.task) === (after.outcome === 'failed' ? 'failed' : 'passed')
+  if (!running && !reported) return false
+  const identities = input.rescueHistory?.filter((row) => row.task === task || row.dispatch === dispatch) ?? []
+  const sameTree = workspace === input.member.workspace
+  if (identities.length && (!sameTree || identities.length !== 1 || identities[0].run !== run ||
+      identities[0].task !== task || identities[0].dispatch !== dispatch)) return false
+  if (reviewed && reported) return true
+  if (!target || target.task !== task || target.dispatch !== dispatch || !input.rescueHistory) return false
+  return sameTree ? identities.length === 1 : !!stop && !!prior.task.detail?.sliceKey && prior.root !== input.root
 }
 
 type DeliveryPrClaim = { number: number; dispatchId: string; reportAt: number }
@@ -469,6 +531,11 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
   }
   const attemptsByInput = new Map(roots.map((input) => [input,
     input.members.map((member) => execution(input, member, reviewsByParent.get(input) ?? [], key))]))
+  const selectedAttempt = (input: DeliveryInput) => attemptsByInput.get(input)?.find(({ dispatchId }) => dispatchId === input.task.detail?.attempt?.dispatchId)
+  for (const input of roots) {
+    const attempt = selectedAttempt(input)
+    if (attempt) stoppingReview(input, attempt, reviews, metrics)
+  }
   const followUps = followUpPredecessors(roots, attemptsByInput, reviews, repository)
   const transfers = new Map(roots.flatMap((input) => input.member?.history?.next ? [[input.member.history.next, input] as const] : []))
   const failedParents = [...new Set(reviews.filter(({ review }) => review.status === 'fail').map(({ parent }) => parent))]
@@ -478,13 +545,17 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
     const transferred = transfers.get(input.member)
     const followed = followUps.previous.get(input)
     const resumed = [...new Set([...failedParents, ...(transferred ? [transferred] : [])])]
-      .filter((prior) => prior !== input && resumption(input, prior, reviews))
+      .filter((prior) => prior !== input && resumption(input, prior, reviews, selectedAttempt(prior), selectedAttempt(input)))
     const candidates = [...new Set([...resumed, ...(followed ? [followed] : [])])]
     if (candidates.length === 1) priorByTask.set(input, candidates[0]!)
   }
   const successorCounts = new Map<DeliveryInput, number>()
   for (const prior of priorByTask.values()) successorCounts.set(prior, (successorCounts.get(prior) ?? 0) + 1)
   const previous = new Map([...priorByTask].filter(([, prior]) => successorCounts.get(prior) === 1))
+  for (const [next, prior] of previous) {
+    const stop = selectedAttempt(prior)?.circuitStop
+    if (stop) stop.resumedBy = selectedAttempt(next)?.dispatchId
+  }
   const predecessors = new Set(previous.values())
   const records = roots.filter((input) => !predecessors.has(input)).map((input): DeliveryRecord => {
     const chain = [input]
@@ -510,6 +581,7 @@ export function deriveDeliveryRecords(inputs: readonly DeliveryInput[], sources:
       ...(input.identityDisputed ? ['任务或派工记录互相冲突'] : orphan ? [input.task.parentId && !byTask.has(input.task.parentId)
         ? '父任务未读取或归属冲突' : '审查派工、父任务或送审版本待核实'] : []),
       ...(rounds.some((review) => review.status === 'unconfirmed') ? ['部分审查报告待核实'] : []),
+      ...(input.rescueHistory && !previous.has(input) ? ['救援派工与原任务的交接待核实'] : []),
       ...(chain.some((part) => followUps.gaps.has(part)) ? ['续派与前次交付的归属待核实'] : []),
       ...(!input.member && input.members.length > 1 ? ['缺少可确认的当前实施派工'] : [])
     ]

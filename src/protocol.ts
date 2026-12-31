@@ -168,6 +168,7 @@ export type DeliveryAttempt = {
   completedAt: number | null
   ended: boolean
   followUpOf?: string
+  circuitStop?: { failures: number; premise: string | null; reviewId: string; resumedBy?: string }
   version?: { reported: string | null; commits: string[] }
   outcome: 'succeeded' | 'failed' | 'unknown'
   report: { state: 'pending' | 'unconfirmed' } |

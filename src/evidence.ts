@@ -57,7 +57,7 @@ export async function scopeMetrics(metrics: Metrics, root: string, issue: string
   const matching = new Set(await Promise.all([...paths].map(async (path) =>
     path === root || (await canonicalDirectory(path) ?? resolve(path)) === root ? path : null)))
   const matches = (row: Metrics['rows'][number]) => matchesIssue(row) && matching.has(pathFor(row))
-  return { ...metrics, rows: metrics.rows.filter(matches).map((row) => ({ ...row, repo: root })),
+  return { ...metrics, rows: metrics.rows.filter(matches).map((row) => row.repo === root ? row : { ...row, repo: root }),
     intactFrom: metrics.rows.slice(0, metrics.intactFrom).filter(matches).length }
 }
 
@@ -121,7 +121,7 @@ function reviewId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f\d]{12}$/.test(value)
 }
 
-function failureStreak(rows: Metrics['rows'], resetOnUnlock: boolean) {
+function failureStreak(rows: Metrics['rows'], resetOnUnlock: boolean, counted?: Metrics['rows']) {
   const seen = new Set<string>()
   let failures = 0
   let premise = false
@@ -133,10 +133,23 @@ function failureStreak(rows: Metrics['rows'], resetOnUnlock: boolean) {
     const id = typeof row.review_id === 'string' ? row.review_id.trim() : ''
     if (id && seen.has(id)) continue
     if (id) seen.add(id)
+    counted?.push(row)
     if (failures === 0) premise = activePremise(row.premise_suspect)
     failures += 1
   }
   return { failures, circuitOpen: failures >= CIRCUIT_LIMIT || (failures >= 2 && premise) }
+}
+
+// Replay only through the stopping review. A later unlock or pass changes the live gate, not this event.
+export function historicalCircuit(metrics: Metrics, stop: Metrics['rows'][number], owned: ReadonlySet<Metrics['rows'][number]>) {
+  const end = metrics.rows.indexOf(stop)
+  if (metrics.state !== 'available' || end < 0) return
+  const rows = metrics.rows.slice(0, end + 1).filter((row) => row.repo === stop.repo)
+  const counted: Metrics['rows'] = []
+  const { failures, circuitOpen } = failureStreak(rows, true, counted)
+  if (!circuitOpen || counted[0] !== stop || counted.some((row) => !owned.has(row) ||
+      normalizeIssueRef(row.issue_ref) !== normalizeIssueRef(stop.issue_ref))) return
+  return { failures, premise: reviewAttribution(stop)?.premiseSuspect ?? null }
 }
 
 export function circuitState(metrics: Metrics) {
@@ -942,6 +955,7 @@ export async function readEvidence(root: string, slice: string, head: string | n
     dispatchTier: scopedContext?.data.explore === true || scopedContext?.data.tier === 'explore'
       ? 'explore' as const : contextTier,
     dispatchHistory: scopedContext?.history ?? [],
+    circuitMetrics: scoped,
     issueRef: scopedContext?.issue,
     failures: circuit?.failures ?? null, circuitOpen: circuit?.circuitOpen ?? tailStreak?.circuitOpen ?? false,
     verify, crossReview, timeline, decisions,

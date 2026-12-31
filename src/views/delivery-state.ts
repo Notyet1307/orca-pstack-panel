@@ -22,6 +22,22 @@ export function currentAttempt(record?: DeliveryRecord) {
   return record?.attempts.find((item) => item.dispatchId === record.currentAttemptId)
 }
 
+export function circuitHandoff(record?: DeliveryRecord) {
+  const next = currentAttempt(record)
+  if (!next) return
+  const prior = record?.attempts.find((attempt) => attempt.circuitStop?.resumedBy === next.dispatchId)
+  if (prior?.circuitStop) return { prior, next, stop: prior.circuitStop }
+}
+
+export function isRescueImplementation(snapshot: Snapshot, record: DeliveryRecord | undefined, slice: Slice) {
+  const handoff = circuitHandoff(record)
+  return !!handoff && deliveryIndex(snapshot).working.has(handoff.next.member) &&
+    !record?.reviews.some((review) => review.attemptId === handoff.next.dispatchId) &&
+    !handoff.next.version?.commits.length && !slice.circuitOpen && slice.verify === 'unknown' &&
+    slice.crossReview === 'unknown' && !slice.lastRound && !slice.ci && !slice.pr && !slice.mergeRestriction &&
+    !slice.deliveryGaps.length && slice.stage !== 0 && (slice.stage ?? 1) <= 3
+}
+
 export function currentDeliveryReview(record?: DeliveryRecord) {
   const attempt = record?.currentAttemptId
   return attempt ? record?.reviews.find((round) => round.attemptId === attempt &&
@@ -143,6 +159,14 @@ function indexDeliveries(snapshot: Snapshot) {
       link(review.member, { deliveryId: record.id, reviewId: review.id })
     }
   }
+  const historicalTrees = new Map<string, DeliveryReview>()
+  for (const record of byId.values()) {
+    const handoff = circuitHandoff(record)
+    if (!handoff) continue
+    const key = tasks.get(handoff.prior.taskId)?.detail?.sliceKey
+    const stop = record.reviews.find((round) => round.id === handoff.stop.reviewId)
+    if (key && stop && !bySlice.has(key)) historicalTrees.set(key, stop)
+  }
   const blocked = new Set(snapshot.board.flatMap((post) =>
     post.ciState === 'blocked' && post.deliveryId && (!post.head || sameVersion(post.head, byId.get(post.deliveryId)?.currentHead))
       ? [post.deliveryId] : []))
@@ -172,7 +196,7 @@ function indexDeliveries(snapshot: Snapshot) {
     workingTasks.add(record.taskId)
     workingTasks.add(review.taskId)
   }
-  return { tasks, taskList, byTask, byId, byMember, bySlice, slices, working, workingTasks, runningReviews }
+  return { tasks, taskList, byTask, byId, byMember, bySlice, historicalTrees, slices, working, workingTasks, runningReviews }
 }
 
 export function deliveryIndex(snapshot: Snapshot) {

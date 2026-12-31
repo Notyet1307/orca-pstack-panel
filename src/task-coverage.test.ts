@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { reportedVersion } from './delivery-versions.ts'
 import { parseMetrics } from './evidence.ts'
 import { taskCoverage } from './fixtures/task-coverage.ts'
-import { deliveryCatalogFixture, deliveryFollowUpFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
+import { deliveryCatalogFixture, deliveryCircuitFixture, deliveryFollowUpFixture, deliveryResumptionFixture, deliveryRevisionFixture, deliveryTransferFixture } from './fixtures/delivery-catalog.ts'
 import { applyDeliveryReceptions, parseTargetHistory, resolveDeliveryReception } from './deliveries.ts'
 import { readOrchestration } from './orchestration.ts'
 import { readInbox, swarmView } from './swarm.ts'
@@ -13,7 +13,8 @@ import { emptyEvidence, emptySnapshot } from './protocol.ts'
 import { partitionTaskAttemptChains } from './task-attempts.ts'
 import { buildBoardThreads, buildKeyHandoffPlan, openInterventions, postConflictsWithTaskAttempt, resolveEffectiveTaskState } from './views/format.ts'
 import { buildCausalChain, buildProgressLedger } from './views/progress.ts'
-import { buildDeliveryEntries, deliveryIndex, deliveryStage, matchesDeliveryFilter, queryDeliveryEntries } from './views/task-detail.ts'
+import { buildDeliveryEntries, circuitHistory, deliveryIndex, deliveryStage, matchesDeliveryFilter, queryDeliveryEntries } from './views/task-detail.ts'
+import { deriveOwnershipCapsules, deriveRootCauseModel, deriveStageRulerModel, personalDecisions } from './views/lg-fusion-model.ts'
 import type { Slice } from './protocol.ts'
 import type { WorktreeView } from './swarm.ts'
 
@@ -1322,6 +1323,115 @@ test('a recycled delivery keeps its own reported version, searchable history and
   assert.equal(second.currentHead, null)
   assert.equal(second.reviews[0]?.applicability, 'unknown')
   assert.equal(deliveryList(projection).entries.all.find((item) => item.delivery?.pr === 102)?.guidance.isWaitingOnHuman, false)
+})
+
+for (const same of [true, false]) test(`confirmed circuit handoff before review (same tree: ${same})`, async () => {
+  const f = deliveryCircuitFixture(same)
+  assert.deepEqual(f.circuit, { circuitOpen: true, failures: 2 })
+  const { entries, snapshot } = deliveryList(await f.projectCircuit())
+  const entry = entries.all.find((item) => item.title === f.prior.task_title)!
+  assert.equal(entries.all.length, 2)
+  assert.deepEqual(entry.delivery?.reviews.map(({ applicability }) => applicability), ['historical', 'historical'])
+  const history = circuitHistory(snapshot, entry)!
+  assert.match(history.title, /前提存疑.*熔断.*codex 已接手，执行中。无需你操作/)
+  assert.match(history.rows.join('\n'), /运行记录 · codex \/ astra · high\n仅请求 · codex \/ astra · max/)
+  assert.equal(entry.guidance.isWaitingOnHuman, false)
+  assert.equal(deriveStageRulerModel(snapshot, entry).currentStageIndex, 1)
+  assert.deepEqual(deriveOwnershipCapsules(snapshot, entry).map(({ summary }) => summary),
+    ['codex · astra · high', '暂无本次独审记录'])
+  const done = deliveryList(await deliveryCircuitFixture(same, true).projectCircuit())
+  const result = done.entries.all.find((item) => item.id === entry.id)!
+  assert.match(circuitHistory(done.snapshot, result)!.title, /熔断.*接手，已回报完成/)
+  assert.deepEqual(result.delivery?.reviews.map(({ applicability }) => applicability), ['current', 'historical', 'historical'])
+  assert.equal(result.delivery?.pr, 102)
+})
+
+test('same-engine executors stay distinct, and a requested model is not runtime evidence', async () => {
+  const f = deliveryCircuitFixture()
+  f.input.launches.set(f.prior.id, { runtime: { source: 'admitted', agent: 'codex', model: 'astra', effort: 'high' } })
+  const { snapshot, entries } = deliveryList(await f.projectCircuit())
+  const entry = entries.all.find((item) => item.title === f.prior.task_title)!
+  const history = circuitHistory(snapshot, entry)!
+  assert.match(history.title, /原执行者（派工 1） codex.*新执行者（派工 2） codex/)
+  assert.match(history.rows.join('\n'), /派工 1 · 原执行结束 · 原实施树[\s\S]*派工 2 · 接手派工 · 救援树/)
+  f.input.launches.set(f.rescue.id, { launch: { requested: { agent: 'codex', model: 'astra', effort: 'max' } } })
+  const requested = deliveryList(await f.projectCircuit())
+  const summary = circuitHistory(requested.snapshot, requested.entries.all.find((item) => item.id === entry.id)!)!
+  assert.doesNotMatch(summary.title, /新执行者.*codex|max/)
+  assert.match(summary.rows.join('\n'), /仅请求 · codex \/ astra · max/)
+})
+
+test('circuit handoff needs a direct instruction, matching dispatch evidence and execution, not plans or proximity', async () => {
+  const cases: Record<string, (f: ReturnType<typeof deliveryCircuitFixture>) => void> = {
+    planned: ({ rescue }) => { rescue.spec = rescue.spec.replace('接手', '计划接手') },
+    quoted: ({ rescue }) => { rescue.spec = rescue.spec.replace('接手', '仅引用下列背景：\n接手') },
+    reference: ({ rescue }) => { rescue.spec = rescue.spec.replace(/接手 .+\n/, '') },
+    competing: ({ rescue }) => { rescue.spec += '\n接手 task_another (ctx_another)' },
+    report: ({ rescue }) => { rescue.spec = rescue.spec.replace('b4b4b4', 'b3b3b3') },
+    context: ({ input }) => { input.rescue = false },
+    oldContext: ({ input }) => { input.circuitOwner = null },
+    dispatch: ({ rescue }) => { Object.assign(rescue, { dispatch_id: 'ctx_wrong' }) },
+    workspace: ({ prior }) => { Object.assign(prior, { workspaceId: 'other' }) },
+    dispatchConflict: ({ input, rescue }) => { input.rows.push({ ...rescue }) },
+    wrongParent: ({ rescue, parent }) => { rescue.parent_id = parent.id },
+    partial: ({ metrics }) => { metrics.state = 'partial' },
+    beforeStop: ({ prior }) => { prior.completed_at -= 5000 },
+    incompleteInventory: ({ input }) => { input.incompleteInventory = true },
+    followUp: ({ input, rescue }) => { input.followUps.set(rescue.id, 'ctx_other') },
+    idle: ({ input }) => { input.activity = 'idle' },
+    starting: ({ input }) => { input.activity = 'starting' },
+    noReport: ({ input, prior }) => { input.mail = input.mail.filter((row) => row.id !== prior.result.messageId) },
+    noReview: ({ proofs }) => { proofs.reports.delete(`${'3'.repeat(40)}:${'b3'.repeat(6)}`) },
+    noPremise: ({ metrics }) => { delete metrics.rows[7]!.premise_suspect },
+    differentIssue: ({ metrics }) => { metrics.rows[5]!.issue_ref = '#401' },
+    reset: ({ metrics }) => { metrics.rows.splice(6, 0, { ...metrics.rows[5], status: 'CIRCUIT_UNLOCKED' }) }
+  }
+  for (const [name, change] of Object.entries(cases)) {
+    const f = deliveryCircuitFixture()
+    change(f)
+    const { entries, snapshot } = deliveryList(await f.projectCircuit())
+    assert.ok(entries.all.every((entry) => !circuitHistory(snapshot, entry)?.title.includes('已接手')), name)
+    assert.ok(entries.all.some((entry) => entry.title === f.title), name)
+  }
+})
+
+test('unconfirmed takeover retains the live circuit; confirmed takeover preserves independent decisions and current blockers', async () => {
+  const f = deliveryCircuitFixture()
+  f.input.activity = 'idle'
+  const waiting = deliveryList(await f.projectCircuit())
+  const stopped = waiting.entries.all.find((entry) => entry.title === f.prior.task_title)!
+  assert.match(circuitHistory(waiting.snapshot, stopped)!.title, /熔断停工。接手待核实/)
+  assert.equal(stopped.guidance.decisionKind, 'circuit')
+  assert.ok(waiting.entries.all.some((entry) => entry.delivery?.gaps.some((gap) => gap.includes('交接待核实'))))
+  f.input.activity = 'working'
+  const { snapshot } = deliveryList(await f.projectCircuit())
+  const old = snapshot.slices.find((slice) => slice.circuitOpen)!
+  const active = snapshot.slices.find((slice) => slice !== old)!
+  const gate = { kind: 'gate1' as const, id: 'independent', sliceKey: old.key, label: old.label,
+    question: '另一项规划需要确认', runId: 'run', taskId: 'another-task' }
+  const blocked = { ...snapshot, projectDecisions: [gate], slices: [old, { ...active, circuitOpen: true, unlockable: false }] }
+  const targets = buildDeliveryEntries(blocked, buildProgressLedger(blocked), 'all').all
+  assert.equal(personalDecisions(blocked).length, 1)
+  assert.equal(targets.filter((entry) => entry.id === stopped.id).length, 1)
+  const current = targets.find((entry) => entry.id === stopped.id)!
+  assert.equal(deriveRootCauseModel(blocked, current).kind, 'circuit')
+  assert.doesNotMatch(circuitHistory(blocked, current)!.title, /无需你操作/)
+  assert.equal(current.slice?.unlockable, false)
+  const other = { ...old, lastRound: { round: 4, head: '77777777', status: 'REJECTED', verdict: 'FAIL',
+    reasonCode: null, at: snapshot.at! + 1 } }
+  const reopened = { ...snapshot, slices: [other, active] }
+  const distinct = buildDeliveryEntries(reopened, buildProgressLedger(reopened), 'all').all
+  assert.equal(distinct.filter((entry) => entry.id === stopped.id).length, 1)
+  assert.equal(distinct.find((entry) => entry.slice?.key === other.key)?.guidance.decisionKind, 'circuit')
+})
+
+test('a later formal review can corroborate an existing rescue without a short handoff instruction', async () => {
+  const f = deliveryCircuitFixture(false, true)
+  f.rescue.spec = f.rescue.spec.replace(/接手 .+\n/, '保留原交付边界，完成剩余修复。\n')
+  const { snapshot, entries } = deliveryList(await f.projectCircuit())
+  const entry = entries.all.find((item) => item.title === f.prior.task_title)!
+  assert.match(circuitHistory(snapshot, entry)!.title, /已接手，已回报完成/)
+  assert.equal(entry.delivery?.pr, 102)
 })
 
 test('a bound rescue can name the failed attempt before requesting a new review', async () => {

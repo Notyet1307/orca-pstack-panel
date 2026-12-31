@@ -94,6 +94,51 @@ async function openHistory(selector) {
   await page.waitForSelector(`${selector}[open]`)
 }
 
+for (const [width, entry] of [[280, ''], [1440, 'canvas']]) {
+  const height = 1000
+  await navigate(`${URL}${entry}?scenario=delivery-circuit&theme=light`)
+  const scale = await viewport(width, height)
+  const history = `${card} .delivery-circuit-history`
+  await page.waitForSelector(history)
+  const readHandoff = () => page.evaluate((selector) => {
+    const fold = document.querySelector(selector)
+    const focus = fold.closest('.focus-task-card')
+    const clipped = [...fold.children].some((el) => {
+      const box = el.getBoundingClientRect()
+      return box.width && (box.left < 0 || box.right > innerWidth || el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight + 1)
+    })
+    return { selected: focus.dataset.focusEntryId, title: focus.querySelector('.focus-title').textContent,
+      stage: focus.querySelector('[data-current-stage="true"]')?.dataset.stageKey,
+      open: fold.open, text: fold.innerText, card: focus.innerText, clipped,
+      decision: document.querySelector('#personal-decisions:not([hidden])')?.innerText ?? '' }
+  }, history)
+  const before = await readHandoff()
+  assert(before.title.includes('第二项交付') && !before.open && !before.clipped && before.stage === 'implementation' &&
+    /2 轮独审退回.*前提存疑.*claude 熔断停工.*codex 已接手，执行中。无需你操作/.test(before.text) &&
+    !/申请解锁|返工已提交|归属未确认|当前阶段「独审」/.test(before.card) && !before.decision, JSON.stringify(before))
+  await noOverflow()
+  await capture('circuit-' + width, width, height, scale)
+  await openHistory(history)
+  const expanded = await readHandoff()
+  assert(!expanded.clipped && ['派工 1', '原实施树', '派工 2', '救援树', '刷新后选中项丢失', '历史审查覆盖了当前状态',
+    '运行记录 · claude / opus · high', '运行记录 · codex / astra · high', '仅请求 · codex / astra · max',
+    '尚无本次独审记录'].every((line) => expanded.text.includes(line)), JSON.stringify(expanded))
+  await noOverflow()
+  await capture('circuit-expanded-' + width, width, height, scale)
+  await openSwitcher()
+  const ids = await page.evaluate(() => [...document.querySelectorAll('.delivery-queue-row')].map((el) => el.dataset.focusEntryId))
+  assert(ids.length === 2 && ids.filter((id) => id === before.selected).length === 1, JSON.stringify(ids))
+  await clickVisible(row(before.selected) + ' .delivery-queue-main')
+  await openHistory(history)
+  await clickVisible('#refresh')
+  await page.waitForSelector(card + ' [data-review-id="b5b5b5b5b5b5"]')
+  const after = await readHandoff()
+  assert(after.selected === before.selected && after.open && !after.clipped && after.text.includes('已回报完成') &&
+    after.text.includes('第 3 轮 · 通过') && after.text.includes('熔断停工') && !after.card.includes('申请解锁'), JSON.stringify(after))
+  await noOverflow()
+  await writeFile(OUTPUT + '/circuit-' + width + '.json', JSON.stringify({ before, expanded, after }, null, 2))
+}
+
 for (const [width, height] of [[960, 720], [1440, 900]]) {
   await navigate(URL + 'canvas?scenario=delivery-catalog&theme=light-warm')
   const scale = await viewport(width, height)

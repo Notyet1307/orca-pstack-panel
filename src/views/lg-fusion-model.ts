@@ -27,7 +27,7 @@ import {
   verifyBadgeLabel
 } from './format.ts'
 import type { SemanticTone, SliceReviewJudgment, VerificationCheckView } from './format.ts'
-import { currentAttempt, currentDeliveryReview, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking } from './delivery-state.ts'
+import { circuitHandoff, currentAttempt, currentDeliveryReview, deliveryIndex, hasTaskActivity, isDeliveryReviewExecuting, isMemberWorking, isRescueImplementation } from './delivery-state.ts'
 import { deliveryReviewHistory, describeMemberProvenance, findRejectedRoundPost, findReworkAckForRound } from './task-detail.ts'
 import type { buildDeliveryDetail, DeliveryEntry, ExecutionStageNode, ProvenanceRow } from './task-detail.ts'
 
@@ -155,7 +155,7 @@ function findRework(
   const canBeReworking = dirtyWorktree || runningCheck || review.kind === 'stale' || review.kind === 'not-started'
   if (!currentFailed && (!canBeReworking || !slice.head)) return null
 
-  const rounds = detail?.rounds ?? deliveryReviewHistory(snapshot, entry)
+  const rounds = (detail?.rounds ?? deliveryReviewHistory(snapshot, entry)).filter((round) => !round.beforeRescue)
   const previousHead = detail?.previousHead ?? rounds.find((round) =>
     round.kind === 'review' && round.head && round.head !== slice.head)?.head ??
     (last?.head !== slice.head ? last?.head : null)
@@ -575,7 +575,9 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
   const cause = rootCause(snapshot, entry, detail, snapshot.at ?? NaN, facts)
   const circuit = cause.kind === 'circuit'
   const decision = cause.kind === 'human-decision' ? cause.decision : null
-  const reached = slice.stage ?? 0
+  const implementing = working && !finished && !decision && !runningCheck && !issue.hardVerifyFailure &&
+    isRescueImplementation(snapshot, entry.delivery, slice)
+  const reached = implementing ? 1 : slice.stage ?? 0
   const localDelivery = !hasPr && (reached === 5 || result === 'verified' || result === 'merged' || localVerified)
   const reportHead = slice.reportRef?.head
   const canOpenReport = snapshot.availability === 'ready' && !!slice.head && !!reportHead &&
@@ -593,7 +595,7 @@ export function deriveStageRulerModel(snapshot: Snapshot, entry: DeliveryEntry, 
     : verifyIssue ? 2 : reached
   const states: Record<StageKey, StageState> = {
     dispatch: decision === 'gate1' ? 'wait' : dispatched ? 'pass' : 'pending',
-    implementation: dirty ? (working ? 'running' : 'wait') : rework ? 'rework'
+    implementation: implementing ? 'running' : dirty ? (working ? 'running' : 'wait') : rework ? 'rework'
       : hasCommit || runningCheck || localVerifyReady || reviewPassing ? 'pass'
       : developing && working && !facts.gate1 ? 'running' : reached === 1 && !finished ? 'wait' : 'pending',
     verification: dirty ? 'wait' : issue.hardVerifyFailure && !finished ? 'danger'
@@ -817,8 +819,11 @@ function ownershipCapsule(
 export function deriveOwnershipCapsules(snapshot: Snapshot, entry: DeliveryEntry): OwnershipCapsule[] {
   const { participants, task, slice } = entry
   const retired = entryIsFinished(snapshot, entry)
+  const rescue = circuitHandoff(entry.delivery)
   const current = (role: OwnershipCapsule['role'], member: RosterMember | undefined) => {
-    if (!member || member.role !== role) return undefined
+    if (!member) return undefined
+    if (role === 'implementer' && member.key === rescue?.next.member) return member
+    if (member.role !== role) return undefined
     const attempt = task?.detail?.attemptMember
     if (attempt === member.key) return member
     if (task?.members.includes(member.key) && attempt !== undefined) return undefined
@@ -834,6 +839,8 @@ export function deriveOwnershipCapsules(snapshot: Snapshot, entry: DeliveryEntry
     ownershipCapsule('implementer', implementer),
     slice?.explore ? ownershipCapsule('reviewer', undefined, '探索模式不适用', 'na')
       : previewTaskId ? ownershipCapsule('reviewer', undefined, '预计', 'preview', previewTaskId)
+      : rescue && !reviewer && !entry.delivery?.reviews.some((round) => round.attemptId === rescue.next.dispatchId)
+        ? ownershipCapsule('reviewer', undefined, '暂无本次独审记录')
       : ownershipCapsule('reviewer', reviewer),
     ...(watchPr && !slice?.explore ? [ownershipCapsule('watch-pr', watchPr)] : []),
     ...(coordinator ? [ownershipCapsule('main', coordinator)] : [])

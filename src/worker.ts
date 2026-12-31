@@ -809,7 +809,7 @@ export function activateWorker(orca: OrcaWorkerApi, sources: Sources): () => voi
             reviewDispatches: evidence?.reviewDispatches,
             reviewDispatchByReviewId: evidence?.reviewDispatchByReviewId,
             delivery: tree.active && workspace && checkout && dispatch ? {
-              dispatch, head: consistent ? head : null, history: evidence?.dispatchHistory, slice, timeline,
+              dispatch, head: consistent ? head : null, history: evidence?.dispatchHistory, circuitMetrics: evidence?.circuitMetrics, slice, timeline,
               exclusiveAttempt: !membersOfTree.some((member) => {
                 const role = roles.get(member)
                 return member.dispatch !== dispatch.dispatch && role !== 'main' && role !== 'reviewer' && role !== 'watch-pr' &&
