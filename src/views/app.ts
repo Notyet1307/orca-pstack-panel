@@ -1176,15 +1176,14 @@ export function mountSwarmView(config: SwarmSurfaceConfig) {
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || ctx.ui.unlockDialog !== 'closed') return
     const switcher = ctx.progressMount?.switcher
-    const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k'
     const slash = event.key === '/' && !event.metaKey && !event.ctrlKey &&
       !document.activeElement?.closest('input, select, textarea, [contenteditable]')
-    if (!shortcut && !slash && event.key !== 'Escape' && event.key !== 'Tab') return
+    if (!slash && event.key !== 'Escape' && event.key !== 'Tab') return
     if (nativeOverlayOpen()) return
-    if ((shortcut || slash) && !event.altKey && !ctx.inspectorDrawerOpen && ctx.ui.tab === 'progress' &&
+    if (slash && !event.altKey && !ctx.inspectorDrawerOpen && ctx.ui.tab === 'progress' &&
       ctx.snapshot.deliveryCatalog && switcher?.trigger.isConnected) {
       event.preventDefault()
-      if (!event.repeat) switcher.toggle(slash || !ctx.deliverySwitcherOpen)
+      if (!event.repeat) switcher.toggle(true)
       return
     }
     if (event.key === 'Tab') {
