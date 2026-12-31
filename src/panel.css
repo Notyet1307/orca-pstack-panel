@@ -7975,14 +7975,6 @@ body.is-source-frozen *::after {
   border-color: color-mix(in srgb, var(--sw-ring) 32%, transparent);
 }
 
-kbd.delivery-kbd-hint {
-  font-size: var(--fs-meta);
-  opacity: .65;
-  border: 1px solid var(--sw-border-strong);
-  padding: 1px 4px;
-  border-radius: 5px;
-}
-
 .delivery-switcher-backdrop { position: fixed; inset: 0; z-index: 11; }
 .delivery-switcher-popover {
   position: absolute;

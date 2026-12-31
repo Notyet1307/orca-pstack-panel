@@ -25,7 +25,7 @@ export function createDeliverySwitcher(
   trigger.dataset.action = 'toggle-delivery-switcher'
   trigger.setAttribute('aria-controls', panel.id)
   const label = element('span')
-  trigger.append(swarmIcon('layers', 16), label, swarmIcon('chevron', 12), element('kbd', '⌘K', 'delivery-kbd-hint'))
+  trigger.append(swarmIcon('layers', 16), label, swarmIcon('chevron', 12))
   const meta = element('div', undefined, 'delivery-switcher-meta')
   let first: DeliveryEntry | undefined
   let urgent: DeliveryEntry | undefined

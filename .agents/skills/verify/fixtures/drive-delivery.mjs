@@ -11,7 +11,8 @@ const chip = (key) => `${controls} [data-progress-filter="${key}"]`
 async function openSwitcher() {
   await page.waitForSelector(trigger)
   if (await page.evaluate((sel) => document.querySelector(sel).hidden, panel)) {
-    await page.keyboard.press('Control+k')
+    await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: 'start' }), trigger)
+    await page.click(trigger)
   }
   await page.waitForSelector(panel + ':not([hidden])')
 }
@@ -100,9 +101,33 @@ for (const [width, height] of [[960, 720], [1440, 900]]) {
   await capture('focus-default-' + width, width, height, scale)
   assert(await page.evaluate(() => {
     const box = document.querySelector('.focus-task-card').getBoundingClientRect()
+    const btn = document.querySelector('#delivery-switcher-btn')
     return !document.querySelector('.progress-queue-column, .progress-collapse-btn, .delivery-search-controls select') &&
+      !btn.querySelector('kbd') && !btn.textContent.includes('⌘K') &&
       document.querySelector('#delivery-switcher-popover').hidden && box.width >= 880 && Math.abs(box.left + box.right - innerWidth) < 20
-  }), 'catalog must default to a single centered detail')
+  }), 'catalog must default to a single centered detail without a ⌘K shortcut badge')
+  await page.evaluate(() => {
+    window.__cmdkEvents = []
+    window.__cmdkListener = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        window.__cmdkEvents.push({ key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, defaultPrevented: event.defaultPrevented })
+      }
+    }
+    window.addEventListener('keydown', window.__cmdkListener)
+  })
+  await page.keyboard.press('Meta+k')
+  await page.keyboard.press('Control+k')
+  const cmdk = await page.evaluate(() => {
+    window.removeEventListener('keydown', window.__cmdkListener)
+    const events = window.__cmdkEvents
+    delete window.__cmdkListener
+    delete window.__cmdkEvents
+    return { events, hidden: document.querySelector('#delivery-switcher-popover').hidden }
+  })
+  assert(cmdk.hidden && cmdk.events.length === 2 &&
+    cmdk.events.some((event) => event.metaKey && !event.defaultPrevented) &&
+    cmdk.events.some((event) => event.ctrlKey && !event.defaultPrevented),
+    'Meta+k / Control+k must not open or intercept the delivery switcher: ' + JSON.stringify(cmdk))
   await openSwitcher()
   await capture('focus-switcher-' + width, width, height, scale)
   const layout = await page.evaluate(() => {
@@ -168,6 +193,8 @@ for (const [width, height] of [[960, 720], [1440, 900]]) {
   assert(await page.evaluate((id) => document.querySelector('.focus-task-card').dataset.focusEntryId === id, first), 'latest target')
   await page.keyboard.press('/')
   await page.waitForSelector(panel + ':not([hidden])')
+  assert(await page.evaluate(() => document.activeElement?.matches('.delivery-search-field input')),
+    'slash shortcut must focus the delivery search input')
   const outside = await page.evaluate(() => {
     const box = document.querySelector('.delivery-switcher-backdrop').getBoundingClientRect()
     return { x: box.left + 3, y: box.bottom - 10 }
@@ -739,8 +766,7 @@ for (const width of [340, 960, 1175, 1180, 1440]) {
     assert(bounds.width >= 320 && bounds.width <= 360 && Math.abs(bounds.rightGap) < 1,
       `Inspector must fill the workbench column at ${width}: ${JSON.stringify(bounds)}`)
     await capture(`focus-inspector-${width}`, width, 820, scale)
-    await page.keyboard.press('Meta+k')
-    await page.waitForSelector(panel + ':not([hidden])')
+    await openSwitcher()
     const stable = await page.evaluate(async () => {
       const selectors = ['#delivery-switcher-btn', '#delivery-switcher-popover', '.delivery-search-field input',
         '.delivery-filter-chip', '.delivery-queue-row', '.focus-task-card .lg-stage-seg', '#tab-progress']

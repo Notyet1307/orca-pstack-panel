@@ -8586,6 +8586,8 @@ test('catalog switcher preserves keyed controls and matches without a permanent 
     const chip = nodes().find((node) => node.dataset.progressFilter === 'all')!
     const row = find('delivery-queue-row')
     assert.equal(panel.hidden, true)
+    assert.equal(redlineNodes(trigger).some((node) => node.tagName.toLowerCase() === 'kbd'), false)
+    assert.equal(trigger.textContent.includes('⌘K'), false)
     assert.ok(trigger.textContent.includes('全部交付 · 3 项'))
     assert.ok(chip.textContent.includes('3'))
     assert.equal(nodes().some((node) => node.tagName === 'select' || redlineHasClass(node, 'progress-queue-column') ||
